@@ -348,19 +348,22 @@ afterEach((context) => {
 });
 
 describe("target_file_existence against real effective specifications", () => {
-  it.each([undefined, "warn", "block"] as const)("reports a missing artifact with enforcement %s", async (enforcement) => {
-    const f = await fixture({ artifacts: false, config: enforcement === undefined ? {} : { target_file_existence: { enforcement } } });
-    const report = await unchanged(f, () => evaluateGovernance(f.root, f.version));
-    expect(report.target_file_missing).toEqual([expect.objectContaining({
-      code: "TDD_TARGET_FILE_MISSING", chunkId: IMPL,
-      file: `tdd/${IMPL}`, targetFile: "src/main.ts", enforcement: enforcement ?? "warn",
-    })]);
-    expect(report.violations).toEqual(enforcement === "block" ? report.target_file_missing : []);
-    expect(report.warnings).toEqual(enforcement === "block" ? [] : report.target_file_missing);
-    if (enforcement === "block") {
-      const error = await failsUnchanged(f, () => f.versions.versionConfirm(f.version), "INVARIANT_VIOLATION");
-      expectLocation(error, report.violations);
-    } else expect((await f.versions.versionConfirm(f.version)).warnings).toEqual(report.warnings);
+  it("reports the same missing target under default and explicit warn, and blocks when configured", async () => {
+    const f = await fixture({ artifacts: false });
+    const evaluate = () => unchanged(f, () => evaluateGovernance(f.root, f.version));
+    const location = { code: "TDD_TARGET_FILE_MISSING", chunkId: IMPL,
+      file: "tdd/" + IMPL, targetFile: "src/main.ts" };
+    const missing = await evaluate();
+    expect(missing.target_file_missing).toEqual([expect.objectContaining({ ...location, enforcement: "warn" })]);
+    expect(missing.violations).toEqual([]);
+    expect(missing.warnings).toEqual(missing.target_file_missing);
+    policy(f, { target_file_existence: { enforcement: "warn" } });
+    expect(await evaluate()).toEqual(missing);
+    policy(f, { target_file_existence: { enforcement: "block" } });
+    const blocked = await evaluate();
+    expect(blocked.target_file_missing).toEqual([expect.objectContaining({ ...location, enforcement: "block" })]);
+    expect(blocked.violations).toEqual(blocked.target_file_missing);
+    expect(blocked.warnings).toEqual([]);
   }, 30_000);
 
   it("treats directories and ENOTDIR targets as missing files with their TDD location", async () => {
@@ -594,20 +597,28 @@ describe("the production TDD create path enforces both directions before writing
 });
 
 describe("derives_residue scans effective functional split bodies", () => {
-  it.each([undefined, "warn", "block"] as const)("keeps missing mappings and severity %s while ignoring roots and acceptance splits", async (enforcement) => {
+  it("reports only the unmapped functional split with its configured severity", async () => {
+    const artifactScopes = { "checks/": { parent_suffix: ":CHECK", exempt_test_splits: [CHECK] } };
     const f = await fixture({
-      config: {
-        artifact_scopes: { "checks/": { parent_suffix: ":CHECK", exempt_test_splits: [CHECK] } },
-        ...(enforcement === undefined ? {} : { derives_residue: { enforcement } }),
-      },
+      config: { artifact_scopes: artifactScopes },
       fsdContent: fsd(`实现 ${REQUIREMENT}；同时声称 ${ALTERNATE} 和 ${ALTERNATE}。`, "普通辅助功能。", `验收 ${ALTERNATE}。`),
     });
-    const report = await unchanged(f, () => evaluateGovernance(f.root, f.version));
-    expect(report.derives_residue).toEqual([expect.objectContaining({ code: "DERIVES_RESIDUE", chunkId: CORE, file: `fsd/${FSD}`, enforcement: enforcement ?? "warn" })]);
-    expect(report.derives_residue[0]!.message).toContain(ALTERNATE);
-    expect(report.derives_residue[0]!.message).not.toContain(REQUIREMENT);
-    expect(report.violations).toEqual(enforcement === "block" ? report.derives_residue : []);
-    expect(report.warnings).toEqual(enforcement === "block" ? [] : report.derives_residue);
+    const evaluate = () => unchanged(f, () => evaluateGovernance(f.root, f.version));
+    const warning = await evaluate();
+    expect(warning.derives_residue).toEqual([expect.objectContaining({
+      code: "DERIVES_RESIDUE", chunkId: CORE, file: "fsd/" + FSD, enforcement: "warn",
+    })]);
+    expect(warning.derives_residue[0]!.message).toContain(ALTERNATE);
+    expect(warning.derives_residue[0]!.message).not.toContain(REQUIREMENT);
+    expect(warning.violations).toEqual([]);
+    expect(warning.warnings).toEqual(warning.derives_residue);
+    policy(f, { artifact_scopes: artifactScopes, derives_residue: { enforcement: "warn" } });
+    expect(await evaluate()).toEqual(warning);
+    policy(f, { artifact_scopes: artifactScopes, derives_residue: { enforcement: "block" } });
+    const blocked = await evaluate();
+    expect(blocked.derives_residue).toEqual(warning.derives_residue.map((finding) => ({ ...finding, enforcement: "block" })));
+    expect(blocked.violations).toEqual(blocked.derives_residue);
+    expect(blocked.warnings).toEqual([]);
   });
 
   it("uses version replacements while inheriting omitted baseline splits", async () => {
@@ -662,12 +673,14 @@ describe("governance policy compatibility and deterministic read-only results", 
     ["residue number", { derives_residue: 1 }],
     ["residue report strength", { derives_residue: { enforcement: "report" } }],
   ];
-  it.each(badPolicies)("rejects %s as CONFIG_UNREADABLE without writing", async (_name, config) => {
+  it("rejects malformed legacy policies without writing", async () => {
     const f = await legacyFixture();
-    policy(f, config);
-    await failsUnchanged(f, () => evaluateGovernance(f.root), "CONFIG_UNREADABLE");
-    await failsUnchanged(f, () => governancePolicyFingerprint(f.root), "CONFIG_UNREADABLE");
-    await failsUnchanged(f, () => checkArtifactScopeWrite(f.root, TEST_TDD, "tests/new.ts", TEST), "CONFIG_UNREADABLE");
+    for (const [name, config] of badPolicies) {
+      policy(f, config);
+      await unchanged(f, () => {
+        expect(() => evaluateGovernance(f.root), name).toThrow(expect.objectContaining({ code: "CONFIG_UNREADABLE" }));
+      });
+    }
   });
 
   it("rejects malformed YAML and invalid local policy overrides", async () => {
@@ -688,6 +701,8 @@ describe("governance policy compatibility and deterministic read-only results", 
       parent: CORE, content: tdd(IMPL, "src/main.ts"), contextToken: context.context_token,
     }), "CONFIG_UNREADABLE");
     await failsUnchanged(f, () => f.versions.versionConfirm(f.version), "CONFIG_UNREADABLE");
+    await failsUnchanged(f, () => governancePolicyFingerprint(f.root), "CONFIG_UNREADABLE");
+    await failsUnchanged(f, () => checkArtifactScopeWrite(f.root, TEST_TDD, "tests/new.ts", TEST), "CONFIG_UNREADABLE");
   });
 
   it("normalizes policy order, path spelling, null defaults, and exemption sets deterministically", async () => {
@@ -701,7 +716,6 @@ describe("governance policy compatibility and deterministic read-only results", 
       "checks/": { parent_suffix: ":CHECK", enforcement: "block", exempt_test_splits: [], exempt_paths: [] },
       "tests/": { parent_suffix: ":TEST", enforcement: "warn", exempt_test_splits: [CHECK, TEST], exempt_paths: ["tests/a.ts", "tests/b.ts"] },
     } });
-    expect(await unchanged(f, () => governancePolicyFingerprint(f.root))).toBe(fingerprint);
     expect(await unchanged(f, () => governancePolicyFingerprint(f.root))).toBe(fingerprint);
   });
 });
@@ -718,7 +732,7 @@ describe("diagnostic, confirm, and merge consume the same governance facts", () 
     return f;
   }
 
-  it("returns matching warnings and locations from diagnostic with explicit and automatic versions", async () => {
+  it("projects one warning report through explicit and automatic diagnostics, confirm, and merge", async () => {
     const f = await warningFixture();
     const report = await unchanged(f, () => evaluateGovernance(f.root, f.version));
     expect(report.warnings.map((item) => item.code)).toEqual([
@@ -732,35 +746,13 @@ describe("diagnostic, confirm, and merge consume the same governance facts", () 
         derives_residue: report.derives_residue,
       } });
     }
-  });
-
-  it("returns matching warnings from successful confirm and merge", async () => {
-    const f = await warningFixture();
-    const report = await unchanged(f, () => evaluateGovernance(f.root, f.version));
-    expect(await unchanged(f, () => evaluateGovernance(f.root, f.version))).toEqual(report);
     const keys = report.warnings.map((item) => [item.code, item.chunkId ?? "", item.file ?? "", item.targetFile ?? "", item.message].join("\0"));
     expect(keys).toEqual([...keys].sort());
     expect((await f.versions.versionConfirm(f.version)).warnings).toEqual(report.warnings);
     expect((await versionMerge(f.root, f.version)).warnings).toEqual(report.warnings);
   }, 30_000);
 
-  it("keeps block diagnostic facts identical to the shared report without mutating the tree", async () => {
-    const f = await fixture({ artifacts: false, config: {
-      target_file_existence: { enforcement: "block" }, derives_residue: { enforcement: "block" },
-      artifact_scopes: { "tests/": { parent_suffix: ":TEST", enforcement: "block" } },
-    }, fsdContent: fsd(`声称 ${ALTERNATE}。`) });
-    writeFile(f, "tests/unowned.ts");
-    git(f.cwd, ["add", "--", "tests/unowned.ts"]);
-    const report = await unchanged(f, () => evaluateGovernance(f.root, f.version));
-    const result = await unchanged(f, () => diagnostic(f));
-    expect(result).toMatchObject({ ok: true, data: {
-      passed: true, violations: [], policy_violations: report.violations,
-      warnings: report.warnings, target_file_missing: report.target_file_missing,
-      derives_residue: report.derives_residue,
-    } });
-  });
-
-  it("blocks confirm before source commits, metadata changes, or acceptance execution", async () => {
+  it("projects the same blockers through diagnostic and confirm before any effects", async () => {
     const f = await fixture({ artifacts: false, config: {
       target_file_existence: { enforcement: "block" }, derives_residue: { enforcement: "block" },
       artifact_scopes: { "tests/": { parent_suffix: ":TEST", enforcement: "block" } },
@@ -770,6 +762,12 @@ describe("diagnostic, confirm, and merge consume the same governance facts", () 
     writeFile(f, ".acceptance-marker.cjs", 'require("node:fs").writeFileSync("acceptance-ran", "unexpected");\n');
     git(f.cwd, ["add", "--", "tests/unowned.ts"]);
     const report = await unchanged(f, () => evaluateGovernance(f.root, f.version));
+    const result = await unchanged(f, () => diagnostic(f));
+    expect(result).toMatchObject({ ok: true, data: {
+      passed: true, violations: [], policy_violations: report.violations,
+      warnings: report.warnings, target_file_missing: report.target_file_missing,
+      derives_residue: report.derives_residue,
+    } });
     const head = git(f.cwd, ["rev-parse", "HEAD"]);
     expectLocation(await failsUnchanged(f, () => f.versions.versionConfirm(f.version), "INVARIANT_VIOLATION"), report.violations);
     expect(git(f.cwd, ["rev-parse", "HEAD"])).toBe(head);
@@ -794,17 +792,24 @@ describe("diagnostic, confirm, and merge consume the same governance facts", () 
     expectLocation(await failsUnchanged(f, () => versionMerge(f.root, f.version), change === "missing artifact" ? "CONFIRMATION_STALE" : "INVARIANT_VIOLATION"), report.violations);
   }, 30_000);
 
-  it.each(["target policy", "derives policy", "path exemption", "split exemption"])("makes confirmation stale when %s changes after confirm", async (change) => {
+  it("rejects merge without writes for each changed legacy policy fact after one confirmation", async () => {
     const baseScope = { parent_suffix: ":TEST", enforcement: "warn", exempt_test_splits: [TEST], exempt_paths: [] as string[] };
     const f = await fixture({ config: { artifact_scopes: { tests: baseScope } } });
-    await f.versions.versionConfirm(f.version);
-    const next: Policy = { artifact_scopes: { tests: baseScope } };
-    if (change === "target policy") next.target_file_existence = { enforcement: "block" };
-    else if (change === "derives policy") next.derives_residue = { enforcement: "block" };
-    else if (change === "path exemption") next.artifact_scopes = { tests: { ...baseScope, exempt_paths: ["tests/retired.ts"] } };
-    else next.artifact_scopes = { tests: { ...baseScope, exempt_test_splits: [TEST, `${FSD}:another_TEST`] } };
-    policy(f, next);
-    await failsUnchanged(f, () => versionMerge(f.root, f.version), "CONFIRMATION_STALE");
+    expect((await f.versions.versionConfirm(f.version)).passed).toBe(true);
+    const variations: [string, Policy][] = [
+      ["target policy", { artifact_scopes: { tests: baseScope }, target_file_existence: { enforcement: "block" } }],
+      ["derives policy", { artifact_scopes: { tests: baseScope }, derives_residue: { enforcement: "block" } }],
+      ["path exemption", { artifact_scopes: { tests: { ...baseScope, exempt_paths: ["tests/retired.ts"] } } }],
+      ["split exemption", { artifact_scopes: { tests: { ...baseScope, exempt_test_splits: [TEST, FSD + ":another_TEST"] } } }],
+    ];
+    const before = meta(f).confirmed_plan;
+    expect(before).not.toBeNull();
+    for (const [name, next] of variations) {
+      policy(f, next);
+      const failure = await failsUnchanged(f, () => versionMerge(f.root, f.version), "CONFIRMATION_STALE");
+      expect(failure, name).toMatchObject({ code: "CONFIRMATION_STALE" });
+      expect(meta(f).confirmed_plan, name).toEqual(before);
+    }
   }, 30_000);
 });
 

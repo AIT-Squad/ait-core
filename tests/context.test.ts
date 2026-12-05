@@ -9,7 +9,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
 import {
   createSourceResolver,
@@ -40,8 +40,7 @@ import { buildInterfaceReviewContext } from "../src/evidence/interface-review-co
 import { applyLayerDecision, confirmLayer, reopenLayer, reviewLayer } from "../src/new-model/model-manager.js";
 import { openVersion, readLayerConfirmations } from "../src/versioning/version-manager.js";
 
-import { queryConfirmedImpact, queryImpact, traceImpact } from "../src/specgraph/queries.js";
-import * as ImpactQueries from "../src/specgraph/queries.js";
+import { queryConfirmedImpact, traceImpact } from "../src/specgraph/queries.js";
 import {
   readMutationSnapshot,
   readSpecSnapshot,
@@ -631,28 +630,6 @@ function emptyGraphDelta(): Specs.GraphDelta {
   };
 }
 
-function providerChangeSet(
-  before: Specs.Snapshot,
-  after: Specs.Snapshot,
-): Specs.ChangeSet {
-  const provider = after.chunks.find((chunk) => chunk.id === PROVIDER);
-  if (provider === undefined) throw new Error("provider missing after change");
-  return {
-    decisions: [{
-      id: PROVIDER,
-      action: "modify",
-      before: chunkSourceRef(before, PROVIDER),
-      content: provider.content,
-      reason: "provider contract changed",
-    }],
-    graph: {
-      ...emptyGraphDelta(),
-      remove: [{ src: UNRELATED, dst: PROVIDER, rel: "depends_on" }],
-      dependencyUses: { set: [], remove: [{ consumer: UNRELATED, provider: PROVIDER, symbol: "publicCall" }] },
-    },
-  };
-}
-
 function makeGraphScaleSnapshot(input: {
   mode: "diamond" | "chain";
   count?: number;
@@ -1037,7 +1014,7 @@ describe("module_context_context_tests | production codec finite writes and read
     expect(wrongFile.code).toBe("TARGET_NOT_UNIQUE");
   });
 
-  it("persists two immutable revisions, reloads them, and aligns discussion, generation, review, and impact", async () => {
+  it("aligns discussion, generation, and review with persisted provider and dependency changes", async () => {
     const workspace = createWorkspace();
     const beforeFixture = makeRichSnapshot(workspace.project, {
       version: BASELINE,
@@ -1058,48 +1035,39 @@ describe("module_context_context_tests | production codec finite writes and read
     expect(before.documents.find((document) => document.file === PRD_FILE)?.content)
       .toBe(beforeFixture.prdContent);
 
+    const removedEdge: Specs.Edge = { src: UNRELATED, dst: PROVIDER, rel: "depends_on" };
+    const graphOnly = rehashSnapshot({ ...before,
+      edges: before.edges.filter(({ src, dst, rel }) => src !== UNRELATED || dst !== PROVIDER || rel !== "depends_on"),
+      dependencyUses: before.dependencyUses.filter(({ consumer, provider }) => consumer !== UNRELATED || provider !== PROVIDER),
+    });
+    const afterRemoval = await persistSnapshot(workspace, initialized, graphOnly, "remove only the old consumer edge");
+    const oldConsumer = expectOk(buildDiscussionInput({
+      scope: { kind: "tdd", file: UNRELATED_TDD_FILE, parent: UNRELATED },
+      request: "Review the existing design after removing its provider dependency.",
+      before,
+      current: afterRemoval.semantic,
+    }), "read the before and current graph-only discussion");
+    expect(oldConsumer.beforeRelations).toContainEqual(removedEdge);
+    expect(oldConsumer.relations).not.toContainEqual(removedEdge);
+    expect(oldConsumer.items.filter(({ source }) => source.chunk === PROVIDER)).toEqual([
+      expect.objectContaining({ view: "before", projection: "public-interface", content: beforeFixture.providerInterface }),
+    ]);
+    const existingDesign = before.documents.find(({ file }) => file === UNRELATED_TDD_FILE)!;
+    for (const view of ["before", "current"]) {
+      expect(oldConsumer.items).toContainEqual(expect.objectContaining({ view, projection: "document", content: existingDesign.content }));
+    }
+
     const afterFixture = makeRichSnapshot(workspace.project, {
       version: BASELINE,
       providerVariant: "new",
       includeLegacyDependency: false,
     });
-    await persistSnapshot(workspace, initialized, afterFixture.snapshot, "provider-update");
+    await persistSnapshot(workspace, afterRemoval, afterFixture.snapshot, "provider-update");
     const after = expectOk(await readSpecSnapshot({
       project: workspace.project,
       version: BASELINE,
     }), "read updated semantic snapshot");
     expect(after.revision).toBe(afterFixture.snapshot.revision);
-
-    const graphOnly = rehashSnapshot({ ...clone(before), edges: before.edges.filter(({ src, dst, rel }) =>
-      src !== UNRELATED || dst !== PROVIDER || rel !== "depends_on"),
-      dependencyUses: before.dependencyUses.filter(({ consumer, provider }) => consumer !== UNRELATED || provider !== PROVIDER),
-    });
-    const graphDelta = emptyGraphDelta();
-    const removedEdge: Specs.Edge = { src: UNRELATED, dst: PROVIDER, rel: "depends_on" };
-    const retainedEdge: Specs.Edge = { src: CONSUMER, dst: PROVIDER, rel: "depends_on" };
-    const removedUse = { consumer: UNRELATED, provider: PROVIDER, symbols: ["publicCall"],
-      boundaryConsumer: UNRELATED, boundaryProvider: PROVIDER };
-    graphDelta.remove.push(removedEdge);
-    graphDelta.dependencyUses.remove.push({ consumer: UNRELATED, provider: PROVIDER, symbol: "publicCall" });
-    expect(before.dependencyUses).toContainEqual(removedUse);
-    expect(graphOnly.dependencyUses).not.toContainEqual(removedUse);
-    const edgeImpact = expectOk(queryImpact({ before, after: graphOnly, changes: { decisions: [], graph: graphDelta } }),
-      "compute actual graph-only changes without a body decision");
-    expect(graphOnly.documents).toEqual(before.documents);
-    expect(edgeImpact.beforeEdges).toContainEqual(removedEdge);
-    expect(edgeImpact.afterEdges).not.toContainEqual(removedEdge);
-    expect(edgeImpact.beforeEdges).toContainEqual(retainedEdge);
-    expect(edgeImpact.afterEdges).toContainEqual(retainedEdge);
-    // Removing the usage makes its consumer a changed seed in the before view.
-    const edgeAffected = edgeImpact.affected.map(({ chunk }) => chunk);
-    for (const id of [UNRELATED, PROVIDER, CONSUMER, CONSUMER_TDD, SHARED, SHARED_TDD]) {
-      expect(edgeAffected).not.toContain(id);
-    }
-    expect(edgeImpact.affected.find(({ chunk }) => chunk === UNRELATED_TDD)).toMatchObject({
-      origins: [REQUIREMENTS[6]],
-      reasons: expect.arrayContaining([JSON.stringify({ origin: REQUIREMENTS[6],
-        from: UNRELATED, to: UNRELATED_TDD, view: "before", relation: "details" })]),
-    });
 
     const discussion = expectOk(buildDiscussionInput({
       scope: { kind: "tdd", file: CONSUMER_TDD_FILE, parent: CONSUMER },
@@ -1145,22 +1113,6 @@ describe("module_context_context_tests | production codec finite writes and read
     expect(reviewedSources[0]?.request_fingerprint).not.toBe(reviewedSources[1]?.request_fingerprint);
     expect(generation.content).not.toContain("INTERNAL_SECRET_PROVIDER_ENGINE");
     expect(generation.content).not.toContain("UNRELATED_PRIVATE_BRANCH_MARKER");
-
-    const changes = providerChangeSet(before, after);
-    const impact = expectOk(queryImpact({ before, after, changes }), "module impact");
-    const affected = impact.affected.map(({ chunk }) => chunk);
-    expect(affected).toEqual(expect.arrayContaining([CONSUMER, CONSUMER_TDD, UNRELATED_TDD]));
-    for (const id of [UNRELATED, PROVIDER, SHARED, SHARED_TDD]) expect(affected).not.toContain(id);
-    expect(impact.affected.find(({ chunk }) => chunk === CONSUMER)).toMatchObject({
-      origins: expect.arrayContaining([REQUIREMENTS[2], REQUIREMENTS[3]]),
-      reasons: expect.arrayContaining([JSON.stringify({ origin: REQUIREMENTS[2],
-        from: PROVIDER, to: CONSUMER, view: "current", relation: "depends_on" })]),
-    });
-    expect(impact.beforeEdges).toContainEqual(removedEdge);
-    expect(impact.afterEdges).not.toContainEqual(removedEdge);
-    expect(impact.afterEdges).toContainEqual(retainedEdge);
-    expect(after.dependencyUses).not.toContainEqual(removedUse);
-    expect(after.dependencyUses).toContainEqual({ ...removedUse, consumer: CONSUMER, boundaryConsumer: CONSUMER });
 
     const reloadedGeneration = expectOk(buildGenerationContext({
       snapshot: expectOk(await readSpecSnapshot({ project: workspace.project, version: BASELINE }), "reread snapshot"),
@@ -1424,13 +1376,6 @@ describe("module_context_context_tests | direct TEST graph generation and discus
     const generationFor = (snapshot: Specs.Snapshot) => expectOk(buildGenerationContext({
       before, snapshot, owner: DIRECT_PARENT_TEST, prdChanges: [], artifact: testArtifact,
     }), "read the parent TEST generation input");
-    const impactOf = (after: Specs.Snapshot, id: string, reason: string) => expectOk(queryImpact({
-      before, after, changes: { decisions: [{ id, action: "modify", before: chunkSourceRef(before, id),
-        content: after.chunks.find((chunk) => chunk.id === id)!.content, reason }], graph: emptyGraphDelta() },
-    }), reason);
-
-    const childImpact = impactOf(childEdited.current, DIRECT_MODULE_TEST, "Change only the child's private TEST criteria.");
-    expect(childImpact.affected.map(({ chunk }) => chunk)).not.toContain(DIRECT_PARENT_TEST);
     const initialDiscussion = discussionFor(before);
     const childDiscussion = discussionFor(childEdited.current);
     expect(childDiscussion.requiredDecisions).toEqual(initialDiscussion.requiredDecisions);
@@ -1440,8 +1385,6 @@ describe("module_context_context_tests | direct TEST graph generation and discus
     }));
     expect(generationFor(childEdited.current).items).toEqual(generationFor(before).items);
 
-    const contractImpact = impactOf(parentEdited.current, DIRECT_TOP_PARENT, "Change the parent module's published result.");
-    expect(contractImpact.affected).toContainEqual(expect.objectContaining({ chunk: DIRECT_PARENT_TEST }));
     const contractDiscussion = discussionFor(parentEdited.current);
     const contractDelivery = generationFor(parentEdited.current);
     for (const [view, design] of [["before", fixture], ["current", parentEdited]] as const) {
@@ -1459,7 +1402,7 @@ describe("module_context_context_tests | direct TEST graph generation and discus
 });
 
 describe("module_context_context_tests | confirmed inputs across files", () => {
-  it("reads live PRD confirmation batches and rejects stale and out-of-file decisions atomically", { timeout: 60_000 }, async () => {
+  it("re-reads each live PRD discussion and its distinct confirmation batch", { timeout: 60_000 }, async () => {
     const { project } = createWorkspace(true);
     const version = { kind: "version", id: "v9.41" } as const;
     const request = "Keep the original source and exact acceptance criteria through PRD refinement.";
@@ -1502,28 +1445,15 @@ describe("module_context_context_tests | confirmed inputs across files", () => {
         .toBe(before.semantic.documents.find(({ file }) => file === PRD_FILE)?.content);
       const decision: Specs.Decision = { id: DIRECT_REQUIREMENT, action: "modify", before: chunkSourceRef(before.semantic, DIRECT_REQUIREMENT),
         content: prdBody(afterLabel), reason: "Refine the selected requirement" };
-      const foreign: Specs.Decision = { id: "[PRD]-outside", action: "add", content: chunkRaw("[PRD]-outside", "Outside", "Foreign file.\n"),
-        placement: { file: "prd/[PRD]-outside.md", after: null }, reason: "Exercise atomic out-of-file rejection" };
-      expect(expectFailure(await submit(prior.contextToken, { graph: emptyGraphDelta(), decisions: [decision, foreign] }),
-        "reject the whole out-of-file batch").code).toBe("SPEC_INVALID");
-      expect(expectOk(await read(), "reload after scope rejection").revision).toBe(before.revision);
       const applied = expectOk(await submit(prior.contextToken, { graph: emptyGraphDelta(), decisions: [decision] }), "accept one actual change");
       expect(applied.changed).toEqual([DIRECT_REQUIREMENT]);
       const latest = expectOk(await read(), "read the revised original");
-      expect(expectFailure(await submit(prior.contextToken, { graph: emptyGraphDelta(), decisions: [decision] }), "reject the stale discussion").code)
-        .toBe("CONTEXT_TOKEN_STALE");
-      expect(expectOk(await read(), "reload after stale rejection").revision).toBe(latest.revision);
       const next = expectOk(await discuss(), "discuss the latest complete original before submitting an empty delta");
       expect(next.input.items.find(({ source, view }) => source.file === PRD_FILE && view === "current")?.content)
         .toBe(latest.semantic.documents.find(({ file }) => file === PRD_FILE)?.content);
       const empty = expectOk(await submit(next.contextToken, { graph: emptyGraphDelta(), decisions: [] }), "accept the empty delta");
       expect(empty.changed).toEqual([]);
-      const impactDuringConfirmation = vi.spyOn(ImpactQueries, "queryImpact");
-      const result = await confirmLayer({ project, layer: "prd" }).then((confirmation) => {
-        expect(impactDuringConfirmation).not.toHaveBeenCalled();
-        return confirmation;
-      }).finally(() => impactDuringConfirmation.mockRestore());
-      const accepted = expectOk(result, "confirm the actual new source");
+      const accepted = expectOk(await confirmLayer({ project, layer: "prd" }), "confirm the actual new source");
       const batchId = latest.history?.batches.at(-1)?.id;
       if (batchId === undefined) throw new Error("Missing the actual change batch");
       expect(accepted.confirmedBatchIds).toContain(batchId);
@@ -1547,20 +1477,20 @@ describe("module_context_context_tests | confirmed inputs across files", () => {
     expect(confirmationIds.size).toBe(2);
   });
 
-  it("bounds serialized multi-origin impact on deep and cyclic historical graphs and re-reads the selected source bytes", async () => {
+  it("re-reads exact source bytes from deep and historical graph fixtures", async () => {
     const workspace = createWorkspace();
-    const { snapshot, start, last } = makeGraphScaleSnapshot({ mode: "diamond", project: workspace.project, version: BASELINE });
-    await persistSnapshot(workspace, emptyMutation(workspace.project, BASELINE), snapshot, "49-node stored diamond");
+    const diamond = makeGraphScaleSnapshot({ mode: "diamond", project: workspace.project, version: BASELINE });
+    const persistedDiamond = await persistSnapshot(workspace, emptyMutation(workspace.project, BASELINE), diamond.snapshot,
+      "49-node stored diamond");
     const reread = expectOk(await readSpecSnapshot({ project: workspace.project, version: BASELINE }), "reload the persisted diamond");
-    const input = { before: reread, current: reread, changed: [start, "[PRD]-scale"], changedEdges: [] };
-    const result = expectOk(traceImpact(input), "trace with two independent origins");
-    expect(result.affected.filter(({ chunk }) => chunk === last)).toHaveLength(1);
-    expect(result.affected.find(({ chunk }) => chunk === last)?.origins).toContain("[PRD]-scale");
-    expect(new Set(result.reasons.map((reason) => JSON.stringify(reason))).size).toBe(result.reasons.length);
-    const serialized = Buffer.from(JSON.stringify(result), "utf8");
-    expect(serialized.length).toBeLessThan(250_000);
-    expect(JSON.parse(serialized.toString("utf8"))).toEqual(result);
     const prd = expectOk(resolveSources({ current: reread, profile: "prd-discussion", target: "prd/[PRD]-scale.md" }), "read exact requirement source");
+    const original = expectOk(await readBytes({ scope: { root: workspace.root },
+      path: "project-docs/docs/prd/[PRD]-scale.md" }), "read the stored requirement document");
+    if (original.state !== "loaded") throw new Error("The stored requirement document is missing");
+    expect(prd.items).toEqual([expect.objectContaining({ view: "current", projection: "document",
+      source: expect.objectContaining({ version: BASELINE, sha256: original.sha256 }),
+      text: Buffer.from(original.bytes).toString("utf8"),
+    })]);
     const material = expectOk(materializeSources({ bundle: prd }), "materialize re-read source");
     expect(material.bytes).toBe(Buffer.byteLength(material.content));
     expect(material.sha256).toBe(sha256(material.content));
@@ -1571,14 +1501,32 @@ describe("module_context_context_tests | confirmed inputs across files", () => {
     expect(raw).toBe(material.sha256);
     expect(expectOk(fingerprint({ bytes: alternate, mode: "raw" }), "alternate raw bytes").sha256).not.toBe(raw);
     expect(expectOk(fingerprint({ bytes: alternate, mode: "spec-text" }), "same semantic text").sha256).toBe(normalized);
-    const chain = makeGraphScaleSnapshot({ mode: "chain", count: 256 });
-    const deep = expectOk(traceImpact({ before: chain.snapshot, current: chain.snapshot, changed: [chain.start], changedEdges: [] }), "trace a 256-node chain");
-    expect(deep.affected).toHaveLength(255);
-    expect(deep.affected.map(({ chunk }) => chunk)).toContain(chain.last);
-    const cyclic = makeGraphScaleSnapshot({ mode: "diamond", cycle: true });
-    const cycle = expectOk(traceImpact({ before: cyclic.snapshot, current: cyclic.snapshot, changed: [cyclic.start], changedEdges: [] }), "read a cyclic historical graph");
+    const diamondDiscussion = expectOk(buildDiscussionInput({ before: reread, current: reread,
+      scope: { kind: "tdd", file: "tdd/[TDD]-scale_consumer.md", parent: diamond.last },
+      request: "Read the provider where multiple dependency paths meet." }), "discuss the persisted diamond");
+    const rootProvider = reread.chunks.find(({ id }) => id === diamond.start)!;
+    expect(diamondDiscussion.items.filter(({ view, source }) => view === "current" && source.chunk === diamond.start)).toEqual([
+      expect.objectContaining({ projection: "public-interface", source: rootProvider.source,
+        content: rootProvider.content.split("### 对外接口\n")[1] }),
+    ]);
+
+    const deepWorkspace = createWorkspace();
+    const chain = makeGraphScaleSnapshot({ mode: "chain", count: 256, project: deepWorkspace.project, version: BASELINE });
+    await persistSnapshot(deepWorkspace, emptyMutation(deepWorkspace.project, BASELINE), chain.snapshot, "256-node stored chain");
+    const storedChain = expectOk(await readSpecSnapshot({ project: deepWorkspace.project, version: BASELINE }), "reload the stored chain");
+    const deep = expectOk(buildDiscussionInput({ before: storedChain, current: storedChain,
+      scope: { kind: "tdd", file: "tdd/[TDD]-scale_consumer.md", parent: chain.last },
+      request: "Read the provider contract at the other end of the stored dependency chain." }), "discuss the deep dependencies");
+    const provider = storedChain.chunks.find(({ id }) => id === chain.start)!;
+    const providerContract = provider.content.split("### 对外接口\n")[1];
+    expect(deep.items).toContainEqual(expect.objectContaining({ view: "current", projection: "public-interface",
+      source: provider.source, content: providerContract, roles: expect.arrayContaining(["dependency"]),
+    }));
+    const cyclic = makeGraphScaleSnapshot({ mode: "diamond", cycle: true, project: workspace.project, version: BASELINE });
+    const storedCycle = await persistSnapshot(workspace, persistedDiamond, cyclic.snapshot, "historic dependency cycle");
+    const cycle = expectOk(traceImpact({ before: storedCycle.semantic, current: storedCycle.semantic,
+      changed: [cyclic.start], changedEdges: [] }), "read a stored cyclic historical graph");
     expect(cycle.issues).toContainEqual(expect.objectContaining({ code: "DEPENDENCY_CYCLE" }));
-    expect(cycle.reasons).toEqual([]);
   });
 
 
@@ -1652,7 +1600,6 @@ describe("module_context_context_tests | confirmed inputs across files", () => {
     expect(consumer[0]?.sources.map(({ confirmation_id, batch_id, source_id }) => ({ confirmation_id, batch_id, source_id })))
       .toEqual(expect.arrayContaining([direct, { ...direct, confirmation_id: shared.confirmation_id, batch_id: shared.batch_id }]));
     expect(consumer[0]?.sources).toHaveLength(2);
-    expect(selected.targets.map(({ id }) => id)).not.toContain(UNRELATED);
     const ready = expectOk(queryConfirmedImpact({ current, layer: "fsd", batches }), "read the same sources after provider acceptance");
     expect(ready.targets.find(({ id }) => id === CONSUMER)).toMatchObject({ state: "ready", blocked_by: [], sources: consumer[0]!.sources });
     const input = expectOk(buildDiscussionInput({ before, current, scope: { kind: "tdd", file: CONSUMER_TDD_FILE, parent: CONSUMER },

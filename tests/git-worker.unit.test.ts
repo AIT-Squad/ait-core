@@ -767,22 +767,40 @@ describe("unit_git_worker", () => {
   });
 
   it("fetches from an actual local remote using the original business argv and preserves selected commit", async () => {
-    const remote = makeRepository();
-    const repository = makeRepository();
+    const remote = makeTemporaryDirectory();
+    nativeGit(remote, ["init", "--quiet", "--template="]);
+    nativeGit(remote, [
+      "-c", "user.name=AIT Test", "-c", "user.email=ait@example.invalid",
+      "commit", "--quiet", "--allow-empty", "--no-gpg-sign", "-m", "fetch fixture",
+    ]);
     const expected = nativeGit(remote, ["rev-parse", "HEAD"]).trim();
+
+    const repository = makeTemporaryDirectory();
+    nativeGit(repository, ["init", "--quiet", "--template="]);
     nativeGit(repository, ["remote", "add", "origin", remote]);
-    const before = repositoryWitness(repository);
+    const traceFile = path.join(repository, "fetch-trace.json");
     const args = ["fetch", "--no-recurse-submodules", "origin", "refs/heads/*:refs/remotes/origin/*", "--tags"];
 
     const result = await runGit(repository, args, {
       remote: { url: remote, operation: "read" },
+      env: { GIT_TRACE2_EVENT: traceFile },
     });
 
     expect(result.status, result.stderr || result.error?.message).toBe(0);
     expect(result.signal).toBeNull();
     expect(result.error).toBeUndefined();
-    expect(nativeGit(repository, ["rev-parse", "FETCH_HEAD"]).trim()).toBe(expected);
-    expect(repositoryWitness(repository)).toEqual(before);
+
+    const events = fs.readFileSync(traceFile, "utf8").trim().split("\n").map((line) => JSON.parse(line) as {
+      event: string;
+      sid: string;
+      argv?: string[];
+      code?: number;
+    });
+    const start = events.find((event) => event.event === "start" && event.argv?.includes("fetch"));
+    expect(start?.argv?.slice(start.argv.indexOf("fetch"))).toEqual(args);
+    const exit = events.find((event) => event.event === "exit" && event.sid === start?.sid);
+    expect(exit?.code).toBe(result.status);
+    expect(nativeGit(repository, ["cat-file", "-t", expected]).trim()).toBe("commit");
   });
 
   it("preserves actual SDK argv rejection without manufacturing a successful Git exit", async () => {

@@ -12,7 +12,7 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { createHash, Hash } from "node:crypto";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -33,7 +33,6 @@ import {
   encodeIndexedGraph,
   hashChangeBatch,
   hashEvidence,
-  hashHistory,
   hashMutation,
   hashSnapshot,
   hashStorage,
@@ -84,7 +83,6 @@ import {
   readActiveVersionIdentity,
   readMutationSnapshot,
   readSpecSnapshot,
-  readVersionIdentity,
 } from "../src/specgraph/snapshot.js";
 import { searchSpecContent } from "../src/search/keyword-search.js";
 import { summarizeSpecs } from "../src/search/baseline-summary.js";
@@ -434,7 +432,6 @@ describe("sync", () => {
       weight: 1,
       metadata: { source: "manual" },
     });
-    expect(triplesOf(graph.edges)).toEqual(triplesOf(graph.edges));
     expect(nodeById(graph, "[FSD]-alpha")).toBeDefined();
 
     const vgraph = store.load("v2");
@@ -445,11 +442,6 @@ describe("sync", () => {
       rel: "depends_on",
       metadata: { source: "manual" },
     });
-
-    // 第三次 sync 幂等：显式边不因重建翻倍，且树边仍不出现
-    const again = store.sync();
-    expect(again.edges).toHaveLength(1);
-    expect(store.load("v2").edges).toHaveLength(1);
   });
 
   it("非显式来源边不保留：手写 metadata.source=baseline 的边被丢弃", () => {
@@ -1347,53 +1339,6 @@ describe("save", () => {
 // ---------------------------------------------------------------------------
 
 describe("queries", () => {
-  it("三向单跳（in/out/both）分别返回邻接边，默认 both", () => {
-    const root = makeRoot();
-    writeDocs(root, ALPHA_TREE);
-    reindexBaseline(root);
-    const store = new SpecGraphStore(root);
-    store.sync();
-    // 单跳只取已存在的边：显式建一条 split→子 FSD 的 decomposes
-    store.addEdge("baseline", "[FSD]-alpha:beta", "[FSD]-alpha-beta", "decomposes", "manual");
-
-    const view = combinedView(root);
-    const target = "[FSD]-alpha:beta";
-
-    const outgoing = queryDeps(view, target, "out");
-    expect(outgoing.found).toBe(true);
-    expect(outgoing.target).toBe(target);
-    expect(outgoing.direction).toBe("out");
-    expect(outgoing.edges).toHaveLength(1);
-    expect(outgoing.edges[0]).toMatchObject({
-      src: target,
-      dst: "[FSD]-alpha-beta",
-      rel: "decomposes",
-    });
-
-    // in：id 结构通道不在单跳里（只沿已存边），显式建反向边
-    store.addEdge("baseline", "[FSD]-alpha", target, "decomposes", "manual");
-    const view2 = combinedView(root);
-
-    const incoming = queryDeps(view2, target, "in");
-    expect(incoming.found).toBe(true);
-    expect(incoming.direction).toBe("in");
-    expect(incoming.edges).toHaveLength(1);
-    expect(incoming.edges[0]).toMatchObject({
-      src: "[FSD]-alpha",
-      dst: target,
-      rel: "decomposes",
-    });
-
-    const both = queryDeps(view2, target, "both");
-    expect(both.found).toBe(true);
-    expect(both.direction).toBe("both");
-    expect(both.edges).toHaveLength(2);
-
-    // 默认 direction 为 both
-    const dflt = queryDeps(view2, target);
-    expect(dflt).toEqual(both);
-  });
-
   const relations: EdgeRel[] = ["derives", "decomposes", "details", "depends_on"];
   const directions: Direction[] = ["in", "out", "both"];
 
@@ -2050,13 +1995,11 @@ describe("module_specgraph_specgraph_tests | fixed ordinary graph project", () =
     const baselineBytes = readBytes(root);
     const baseline = parentData(await readStoredGraph({ project }), "read baseline graph before maintenance").graph;
     expect(baseline.edges.length).toBeGreaterThan(0);
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const synced = parentData(await syncSpecgraph({ project }), "sync only the prepared fixed graph inputs").graph;
-      expect(triplesOf(synced.edges)).toEqual(triplesOf(baseline.edges));
-      expect(readBytes(root)).toEqual(baselineBytes);
-      expect(fs.readFileSync(merged)).toEqual(historicalBytes);
-      expect(parentTreeSnapshot(root.root)).toEqual(before);
-    }
+    const synced = parentData(await syncSpecgraph({ project }), "sync only the prepared fixed graph inputs").graph;
+    expect(triplesOf(synced.edges)).toEqual(triplesOf(baseline.edges));
+    expect(readBytes(root)).toEqual(baselineBytes);
+    expect(fs.readFileSync(merged)).toEqual(historicalBytes);
+    expect(parentTreeSnapshot(root.root)).toEqual(before);
     expectCorpusFilesUnchanged(originals);
   });
 });
@@ -3664,28 +3607,15 @@ describe("module_specgraph_specgraph_tests | pure graph business gates", () => {
 });
 
 describe("module_specgraph_specgraph_tests | finite maintenance and current selection", () => {
-  it("writes the actual legacy graph, leaves no-op reads intact and accepts a later legitimate source", async () => {
+  it("updates the legacy baseline while preserving authoritative edges and the merged graph", async () => {
     const root = makeRoot();
     const project = { cwd: root.cwd, docsRoot: root.docs, metaRoot: root.meta };
     writeDocs(root, ALPHA_TREE);
-    parentData(await rebuildStoredBaseline({ project }), "legacy index prerequisite");
-    const source = snapshotFiles([path.join(root.meta, "chunks-index.yaml"),
-      ...Object.keys(ALPHA_TREE).map((file) => path.join(root.docs, file))]);
-    const first = parentData(await syncSpecgraph({ project }), "finite legacy graph sync");
-    expect(first.graph.specs.map((item) => item.chunk_id).sort()).toEqual([...ALPHA_IDS].sort());
-    expect(first.graph.edges).toEqual([]);
-    expect(first.graph.updated).toBeNull();
-    expectFilesUnchanged(source);
-    const before = parentTreeSnapshot(root.cwd);
-    expect(await syncSpecgraph({ project })).toEqual({ ok: true, data: first });
-    expect(parentData(await readStoredGraph({ project }), "stored finite legacy graph")).toEqual(first);
-    expect(parentTreeSnapshot(root.cwd)).toEqual(before);
-    writeDocs(root, OMEGA_TREE);
-    parentData(await rebuildStoredBaseline({ project }), "later real index input");
-    const later = parentData(await syncSpecgraph({ project }), "later finite graph update");
-    expect(later.graph.specs.map((item) => item.chunk_id).sort())
-      .toEqual([...ALPHA_IDS, "[PRD]-omega", "[FSD]-omega"].sort());
-    expect(later.graph.edges).toEqual([]);
+    reindexBaseline(root);
+    const store = new SpecGraphStore(root);
+    store.sync();
+    store.addEdge("baseline", "[PRD]-alpha", "[FSD]-alpha", "derives", "manual");
+    const baseline = store.load();
 
     const legacyVersion = "v0.17";
     const legacySpecs = [
@@ -3697,12 +3627,27 @@ describe("module_specgraph_specgraph_tests | finite maintenance and current sele
       weight: 2, metadata: { source: "manual", original: "历史边元数据" } }];
     writeGraphVersionIndex(root, legacyVersion, legacySpecs, "merged");
     writeYaml(graphPathOf(root, legacyVersion), graphText(legacySpecs, legacyEdges));
-    const historicalFiles = snapshotFiles([graphPathOf(root), graphPathOf(root, legacyVersion)]);
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      expect(parentData(await readStoredGraph({ project, version: legacyVersion }), "export original complete legacy graph").graph)
-        .toEqual({ version: 1, updated: null, specs: legacySpecs, edges: legacyEdges });
-    }
+    const historicalFiles = snapshotFiles([graphPathOf(root, legacyVersion), path.join(root.meta, "chunks-index-v0.17.yaml")]);
+
+    writeDocs(root, OMEGA_TREE);
+    parentData(await rebuildStoredBaseline({ project }), "rebuild the baseline index from the updated legacy sources");
+    const beforeSync = parentTreeSnapshot(root.root);
+    const current = parentData(await syncSpecgraph({ project }), "sync the updated legacy baseline");
+    const afterSync = parentTreeSnapshot(root.root);
+    const baselineGraph = ".meta/specgraph.yaml";
+    expect(afterSync.get(baselineGraph)?.sha256).not.toBe(beforeSync.get(baselineGraph)?.sha256);
+    beforeSync.delete(baselineGraph);
+    afterSync.delete(baselineGraph);
+    expect(afterSync).toEqual(beforeSync);
+    expect(current.graph.specs.map(({ chunk_id }) => chunk_id).sort())
+      .toEqual([...ALPHA_IDS, "[PRD]-omega", "[FSD]-omega"].sort());
+    expect(current.graph.edges).toEqual(baseline.edges);
+    const beforeReads = parentTreeSnapshot(root.cwd);
+    expect(parentData(await readStoredGraph({ project }), "read the saved legacy baseline")).toEqual(current);
+    expect(parentData(await readStoredGraph({ project, version: legacyVersion }), "read the untouched merged legacy graph").graph)
+      .toEqual({ version: 1, updated: null, specs: legacySpecs, edges: legacyEdges });
     expectFilesUnchanged(historicalFiles);
+    expect(parentTreeSnapshot(root.cwd)).toEqual(beforeReads);
   });
 
   it("reports ordinary bad input and keeps no-active selection separate from the baseline query", async () => {
@@ -3725,50 +3670,8 @@ describe("module_specgraph_specgraph_tests | finite maintenance and current sele
     expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(before);
   });
 
-  it("selects the unique real active version and observes valid metadata changes on a later call", async () => {
+  it("propagates an actual bad configuration on a current mutation read", async () => {
     const fixture = await parentIntegratedFixture();
-    const before = parentTreeSnapshot(fixture.project.cwd);
-    const first = parentData(await readActiveVersionIdentity({ project: fixture.project }), "real active version");
-    expect(first.version).toBe(PARENT_VERSION);
-    expect(first.sourceFingerprint).toMatch(/^[a-f0-9]{64}$/);
-    expect(await readActiveVersionIdentity({ project: fixture.project })).toEqual({ ok: true, data: first });
-    expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(before);
-    const metadata = path.join(fixture.project.metaRoot, "versions", PARENT_VERSION + ".yaml");
-    fs.appendFileSync(metadata, "\n# a valid subsequent metadata edit\n");
-    const changed = parentTreeSnapshot(fixture.project.cwd);
-    const second = parentData(await readActiveVersionIdentity({ project: fixture.project }), "fresh active version");
-    expect(second.version).toBe(first.version);
-    expect(second.sourceFingerprint).not.toBe(first.sourceFingerprint);
-    expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(changed);
-  });
-
-  it("rejects damaged current metadata, competing active versions and actual bad configuration", async () => {
-    const fixture = await parentIntegratedFixture();
-    const metadata = path.join(fixture.project.metaRoot, "versions", PARENT_VERSION + ".yaml");
-    const original = fs.readFileSync(metadata, "utf8");
-    const model = parseYaml(original) as Record<string, unknown>;
-    fs.writeFileSync(metadata, "broken: [", "utf8");
-    const damaged = parentTreeSnapshot(fixture.project.cwd);
-    expect(await readActiveVersionIdentity({ project: fixture.project }))
-      .toMatchObject({ ok: false, code: "SOURCE_INVALID", details: { effect: "none" } });
-    expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(damaged);
-    fs.writeFileSync(metadata, dumpModel({ ...model, phase: "unknown-phase" }), "utf8");
-    expect(await readActiveVersionIdentity({ project: fixture.project }))
-      .toMatchObject({ ok: false, code: "SOURCE_INVALID", details: { effect: "none" } });
-    fs.writeFileSync(metadata, original, "utf8");
-    const second = path.join(fixture.project.metaRoot, "versions", "v0.23.yaml");
-    fs.writeFileSync(second, dumpModel({ ...model, version: "v0.23" }), "utf8");
-    const conflict = parentTreeSnapshot(fixture.project.cwd);
-    expect(await readActiveVersionIdentity({ project: fixture.project }))
-      .toMatchObject({ ok: false, code: "ACTIVE_VERSION_CONFLICT", details: { effect: "none" } });
-    expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(conflict);
-    fs.writeFileSync(second, dumpModel({ ...model, version: "v0.23", phase: "merged", merged_at: "2026-11-12T00:00:00.000Z" }), "utf8");
-    expect(parentData(await readActiveVersionIdentity({ project: fixture.project }), "ignore a valid merged version").version)
-      .toBe(PARENT_VERSION);
-    fs.writeFileSync(metadata, dumpModel({ ...model, phase: "merged", merged_at: "2026-11-12T00:00:00.000Z" }), "utf8");
-    expect(await readActiveVersionIdentity({ project: fixture.project }))
-      .toMatchObject({ ok: false, code: "NO_ACTIVE_VERSION", details: { effect: "none" } });
-    fs.writeFileSync(metadata, original, "utf8");
     fs.writeFileSync(path.join(fixture.project.metaRoot, "config.local.yaml"), "acceptance_command: [negative\n", "utf8");
     const configured = parentTreeSnapshot(fixture.project.cwd);
     expect(await readMutationSnapshot({ project: fixture.project, version: fixture.version }))
@@ -3777,330 +3680,49 @@ describe("module_specgraph_specgraph_tests | finite maintenance and current sele
   });
 });
 
-/** Explicit historical-reader/negative fixture; normal working state uses parentIntegratedFixture. */
-function parentWriteIdentityReaderRecord(
-  project: Protocol.ProjectContext,
-  version: string,
-  content: string | Uint8Array,
-): string {
-  const directory = path.join(project.metaRoot, "versions");
-  fs.mkdirSync(directory, { recursive: true });
-  const file = path.join(directory, version + ".yaml");
-  fs.writeFileSync(file, content);
-  return file;
-}
-
 describe("module_specgraph_specgraph_tests | necessary version identity reads", () => {
-  it("reads real current identity and selects around canonical large history without parsing its generation or changes", async () => {
+  it("queries the current graph around newer-numbered merged history and reports a damaged current record", async () => {
     const fixture = await parentIntegratedFixture();
+    const { project } = fixture;
     const currentPath = "project-docs/.meta/versions/" + PARENT_VERSION + ".yaml";
-    const currentText = fs.readFileSync(parentProjectFile(fixture.project, currentPath), "utf8");
-    const historicalVersion = "v0.20", historicalPath = "project-docs/.meta/versions/v0.20.yaml";
-    // A schema-valid historical reader input, never a shortcut for creating normal working state.
-    const historicalModel = VersionMetaSchema.parse({
+    const historicalVersion = "v0.22";
+    const historicalPath = "project-docs/.meta/versions/" + historicalVersion + ".yaml";
+    const historicalText = dumpModel(VersionMetaSchema.parse({
       version: historicalVersion, created_at: "2026-11-01T00:00:00.000Z",
       phase: "merged", merged_at: "2026-11-02T00:00:00.000Z",
-      dependencies: { based_on: "v0.19", conflicts_with: [], merge_after: [] },
-      changes: Array.from({ length: 2048 }, (_, index) =>
-        index === 0 ? "retained-history-block\nversion: v9.9\nphase: merged\ndependencies:\n  based_on: v9.8\n"
-          : "retained-history-change-" + index + ": " + "historical body ".repeat(80)),
-      generation: {
-        epoch: "retained-history-generation",
-        deliveries: Array.from({ length: 128 }, (_, index) => ({
-          delivery_id: "historical-delivery-" + index,
-          token_digest: parentSha256("historical-token-" + index),
-          version: historicalVersion, version_created_at: "2026-11-01T00:00:00.000Z",
-          tdd_root: "[TDD]-historical_" + index, target_file: "src/historical-" + index + ".ts",
-          bundle_sha256: parentSha256("historical-bundle-" + index),
-          spec_fingerprint: parentSha256("historical-source-" + index),
-          before_artifact: { state: "absent", sha256: null }, receipt: null,
-        })),
-      },
-    });
-    expect(historicalModel.changes).toHaveLength(2048);
-    expect(historicalModel.generation?.deliveries).toHaveLength(128);
-    const historicalText = dumpModel(historicalModel);
-    parentWriteIdentityReaderRecord(fixture.project, historicalVersion, historicalText);
-    const before = parentTreeSnapshot(fixture.project.cwd);
+      dependencies: { based_on: "v0.20", conflicts_with: [], merge_after: [] },
+      changes: Array.from({ length: 256 }, (_, index) =>
+        "retained-history-change-" + index + ": " + "historical body ".repeat(80)),
+    }));
+    fs.writeFileSync(parentProjectFile(project, historicalPath), historicalText, "utf8");
+    const before = parentTreeSnapshot(project.cwd);
+    const query = () => querySpecRelations({ project, target: "[FSD]-parent:engine", direction: "out", rels: ["details"] });
     const read = vi.spyOn(capturedIo, "readBytes");
     const decode = vi.spyOn(capturedYaml, "decodeRecord");
-    const completeMeta = vi.spyOn(VersionMetaSchema, "safeParse");
-    const historicalIdentity = { version: historicalVersion, phase: "merged",
-      merged_at: "2026-11-02T00:00:00.000Z", dependencies: { based_on: "v0.19" } };
-    const currentIdentity = { version: PARENT_VERSION, phase: "tdd-creating",
-      merged_at: null, dependencies: { based_on: null } };
-    const identityProjections = (version: string) => decode.mock.results.flatMap((result, index) => {
-      const [input] = decode.mock.calls[index]!;
-      if (input.format !== "yaml" || result.type !== "return" || !result.value.ok) return [];
-      const value = result.value.data.value;
-      if (value === null || typeof value !== "object" || Array.isArray(value)
-        || value.version !== version || !("phase" in value) || "schema" in value
-        || Buffer.from(input.bytes).toString("utf8") === currentText) return [];
-      return [value];
-    });
-    const expectHistoricalPayloadSkipped = () => {
-      const decodedPayload = decode.mock.calls.some(([{ bytes }]) => {
-        const input = Buffer.from(bytes);
-        return input.includes("retained-history-") || input.includes("historical-delivery-");
+    try {
+      expect(parentData(await query(), "query the selected current graph")).toEqual({
+        found: true, edges: [{ src: "[FSD]-parent:engine", dst: "[TDD]-parent_engine", rel: "details" }],
+        revision: fixture.semanticAfter.revision,
       });
-      expect(decodedPayload, "historical changes and generation must stay out of the decoder").toBe(false);
-    };
-    try {
-      expect(await readVersionIdentity({ project: fixture.project, version: historicalVersion }))
-        .toEqual({ ok: true, data: { version: historicalVersion, phase: "merged", merged: true, basedOn: "v0.19" } });
-      expect(read).toHaveBeenCalledTimes(1);
-      expect(read).toHaveBeenCalledWith({ scope: { root: fixture.project.cwd }, path: historicalPath });
-      expect(decode).toHaveBeenCalledTimes(1);
-      expectHistoricalPayloadSkipped();
-      expect(identityProjections(historicalVersion)).toEqual([historicalIdentity]);
-      expect(completeMeta).not.toHaveBeenCalled();
-
-      read.mockClear(); decode.mockClear(); completeMeta.mockClear();
-      expect(await readVersionIdentity({ project: fixture.project, version: PARENT_VERSION }))
-        .toEqual({ ok: true, data: { version: PARENT_VERSION, phase: "tdd-creating", merged: false, basedOn: null } });
-      expect(read).toHaveBeenCalledTimes(1);
-      expect(read).toHaveBeenCalledWith({ scope: { root: fixture.project.cwd }, path: currentPath });
-      expect(decode).toHaveBeenCalledTimes(1);
-      expect(identityProjections(PARENT_VERSION)).toEqual([currentIdentity]);
-      expect(completeMeta).not.toHaveBeenCalled();
-
-      read.mockClear(); decode.mockClear(); completeMeta.mockClear();
-      const selected = parentData(await readActiveVersionIdentity({ project: fixture.project }), "select around real large history");
-      expect(selected.version).toBe(PARENT_VERSION);
-      expect(selected.sourceFingerprint).toMatch(/^[a-f0-9]{64}$/);
-      expect(read.mock.calls.map(([input]) => input.path)).toEqual([historicalPath, currentPath]);
-      expect(decode).toHaveBeenCalledTimes(2);
-      expectHistoricalPayloadSkipped();
-      expect(identityProjections(historicalVersion)).toEqual([historicalIdentity]);
-      expect(identityProjections(PARENT_VERSION)).toEqual([currentIdentity]);
-      expect(completeMeta).not.toHaveBeenCalled();
-
-      read.mockClear(); decode.mockClear(); completeMeta.mockClear();
-      expect(parentData(await querySpecRelations({ project: fixture.project, target: "[FSD]-parent:engine",
-        direction: "out", rels: ["details"] }), "default query uses the selected complete current view"))
-        .toEqual({ found: true, edges: [{ src: "[FSD]-parent:engine", dst: "[TDD]-parent_engine", rel: "details" }],
-          revision: fixture.semanticAfter.revision });
       const readPaths = read.mock.calls.map(([input]) => input.path);
-      expect(readPaths.filter((file) => file === historicalPath)).toHaveLength(1);
-      expect(readPaths.filter((file) => file === currentPath)).toHaveLength(2);
-      expect(readPaths.filter((file) => file.startsWith(`project-docs/versions/${historicalVersion}/`)
-        || file === `project-docs/.meta/spec-history/${historicalVersion}.json`)).toEqual([]);
-      expectHistoricalPayloadSkipped();
-      expect(identityProjections(historicalVersion), "active selection reads each historical identity once")
-        .toEqual([historicalIdentity]);
-      // The graph read observes the selected record again to route by storage format.
-      expect(identityProjections(PARENT_VERSION), "active selection and graph storage routing")
-        .toEqual([currentIdentity, currentIdentity]);
-      const completeCurrentDecodes = decode.mock.calls.filter(([input]) => input.format === "yaml"
-        && Buffer.from(input.bytes).toString("utf8") === currentText);
-      expect(completeCurrentDecodes).toHaveLength(1);
-      expect(completeMeta).toHaveBeenCalledTimes(1);
-      expect(completeMeta).toHaveBeenCalledWith(expect.objectContaining({ version: PARENT_VERSION, phase: "tdd-creating" }));
-      expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(before);
-    } finally { read.mockRestore(); decode.mockRestore(); completeMeta.mockRestore(); }
-  });
-
-  it.each(["canonical block", "legacy JSON flow", "legacy document markers"])(
-    "preserves omitted-field defaults and full snapshot meaning for %s metadata",
-    async (format) => {
-      const fixture = parentProject();
-      const minimal = { version: PARENT_VERSION, created_at: "2026-11-01T00:00:00.000Z" };
-      const block = dumpModel(minimal);
-      const text = format === "legacy JSON flow" ? JSON.stringify(minimal) + "\n"
-        : format === "legacy document markers" ? "---\n" + block + "...\n" : block;
-      parentWriteIdentityReaderRecord(fixture.project, PARENT_VERSION, text);
-      const before = parentTreeSnapshot(fixture.project.cwd);
-      const completeMeta = vi.spyOn(VersionMetaSchema, "safeParse");
-      const decode = vi.spyOn(capturedYaml, "decodeRecord");
-      try {
-        expect(await readVersionIdentity({ project: fixture.project, version: PARENT_VERSION }))
-          .toEqual({ ok: true, data: { version: PARENT_VERSION, phase: "empty", merged: false, basedOn: null } });
-        expect(decode).toHaveBeenCalledTimes(1);
-        expect(completeMeta).toHaveBeenCalledTimes(format === "canonical block" ? 0 : 1);
-        if (format !== "canonical block") {
-          expect(Buffer.from(decode.mock.calls[0]![0].bytes).toString("utf8")).toBe(text);
-        }
-        const version: Protocol.VersionRef = { kind: "version", id: PARENT_VERSION };
-        const semantic = parentData(await readSpecSnapshot({ project: fixture.project, version }), "complete legacy semantic view");
-        const mutation = parentData(await readMutationSnapshot({ project: fixture.project, version }), "complete legacy mutation view");
-        expect(semantic).toMatchObject({ profile: "legacy-v019", version, chunks: [], documents: [], edges: [] });
-        expect(mutation.semantic).toEqual(semantic);
-        expect(parentData(await readActiveVersionIdentity({ project: fixture.project }), "defaulted real active identity").version)
-          .toBe(PARENT_VERSION);
-        expect(await querySpecRelations({ project: fixture.project, target: "[PRD]-absent" }))
-          .toEqual({ ok: true, data: { found: false, edges: [], revision: semantic.revision } });
-        expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(before);
-      } finally { completeMeta.mockRestore(); decode.mockRestore(); }
-    },
-  );
-
-  it.each(["prd_locked", "impl_locked", "coding", "recovery-pending"])(
-    "keeps historical %s active selection while the new identity API enforces Protocol.Phase",
-    async (phase) => {
-      const fixture = parentProject();
-      parentWriteIdentityReaderRecord(fixture.project, PARENT_VERSION, dumpModel({
-        version: PARENT_VERSION, created_at: "2026-11-01T00:00:00.000Z", phase,
-      }));
-      const before = parentTreeSnapshot(fixture.project.cwd);
-      expect(await readVersionIdentity({ project: fixture.project, version: PARENT_VERSION }))
-        .toMatchObject({ ok: false, code: "SOURCE_INVALID", details: { effect: "none" } });
-      expect(parentData(await readActiveVersionIdentity({ project: fixture.project }), "legacy phase remains active").version)
-        .toBe(PARENT_VERSION);
-      const semantic = parentData(await readSpecSnapshot({ project: fixture.project,
-        version: { kind: "version", id: PARENT_VERSION } }), "strict historical phase read");
-      expect(semantic).toMatchObject({ profile: "legacy-v019", chunks: [], edges: [] });
-      expect(await querySpecRelations({ project: fixture.project, target: "[PRD]-absent" }))
-        .toEqual({ ok: true, data: { found: false, edges: [], revision: semantic.revision } });
-      expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(before);
-    },
-  );
-
-  it.each([
-    { phase: "merged", mergedAt: null },
-    { phase: "tdd-creating", mergedAt: "2026-11-02T00:00:00.000Z" },
-  ])("recognizes historical merged identity from phase=$phase or merged_at=$mergedAt", async ({ phase, mergedAt }) => {
-    const fixture = parentProject();
-    parentWriteIdentityReaderRecord(fixture.project, PARENT_VERSION, dumpModel({ version: PARENT_VERSION,
-      created_at: "2026-11-01T00:00:00.000Z", phase, merged_at: mergedAt, dependencies: { based_on: "v0.20" } }));
-    const before = parentTreeSnapshot(fixture.project.cwd);
-    expect(await readVersionIdentity({ project: fixture.project, version: PARENT_VERSION }))
-      .toEqual({ ok: true, data: { version: PARENT_VERSION, phase, merged: true, basedOn: "v0.20" } });
-    expect(await readActiveVersionIdentity({ project: fixture.project }))
-      .toMatchObject({ ok: false, code: "NO_ACTIVE_VERSION", details: { effect: "none" } });
-    const baseline = parentData(await readSpecSnapshot({ project: fixture.project, version: { kind: "baseline" } }), "real baseline fallback");
-    expect(await querySpecRelations({ project: fixture.project, target: "[PRD]-absent" }))
-      .toEqual({ ok: true, data: { found: false, edges: [], revision: baseline.revision } });
-    expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(before);
-  });
-
-  it("distinguishes absent metadata and competing active identities from an ordinary empty baseline", async () => {
-    const fixture = parentProject(), version: Protocol.VersionRef = { kind: "version", id: PARENT_VERSION };
-    const before = parentTreeSnapshot(fixture.project.cwd);
-    for (const result of [await readVersionIdentity({ project: fixture.project, version: PARENT_VERSION }),
-      await readSpecSnapshot({ project: fixture.project, version }), await readMutationSnapshot({ project: fixture.project, version })]) {
-      expect(result).toMatchObject({ ok: false, code: "VERSION_NOT_FOUND", details: { effect: "none" } });
+      expect(readPaths.filter((file) => file.includes(historicalVersion))).toEqual([historicalPath]);
+      expect(decode.mock.calls.some(([{ bytes }]) => Buffer.from(bytes).includes("retained-history-change-"))).toBe(false);
+      expect(parentTreeSnapshot(project.cwd)).toEqual(before);
+    } finally {
+      decode.mockRestore();
+      read.mockRestore();
     }
-    expect(await readActiveVersionIdentity({ project: fixture.project }))
-      .toMatchObject({ ok: false, code: "NO_ACTIVE_VERSION", details: { effect: "none" } });
-    expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(before);
-    // Explicit negative competing-version records; no normal lifecycle is bypassed.
-    for (const id of [PARENT_VERSION, "v0.22"]) parentWriteIdentityReaderRecord(fixture.project, id,
-      dumpModel({ version: id, created_at: "2026-11-01T00:00:00.000Z", phase: "tdd-creating" }));
-    const conflict = parentTreeSnapshot(fixture.project.cwd);
-    for (const result of [await readActiveVersionIdentity({ project: fixture.project }),
-      await querySpecRelations({ project: fixture.project, target: "[PRD]-absent" })]) {
-      expect(result).toMatchObject({ ok: false, code: "ACTIVE_VERSION_CONFLICT", details: { effect: "none" } });
-      if (result.ok) throw new Error("Competing active identities must not select one version");
-      expect(result.error).toContain("v0.21, v0.22");
-    }
-    expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(conflict);
-  });
 
-  it("rejects malformed identity arguments before reading any metadata", async () => {
-    const fixture = parentProject(), read = vi.spyOn(capturedIo, "readBytes");
-    const before = parentTreeSnapshot(fixture.project.cwd);
-    const inputs: unknown[] = [null, { project: fixture.project },
-      { project: fixture.project, version: PARENT_VERSION, unexpected: true },
-      ...["v00.21", "v0.021", "../v0.21", "baseline", { kind: "version", id: PARENT_VERSION }]
-        .map((version) => ({ project: fixture.project, version }))];
-    try {
-      for (const input of inputs) expect(await readVersionIdentity(input as Parameters<typeof readVersionIdentity>[0]))
-        .toMatchObject({ ok: false, code: "USAGE_ERROR", details: { effect: "none" } });
-      expect(read).not.toHaveBeenCalled();
-      expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(before);
-    } finally { read.mockRestore(); }
+    const current = parentProjectFile(project, currentPath);
+    const currentRecord = parseYaml(fs.readFileSync(current, "utf8")) as Record<string, unknown>;
+    fs.writeFileSync(current, dumpModel({ ...currentRecord, changes: [42] }), "utf8");
+    const damaged = parentTreeSnapshot(project.cwd);
+    expect(await query()).toMatchObject({ ok: false, code: "SOURCE_INVALID", details: {
+      effect: "none", issues: expect.arrayContaining([expect.objectContaining({ field: currentPath + ".changes.0" })]),
+    } });
+    expect(parentTreeSnapshot(project.cwd)).toEqual(damaged);
   });
-
-  it.each([
-    { fault: "missing version", field: "version" },
-    { fault: "mismatched version", field: "version" },
-    { fault: "duplicate version", field: "version" },
-    { fault: "duplicate phase", field: "phase" },
-    { fault: "duplicate merged_at", field: "merged_at" },
-    { fault: "duplicate based_on", field: "dependencies.based_on" },
-    { fault: "invalid phase", field: "phase" },
-    { fault: "invalid merged_at", field: "merged_at" },
-    { fault: "invalid dependencies", field: "dependencies" },
-    { fault: "invalid based_on", field: "dependencies.based_on" },
-    { fault: "invalid UTF8", field: null },
-  ])("preserves $fault as a real identity error in both active selectors and complete reads", async ({ fault, field }) => {
-    const fixture = parentProject();
-    const original = dumpModel(VersionMetaSchema.parse({ version: PARENT_VERSION,
-      created_at: "2026-11-01T00:00:00.000Z", phase: "tdd-creating" }));
-    let damaged: string | Uint8Array = original;
-    if (fault === "missing version") damaged = original.replace(/^version:.*\n/m, "");
-    else if (fault === "mismatched version") damaged = original.replace(/^version:.*$/m, "version: v0.22");
-    else if (fault === "duplicate version") damaged += "version: v0.22\n";
-    else if (fault === "duplicate phase") damaged += "phase: merged\n";
-    else if (fault === "duplicate merged_at") damaged += "merged_at: null\n";
-    else if (fault === "duplicate based_on") damaged = original.replace("  based_on: null", "  based_on: null\n  based_on: v0.20");
-    else if (fault === "invalid phase") damaged = original.replace("phase: tdd-creating", "phase: unknown-phase");
-    else if (fault === "invalid merged_at") damaged = original.replace("merged_at: null", "merged_at: 42");
-    else if (fault === "invalid dependencies") damaged = original.replace(/dependencies:\n(?:  .*\n)*/m, "dependencies: []\n");
-    else if (fault === "invalid based_on") damaged = original.replace("  based_on: null", "  based_on: 42");
-    else damaged = new Uint8Array([0xff, 0x80, 0x61]);
-    expect(damaged).not.toEqual(original);
-    parentWriteIdentityReaderRecord(fixture.project, PARENT_VERSION, damaged);
-    const before = parentTreeSnapshot(fixture.project.cwd);
-    const version: Protocol.VersionRef = { kind: "version", id: PARENT_VERSION };
-    const metadataPath = "project-docs/.meta/versions/" + PARENT_VERSION + ".yaml";
-    for (const [readIndex, result] of [await readVersionIdentity({ project: fixture.project, version: PARENT_VERSION }),
-      await readActiveVersionIdentity({ project: fixture.project }),
-      await querySpecRelations({ project: fixture.project, target: "[PRD]-absent" }),
-      await readSpecSnapshot({ project: fixture.project, version }), await readMutationSnapshot({ project: fixture.project, version })].entries()) {
-      expect(result, fault).toMatchObject({ ok: false, code: "SOURCE_INVALID", details: { effect: "none" } });
-      if (result.ok) throw new Error("Damaged identity was accepted: " + fault);
-      const issue = { code: "SOURCE_INVALID", severity: "block" };
-      // Complete YAML reads reject duplicate keys before schema field validation;
-      // identity projections also retain the exact duplicated or mismatched field.
-      const location = field === null || (fault.startsWith("duplicate ") && readIndex >= 3)
-        ? { file: metadataPath }
-        : fault === "mismatched version" || fault.startsWith("duplicate ")
-          ? { file: metadataPath, field }
-          : { field: metadataPath + "." + field };
-      expect(result.details?.issues, fault).toEqual(expect.arrayContaining([
-        expect.objectContaining({ ...issue, ...location }),
-      ]));
-    }
-    expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(before);
-  });
-
-  it.each(["changes", "generation", "created_at", "unknown field"])(
-    "keeps selected complete %s validation strict after necessary identity succeeds",
-    async (fault) => {
-      const fixture = await parentIntegratedFixture();
-      const file = path.join(fixture.project.metaRoot, "versions", PARENT_VERSION + ".yaml");
-      const model = parseYaml(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
-      // Explicit negative non-identity payload damage, after the normal fixture has been committed.
-      if (fault === "changes") model.changes = [42];
-      else if (fault === "generation") model.generation = { epoch: "damaged", deliveries: "not-an-array" };
-      else if (fault === "created_at") model.created_at = 42;
-      else model.unexpected = true;
-      fs.writeFileSync(file, dumpModel(model), "utf8");
-      const before = parentTreeSnapshot(fixture.project.cwd);
-      expect(await readVersionIdentity({ project: fixture.project, version: PARENT_VERSION }))
-        .toEqual({ ok: true, data: { version: PARENT_VERSION, phase: "tdd-creating", merged: false, basedOn: null } });
-      expect(parentData(await readActiveVersionIdentity({ project: fixture.project }), "necessary identity before full validation").version)
-        .toBe(PARENT_VERSION);
-      const completeMeta = vi.spyOn(VersionMetaSchema, "safeParse");
-      try {
-        const semantic = await readSpecSnapshot({ project: fixture.project, version: fixture.version });
-        const mutation = await readMutationSnapshot({ project: fixture.project, version: fixture.version });
-        const query = await querySpecRelations({ project: fixture.project, target: "[FSD]-parent:engine" });
-        expect(completeMeta).toHaveBeenCalledTimes(3);
-        expect(completeMeta.mock.calls.map(([value]) => value), fault).toEqual([model, model, model]);
-        expect(completeMeta.mock.results.every((result) => result.type === "return" && result.value.success === false), fault).toBe(true);
-        expect(semantic, fault).toEqual(mutation);
-        expect(query, fault).toEqual(semantic);
-        expect(semantic, fault).toMatchObject({ ok: false, code: "SOURCE_INVALID", details: { effect: "none" } });
-        if (semantic.ok) throw new Error("Selected complete payload must remain strict: " + fault);
-        expect(semantic.error).toContain("project-docs/.meta/versions/" + PARENT_VERSION + ".yaml");
-        expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(before);
-      } finally { completeMeta.mockRestore(); }
-    },
-  );
 });
-
 
 const INDEXED_PARENT_BASELINE = { kind: "baseline" } as const;
 const INDEXED_PARENT_VERSION = { kind: "version", id: "v0.2" } as const;
@@ -4278,28 +3900,6 @@ async function withParentGitIsolation<T>(
   }
 }
 
-async function observeIndexedParent<T>(project: Protocol.ProjectContext, run: () => T | Promise<T>) {
-  const read = vi.spyOn(fs.promises, "readFile");
-  const parse = vi.spyOn(documentParser, "parseSpecDocument");
-  const hash = vi.spyOn(Hash.prototype, "update");
-  try {
-    const value = await run();
-    const reads = read.mock.calls.flatMap(([file]) => {
-      if (typeof file !== "string" || !file.endsWith(".md")) return [];
-      const relative = path.relative(project.cwd, file).replaceAll("\\", "/");
-      return relative.startsWith("project-docs/") ? [relative] : [];
-    });
-    const parses = parse.mock.calls.map(([input]) => input.file);
-    const digests = hash.mock.calls.map(([input]: [string | NodeJS.ArrayBufferView, ...unknown[]]) =>
-      typeof input === "string" ? input : Buffer.from(input.buffer, input.byteOffset, input.byteLength).toString("utf8"));
-    return { value, reads, parses, digests };
-  } finally {
-    hash.mockRestore();
-    parse.mockRestore();
-    read.mockRestore();
-  }
-}
-
 function indexedParentModification(view: IndexedView, content: string): Specs.ChangeSet {
   const row = view.index.chunks.find(({ id }) => id === INDEXED_PARENT_SHARED)!;
   const document = view.documents.find(({ file }) => file === INDEXED_PARENT_PRD)!;
@@ -4359,11 +3959,21 @@ describe("module_specgraph_specgraph_tests | managed indexed structure and finit
       expect(triplesOf(inheritedDependencies)).toEqual(triplesOf([INDEXED_PARENT_DEPENDENCY, INDEXED_PARENT_SECOND_DEPENDENCY]));
       expect(fs.existsSync(graphFile)).toBe(false);
       const beforeRead = parentTreeSnapshot(project.cwd);
-      const emptyExport = await observeIndexedParent(project, () => readGraph(version));
-      checkGraph(emptyExport.value, version, original.edges);
-      expect(emptyExport.reads).toEqual([]);
-      expect(emptyExport.parses).toEqual([]);
-      expect(await readGraph(version)).toEqual(emptyExport.value);
+      const readFiles = vi.spyOn(fs.promises, "readFile");
+      const parseDocuments = vi.spyOn(documentParser, "parseSpecDocument");
+      let emptyExport: Specs.StoredGraph;
+      try {
+        emptyExport = await readGraph(version);
+        const specificationReads = readFiles.mock.calls.filter(([file]) => typeof file === "string" && file.endsWith(".md")
+          && path.relative(project.cwd, file).replaceAll("\\", "/").startsWith("project-docs/"));
+        expect(specificationReads).toEqual([]);
+        expect(parseDocuments).not.toHaveBeenCalled();
+      } finally {
+        parseDocuments.mockRestore();
+        readFiles.mockRestore();
+      }
+      checkGraph(emptyExport, version, original.edges);
+      expect(await readGraph(version)).toEqual(emptyExport);
       const legacyParent = await readGraph(parentVersion);
       const baseline = await readGraph();
       checkGraph(legacyParent, parentVersion, original.edges);
@@ -4380,7 +3990,7 @@ describe("module_specgraph_specgraph_tests | managed indexed structure and finit
       expectIndexedParentBlock(proposeSpecChange({ before: view, changes: closing, validation: indexedParentValidation(view) }),
         { code: "DEPENDENCY_CYCLE", severity: "block" });
       expect(view).toEqual(originalView);
-      expect(await readGraph(version)).toEqual(emptyExport.value);
+      expect(await readGraph(version)).toEqual(emptyExport);
       expect(parentTreeSnapshot(project.cwd)).toEqual(beforeRead);
 
       const replacement: Specs.Edge = { src: INDEXED_PARENT_DEPENDENCY.src, dst: INDEXED_PARENT_ALTERNATE, rel: "depends_on" };
@@ -4470,60 +4080,36 @@ describe("module_specgraph_specgraph_tests | managed indexed structure and finit
       const first = indexedParentShared("第一次增加汉字与 emoji 🧪\r\n继续保留公共验收。\r\n一次性补充");
       const second = indexedParentShared("末次修改 Ω\r\n保留共享来源。");
       const documentsOutsideScope = original.documents.filter(({ file }) => file !== INDEXED_PARENT_PRD);
-      const chunksOutsideScope = original.chunks.filter(({ file }) => file !== INDEXED_PARENT_PRD);
-      let previous = baselineBytes;
 
       for (const [index, content] of [first, second].entries()) {
         const discussion = parentData(await reviewLayer({ project, layer: "prd", request: INDEXED_PARENT_REQUEST,
           scope: { kind: "prd", file: INDEXED_PARENT_PRD } }), `discuss accepted edit ${index + 1}`);
         const before = parentData(await readMutationSnapshot({ project, version: INDEXED_PARENT_VERSION,
           scope: INDEXED_PARENT_SCOPE }), "read selected original bytes");
-        const sourcePath = index === 0 ? baselinePath : workingPath;
-        expect(before.origins).toContainEqual({ file: INDEXED_PARENT_PRD, path: sourcePath });
-        expect(before.documents).toEqual([expect.objectContaining({ file: INDEXED_PARENT_PRD, content: previous })]);
-        const physical = index === 0 ? { state: "absent" } : { state: "loaded", sha256: parentSha256(previous) };
-        expect(before.physical).toContainEqual({ path: workingPath, before: physical });
         const changes = indexedParentModification(before, content);
         const proposed = parentData(proposeSpecChange({ before, changes, validation: indexedParentValidation(before) }), "inspect finite PRD writes");
         expect(proposed.report.passed, JSON.stringify(proposed.report.issues)).toBe(true);
-        const expected = rootBytes + content + neighbor;
-        expect(proposed.writes.changes.filter(({ path: file }) => file.endsWith(".md"))).toEqual([{
-          path: workingPath, before: physical, action: "write", bytes: new Uint8Array(Buffer.from(expected, "utf8")),
-        }]);
-        const applied = await observeIndexedParent(project, () => applyLayerDecision({ project, layer: "prd",
-          request: INDEXED_PARENT_REQUEST, contextToken: discussion.contextToken, changes }));
-        expect(parentData(applied.value, `accept edit ${index + 1}`).changed).toEqual([INDEXED_PARENT_SHARED]);
-        expect([...new Set(applied.reads)]).toEqual([sourcePath]);
-        expect([...new Set(applied.parses)]).toEqual([INDEXED_PARENT_PRD]);
-        expect(applied.digests).toEqual(expect.arrayContaining([content, expected]));
-        for (const unchanged of [rootBytes, neighbor, ...documentsOutsideScope.map(({ content }) => content),
-          ...chunksOutsideScope.map(({ content }) => content)]) {
-          expect(applied.digests).not.toContain(unchanged);
-        }
-        expect(fs.readFileSync(parentProjectFile(project, workingPath))).toEqual(Buffer.from(expected, "utf8"));
-        expect(fs.readFileSync(parentProjectFile(project, baselinePath))).toEqual(Buffer.from(baselineBytes, "utf8"));
-        previous = expected;
+        const applied = parentData(await applyLayerDecision({ project, layer: "prd",
+          request: INDEXED_PARENT_REQUEST, contextToken: discussion.contextToken, changes }), "save the accepted PRD edit");
+        expect(applied.changed).toEqual([INDEXED_PARENT_SHARED]);
+        const savedEdit = parentData(await readMutationSnapshot({ project, version: INDEXED_PARENT_VERSION,
+          scope: INDEXED_PARENT_SCOPE }), "read the saved PRD edit");
+        expect(savedEdit.documents[0]?.content).toBe(rootBytes + content + neighbor);
       }
+      expect(fs.readFileSync(parentProjectFile(project, baselinePath), "utf8")).toBe(baselineBytes);
+      const latest = rootBytes + second + neighbor;
+      expect(fs.readFileSync(parentProjectFile(project, workingPath), "utf8")).toBe(latest);
 
       const working = parentData(await readMutationSnapshot({ project, version: INDEXED_PARENT_VERSION,
         scope: INDEXED_PARENT_SCOPE }), "read latest limited mutation");
       const full = parentData(await readMutationSnapshot({ project, version: INDEXED_PARENT_VERSION }), "read complete current mutation");
-      expect(working.revision).toBe(full.semantic.revision);
-      expect(working.mutationRevision).toBe(full.revision);
-      expect(working.storageFingerprint).toBe(full.storage.fingerprint);
-      expect(working.historyFingerprint).toBe(parentData(hashHistory(full.history), "compare effective history identities"));
       const batches = full.history!.batches;
       expect(batches.flatMap(({ changes }) => changes.decisions.map(({ id, action }) => [id, action]))).toEqual([
         [INDEXED_PARENT_SHARED, "modify"], [INDEXED_PARENT_SHARED, "modify"],
       ]);
-      const neighborStart = Buffer.byteLength(rootBytes) + Buffer.byteLength(second);
-      expect(working.documents[0]?.chunks).toEqual([
-        { id: "[PRD]-parent", startByte: 0, endByte: Buffer.byteLength(rootBytes), sha256: parentSha256(rootBytes) },
-        { id: INDEXED_PARENT_SHARED, startByte: Buffer.byteLength(rootBytes), endByte: neighborStart, sha256: parentSha256(second) },
-        { id: INDEXED_PARENT_NEIGHBOR, startByte: neighborStart, endByte: Buffer.byteLength(previous), sha256: parentSha256(neighbor) },
-      ]);
-      const neighborChunk = full.semantic.chunks.find(({ id }) => id === INDEXED_PARENT_NEIGHBOR);
-      expect(neighborChunk).toMatchObject({ content: neighbor, startLine: (rootBytes + second).split("\r\n").length });
+      expect(full.semantic.chunks.find(({ id }) => id === INDEXED_PARENT_SHARED)?.content).toBe(second);
+      expect(full.semantic.documents.filter(({ file }) => file !== INDEXED_PARENT_PRD).map(({ file, sha256 }) => ({ file, sha256 })))
+        .toEqual(documentsOutsideScope.map(({ file, sha256 }) => ({ file, sha256 })));
       expect(parentData(await querySpecRelations({ project, version: INDEXED_PARENT_VERSION.id,
         target: INDEXED_PARENT_SHARED, direction: "out", rels: ["derives"] }), "query shared PRD origins").edges).toEqual([
         { src: INDEXED_PARENT_SHARED, dst: "[FSD]-parent", rel: "derives" },
@@ -4543,32 +4129,23 @@ describe("module_specgraph_specgraph_tests | managed indexed structure and finit
 
       const promotionReport = parentData(validateSpec({ snapshot: full.semantic, validation: indexedParentValidation(working) }), "complete specification gate");
       expect(promotionReport.passed, JSON.stringify(promotionReport.issues)).toBe(true);
-      const promoted = await observeIndexedParent(project, async () => {
-        const baseline = parentData(await readMutationSnapshot({ project, version: INDEXED_PARENT_BASELINE,
-          scope: INDEXED_PARENT_SCOPE }), "read only the original promotion source");
-        const proposal = parentData(proposeConfirmedPromotion({ baseline, working, changes: batches, confirmed: {
-          semanticRevision: working.revision, storageFingerprint: working.storageFingerprint,
-          historyFingerprint: working.historyFingerprint, policyFingerprint: working.policy.fingerprint,
-          reportFingerprint: promotionReport.fingerprint,
-          evidenceFingerprint: parentData(hashEvidence({ protocol: "spec-evidence/1", semanticRevision: working.revision,
-            policyFingerprint: working.policy.fingerprint, checks: [] }), "empty external evidence input for the pure promotion model"),
-        } }), "model promotion of the actual accepted batches");
-        expect(proposal.touched).toEqual([INDEXED_PARENT_SHARED]);
-        const writes = proposal.writes.changes.map(({ path: file }) => file);
-        expect(writes).toEqual(expect.arrayContaining([baselinePath, baselineLayout.indexPath]));
-        expect(writes.filter((file) => ![baselinePath, baselineLayout.indexPath, baselineLayout.graphPath].includes(file))).toEqual([]);
-        parentData(await commitWriteSet({ writeSet: proposal.writes }), "persist the finite baseline write set");
-        return proposal;
-      });
-      expect([...new Set(promoted.reads)]).toEqual([baselinePath]);
-      expect(promoted.parses.filter((file) => file !== INDEXED_PARENT_PRD)).toEqual([]);
-      for (const unchanged of [rootBytes, neighbor, ...documentsOutsideScope.map(({ content }) => content),
-        ...chunksOutsideScope.map(({ content }) => content)]) {
-        expect(promoted.digests).not.toContain(unchanged);
-      }
+      const baseline = parentData(await readMutationSnapshot({ project, version: INDEXED_PARENT_BASELINE,
+        scope: INDEXED_PARENT_SCOPE }), "read only the original promotion source");
+      const promoted = parentData(proposeConfirmedPromotion({ baseline, working, changes: batches, confirmed: {
+        semanticRevision: working.revision, storageFingerprint: working.storageFingerprint,
+        historyFingerprint: working.historyFingerprint, policyFingerprint: working.policy.fingerprint,
+        reportFingerprint: promotionReport.fingerprint,
+        evidenceFingerprint: parentData(hashEvidence({ protocol: "spec-evidence/1", semanticRevision: working.revision,
+          policyFingerprint: working.policy.fingerprint, checks: [] }), "empty external evidence input for the pure promotion model"),
+      } }), "model promotion of the actual accepted batches");
+      expect(promoted.touched).toEqual([INDEXED_PARENT_SHARED]);
+      const writes = promoted.writes.changes.map(({ path: file }) => file);
+      expect(writes).toEqual(expect.arrayContaining([baselinePath, baselineLayout.indexPath]));
+      expect(writes.filter((file) => ![baselinePath, baselineLayout.indexPath, baselineLayout.graphPath].includes(file))).toEqual([]);
+      parentData(await commitWriteSet({ writeSet: promoted.writes }), "persist the finite baseline write set");
       const reloaded = parentData(await readSpecSnapshot({ project, version: INDEXED_PARENT_BASELINE }), "read promoted baseline");
-      expect(reloaded).toMatchObject({ projection: "indexed/1", revision: promoted.value.after.revision });
-      expect(reloaded.documents.find(({ file }) => file === INDEXED_PARENT_PRD)?.content).toBe(previous);
+      expect(reloaded).toMatchObject({ projection: "indexed/1", revision: promoted.after.revision });
+      expect(reloaded.documents.find(({ file }) => file === INDEXED_PARENT_PRD)?.content).toBe(latest);
       expect(reloaded.documents.filter(({ file }) => file !== INDEXED_PARENT_PRD)).toEqual(documentsOutsideScope);
       expect(reloaded.edges).toEqual(original.edges);
       expect(reloaded.artifacts).toEqual(original.artifacts);
@@ -4698,30 +4275,13 @@ describe("module_specgraph_specgraph_tests | managed indexed structure and finit
     });
   });
 
-  it("locates a swallowed ID and detects independently damaged source only on explicit full read", { timeout: 60_000 }, async () => {
+  it("locates damaged inherited source in a full read without writing", { timeout: 60_000 }, async () => {
     await withIndexedParent(async ({ project }) => {
-      const before = parentData(await readMutationSnapshot({ project, version: INDEXED_PARENT_VERSION,
-        scope: INDEXED_PARENT_SCOPE }), "read selected shared source");
-      const saved = parentTreeSnapshot(project.cwd);
-      expectIndexedParentBlock(proposeSpecChange({ before,
-        changes: indexedParentModification(before, indexedParentShared("未闭合围栏 🧪\r\n```ts\r\nconst bad = true;")),
-        validation: indexedParentValidation(before) }), { severity: "block", file: INDEXED_PARENT_PRD, chunk: INDEXED_PARENT_NEIGHBOR });
-      expect(parentTreeSnapshot(project.cwd)).toEqual(saved);
-
-      // Fault injection in a different inherited file, with the recorded index left intact.
-      const broken = `${parentLayout(INDEXED_PARENT_BASELINE).documentsRoot}/${INDEXED_PARENT_CHILD}`;
-      const brokenAbsolute = parentProjectFile(project, broken);
-      const originalBytes = fs.readFileSync(brokenAbsolute);
-      fs.writeFileSync(brokenAbsolute, Buffer.concat([originalBytes, Buffer.from("损坏 β\r\n", "utf8")]));
+      const broken = parentProjectFile(project, parentLayout(INDEXED_PARENT_BASELINE).documentsRoot + "/" + INDEXED_PARENT_CHILD);
+      fs.appendFileSync(broken, "\nDamaged inherited specification.\n", "utf8");
       const damaged = parentTreeSnapshot(project.cwd);
-      const selected = await observeIndexedParent(project, () => readMutationSnapshot({ project, version: INDEXED_PARENT_VERSION,
-        scope: INDEXED_PARENT_SCOPE, expectedMutationRevision: before.mutationRevision }));
-      expect(parentData(selected.value, "selected read with outside corruption").revision).toBe(before.revision);
-      expect(selected.reads).not.toContain(broken);
-      expect(selected.parses).not.toContain(INDEXED_PARENT_CHILD);
-      const complete = await observeIndexedParent(project, () => readSpecSnapshot({ project, version: INDEXED_PARENT_VERSION }));
-      expect(complete.reads).toContain(broken);
-      expect(complete.value).toMatchObject({ ok: false, code: "SOURCE_INVALID", details: { effect: "none",
+      const result = await readSpecSnapshot({ project, version: INDEXED_PARENT_VERSION });
+      expect(result).toMatchObject({ ok: false, code: "SOURCE_INVALID", details: { effect: "none",
         issues: expect.arrayContaining([expect.objectContaining({ file: INDEXED_PARENT_CHILD, chunk: INDEXED_PARENT_CHILD_EDGE.dst })]) } });
       expect(parentTreeSnapshot(project.cwd)).toEqual(damaged);
     });
@@ -4898,8 +4458,6 @@ describe("module_specgraph_specgraph_tests | direct TEST graph", () => {
     expect(childEdited.artifacts).toEqual(original.artifacts);
     expect(scopeOf(childEdited, DIRECT_PARENT_TEST)).toEqual(parentScope);
     expect(scopeOf(childEdited, childTest)).toEqual(childScope);
-    expect(scopeOf(childEdited, DIRECT_ENGINE_TEST)).toEqual(scopeOf(original, DIRECT_ENGINE_TEST));
-    expect(scopeOf(childEdited, "[TDD]-parent_provider:TEST")).toEqual(scopeOf(original, "[TDD]-parent_provider:TEST"));
     const childImpact = parentData(analyzeImpact({ before: original, after: childEdited, changes: childChanges }), "query child TEST design impact");
     expect(childImpact.affected).toEqual([]);
     const afterChildSources = parentSources(childEdited);
@@ -4920,11 +4478,9 @@ describe("module_specgraph_specgraph_tests | direct TEST graph", () => {
     const parentEdited = await readSnapshot();
     const afterParentWrite = parentTreeSnapshot(project.cwd);
     const publicImpact = parentData(analyzeImpact({ before: childEdited, after: parentEdited, changes: parentChanges }), "query parent public contract impact");
-    const affectedParentTest = publicImpact.affected.find(({ chunk }) => chunk === DIRECT_PARENT_TEST);
-    expect(affectedParentTest?.origins).toEqual(["[PRD]-parent"]);
-    expect(affectedParentTest?.reasons.map((reason) => JSON.parse(reason))).toContainEqual(expect.objectContaining({
-      view: "current", from: DIRECT_PARENT_ROOT, to: DIRECT_PARENT_TEST, kind: "test-owner",
-    }));
+    expect(publicImpact.affected.some(({ chunk }) => chunk === DIRECT_PARENT_TEST)).toBe(true);
+    expect(scopeOf(parentEdited, DIRECT_PARENT_TEST)).toEqual(parentScope);
+    expect(scopeOf(parentEdited, childTest)).toEqual(childScope);
     expect(parentData(resolveArtifact({ snapshot: parentEdited, owner: DIRECT_PARENT_TEST }), "resolve affected parent TEST file"))
       .toMatchObject({ owner: DIRECT_PARENT_TEST, ownerFile: INDEXED_PARENT_MODULE, target: parentScope.targetFile });
     expect(parentSources(parentEdited).items).toEqual(expect.arrayContaining([

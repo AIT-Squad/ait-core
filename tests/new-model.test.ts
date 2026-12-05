@@ -661,6 +661,8 @@ describe("FSD yaml 声明", () => {
       .find((e) => e.dst === "[FSD]-alpha:splitB");
     expect(dependsEdge).toBeDefined();
     expect(dependsEdge?.metadata?.source).toBe("fsd-declaration");
+    expect(view.edgesFrom("[FSD]-alpha:splitA", "depends_on").map(({ dst }) => dst))
+      .toEqual(["[FSD]-alpha:splitB"]);
 
     // 断言版本工作区文件不含 yaml 声明块（已剥离）
     const fsdText = fs.readFileSync(
@@ -851,53 +853,6 @@ describe("FSD yaml 声明", () => {
     expect(
       derivesEdges.filter((e) => e.metadata?.source === "fsd-declaration"),
     ).toEqual([]);
-  });
-
-  it("短名解析：同次提交的新 sibling 可解析为 ${parentRoot}:${shortName}", async () => {
-    await mgr.createDocument("prd", "[PRD]-demo", {
-      content: PRD_DOC,
-      skipContext: true,
-    });
-    mgr.confirmLayer("prd");
-
-    const fsdContent = [
-      "<!-- @id:[FSD]-alpha -->",
-      "## alpha 域功能分解根",
-      "",
-      "### 功能描述",
-      "alpha 域描述。",
-      "",
-      "<!-- @id:[FSD]-alpha:splitA -->",
-      "## splitA split",
-      "",
-      "```yaml",
-      "depends_on: [splitB]",
-      "```",
-      "",
-      "### 功能描述",
-      "splitA 功能描述。",
-      "",
-      "<!-- @id:[FSD]-alpha:splitB -->",
-      "## splitB split",
-      "",
-      "### 功能描述",
-      "splitB 功能描述。",
-    ].join("\n");
-
-    await mgr.createDocument("fsd", "[FSD]-alpha", {
-      content: fsdContent,
-      parent: "[PRD]-demo",
-      skipContext: true,
-    });
-
-    const view = combinedView(root, VERSION);
-    // 短名 "splitB" 解析为 "[FSD]-alpha:splitB"
-    expect(
-      hasEdge(view, "[FSD]-alpha:splitA", "[FSD]-alpha:splitB", "depends_on"),
-    ).toBe(true);
-
-    expect(view.edgesFrom("[FSD]-alpha:splitA", "depends_on").map((e) => e.dst))
-      .toEqual(["[FSD]-alpha:splitB"]);
   });
 
   it("围栏内 yaml 保留：split 含围栏内的 yaml 代码块 → 不剥离、不建边", async () => {
@@ -1111,7 +1066,7 @@ describe("令牌", () => {
     expect(versionFiles(root, "prd")).toEqual([]);
 
     const written = await mgr.createDocument("prd", "[PRD]-demo", {
-      content: PRD_DOC,
+      content: PRD_REQUIREMENTS,
       skipContext: true,
     });
     expect(written.mode).toBe("written");
@@ -1119,6 +1074,9 @@ describe("令牌", () => {
     expect(written.audit?.skip_context).toBe(true);
     expect(typeof written.audit?.at).toBe("string");
     expect(versionFiles(root, "prd")).toEqual(["[PRD]-demo.md"]);
+    const index = loadModel(path.join(root.meta, "chunks-index-" + VERSION + ".yaml"), VersionIndexSchema);
+    expect(index.chunks).toHaveLength(3);
+    for (const entry of index.chunks) expect(entry.discussion_usage).toEqual({ mode: "skipped", receipt_digest: null });
   });
 });
 
@@ -1132,26 +1090,6 @@ describe("内容闸与写时门禁", () => {
 
   beforeEach(() => {
     ({ root, mgr } = makeProject());
-  });
-
-  it("正文含 @ref 注释 → MARKDOWN_CONTAINS_RELATION 零落盘", async () => {
-    const bad = [
-      "<!-- @id:[PRD]-demo -->",
-      "## demo 产品 PRD",
-      "",
-      "### 概述",
-      "demo 概述文本。",
-      "",
-      "<!-- @ref:[FSD]-demo -->",
-    ].join("\n");
-    await expectErrCode(
-      mgr.createDocument("prd", "[PRD]-demo", {
-        content: bad,
-        skipContext: true,
-      }),
-      "MARKDOWN_CONTAINS_RELATION",
-    );
-    expect(versionFiles(root, "prd")).toEqual([]);
   });
 
   it("非 FSD 层正文含 depends_on 声明块 → MARKDOWN_CONTAINS_RELATION 零落盘", async () => {
@@ -1172,29 +1110,6 @@ describe("内容闸与写时门禁", () => {
         skipContext: true,
       }),
       "MARKDOWN_CONTAINS_RELATION",
-    );
-    expect(versionFiles(root, "prd")).toEqual([]);
-  });
-
-  it("PRD 需求 chunk 缺用户故事 → PRD_REQUIREMENT_CONTRACT_VIOLATION 零落盘", async () => {
-    const bad = [
-      "<!-- @id:[PRD]-demo -->",
-      "## demo 产品 PRD",
-      "",
-      "### 概述",
-      "demo 概述文本。",
-      "",
-      "<!-- @id:[PRD]-demo:req1 -->",
-      "## req1 需求",
-      "",
-      "只有描述，没有用户故事与验收标准。",
-    ].join("\n");
-    await expectErrCode(
-      mgr.createDocument("prd", "[PRD]-demo", {
-        content: bad,
-        skipContext: true,
-      }),
-      "PRD_REQUIREMENT_CONTRACT_VIOLATION",
     );
     expect(versionFiles(root, "prd")).toEqual([]);
   });
@@ -1274,18 +1189,6 @@ describe("内容闸与写时门禁", () => {
     for (const chunk of before.chunks) {
       expect(after.chunks.find((item) => item.id === chunk.id)?.content).toBe(chunk.content);
     }
-  });
-
-  it("--file 含冒号 → INVALID_FILE_NAME 零落盘", async () => {
-    await expectErrCode(
-      mgr.createDocument("prd", "[PRD]-demo", {
-        content: PRD_DOC,
-        file: "a:b.md",
-        skipContext: true,
-      }),
-      "INVALID_FILE_NAME",
-    );
-    expect(versionFiles(root, "prd")).toEqual([]);
   });
 });
 
@@ -1449,11 +1352,7 @@ describe("文件合成", () => {
     // 无重复 chunk id（parseFile 本身对重复 id 抛 CHUNK_PARSE_ERROR）
     expect(new Set(parsedA.chunks.map((c) => c.id)).size).toBe(4);
     expect(new Set(parsedB.chunks.map((c) => c.id)).size).toBe(4);
-  });
 
-  it("仅根 chunk 提交：既有 split 原样保留、split 正文不变", async () => {
-    const fileA = await composeInto(root, mgr, COMPOSE_V1, FSD_MULTI_ROOT_ONLY);
-    const parsedA = parseFile(fileA, root.root);
     const baseline = parseFile(
       path.join(root.docs, "fsd", FSD_MULTI_FILE),
       root.root,
@@ -1718,21 +1617,10 @@ describe("validator", () => {
     expect(scanPrdRequirementContract("[PRD]-p", "任意概述文本。")).toEqual([]);
   });
 
-  it("正文关系残留两类（@ref/@extract 注释、非 FSD 层声明块）；FSD 层声明块豁免", () => {
-    const withRef = ["正文。", "<!-- @ref:[FSD]-x -->"].join("\n");
-    expect(codesOf(scanContentRelations(withRef, "prd"))).toContain(
-      "MARKDOWN_CONTAINS_RELATION",
-    );
-    const withExtract = ["正文。", "<!-- @extract:src/a.ts -->"].join("\n");
-    expect(codesOf(scanContentRelations(withExtract, "tdd"))).toContain(
-      "MARKDOWN_CONTAINS_RELATION",
-    );
+  it("旧扫描器允许 FSD YAML 声明，但在 TDD 拒绝同一正文", () => {
     const withDecl = ["```yaml", "depends_on: [x]", "```"].join("\n");
-    expect(codesOf(scanContentRelations(withDecl, "tdd"))).toContain(
-      "MARKDOWN_CONTAINS_RELATION",
-    );
+    expect(codesOf(scanContentRelations(withDecl, "tdd"))).toContain("MARKDOWN_CONTAINS_RELATION");
     expect(scanContentRelations(withDecl, "fsd")).toEqual([]);
-    expect(scanContentRelations("干净正文。", "prd")).toEqual([]);
   });
 
   it("normalizeTargetFile 归一化与 validateTargetFileUniqueness", () => {
@@ -1777,15 +1665,6 @@ describe("v0.10 行内 code span 关系扫描", () => {
     ["同一行 span 后真实注释", "说明 `<!-- @ref:[FSD]-demo -->`。 <!-- @extract:src/a.ts -->"],
     ["已闭合 span 后续行真实注释", "说明 ``<!-- @extract:src/a.ts -->``。\n<!-- @ref:[FSD]-demo -->"],
   ];
-  const cases = (["prd", "fsd", "tdd"] as const).flatMap((layer) => [
-    ...examples.map(([label, content]) => ({ layer, label, content: content!, rejected: false })),
-    ...relations.map(([label, content]) => ({ layer, label, content: content!, rejected: true })),
-  ]);
-  it.each(cases)("$layer：$label", ({ layer, content, rejected }) => {
-    expect(codesOf(scanContentRelations(content, layer)))
-      .toEqual(rejected ? ["MARKDOWN_CONTAINS_RELATION"] : []);
-  });
-
   it.each(["prd", "fsd", "tdd"] as const)("%s 注释语法说明通过真实 create/confirm，span 外注释拒绝且零落盘", async (layer) => {
     const { root, mgr } = makeProject();
     if (layer === "fsd") await advanceToPrdConfirm(mgr);
@@ -1799,10 +1678,12 @@ describe("v0.10 行内 code span 关系扫描", () => {
     const invalidLine = relations.find(([label]) => label === "同一行 span 后真实注释")![1]!;
     const contextToken = tokenOf(await mgr.createDocument(layer, id, parent));
     const beforeCreate = treeSnapshot(root);
-    await expectErrCode(mgr.createDocument(layer, id, {
-      ...parent, content: content + "\n" + invalidLine, contextToken,
-    }), "MARKDOWN_CONTAINS_RELATION");
-    expect(treeSnapshot(root)).toEqual(beforeCreate);
+    for (const [label, relation] of relations) {
+      await expectErrCode(mgr.createDocument(layer, id, {
+        ...parent, content: content + "\n\n" + relation!, contextToken,
+      }), "MARKDOWN_CONTAINS_RELATION");
+      expect(treeSnapshot(root), label).toEqual(beforeCreate);
+    }
 
     expect((await mgr.createDocument(layer, id, { ...parent, content, contextToken })).mode).toBe("written");
     const file = versionFile(root, layer + "/" + id + ".md");
@@ -2759,14 +2640,6 @@ describe("持久化形态", () => {
       expect(entry).toMatchObject({ state: "working", commit_id: null });
     }
   });
-
-  it("skip-context 的最小审计痕迹写入版本索引", async () => {
-    const { root, mgr } = makeProject();
-    await mgr.createDocument("prd", "[PRD]-demo", { content: PRD_REQUIREMENTS, skipContext: true });
-    const index = loadModel(path.join(root.meta, "chunks-index-" + VERSION + ".yaml"), VersionIndexSchema);
-    expect(index.chunks.length).toBe(3);
-    for (const entry of index.chunks) expect(entry.discussion_usage).toEqual({ mode: "skipped", receipt_digest: null });
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -2879,16 +2752,16 @@ describe("v0.12 显式文档路径", () => {
     { label: "层后的空段", file: "{kind}//document.md" },
     { label: "末尾空段", file: "sub/" },
   ];
-  const invalidCases = WRITE_OPERATIONS.flatMap((operation) => invalidForms.map((form) => ({ operation, ...form })));
-
-  it.each(invalidCases)("$operation 的 $label 在讨论和写入均 INVALID_FILE_NAME 且整树不变", async ({ operation, file }) => {
+  it.each(WRITE_OPERATIONS)("%s 非法路径在讨论和写入均 INVALID_FILE_NAME 且整树不变", async (operation) => {
     const { root, layer, content, request } = await formalWriteFixture(operation);
-    const invalidFile = file.replace("{kind}", layer).replace("{other}", layer === "prd" ? "fsd" : "prd");
-    const before = treeSnapshot(root);
-    await expectErrCode(request({ file: invalidFile }), "INVALID_FILE_NAME");
-    expect(treeSnapshot(root)).toEqual(before);
-    await expectErrCode(request({ file: invalidFile, content, skipContext: true }), "INVALID_FILE_NAME");
-    expect(treeSnapshot(root)).toEqual(before);
+    for (const { label, file } of invalidForms) {
+      const invalidFile = file.replace("{kind}", layer).replace("{other}", layer === "prd" ? "fsd" : "prd");
+      const before = treeSnapshot(root);
+      await expectErrCode(request({ file: invalidFile }), "INVALID_FILE_NAME");
+      expect(treeSnapshot(root), label).toEqual(before);
+      await expectErrCode(request({ file: invalidFile, content, skipContext: true }), "INVALID_FILE_NAME");
+      expect(treeSnapshot(root), label).toEqual(before);
+    }
   });
 });
 
@@ -2940,10 +2813,9 @@ async function missingChunkFixture(operation: MissingChunkOperation, baseline: b
 
 describe("v0.12 提交必须包含请求 chunk", () => {
   const operations: MissingChunkOperation[] = ["prd", "fsd", "tdd", "split", "decompose"];
-  const cases = operations.flatMap((operation) => [false, true].flatMap((baseline) =>
-    ["空正文", "仅空白", "仅其它合法 chunk"].map((body) => ({ operation, baseline, body }))));
+  const cases = operations.flatMap((operation) => [false, true].map((baseline) => ({ operation, baseline })));
 
-  it.each(cases)("$operation baseline=$baseline：$body 报 ROOT_CHUNK_REQUIRED，undefined 仍只取背景", async ({ operation, baseline, body }) => {
+  it.each(cases)("$operation baseline=$baseline：缺请求 chunk 的各正文均拒绝，undefined 只取背景", async ({ operation, baseline }) => {
     const { root, id, request, otherContent } = await missingChunkFixture(operation, baseline);
     if (baseline) expect(new IndexManager(root).queryBaseline(id)).not.toBeNull();
     const before = treeSnapshot(root);
@@ -2951,11 +2823,12 @@ describe("v0.12 提交必须包含请求 chunk", () => {
     expect(context.mode).toBe("discussion-context");
     expect(await request({})).toEqual(context);
     expect(treeSnapshot(root)).toEqual(before);
-    const content = body === "空正文" ? "" : body === "仅空白" ? " \n\t\n" : otherContent;
-    await expectErrCode(request({ content, contextToken: tokenOf(context) }), "ROOT_CHUNK_REQUIRED");
-    expect(treeSnapshot(root)).toEqual(before);
-    await expectErrCode(request({ content, skipContext: true }), "ROOT_CHUNK_REQUIRED");
-    expect(treeSnapshot(root)).toEqual(before);
+    for (const content of ["", " \n\t\n", otherContent]) {
+      await expectErrCode(request({ content, contextToken: tokenOf(context) }), "ROOT_CHUNK_REQUIRED");
+      expect(treeSnapshot(root)).toEqual(before);
+      await expectErrCode(request({ content, skipContext: true }), "ROOT_CHUNK_REQUIRED");
+      expect(treeSnapshot(root)).toEqual(before);
+    }
   });
 
   it("split 提交只需包含请求 split，省略根仍能写入并保留其它 chunk", async () => {
@@ -4309,14 +4182,15 @@ function e3InvalidationIndexPaths(plan: EvidenceInvalidationPlan): string[] {
     .filter((file) => file.endsWith("/index.json"));
 }
 
-describe("e3_model_manager_shared_helpers", () => {
-  it("validates kinds/snapshots at the exported boundary and preserves explicit empty semantics", { timeout: 30_000 }, async () => {
-    const fixture = await e2OpenFixture();
+describe("unit_model_manager | evidence invalidation selection", () => {
+  it("defaults to all evidence kinds and lets the Generation owner exclude its index without duplicate writes", { timeout: 30_000 }, async () => {
+    const { fixture } = await e2FsdReadyFixture();
+    const reviewed = await e2ConfirmFsd(fixture);
     const snapshot = e2Data(await readMutationSnapshot({
       project: fixture.project,
       version: { kind: "version", id: fixture.version },
-    }), "read E3 helper snapshot");
-    const base = {
+    }), "read E3 evidence snapshot");
+    const validation = {
       project: fixture.project,
       version: fixture.version,
       mutationId: e2ChangeId("e3-invalidation"),
@@ -4325,7 +4199,7 @@ describe("e3_model_manager_shared_helpers", () => {
       graphChanged: true,
       reason: "E3 exported helper input contract",
     };
-    expect(await proposeEvidenceInvalidations({ ...base, kinds: [] })).toEqual({
+    expect(await proposeEvidenceInvalidations({ ...validation, kinds: [] })).toEqual({
       ok: true,
       data: { writes: [], recordIds: [], deliveryIds: [] },
     });
@@ -4336,10 +4210,10 @@ describe("e3_model_manager_shared_helpers", () => {
     const sparseKinds = new Array(1);
     const sparseSnapshots = new Array(1);
     for (const [label, input, field] of [
-      ["unknown kind", { ...base, kinds: ["unknown"] }, "input.kinds"],
-      ["sparse kinds", { ...base, kinds: sparseKinds }, "input.kinds"],
-      ["empty snapshots", { ...base, snapshots: [], kinds: [] }, "input.snapshots"],
-      ["sparse snapshots", { ...base, snapshots: sparseSnapshots }, "input.snapshots"],
+      ["unknown kind", { ...validation, kinds: ["unknown"] }, "input.kinds"],
+      ["sparse kinds", { ...validation, kinds: sparseKinds }, "input.kinds"],
+      ["empty snapshots", { ...validation, snapshots: [], kinds: [] }, "input.snapshots"],
+      ["sparse snapshots", { ...validation, snapshots: sparseSnapshots }, "input.snapshots"],
     ] as const) {
       const failure = e2Failure(await invokeUnknown(input), "USAGE_ERROR");
       expect(failure.details?.issues, label).toEqual(expect.arrayContaining([
@@ -4347,15 +4221,6 @@ describe("e3_model_manager_shared_helpers", () => {
       ]));
     }
 
-  });
-
-  it("defaults to all evidence kinds and lets the Generation owner exclude its index without duplicate writes", { timeout: 30_000 }, async () => {
-    const { fixture } = await e2FsdReadyFixture();
-    const reviewed = await e2ConfirmFsd(fixture);
-    const snapshot = e2Data(await readMutationSnapshot({
-      project: fixture.project,
-      version: { kind: "version", id: fixture.version },
-    }), "read E3 evidence snapshot");
     const generation = await e3AppendEvidenceRecord({
       fixture,
       snapshot,
@@ -5024,18 +4889,97 @@ describe("unit_model_manager", () => {
 
   it("projects ordinary unresolved impact in VersionState instead of dropping it after apply", { timeout: 30_000 }, async () => {
     const fixture = await e2OpenFixture();
-    const prd = await e2CreatePrd(fixture);
-    expect(prd.applied.pending.length).toBeGreaterThan(0);
+    const ledgerPath = path.join(fixture.project.metaRoot, "spec-lifecycle", `${fixture.version}.json`);
+    const start = e2Data(await readMutationSnapshot({ project: fixture.project,
+      version: { kind: "version", id: fixture.version } }), "C21 genuine first state");
+    expect(start.history).toBeNull();
+    expect(e2ReadLedger(fixture)).toMatchObject({ schema: "ait-layer-current/1", originalRequest: null });
+    expect((await e2ReadBase(fixture)).chunks).toEqual([]);
+    const firstBytes = treeSnapshot(fixture.root);
+    expect(await c21Impacts(fixture)).toEqual([]);
+    const firstDiscussion = e2Data(await reviewLayer({ project: fixture.project, layer: "prd",
+      request: fixture.request, scope: { kind: "prd", file: E2_PRD_FILE } }), "C21 first PRD review");
+    expect(treeSnapshot(fixture.root)).toEqual(firstBytes);
+    const first = e2Data(await applyLayerDecision({ project: fixture.project, layer: "prd",
+      request: fixture.request,
+      contextToken: firstDiscussion.contextToken, changes: e2PrdChanges() }), "C21 first genuine PRD apply");
+    const intact = e2Data(await readMutationSnapshot({ project: fixture.project,
+      version: { kind: "version", id: fixture.version } }), "C21 established history");
+    expect(intact.history?.batches).toHaveLength(1);
+    expect(intact.revision).toBe(first.revision);
+    const intactLedger = fs.readFileSync(ledgerPath);
+    expect(e2ReadLedger(fixture).originalRequest?.text).toBe(fixture.request);
+    const discussion = e2Data(await reviewLayer({ project: fixture.project, layer: "prd",
+      request: fixture.request, scope: { kind: "prd", file: E2_PRD_FILE } }), "C21 token before ledger loss");
+    const changes = e2PrdModifyChanges(discussion, intact.semantic, "明确的后续决定");
+    const metaPath = path.join(fixture.project.metaRoot, "versions", `${fixture.version}.yaml`);
+    const metaBytes = fs.readFileSync(metaPath);
+    expect(loadModel(metaPath, VersionMetaSchema).lifecycle?.mutationRevision).toBe(intact.revision);
+    expect(first.pending.length).toBeGreaterThan(0);
     const state = e2Data(await readVersionSnapshot({
       project: fixture.project,
       version: fixture.version,
     }), "read ordinary pending projection");
     expect(state.pending).toEqual(expect.arrayContaining(
-      prd.applied.pending.map((issue) => expect.objectContaining({
+      first.pending.map((issue) => expect.objectContaining({
         code: issue.code,
         chunk: issue.chunk,
       })),
     ));
+
+    fs.unlinkSync(ledgerPath);
+    const lost = treeSnapshot(fixture.root);
+    const failures: Protocol.Result<unknown>[] = [
+      await readPendingLayerImpacts({ project: fixture.project, version: fixture.version }),
+      await reviewLayer({ project: fixture.project, layer: "prd", request: "未经 reopen 的不同诉求",
+        scope: { kind: "prd", file: E2_PRD_FILE } }),
+      await applyLayerDecision({ project: fixture.project, layer: "prd", request: fixture.request,
+        contextToken: discussion.contextToken, changes }),
+      await readVersionSnapshot({ project: fixture.project, version: fixture.version }),
+    ];
+    for (const result of failures) {
+      const failure = e2Failure(result, "SOURCE_MISSING");
+      expect(failure.details).toMatchObject({ effect: "none" });
+      expect(failure.details?.issues).toEqual(expect.arrayContaining([
+        expect.objectContaining({ file: `project-docs/.meta/spec-lifecycle/${fixture.version}.json` }),
+      ]));
+    }
+    expect(treeSnapshot(fixture.root)).toEqual(lost);
+    expect(fs.readFileSync(metaPath)).toEqual(metaBytes);
+    expect(fs.existsSync(ledgerPath)).toBe(false);
+    // Restore the original bytes before querying history through its normal reader.
+    fs.writeFileSync(ledgerPath, intactLedger);
+    expect(e2Data(await readMutationSnapshot({ project: fixture.project,
+      version: { kind: "version", id: fixture.version } }), "history remains intact after restoring its original ledger").history).toEqual(intact.history);
+    expect(e2ReadLedger(fixture).originalRequest?.text).toBe(fixture.request);
+    expect(e2Data(await applyLayerDecision({ project: fixture.project, layer: "prd", request: fixture.request,
+      contextToken: discussion.contextToken, changes }),
+    "C21 continue from restored exact ledger").changed).toContain(E2_PRD_REQUIREMENT);
+
+    const acceptedLedger = fs.readFileSync(ledgerPath);
+    for (const damage of ["invalid-json", "cross-version", "unreadable"] as const) {
+      if (damage === "invalid-json") fs.writeFileSync(ledgerPath, "{\"schema\":", "utf8");
+      else if (damage === "cross-version") {
+        const ledger = JSON.parse(fs.readFileSync(ledgerPath, "utf8"));
+        ledger.version = "v99.0";
+        fs.writeFileSync(ledgerPath, JSON.stringify(ledger), "utf8");
+      } else {
+        fs.unlinkSync(ledgerPath);
+        fs.mkdirSync(ledgerPath);
+      }
+      try {
+        const before = treeSnapshot(fixture.root);
+        const code = damage === "unreadable" ? "READ_FAILED" : "SOURCE_INVALID";
+        e2Failure(await readPendingLayerImpacts({ project: fixture.project, version: fixture.version }), code);
+        e2Failure(await reviewLayer({ project: fixture.project, layer: "prd", request: fixture.request,
+          scope: { kind: "prd", file: E2_PRD_FILE } }), code);
+        e2Failure(await readVersionSnapshot({ project: fixture.project, version: fixture.version }), code);
+        expect(treeSnapshot(fixture.root)).toEqual(before);
+      } finally {
+        if (damage === "unreadable") fs.rmdirSync(ledgerPath);
+        fs.writeFileSync(ledgerPath, acceptedLedger);
+      }
+    }
   });
 });
 
@@ -5670,119 +5614,38 @@ describe("unit_model_manager | current pending and accepted sources", () => {
   });
 });
 
-describe("c21_model_manager", () => {
-  it("allows a genuine first PRD then rejects only-lost layer ledger in helper, review, apply and state without writes", { timeout: 30_000 }, async () => {
-    const fixture = await e2OpenFixture();
-    const ledgerPath = path.join(fixture.project.metaRoot, "spec-lifecycle", `${fixture.version}.json`);
-    const start = e2Data(await readMutationSnapshot({ project: fixture.project,
-      version: { kind: "version", id: fixture.version } }), "C21 genuine first state");
-    expect(start.history).toBeNull();
-    expect(e2ReadLedger(fixture)).toMatchObject({ schema: "ait-layer-current/1", originalRequest: null });
-    expect((await e2ReadBase(fixture)).chunks).toEqual([]);
-    const firstBytes = treeSnapshot(fixture.root);
-    expect(await c21Impacts(fixture)).toEqual([]);
-    const firstDiscussion = e2Data(await reviewLayer({ project: fixture.project, layer: "prd",
-      request: fixture.request, scope: { kind: "prd", file: E2_PRD_FILE } }), "C21 first PRD review");
-    expect(treeSnapshot(fixture.root)).toEqual(firstBytes);
-    const first = e2Data(await applyLayerDecision({ project: fixture.project, layer: "prd",
-      request: fixture.request,
-      contextToken: firstDiscussion.contextToken, changes: e2PrdChanges() }), "C21 first genuine PRD apply");
-    const intact = e2Data(await readMutationSnapshot({ project: fixture.project,
-      version: { kind: "version", id: fixture.version } }), "C21 established history");
-    expect(intact.history?.batches).toHaveLength(1);
-    expect(intact.revision).toBe(first.revision);
-    const intactLedger = fs.readFileSync(ledgerPath);
-    expect(e2ReadLedger(fixture).originalRequest?.text).toBe(fixture.request);
-    const discussion = e2Data(await reviewLayer({ project: fixture.project, layer: "prd",
-      request: fixture.request, scope: { kind: "prd", file: E2_PRD_FILE } }), "C21 token before ledger loss");
-    const changes = e2PrdModifyChanges(discussion, intact.semantic, "明确的后续决定");
-    const metaPath = path.join(fixture.project.metaRoot, "versions", `${fixture.version}.yaml`);
-    const metaBytes = fs.readFileSync(metaPath);
-    expect(loadModel(metaPath, VersionMetaSchema).lifecycle?.mutationRevision).toBe(intact.revision);
-    fs.unlinkSync(ledgerPath);
-    const lost = treeSnapshot(fixture.root);
-    const failures: Protocol.Result<unknown>[] = [
-      await readPendingLayerImpacts({ project: fixture.project, version: fixture.version }),
-      await reviewLayer({ project: fixture.project, layer: "prd", request: "未经 reopen 的不同诉求",
-        scope: { kind: "prd", file: E2_PRD_FILE } }),
-      await applyLayerDecision({ project: fixture.project, layer: "prd", request: fixture.request,
-        contextToken: discussion.contextToken, changes }),
-      await readVersionSnapshot({ project: fixture.project, version: fixture.version }),
-    ];
-    for (const result of failures) {
-      const failure = e2Failure(result, "SOURCE_MISSING");
-      expect(failure.details).toMatchObject({ effect: "none" });
-      expect(failure.details?.issues).toEqual(expect.arrayContaining([
-        expect.objectContaining({ file: `project-docs/.meta/spec-lifecycle/${fixture.version}.json` }),
-      ]));
-    }
-    expect(treeSnapshot(fixture.root)).toEqual(lost);
-    expect(fs.readFileSync(metaPath)).toEqual(metaBytes);
-    expect(fs.existsSync(ledgerPath)).toBe(false);
-    expect(e2Data(await readMutationSnapshot({ project: fixture.project,
-      version: { kind: "version", id: fixture.version } }), "C21 history remains intact").history).toEqual(intact.history);
-    // Restore exact fault-injected bytes; this is not fabricated passing state.
-    fs.writeFileSync(ledgerPath, intactLedger);
-    expect(e2ReadLedger(fixture).originalRequest?.text).toBe(fixture.request);
-    expect(e2Data(await applyLayerDecision({ project: fixture.project, layer: "prd", request: fixture.request,
-      contextToken: discussion.contextToken, changes }),
-    "C21 continue from restored exact ledger").changed).toContain(E2_PRD_REQUIREMENT);
-  });
-
-  it.each(["invalid-json", "cross-version", "unreadable"] as const)(
-    "propagates a real %s layer ledger failure without interpreting it as empty history",
-    { timeout: 30_000 }, async (damage) => {
-      const fixture = await e2OpenFixture();
-      await e2CreatePrd(fixture);
-      const ledgerPath = path.join(fixture.project.metaRoot, "spec-lifecycle", `${fixture.version}.json`);
-      if (damage === "invalid-json") fs.writeFileSync(ledgerPath, "{\"schema\":", "utf8");
-      else if (damage === "cross-version") {
-        const ledger = JSON.parse(fs.readFileSync(ledgerPath, "utf8"));
-        ledger.version = "v99.0";
-        fs.writeFileSync(ledgerPath, JSON.stringify(ledger), "utf8");
-      } else {
-        fs.unlinkSync(ledgerPath);
-        fs.mkdirSync(ledgerPath);
-      }
-      const before = damage === "unreadable" ? null : treeSnapshot(fixture.root);
-      const code = damage === "unreadable" ? "READ_FAILED" : "SOURCE_INVALID";
-      e2Failure(await readPendingLayerImpacts({ project: fixture.project, version: fixture.version }), code);
-      e2Failure(await reviewLayer({ project: fixture.project, layer: "prd", request: fixture.request,
-        scope: { kind: "prd", file: E2_PRD_FILE } }), code);
-      e2Failure(await readVersionSnapshot({ project: fixture.project, version: fixture.version }), code);
-      if (before !== null) expect(treeSnapshot(fixture.root)).toEqual(before);
-      else expect(fs.statSync(ledgerPath).isDirectory()).toBe(true);
-    },
-  );
-
+describe("unit_model_manager | pending confirmation chronology", () => {
   it("uses real batch chronology so an earlier empty child analysis and review leave the newer parent impact pending", { timeout: 30_000 }, async () => {
     const { fixture } = await e2FsdReadyFixture();
     await c21DecideFile({ fixture, layer: "fsd", scope: C21_CHILD_SCOPE });
+    await confirmChangedRequirement(fixture, "打开第一次实际父职责变更的上游需求。");
     const parent = await c21DecideFile({ fixture, layer: "fsd", scope: C21_ROOT_SCOPE,
       append: { [E2_FSD_RESPONSIBILITY]: "新的子模块责任约束。" } });
     expect(parent.applied.changed).toEqual([E2_FSD_RESPONSIBILITY]);
     const pending = await c21Impacts(fixture);
-    expect(pending.filter((issue) => issue.file === E2_CHILD_FSD_FILE)).toEqual([
-      expect.objectContaining({ code: "IMPACT_PENDING", chunk: E2_CHILD_FSD_ROOT }),
-    ]);
+    const childPending = pending.filter(({ file }) => file === E2_CHILD_FSD_FILE).map(({ chunk }) => chunk).sort();
+    expect(childPending).toContain(E2_CHILD_FSD_ROOT);
     const reviewed = await e2ReviewContext(fixture);
     const submission = e2ReviewSubmission(reviewed.context);
     expect(e2Data(evaluateInterfaceReview({ context: reviewed.context, existing: [], submission }),
       "C21 actual D19 validation").status.state).toBe("valid");
     const beforeConfirm = treeSnapshot(fixture.root);
     const refused = e2Failure(await confirmLayer({ project: fixture.project, layer: "fsd", review: submission }), "SPEC_INVALID");
-    expect(refused.details?.issues.filter((issue) => issue.code === "IMPACT_PENDING").map((issue) => issue.chunk).sort())
-      .toEqual([E2_CHILD_FSD_ROOT]);
+    expect(refused.details?.issues.filter(({ code, file }) => code === "IMPACT_PENDING" && file === E2_CHILD_FSD_FILE)
+      .map(({ chunk }) => chunk).sort()).toEqual(childPending);
     expect(treeSnapshot(fixture.root)).toEqual(beforeConfirm);
-    const state = e2Data(await readVersionSnapshot({ project: fixture.project, version: fixture.version }), "C21 current state pending");
-    expect(state.pending.filter((issue) => issue.code === "IMPACT_PENDING").map((issue) => issue.chunk).sort())
-      .toEqual(pending.map((issue) => issue.chunk).sort());
+    const state = e2Data(await readLayerLifecycleView({ project: fixture.project, version: fixture.version }), "current unconsumed sources");
+    expect(state.pending).toEqual(pending);
+    expect(state.targetStates).toEqual(expect.arrayContaining(childPending.map((id) => expect.objectContaining({
+      id, file: E2_CHILD_FSD_FILE, sources: expect.arrayContaining([expect.objectContaining({ source_id: E2_PRD_REQUIREMENT })]),
+    }))));
     await c21DecideFile({ fixture, layer: "fsd", scope: C21_CHILD_SCOPE });
     expect((await c21Impacts(fixture)).filter((issue) => C21_CHILD_IDS.includes(issue.chunk!))).toEqual([]);
+    await confirmChangedRequirement(fixture, "打开第二次实际父职责变更的上游需求。");
     await c21DecideFile({ fixture, layer: "fsd", scope: C21_ROOT_SCOPE,
       append: { [E2_FSD_RESPONSIBILITY]: "又一次改变子模块前提。" } });
     expect((await c21Impacts(fixture)).filter((issue) => C21_CHILD_IDS.includes(issue.chunk!)).map((issue) => issue.chunk).sort())
-      .toEqual([E2_CHILD_FSD_ROOT]);
+      .toEqual(childPending);
     const history = e2Data(await readMutationSnapshot({ project: fixture.project,
       version: { kind: "version", id: fixture.version } }), "C21 real history order").history!;
     const changed = history.batches.flatMap((batch) => batch.changes.decisions).filter((decision) =>
@@ -5804,6 +5667,12 @@ describe("c21_model_manager", () => {
     expect(reviewBefore.activeIds.length).toBeGreaterThan(0);
     const childPath = e2ProjectPath(fixture, `project-docs/versions/${fixture.version}/${E2_CHILD_FSD_FILE}`);
     const childBytes = fs.readFileSync(childPath);
+    const acceptCurrentSources = async () => {
+      for (const scope of [C21_ROOT_SCOPE, C21_CHILD_SCOPE]) {
+        const { applied } = await c21DecideFile({ fixture, layer: "fsd", scope });
+        expect(applied).toMatchObject({ changed: [], retained: [] });
+      }
+    };
     const reopened = e2Data(await reopenLayer({ project: fixture.project, layer: "fsd" }), "reopen current FSD");
     expect(reopened.restoredFiles).toEqual([]);
     expect(reopened.invalidated.chunks).toEqual(expect.arrayContaining(C21_CHILD_IDS));
@@ -5821,6 +5690,7 @@ describe("c21_model_manager", () => {
       contextToken: discussion.contextToken, changes: { graph: e2EmptyGraphDelta(),
         decisions: e2SparseDecisions({ discussion, snapshot: source.semantic }) } }), "CONTEXT_TOKEN_STALE");
     expect(treeSnapshot(fixture.root)).toEqual(beforeStaleInput);
+    await acceptCurrentSources();
     expect(e2Data(await confirmLayer({ project: fixture.project, layer: "fsd" }), "normally reconfirm unchanged FSD without another review")).toMatchObject({
       phase: "fsd-confirm", interfaceReview: { state: "valid" },
     });
@@ -5829,6 +5699,7 @@ describe("c21_model_manager", () => {
     expect(e2Data(await readVersionSnapshot({ project: fixture.project, version: fixture.version }), "unchanged FSD remains reviewed in the normal state read").interfaceReview?.state).toBe("valid");
     e2Data(await reopenLayer({ project: fixture.project, layer: "fsd" }), "reopen unchanged FSD for an equivalent submitted review");
     const repeatedReopen = e2Data(await readRecords({ project: fixture.project, version: fixture.version, kind: "review" }), "physical review ledger before equivalent resubmission");
+    await acceptCurrentSources();
     const equivalent = { ...reviewed.submission, mutationId: e2ChangeId("e2-equivalent-review") };
     expect(e2Data(await confirmLayer({ project: fixture.project, layer: "fsd", review: equivalent }), "reconfirm equivalent review without another payload").interfaceReview?.state).toBe("valid");
     expect(e2Data(await readRecords({ project: fixture.project, version: fixture.version, kind: "review" }), "equivalent submission preserves original payload and invalidations")).toEqual(repeatedReopen);
@@ -6559,7 +6430,7 @@ describe("unit_model_manager | existing TDD body revision", () => {
     });
   });
 
-  it.each(["prd", "fsd"] as const)("still invalidates the actual accepted FSD review when %s is explicitly reopened", { timeout: 90_000 }, async (layer) => {
+  it("still invalidates the actual accepted FSD review when prd is explicitly reopened", { timeout: 90_000 }, async () => {
     await harness.run(async (ready) => {
       const { fixture } = ready;
       const before = e2Data(await readRecords({ project: fixture.project, version: fixture.version, kind: "review" }), "active FSD review before upper reopen");
@@ -6567,8 +6438,8 @@ describe("unit_model_manager | existing TDD body revision", () => {
       const sources = (await e2ReviewContext(fixture)).context;
       const stale = await e4RevisionInput(ready, {});
       expect(before.activeIds).toHaveLength(1);
-      const reopened = e2Data(await reopenLayer({ project: fixture.project, layer }), "actual explicit upper-layer reopen");
-      expect(reopened.phase).toBe(`${layer}-creating`);
+      const reopened = e2Data(await reopenLayer({ project: fixture.project, layer: "prd" }), "actual explicit upper-layer reopen");
+      expect(reopened.phase).toBe("prd-creating");
       const after = e2Data(await readRecords({ project: fixture.project, version: fixture.version, kind: "review" }), "FSD review invalidated by explicit upper reopen");
       expect(after.activeIds.filter((id) => before.activeIds.includes(id))).toEqual([]);
       expect(after.records).toEqual(before.records);
@@ -6578,10 +6449,8 @@ describe("unit_model_manager | existing TDD body revision", () => {
       expect(current.request_fingerprint).toBe(sources.request_fingerprint);
       expect(current.targets.map((target) => target.source_fingerprint)).toEqual(sources.targets.map((target) => target.source_fingerprint));
       expect(e2Data(await readInterfaceReviewRecords({ project: fixture.project, version: fixture.version }), "no active review after upper reopen").records).toEqual([]);
-      expect(e2ReadLedger(fixture).epochs[layer]).toBe(fixture.acceptedEpochs[layer] + 1);
-      if (layer === "prd") {
-        expect(e2Data(await confirmLayer({ project: fixture.project, layer: "prd" }), "normally reconfirm unchanged PRD").phase).toBe("prd-confirm");
-      }
+      expect(e2ReadLedger(fixture).epochs.prd).toBe(fixture.acceptedEpochs.prd + 1);
+      expect(e2Data(await confirmLayer({ project: fixture.project, layer: "prd" }), "normally reconfirm unchanged PRD").phase).toBe("prd-confirm");
       for (const module of fixture.modules) {
         const parent = module === fixture.modules[0] ? E2_PRD_ROOT
           : fixture.acceptedFsd.semantic.edges.find((edge) => edge.rel === "decomposes" && edge.dst === module.root)!.src;

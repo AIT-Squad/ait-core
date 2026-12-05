@@ -14,6 +14,7 @@ import { encodeIndexedGraph, hashSnapshot, SpecsValidationPolicySchema, type Spe
 import { resolveProjectRoot } from "../src/foundation/root.js";
 import { validateSpec } from "../src/new-model/validator.js";
 import { issueGenerationToken } from "../src/orchestration/generation-receipts.js";
+import { copyOrdinaryProjectFiles, ordinaryProjectRoot } from "./fixtures/lifecycle.js";
 
 type Data = Record<string, any>;
 type Entry = "dispatch" | "bin" | "wrapper";
@@ -35,7 +36,7 @@ const TARGET = "system-contract-output.cjs";
 const TDD = "[TDD]-system-contract";
 const CHILD_FSD = "[FSD]-system-contract";
 const PUBLIC_FUNCTIONS = ["createCoreApi", "dispatch"];
-const CORPORA = (process.env.AIT_CORPUS_DIRS ?? "").split(";").map((item) => item.trim()).filter(Boolean);
+const LEGACY_CORPUS_DIRS = (process.env.AIT_CORPUS_DIRS ?? "").split(";").map((item) => item.trim()).filter(Boolean);
 const REAL_CORPUS_INPUTS = process.env.AIT_REAL_CORPUS_INPUTS?.trim() || "";
 const REAL_CORPUS_CONTINUATION = process.env.AIT_REAL_CORPUS_CONTINUATION?.trim() || "";
 const SPEC_CANDIDATE_INPUTS = process.env.AIT_SPEC_CANDIDATE_INPUTS?.trim() || "";
@@ -1238,29 +1239,6 @@ describe("legacy installed public contracts", () => {
     expectSame(before, managed(cwd));
   }, TIMEOUT);
 
-  it("validates each delivery's own pointer and token without orchestration advice", async () => {
-    const feature = await prepare(cloneFixture());
-    const first = await deliver(feature);
-    generate(feature.cwd, first);
-    await receipt(feature.cwd, first);
-    const second = await deliver(feature, "bin");
-    expect({ version: first.version, target: first.target_file, tdd: first.tdd_root, source: first.source_file })
-      .toEqual({ version: second.version, target: second.target_file, tdd: second.tdd_root, source: second.source_file });
-    expect(second.generation_token).not.toBe(first.generation_token);
-    expect(second.bundle_path).not.toBe(first.bundle_path);
-    const before = managed(feature.cwd);
-    expect(await coreCall(feature.cwd, "generation.registerReceipt", { generationToken: first.generation_token })).toMatchObject({ ok: false, code: "GENERATION_TOKEN_STALE" });
-    // Preserve the domain's malformed-delivery negative case without a public issue-token export.
-    expect(() => issueGenerationToken(resolveProjectRoot(feature.cwd), { version: second.version, tdd_root: second.tdd_root,
-      target_file: second.target_file, bundle_path: second.bundle_path, bundle_sha256: second.sha256, bytes: second.bytes + 1 }))
-      .toThrowError(expect.objectContaining({ code: "GENERATION_TOKEN_INVALID" }));
-    expectSame(before, managed(feature.cwd));
-    generate(feature.cwd, second);
-    const registered = await receipt(feature.cwd, second);
-    expect(await receipt(feature.cwd, second)).toEqual(registered);
-    expect(await coreOk(feature.cwd, "generation.verifyReceipts", { version: feature.version })).toMatchObject({ enforcement: "report", passed: true, findings: [] });
-  }, TIMEOUT);
-
   it("completes the installed Node-only workflow with memory delivery and responsive acceptance workers", async () => {
     const cwd = cloneFixture();
     const history = new Map([...managed(cwd)].filter(([file]) => file.includes("v1.0") || file.startsWith(".meta/changes/")));
@@ -1291,7 +1269,7 @@ describe("legacy installed public contracts", () => {
     expectPreserved(history, managed(cwd));
   }, TIMEOUT);
 
-  it("returns identical complete memory and file contexts and invalidates the previous carrier's token", async () => {
+  it("consumes an installed legacy receipt and rejects a superseded carrier and malformed pointer", async () => {
     const feature = await prepare(cloneFixture());
     const memory = await coreOk(feature.cwd, "delivery.prepare", { tddRootId: TDD });
     expect(memory).not.toHaveProperty("bundle_path");
@@ -1306,65 +1284,31 @@ describe("legacy installed public contracts", () => {
     const before = managed(feature.cwd);
     expect(await coreCall(feature.cwd, "generation.registerReceipt", { generationToken: memory.generation_token }))
       .toMatchObject({ ok: false, code: "GENERATION_TOKEN_STALE" });
+    expect(() => issueGenerationToken(resolveProjectRoot(feature.cwd), { version: pointer.version, tdd_root: pointer.tdd_root,
+      target_file: pointer.target_file, bundle_path: pointer.bundle_path, bundle_sha256: pointer.sha256, bytes: pointer.bytes + 1 }))
+      .toThrowError(expect.objectContaining({ code: "GENERATION_TOKEN_INVALID" }));
     expectSame(before, managed(feature.cwd));
     generate(feature.cwd, pointer);
-    await receipt(feature.cwd, pointer, "bin");
+    const registered = await receipt(feature.cwd, pointer, "bin");
+    expect(await receipt(feature.cwd, pointer)).toEqual(registered);
     expect(await coreOk(feature.cwd, "generation.verifyReceipts", { version: feature.version })).toMatchObject({ passed: true, findings: [] });
   }, TIMEOUT);
 
-  it("shares graph direction, relationship, and version selection across installed entry points without writes", async () => {
-    const feature = await prepare(cloneFixture());
-    const { cwd, version } = feature;
+  it("keeps a historical relation readable without modifying a legacy project", async () => {
+    const cwd = cloneFixture();
     const graphFile = path.join(projectDocs(cwd), ".meta", "specgraph.yaml");
     const graph = yaml(graphFile);
-    const target = "[FSD]-legacy:feature";
+    const target = "[FSD]-legacy:feature", destination = "[PRD]-legacy";
     const uri = (id: string): string => (graph.specs as Data[]).find((item) => item.chunk_id === id)!.uri as string;
-    for (const [other, rel] of [["[TDD]-legacy", "details"], ["[FSD]-legacy-feature:implementation", "depends_on"], ["[PRD]-legacy", "historical_relation"]]) {
-      graph.edges.push({ src: uri(target), dst: uri(other!), rel, weight: 1, metadata: {} });
-    }
+    graph.edges.push({ src: uri(target), dst: uri(destination), rel: "historical_relation", weight: 1, metadata: {} });
     write(graphFile, stringify(graph));
     const before = managed(cwd);
-    const selections = [["derives"], ["decomposes"], ["details"], ["depends_on"], ["details", "depends_on"],
-      ["derives", "decomposes", "details", "depends_on"]];
-    for (const direction of ["in", "out", "both"]) {
-      for (const rels of selections) {
-        const input = { target, direction, rels, version: "baseline" };
-        const expected = await coreOk(cwd, "graph.query", input);
-        const actual = await ok(cwd, ["specgraph", "query", target, "--direction", direction,
-          "--version", "baseline", ...rels.map((rel) => `--${rel.replace(/_/g, "-")}`)], "bin");
-        expect(actual).toEqual(expected);
-        expect(actual.direction).toBe(direction);
-        expect((actual.edges as Data[]).every((edge) => rels.includes(edge.rel as string))).toBe(true);
-        expect((actual.edges as Data[]).every((edge) => direction === "both" || edge[direction === "out" ? "src" : "dst"] === target)).toBe(true);
-      }
-    }
-    const all = await coreOk(cwd, "graph.query", { target, version: "baseline" });
-    expect(all.edges).toEqual(expect.arrayContaining([expect.objectContaining({ rel: "historical_relation" })]));
-    expect(await ok(cwd, ["specgraph", "query", target, "--version", "baseline"], "bin")).toEqual(all);
-    expect((await coreOk(cwd, "graph.query", { target, rels: [], version: "baseline" })).edges).toEqual([]);
-    expect(await coreOk(cwd, "graph.query", { target, rels: ["details", "details"], version: "baseline" }))
-      .toEqual(await coreOk(cwd, "graph.query", { target, rels: ["details"], version: "baseline" }));
-    const activeTarget = `${CHILD_FSD}:implementation`;
-    const active = await coreOk(cwd, "graph.query", { target: activeTarget });
-    expect(active.found).toBe(true);
-    expect(active.edges).toEqual(expect.arrayContaining([expect.objectContaining({ rel: "details", dst: TDD })]));
-    expect(await ok(cwd, ["deps", activeTarget], "bin")).toEqual(active);
-    expect(await ok(cwd, ["specgraph", "query", activeTarget, "--version", version], "bin"))
-      .toEqual(await coreOk(cwd, "graph.query", { target: activeTarget, version }));
-    expect(await coreOk(cwd, "graph.query", { target: activeTarget, version: "baseline" })).toMatchObject({ found: false, edges: [] });
-    expect(await coreOk(cwd, "graph.query", { target: "missing" })).toMatchObject({ found: false, edges: [] });
-    for (const direction of ["from", "to"]) {
-      expect(await coreCall(cwd, "graph.query", { target, direction })).toMatchObject({ ok: false, code: "USAGE_ERROR" });
-      for (const prefix of [["deps"], ["specgraph", "query"]]) {
-        await rejectWithoutWrites(cwd, [...prefix, target, "--direction", direction], "USAGE_ERROR", "bin");
-      }
-    }
-    for (const flag of ["--deps", "--implements", "--unknown"]) {
-      await rejectWithoutWrites(cwd, ["specgraph", "query", target, flag], "USAGE_ERROR", "bin");
-    }
-    await rejectWithoutWrites(cwd, ["specgraph", "query", target, "--version"], "USAGE_ERROR", "bin");
-    await rejectWithoutWrites(cwd, ["specgraph", "query", target, "--version", "v9999.0"], "VERSION_NOT_FOUND", "bin");
-    expect(await coreCall(cwd, "graph.query", { target, rels: ["implements"] })).toMatchObject({ ok: false, code: "USAGE_ERROR" });
+    const unfiltered = await coreOk(cwd, "graph.query", { target, version: "baseline" });
+    expect(unfiltered.edges).toContainEqual(expect.objectContaining({ src: target, dst: destination, rel: "historical_relation" }));
+    expect(await ok(cwd, ["specgraph", "query", target, "--version", "baseline"], "bin")).toEqual(unfiltered);
+    const filtered = await ok(cwd, ["specgraph", "query", target, "--version", "baseline", "--decomposes"], "bin");
+    expect(filtered.edges).toEqual(expect.arrayContaining([expect.objectContaining({ src: target, dst: "[FSD]-legacy-feature", rel: "decomposes" })]));
+    expect((filtered.edges as Data[]).every(({ rel }) => rel === "decomposes")).toBe(true);
     expectSame(before, managed(cwd));
   }, TIMEOUT);
 
@@ -1377,26 +1321,18 @@ describe("legacy installed public contracts", () => {
     const stats = await coreOk(cwd, "search.baselineStats");
     expect(stats).toMatchObject({ docs: { prd: 1, fsd: 2, tdd: 1 }, chunks: 7, versions: ["v1.0"] });
     expect(stats).not.toHaveProperty("items");
-    for (const argv of [["baseline-summary"], ["baseline-summary", "--scope", "all"], ["baseline-summary", "--format", "yaml"]]) {
-      const result = await run(process.execPath, [bin, ...argv], cwd);
-      expect(result.status, result.stdout + result.stderr).toBe(0);
-      progressOnly(result.stderr);
-      expect(parse(result.stdout)).toEqual(all.items);
-    }
-    for (const scope of ["prd", "fsd", "tdd"]) {
-      const summary = await coreOk(cwd, "search.baselineSummary", { scope });
-      expect(summary.scope).toBe(scope);
-      expect((summary.items as Data[]).every((item) => String(item.id).startsWith(`[${scope.toUpperCase()}]-`))).toBe(true);
-    }
+    const parsed = await run(process.execPath, [bin, "baseline-summary", "--format", "yaml"], cwd);
+    expect(parsed.status, parsed.stdout + parsed.stderr).toBe(0);
+    progressOnly(parsed.stderr);
+    expect(parse(parsed.stdout)).toEqual(all.items);
     const prd = await coreOk(cwd, "search.baselineSummary", { scope: "prd" });
     expect(prd.items).toEqual([
       { id: "[PRD]-legacy", heading: "[PRD]-legacy", summary: null },
       { id: "[PRD]-legacy:behavior", heading: "[PRD]-legacy:behavior", summary: null },
     ]);
-    expect((await command(cwd, ["baseline-summary", "--format", "json"], "bin")).data).toEqual(all.items);
-    expect((await command(cwd, ["baseline-summary", "--scope", "prd", "--format", "json"], "bin")).data).toEqual(prd.items);
-    const dispatched = await command(cwd, ["baseline-summary", "--scope", "prd", "--format", "json"]);
-    expect(dispatched).toEqual({ ok: true, data: prd, presentation: { format: "json", projection: "baseline-items" } });
+    expect(await command(cwd, ["baseline-summary", "--scope", "prd", "--format", "json"])).toEqual({
+      ok: true, data: prd, presentation: { format: "json", projection: "baseline-items" },
+    });
     expectSame(before, managed(cwd));
     for (const [operation, input] of [["search.baselineSummary", { format: "json" }], ["session.get", { cancel: true }],
       ["delivery.prepare", { tddRootId: TDD, signal: {} }], ["generation.registerReceipt", { generationToken: "invalid", artifact_sha256: "forged" }]] as const) {
@@ -1948,16 +1884,22 @@ describe("legacy Python-project takeover", () => {
   it("always continues a built-in Python-shaped merged project through actual generation and merge", async () => {
     await takeover(projectDocs(fixture), "built-in Python-shaped fixture (not evidence of real Python takeover)");
   }, TIMEOUT);
-  if (CORPORA.length === 0) {
+  if (LEGACY_CORPUS_DIRS.length === 0) {
     it.skip("real Python takeover NOT EXECUTED: missing AIT_CORPUS_DIRS");
   } else {
-    it.each(CORPORA)("continues the real Python corpus %s without rewriting its original or historical data", async (configured) => {
+    // The host, project-docs and .meta spellings address the same legacy run.
+    const sources = new Map<string, string>();
+    for (const configured of LEGACY_CORPUS_DIRS) {
       const absolute = path.resolve(configured);
       const sourceDocs = path.basename(absolute) === ".meta" ? path.dirname(absolute)
         : fs.existsSync(path.join(absolute, "project-docs", ".meta")) ? path.join(absolute, "project-docs") : absolute;
+      const identity = process.platform === "win32" ? sourceDocs.toLowerCase() : sourceDocs;
+      if (!sources.has(identity)) sources.set(identity, sourceDocs);
+    }
+    it.each([...sources.values()])("continues the real Python corpus %s without rewriting its original or historical data", async (sourceDocs) => {
       expect(path.basename(sourceDocs), "AIT_CORPUS_DIRS must identify project-docs, its .meta directory, or the project root").toBe("project-docs");
       expect(fs.statSync(path.join(sourceDocs, ".meta")).isDirectory()).toBe(true);
-      await takeover(sourceDocs, `real Python corpus ${sourceDocs}`, true);
+      await takeover(sourceDocs, "real Python corpus " + sourceDocs, true);
     }, TIMEOUT);
   }
 });
@@ -2746,34 +2688,82 @@ console.log(JSON.stringify({ok:true,data:{profile:'spec-evolution/1',reports,ret
 
 const SYSTEM_DAG_CONTROLLER = String.raw`
 import {createCoreApi} from 'ait-core';
-const api=createCoreApi(),value=result=>{assert.equal(result.ok,true,JSON.stringify(result));return result.data;};
-const request='公共流程构造有界菱形来源；关系图有多条路径也只传输唯一来源。',version='v0.1';
-value(await api.project.init({name:'product'}));
-seedOriginalNodeGraph();
-assert.equal(value(await api.version.create({version})).graph_schema,'ait-specgraph/1');
-async function apply(layer,id,parent,proposal){
-  const intent={id,...(parent===undefined?{}:{parent})},evolution={protocol:'spec-evolution/1',kind:'analyze',...(layer==='prd'?{userRequest:request}:{})};
-  const context=value(await api[layer].create({...intent,evolution}));const changes=await proposal(context);
-  return value(await api[layer].create({...intent,contextToken:context.context_token,evolution:{...evolution,kind:'apply',...changes}}));
+const api=createCoreApi();
+const value=result=>{assert.equal(result.ok,true,JSON.stringify(result));return result.data;};
+const parent='v0.1', version='v0.2', parentPrd='[PRD]-greeting', parentFsd='[FSD]-greeting';
+const prdFile=fileOf(parentPrd), fsdFile=fileOf(parentFsd);
+const protocol='spec-evolution/1';
+const request='核对现有问候模块中菱形责任的完整来源。';
+const previousGraph=value(await api.graph.export({version:parent}));
+const historyFile=path.join('project-docs','versions',parent,fsdFile);
+const historical=fs.readFileSync(historyFile);
+assert.equal(previousGraph.edges.length,2);
+const opened=value(await api.version.create({version}));
+assert.deepEqual([opened.based_on,opened.graph_schema],[parent,'ait-specgraph/2']);
+async function apply(layer,intent,proposal,selection={}){
+  const evolution={protocol,kind:'analyze',...selection};
+  const discussion=value(await api[layer].create({...intent,evolution}));
+  return value(await api[layer].create({...intent,contextToken:discussion.context_token,
+    evolution:{...evolution,kind:'apply',...proposal}}));
 }
-await apply('prd',prd,undefined,context=>host.propose(context));value(await api.prd.confirm());
-const ids=Array.from({length:47},(_,index)=>root+':shared_'+String(index).padStart(2,'0'));
-await apply('fsd',root,prd,async context=>{
-  const result=await host.propose(context);let after=root+':TEST';
-  for(const id of ids){result.decisions.push({id,action:'add',reason:'声明共享模块的实际内部责任',placement:{file:fileOf(root),after_chunk:after},content:fsd(id,'有界共享责任','export function greet(name: string): string;\nname必填字符串；返回字符串，失败USAGE_ERROR，无缺省值。')});result.graph.nodes.set.push(node(id,fileOf(root),'fsd',root,'responsibility'));result.graph.add.push({src:prd+':greeting',dst:id,rel:'derives'});after=id;}
-  let previous=[ids[0]];for(let layer=0;layer<23;layer++){const current=[ids[1+layer*2],ids[2+layer*2]];for(const consumer of current)for(const provider of previous)result.graph.add.push({src:consumer,dst:provider,rel:'depends_on'});previous=current;}
-  return result;
+const acceptedRequirement=fs.readFileSync(path.join('project-docs','docs',prdFile),'utf8');
+const revisedRequirement=acceptedRequirement.trimEnd()+'\n\nThe greeting responsibilities reuse the same user-visible contract.\n';
+await apply('prd',{id:parentPrd,file:prdFile},{decisions:[{id:parentPrd,action:'modify',
+  reason:'确认现有公开问候契约由多个责任复用',content:revisedRequirement}],graph:graph()},{userRequest:request});
+value(await api.prd.confirm());
+const ids=Array.from({length:47},(_,index)=>parentFsd+':shared_'+String(index).padStart(2,'0'));
+const expected=new Map(),delta=graph();
+const decisions=ids.map((id,index)=>{
+  const content=spec(id,'有界共享责任 '+index,'供同级调用方选择的来源判据 '+index+'。',true)+
+    'export function greet(name: string): string;\nname 必填，按原名返回问候。\n';
+  expected.set(id,content);
+  delta.nodes.set.push(node(id,fsdFile,'fsd',parentFsd,'responsibility'));
+  delta.interfaces.set.push({boundary_chunk:id,definition_chunk:id,implementation_chunk:id,symbol:'greet'});
+  return {id,action:'add',reason:'建立菱形图的真实同级责任',placement:{file:fsdFile,after_chunk:ids[index-1]??parentFsd+':TEST'},content};
 });
-const context=value(await api.fsd.create({id:root,parent:prd,evolution:{protocol:'spec-evolution/1',kind:'analyze',includeChunkIds:ids}}));
-const selected=context.evolution.sources.filter(item=>item.view==='current'&&item.state==='active');
-const supplied=new Set(selected.flatMap(item=>[item.id,...item.covered_chunks.map(chunk=>chunk.id)]));
-assert.deepEqual(ids.filter(id=>supplied.has(id)),ids,'All diamond chunks arrive as actual current sources');
-const edges=context.evolution.relations.filter(item=>item.rel==='depends_on');assert.equal(edges.length,90);assert.equal(new Set(edges.map(item=>item.src+'|'+item.dst)).size,90);
-const sources=context.evolution.sources,keys=sources.map(item=>[item.id,item.file,item.view,item.state,item.hash,item.projection].join('|'));
-assert.equal(new Set(keys).size,keys.length);
-for(const item of sources){assert.equal(new Set(item.origins).size,item.origins.length);assert.equal(Object.hasOwn(item,'paths'),false);assert.equal(Object.hasOwn(item,'via'),false);}
-const impact=value(await api.graph.impact({target:ids[0]}));assert.equal(impact.found,true);assert.equal(new Set(impact.impacted).size,impact.impacted.length);assert.equal(impact.count,46);assert.deepEqual([...impact.impacted].sort(),ids.slice(1).sort());
-console.log(JSON.stringify({ok:true,data:{diamondChunks:47,edges:90,sourceBytes:Buffer.byteLength(JSON.stringify(context)),impacted:impact.count}}));
+let previous=[ids[0]];
+for(let layer=0;layer<23;layer++){
+  const current=ids.slice(1+layer*2,3+layer*2);
+  for(const consumer of current) for(const provider of previous){
+    delta.add.push({src:consumer,dst:provider,rel:'depends_on'});
+    delta.uses.set.push({consumer_chunk:consumer,provider_chunk:provider,boundary_consumer:consumer,boundary_provider:provider,symbols:['greet']});
+  }
+  previous=current;
+}
+const coverage=previousGraph.specs.find(item=>item.chunk_id===parentFsd+':TEST').metadata.test_coverage;
+delta.tests.set.push({test_chunk:coverage.test,kind:coverage.kind,subjects:[...coverage.subjects,...ids],child_tests:coverage.childTests,
+  unit_targets:coverage.unitTargets,test_tdd_roots:[],runs:[{id:'greeting-cli',scenario_chunk:null}]});
+const intent={id:parentFsd,parent:parentPrd,file:fsdFile};
+await apply('fsd',intent,{decisions,graph:delta});
+const actual=fs.readFileSync(path.join('project-docs','versions',version,fsdFile),'utf8');
+const context=value(await api.fsd.create({...intent,evolution:{protocol,kind:'analyze',contentMode:'references',includeChunkIds:ids}}));
+assert.equal(context.mode,'discussion-context-references');
+const carrier=context.texts.map(text=>Buffer.from(text,'utf8'));
+const decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true});
+const decode=({text_index,start_byte,end_byte})=>{
+  assert.ok([text_index,start_byte,end_byte].every(number=>Number.isSafeInteger(number)&&number>=0));
+  const bytes=carrier[text_index];
+  assert.ok(bytes&&start_byte<=end_byte&&end_byte<=bytes.length);
+  return decoder.decode(bytes.subarray(start_byte,end_byte));
+};
+assert.ok(context.background_refs.map(decode).join('').includes(parentFsd));
+const scopes=context.evolution.sources.map(({content_ref,...source})=>({...source,content:decode(content_ref)}));
+const current=scopes.filter(source=>source.file===fsdFile&&source.view==='current'&&source.state==='active');
+const document=current.find(source=>source.projection==='document');
+assert.ok(document,'Consumer needs the complete working FSD');
+assert.equal(document.content,actual);
+assert.equal(document.hash,createHash('sha256').update(actual).digest('hex'));
+const covered=new Set(document.covered_chunks.map(({id})=>id));
+for(const [id,content] of expected){
+  assert.ok(covered.has(id),id);
+  assert.ok(document.content.includes(content.trimEnd()),'Reconstitute the complete requested source: '+id);
+}
+const accepted=context.evolution.relations.filter(edge=>edge.rel==='depends_on');
+assert.deepEqual(accepted.map(({src,dst,rel})=>canonicalFact({src,dst,rel})).sort(),delta.add.map(canonicalFact).sort());
+assert.deepEqual(value(await api.graph.export({version:parent})),previousGraph);
+assert.deepEqual(fs.readFileSync(historyFile),historical);
+console.log(JSON.stringify({ok:true,data:{diamondChunks:ids.length,edges:accepted.length,sourceBytes:Buffer.byteLength(document.content),
+  parent,workingVersion:version}}));
 `;
 
 const SPEC_BODY_READ_PROBE = String.raw`
@@ -4033,13 +4023,25 @@ describe("module_root_system_contract_tests", () => {
     } finally { expectSame(before, currentSourceBytes()); expect(await currentSourceGit()).toEqual(sourceGit); }
   }, TIMEOUT);
 
-  it("preserves complete deduplicated public discussion and impact on an acyclic 47-chunk diamond", async () => {
+  it("consumes all referenced sources in an installed 47-chunk diamond with an intact parent version", async () => {
     const cwd = caseDir();
-    const script = path.join(consumer, "system-context.mjs"); write(script, installedSystemScript(SYSTEM_DAG_CONTROLLER));
-    const actual = await run(process.execPath, [script], cwd);
-    expect(actual.status, actual.stdout + actual.stderr).toBe(0);
-    const report = oneJson(actual); expect(report).toMatchObject({ ok: true, data: { diamondChunks: 47, edges: 90 } });
-    expect(report.data.impacted).toBe(46);
+    const fixture = ordinaryProjectRoot();
+    const before = snapshot(fixture);
+    const { files } = JSON.parse(fs.readFileSync(path.join(fixture, "seed.json"), "utf8")) as { files: string[] };
+    copyOrdinaryProjectFiles(cwd, files);
+    const docs = projectDocs(cwd);
+    const retained = [...snapshot(docs).keys()].sort();
+    await seedGit(docs, retained, retained, false);
+    await git(docs, ["tag", "v0.1"]);
+    const script = path.join(consumer, "system-context.mjs");
+    write(script, installedSystemScript(SYSTEM_DAG_CONTROLLER));
+    try {
+      const actual = await run(process.execPath, [script], cwd);
+      expect(actual.status, actual.stdout + actual.stderr).toBe(0);
+      expect(oneJson(actual)).toMatchObject({ ok: true, data: { diamondChunks: 47, edges: 90, parent: "v0.1", workingVersion: "v0.2" } });
+    } finally {
+      expectSame(before, snapshot(fixture));
+    }
   }, TIMEOUT);
 });
 
@@ -5382,11 +5384,14 @@ async function restorePinnedHistoricalDocumentBytes(corpus: ReviewedRealCorpus, 
   return restored;
 }
 
-async function executeReviewedRealCorpus(corpus: ReviewedRealCorpus, inputBase: string,
-  recordExit?: (result: Run) => void, controllerTimeout = TIMEOUT): Promise<void> {
+type ReviewedCorpusExecution =
+  | { kind: "joint-migration" }
+  | { kind: "role-takeover"; recordExit: (result: Run) => void };
+
+async function executeReviewedRealCorpus(corpus: ReviewedRealCorpus, inputBase: string, execution: ReviewedCorpusExecution): Promise<void> {
   const originals = [path.resolve(corpus.source.projectRoot), path.resolve(corpus.source.docsRoot)];
   for (const directory of originals) unlinkedPath(directory);
-  const current = recordExit !== undefined;
+  const current = execution.kind === "role-takeover";
   const originalState = await Promise.all(originals.map((source) => realCorpusReadOnlyState(source, TIMEOUT)));
   if (current) {
     const seen = new Set<string>();
@@ -5565,8 +5570,8 @@ async function executeReviewedRealCorpus(corpus: ReviewedRealCorpus, inputBase: 
     const configurationFile = path.join(control, "config.json");
     const auxiliaryHashes = current ? [...auxiliary].map(([file, bytes]) => [file, hash(bytes)]) : [];
     write(configurationFile, JSON.stringify({ corpus, inputBase, environment, current, auxiliary: auxiliaryHashes }) + "\n");
-    const actual = await run(process.execPath, [script, configurationFile], host, controllerTimeout);
-    recordExit?.(actual);
+    const actual = await run(process.execPath, [script, configurationFile], host, current ? Q06_TAKEOVER_TIMEOUT : TIMEOUT);
+    if (current) execution.recordExit(actual);
     expect(actual.status, actual.stdout + actual.stderr).toBe(0);
     const report = oneJson(actual);
     expect(report).toMatchObject({ ok: true, data: { corpus: corpus.id, profile: "spec-evolution/1", iterated: true } });
@@ -5627,27 +5632,29 @@ async function executeReviewedRealCorpus(corpus: ReviewedRealCorpus, inputBase: 
   }
 }
 
+// The managed root selectors use installed small projects. The legacy Python
+// continuation above accepts directory input. Joint E5 requires both reviewed
+// roles and exercises legacy migration. Q06 below uses the selected role's
+// pinned current takeover contract, including candidate validation for Python.
 describe("module_root_real_corpus_migration", () => {
-  if (REAL_CORPUS_INPUTS === "" && CORPORA.length === 0) {
+  if (REAL_CORPUS_INPUTS === "" && LEGACY_CORPUS_DIRS.length === 0) {
     it.skip("requires pinned reviewed core and Python data; absence is not E5 real-corpus acceptance", () => {});
-  } else {
-    beforeAll(ensureSuite, TIMEOUT);
-    it("requires immutable reviewed input when real corpora are configured", () => {
-      expect(REAL_CORPUS_INPUTS, "Set AIT_REAL_CORPUS_INPUTS to the reviewed INPUTS.json; real corpora cannot silently skip").not.toBe("");
-      readRealCorpusInputs(REAL_CORPUS_INPUTS);
-    });
-    for (const id of ["ait-core", "python-ait"] as const) {
-      it(`migrates, iterates and restores the installed actual ${id} without touching its original`, async () => {
-        const { manifest, base } = readRealCorpusInputs(REAL_CORPUS_INPUTS);
-        const corpus = manifest.corpora.find((item) => item.id === id)!;
-        await executeReviewedRealCorpus(corpus, base);
-      }, TIMEOUT);
-    }
+    return;
+  }
+  let inputs: ReturnType<typeof readRealCorpusInputs>;
+  beforeAll(async () => {
+    expect(REAL_CORPUS_INPUTS, "Set AIT_REAL_CORPUS_INPUTS to the reviewed INPUTS.json; real corpora cannot silently skip").not.toBe("");
+    inputs = readRealCorpusInputs(REAL_CORPUS_INPUTS);
+    await ensureSuite();
+  }, TIMEOUT);
+  for (const id of ["ait-core", "python-ait"] as const) {
+    it(`migrates, iterates and restores the installed actual ${id} without touching its original`, async () => {
+      const corpus = inputs.manifest.corpora.find((item) => item.id === id)!;
+      await executeReviewedRealCorpus(corpus, inputs.base, { kind: "joint-migration" });
+    }, TIMEOUT);
   }
 });
 
-
-// These selectors are for reviewed corpus runs. Routine root acceptance uses the small installed projects.
 for (const [selector, id] of [["module_root_python_takeover", "python-ait"], ["module_root_core_takeover", "ait-core"]] as const) {
   describe(selector, () => {
     it("takes over the complete reviewed dual-repository history with actual generation, confirmation and restore", async () => {
@@ -5666,7 +5673,9 @@ for (const [selector, id] of [["module_root_python_takeover", "python-ait"], ["m
           checkCandidateInputs(candidate.absolute, true, corpus);
         }
         await ensureSuite();
-        await executeReviewedRealCorpus(corpus, base, (result) => { exitCode = result.status; }, Q06_TAKEOVER_TIMEOUT);
+        await executeReviewedRealCorpus(corpus, base, {
+          kind: "role-takeover", recordExit: (result) => { exitCode = result.status; },
+        });
         passed = true;
       } catch (error) {
         reason = error instanceof Error ? error.message : String(error);

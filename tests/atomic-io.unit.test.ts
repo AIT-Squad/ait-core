@@ -8,11 +8,15 @@ import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 
 import {
+  atomicWriteBytes,
+  atomicWriteText,
   commitWriteSet,
   describeWriteSet,
   ensureWithin,
   PathOutsideProjectError,
   readBytes,
+  stripMdExt,
+  toPosixRel,
 } from "../src/foundation/io.js";
 import type { Before, Write, WriteSet } from "../src/foundation/types.js";
 import type { Sha256 } from "../src/protocol/types.js";
@@ -119,6 +123,72 @@ function injectedIoError(code: string, syscall: string): NodeJS.ErrnoException {
 }
 
 describe("unit_atomic_io", () => {
+  describe("legacy synchronous io", () => {
+    it("writes LF text unchanged", () => {
+      const target = path.join(mkTmp(), "a.txt");
+      atomicWriteText(target, "hello\nworld");
+      expect(fs.readFileSync(target, "utf8")).toBe("hello\nworld");
+    });
+
+    it("writes CRLF text as exact LF bytes with the expected raw hash", () => {
+      const target = path.join(mkTmp(), "crlf.txt");
+      atomicWriteText(target, "line1\r\nline2\r\nline3");
+
+      const diskBytes = fs.readFileSync(target);
+      const expected = Buffer.from("line1\nline2\nline3", "utf8");
+      expect(diskBytes).toEqual(expected);
+      expect(rawSha256(diskBytes)).toBe(rawSha256(expected));
+    });
+
+    it("writes binary and empty inputs byte for byte", () => {
+      const root = mkTmp();
+      const binaryTarget = path.join(root, "b.bin");
+      const bytes = Buffer.from([0x00, 0xff, 0x0d, 0x0a, 0x41]);
+      atomicWriteBytes(binaryTarget, bytes);
+      expect(fs.readFileSync(binaryTarget)).toEqual(bytes);
+
+      const emptyTarget = path.join(root, "empty.bin");
+      atomicWriteBytes(emptyTarget, new Uint8Array(0));
+      expect(fs.readFileSync(emptyTarget)).toEqual(Buffer.alloc(0));
+    });
+
+    it("throws the original ENOENT for a missing parent and leaves no temporary entries", () => {
+      const root = mkTmp();
+      const target = path.join(root, "no-such-dir", "f.txt");
+      expect(() => atomicWriteText(target, "x"))
+        .toThrow(expect.objectContaining({ code: "ENOENT", syscall: "open" }));
+      expect(fs.readdirSync(root)).toEqual([]);
+    });
+
+    it("resolves paths within the root and rejects relative and absolute escapes", () => {
+      const root = mkTmp();
+      const absolute = ensureWithin(root, "docs/./a.md");
+      expect(absolute).toBe(path.join(root, "docs", "a.md"));
+      expect(toPosixRel(root, absolute)).toBe("docs/a.md");
+
+      const outside = path.join(path.dirname(root), "outside.txt");
+      for (const target of ["../escape.txt", outside]) {
+        try {
+          ensureWithin(root, target);
+          expect.unreachable("An out-of-scope path must throw");
+        } catch (error) {
+          expect(error).toBeInstanceOf(PathOutsideProjectError);
+          expect(error).toHaveProperty("code", "PATH_OUTSIDE_PROJECT");
+        }
+        expect(() => toPosixRel(root, target)).toThrow(PathOutsideProjectError);
+      }
+    });
+
+    it("formats nested paths with POSIX separators and strips only the .md suffix", () => {
+      const root = mkTmp();
+      const relative = toPosixRel(root, path.join(root, "a", "b", "c.md"));
+      expect(relative).toBe("a/b/c.md");
+      expect(stripMdExt(relative)).toBe("a/b/c");
+      expect(stripMdExt("a/b/c.txt")).toBe("a/b/c.txt");
+      expect(stripMdExt("a/b/c")).toBe("a/b/c");
+    });
+  });
+
   it("reads empty/binary/absent/unreadable states from actual files without collapsing them", async () => {
     const root = mkTmp();
     const emptyPath = path.join(root, "empty.bin");

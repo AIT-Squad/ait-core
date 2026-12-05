@@ -11,6 +11,7 @@ import * as Sources from "../src/context/sources.js";
 import { hashSnapshot, type Specs } from "../src/doc-model/schemas.js";
 import {
   evaluateInterfaceReview,
+  readInterfaceReviewRecords,
   type InterfaceReviewCheck,
   type InterfaceReviewContext,
   type InterfaceReviewCriterion,
@@ -21,6 +22,8 @@ import {
   type ReviewScenario,
 } from "../src/evidence/interface-review.js";
 import { buildInterfaceReviewContext } from "../src/evidence/interface-review-context.js";
+import { bindSources, proposeRecord, readRecords } from "../src/evidence/registry.js";
+import { commitWriteSet } from "../src/foundation/io.js";
 import type * as Protocol from "../src/protocol/types.js";
 
 const VERSION_ID = "v0.21";
@@ -1349,10 +1352,60 @@ describe("unit_interface_review | v028_context_selection", () => {
     ]));
   });
 
-  it("keeps scoped fingerprints and recorded-review freshness sensitive to provider, requirement, shared-type, and relationship changes", () => {
-    const before = makeSharedTypeReviewSnapshot();
+  it("keeps scoped fingerprints and recorded-review freshness sensitive to provider, requirement, shared-type, and relationship changes", async ({ onTestFinished }) => {
+    const root = fs.mkdtempSync(path.join(TEMP_ROOT, "ait-review-context-freshness-"));
+    onTestFinished(() => fs.rmSync(root, { force: true, recursive: true }));
+
+    function fixtureProject(name: string): Protocol.ProjectContext {
+      const cwd = path.join(root, name);
+      const docsRoot = path.join(cwd, "project-docs", "docs");
+      const metaRoot = path.join(cwd, "project-docs", ".meta");
+      fs.mkdirSync(docsRoot, { recursive: true });
+      fs.mkdirSync(metaRoot, { recursive: true });
+      return { cwd, docsRoot, metaRoot };
+    }
+
+    async function saveReviews(snapshot: Specs.Snapshot, context: InterfaceReviewContext): Promise<InterfaceReviewRecord[]> {
+      const recordedAt = "2026-11-07T00:30:00.000Z";
+      const submission = makeSubmission(context);
+      const { project, version } = snapshot;
+      const evaluated = expectOk(evaluateInterfaceReview({ context, existing: [], submission }), "validate original review submission");
+      expect(evaluated.status).toMatchObject({ state: "valid", issues: [] });
+      expect(evaluated.accepted).toEqual(submission.items);
+      const ledger = expectOk(await readRecords({ project, version: context.version, kind: "review" }), "read the review ledger");
+      const manifest = expectOk(bindSources({
+        policyVersion: context.rule_version,
+        sources: context.sources.map((source) => ({
+          kind: "chunk", view: "current", projection: "content", version,
+          id: source.source_id, state: "loaded", sha256: source.hash,
+        })),
+      }), "bind delivered review sources");
+      const payload = Buffer.from(JSON.stringify(submission, null, 2) + "\n", "utf8");
+      const writeSet = expectOk(proposeRecord({
+        project, existing: ledger, record: {
+          id: submission.mutationId, kind: "review", schema: "review/1", version: context.version,
+          recordedAt, payload, payloadHash: sha256(payload), manifest,
+        },
+      }), "propose the original review record");
+      expectOk(await commitWriteSet({ writeSet }), "save original review records");
+      const { records } = expectOk(await readInterfaceReviewRecords({ project, version: context.version }), "read saved review records");
+      expect(records.map(({ target_chunk, source_fingerprint, recorded_at }) => ({ target_chunk, source_fingerprint, recorded_at })))
+        .toEqual(context.targets.map(({ target_chunk, source_fingerprint }) => ({ target_chunk, source_fingerprint, recorded_at: recordedAt })));
+      return records;
+    }
+
+    function providerContractHash(snapshot: Specs.Snapshot): string {
+      const provider = expectOk(readChunk({ snapshot, chunk: PROVIDER, projection: "public-interface" }), "read provider contract");
+      if (provider.state !== "present") throw new Error("Provider contract fixture is missing");
+      const contractHash = snapshot.interfaceExports.find(({ boundary, symbol }) => boundary === PROVIDER && symbol === "ProviderInput")!.contractSha256;
+      expect(contractHash).toBe(sha256(provider.content));
+      return contractHash;
+    }
+
+    const sharedProject = fixtureProject("shared-type");
+    const before = makeSharedTypeReviewSnapshot(sharedProject);
     const oldContext = buildContext(before);
-    const records = recordsFromSubmission(makeSubmission(oldContext));
+    const records = await saveReviews(before, oldContext);
     const unchanged = selectContext(before, [CHILD_CONSUMER], records);
     const omittedRecordWarnings = [CONSUMER, PROVIDER].map((chunk) => expect.objectContaining({
       code: "INTERFACE_REVIEW_RECORD_ORPHANED", severity: "warning", chunk,
@@ -1360,7 +1413,13 @@ describe("unit_interface_review | v028_context_selection", () => {
     const unchangedStatus = expectOk(evaluateInterfaceReview({ context: unchanged, existing: records }), "evaluate unchanged scoped records").status;
     expect(unchangedStatus).toMatchObject({ state: "valid", required_targets: [CHILD_CONSUMER], valid_targets: [CHILD_CONSUMER] });
     expect(unchangedStatus.issues).toEqual(omittedRecordWarnings);
-    const changedType = makeSharedTypeReviewSnapshot(defaultProject(), "new");
+
+    const changedType = makeSharedTypeReviewSnapshot(sharedProject, "new");
+    expect(providerContractHash(changedType)).toBe(providerContractHash(before));
+    expect(changedType.documents.filter(({ file }) => file !== SHARED_TYPES_FILE))
+      .toEqual(before.documents.filter(({ file }) => file !== SHARED_TYPES_FILE));
+    expect(changedType.edges).toEqual(before.edges);
+    expect(changedType.dependencyUses).toEqual(before.dependencyUses);
     const current = selectContext(changedType, [CHILD_CONSUMER], records);
     expect(current.targets).toEqual(buildContext(changedType).targets.filter((target) => target.target_chunk === CHILD_CONSUMER));
     expect(current.targets[0]!.source_fingerprint).not.toBe(unchanged.targets[0]!.source_fingerprint);
@@ -1372,9 +1431,23 @@ describe("unit_interface_review | v028_context_selection", () => {
       expect.objectContaining({ code: "INTERFACE_REVIEW_RECORD_STALE", severity: "block", chunk: CHILD_CONSUMER }),
     ]);
 
-    const original = makeReviewSnapshot();
-    const originalTarget = selectContext(original, [CONSUMER]).targets[0]!;
-    const rewired = makeReviewSnapshot(defaultProject(), "old", false, "depends-on");
+    const project = fixtureProject("provider-contract");
+    const original = makeReviewSnapshot(project);
+    const originalContext = buildContext(original);
+    const saved = await saveReviews(original, originalContext);
+    const originalTarget = selectContext(original, [CONSUMER], saved).targets[0]!;
+    const originalContractHash = providerContractHash(original);
+    const downstream = addUnrelatedDownstreamTest(original);
+    expect(downstream.revision).not.toBe(original.revision);
+    expect(downstream.documents.filter(({ file }) => file !== DOWNSTREAM_TEST_TDD_FILE)).toEqual(original.documents);
+    expect(downstream.interfaceExports).toEqual(original.interfaceExports);
+    expect(downstream.dependencyUses).toEqual(original.dependencyUses);
+    const downstreamContext = buildContext(downstream, saved);
+    expect(downstreamContext).toEqual(originalContext);
+    expect(expectOk(evaluateInterfaceReview({ context: downstreamContext, existing: saved }), "evaluate saved reviews after an unrelated downstream addition").status)
+      .toMatchObject({ state: "valid", required_targets: [CONSUMER, PROVIDER], valid_targets: [CONSUMER, PROVIDER], issues: [] });
+
+    const rewired = makeReviewSnapshot(project, "old", false, "depends-on");
     expect(rewired.documents).toEqual(original.documents);
     expect(rewired.interfaceExports).toEqual(original.interfaceExports);
     expect(rewired.edges).not.toEqual(original.edges);
@@ -1382,19 +1455,27 @@ describe("unit_interface_review | v028_context_selection", () => {
       consumer: PROVIDER, provider: CONSUMER, symbols: ["consumerCall"],
       boundaryConsumer: PROVIDER, boundaryProvider: CONSUMER,
     }]);
-    for (const changed of [
-      makeReviewSnapshot(defaultProject(), "new"),
-      makeReviewSnapshot(defaultProject(), "old", false, "provider-api"),
-      makeReviewSnapshot(defaultProject(), "old", false, "requirement"),
-      rewired,
+    for (const { name, changed, changesContract } of [
+      { name: "inline provider type", changed: makeReviewSnapshot(project, "new"), changesContract: true },
+      { name: "provider API", changed: makeReviewSnapshot(project, "old", false, "provider-api"), changesContract: true },
+      { name: "related requirement", changed: makeReviewSnapshot(project, "old", false, "requirement"), changesContract: false },
+      { name: "depends_on relation", changed: rewired, changesContract: false },
     ]) {
-      const full = buildContext(changed);
-      const selected = selectContext(changed, [CONSUMER]);
-      expect(selected.targets).toEqual(full.targets.filter((target) => target.target_chunk === CONSUMER));
-      expect(selected.targets[0]!.source_fingerprint).not.toBe(originalTarget.source_fingerprint);
+      expect(changed.revision, name).not.toBe(original.revision);
+      expect(providerContractHash(changed) !== originalContractHash, name).toBe(changesContract);
+      const full = buildContext(changed, saved);
+      const selected = selectContext(changed, [CONSUMER], saved);
+      expect(selected.targets, name).toEqual(full.targets.filter((target) => target.target_chunk === CONSUMER));
+      expect(selected.targets[0]!.source_fingerprint, name).not.toBe(originalTarget.source_fingerprint);
       for (const source of selected.sources) {
-        expect(source).toEqual(full.sources.find((candidate) => candidate.source_id === source.source_id));
+        expect(source, name).toEqual(full.sources.find((candidate) => candidate.source_id === source.source_id));
       }
+      const { status } = expectOk(evaluateInterfaceReview({ context: selected, existing: saved }), `evaluate saved consumer review after ${name} change`);
+      expect(status, name).toMatchObject({ state: "stale", required_targets: [CONSUMER], valid_targets: [] });
+      expect(status.issues, name).toEqual([
+        expect.objectContaining({ code: "INTERFACE_REVIEW_RECORD_ORPHANED", severity: "warning", chunk: PROVIDER }),
+        expect.objectContaining({ code: "INTERFACE_REVIEW_RECORD_STALE", severity: "block", chunk: CONSUMER }),
+      ]);
     }
   });
 

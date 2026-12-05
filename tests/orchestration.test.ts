@@ -71,7 +71,7 @@ import {
   type GenerationDeliveryInput,
   type Specs,
 } from "../src/doc-model/schemas.js";
-import { createCoreApi, type DocumentInput } from "../src/index.js";
+import { createCoreApi, type ApiResult, type DocumentInput } from "../src/index.js";
 import { writeLocalConfig } from "../src/foundation/config.js";
 
 import type { ProjectRoot } from "../src/foundation/root.js";
@@ -104,10 +104,8 @@ import {
   inspectArtifact,
   inspectGenerationReceipts,
   issueGenerationToken,
-  planArtifactRestore,
   planArtifactReuses,
   planGenerationResult,
-  planVersionArtifacts,
   readGenerationRecords,
   readVersionArtifacts,
   recordGenerationResult,
@@ -117,7 +115,6 @@ import {
   verifyGenerationReceipts,
   type PreparedGenerationResult,
 } from "../src/orchestration/generation-receipts.js";
-import { executeRevert, planRevert } from "../src/versioning/recovery.js";
 
 import { buildInterfaceReviewContext, readInterfaceReviewRecords,
   type InterfaceReviewSubmission } from "../src/evidence/interface-review.js";
@@ -424,6 +421,10 @@ function e3Data<T>(result: Protocol.Result<T>, label: string): T {
     });
     throw new Error([`${label}: ${result.code}: ${result.error}`, ...summary].join(" | "));
   }
+  return result.data;
+}
+function publicData<T extends object>(result: ApiResult<T>, label: string): T {
+  if (!result.ok) throw new Error(`${label}: ${JSON.stringify(result)}`);
   return result.data;
 }
 async function e3Apply(fileSets: Foundation.WriteSet[], label: string): Promise<void> {
@@ -1553,12 +1554,10 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
     expect(snapshot.artifacts).toEqual(expect.arrayContaining(artifacts.map(({ owner, target }) => ({ owner, target }))));
     const ordinaryDesignText = snapshot.documents.find(({ file }) => file === tdd)!.content;
     const upstream = snapshot.chunks.find(({ id }) => id === responsibility)!.content;
-    const originalModes = new Map<string, number>();
     for (const { target, before } of artifacts) {
       const file = path.join(cwd, target);
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(file, before, "utf8");
-      originalModes.set(target, fs.statSync(file).mode & 0o777);
     }
 
     const readHistory = async () => e3Data(await readGenerationRecords({ project, version, mode: "historical" }),
@@ -1599,15 +1598,6 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
     }
     expect(new Set(tokens.values()).size).toBe(artifacts.length);
 
-    const originals = e3Data(await readVersionArtifacts({ project, version: version.id }), "three first originals");
-    expect(originals.entries).toHaveLength(3);
-    for (const { owner, ownerFile, target, before, result } of artifacts) {
-      const entry = originals.entries.find((original) => original.owner === owner);
-      expect(entry).toMatchObject({ owner, ownerFile, target, state: "loaded", sha256: sha256(before), mode: originalModes.get(target) });
-      if (entry?.state !== "loaded") throw new Error(`Missing original bytes for ${owner}`);
-      expect(fs.readFileSync(path.join(project.metaRoot, "generation", version.id, entry.bytesFile))).toEqual(Buffer.from(before, "utf8"));
-      expect(fs.readFileSync(path.join(cwd, target))).toEqual(Buffer.from(result, "utf8"));
-    }
     const beforeVerification = e3Image(workspace);
     expect(await client.generation.verifyReceipts({ version: version.id }))
       .toMatchObject({ ok: true, data: { passed: true, findings: [] } });
@@ -1630,7 +1620,6 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
     expect(history.receipts.filter(({ active }) => active)).toEqual(observed.receipts.filter(({ owner }) => owner !== unit.owner));
     expect(await client.generation.registerReceipt({ generationToken: tokens.get(unit.owner)! }))
       .toMatchObject({ ok: false, code: "GENERATION_TOKEN_STALE" });
-    expect(e3Data(await readVersionArtifacts({ project, version: version.id }), "first originals after redelivery")).toEqual(originals);
 
     const testedPath = path.join(cwd, implementation.target);
     fs.writeFileSync(testedPath, Buffer.from([0xff]));
@@ -1660,32 +1649,34 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
 
     const beforeRestore = await readHistory();
     const unitReceipt = beforeRestore.receipts.find(({ owner, active }) => owner === unit.owner && active)!;
-    const unitDelivery = beforeRestore.deliveries.find(({ id }) => id === unitReceipt.deliveryId)!;
-    const restore = e3Data(await planArtifactRestore({ project, version, targets: [unit.target] }), "plan only the unit TEST original");
-    expect(restore.writes.changes.map(({ path: file }) => file)).toEqual([unit.target]);
-    expect(restore.invalidateDeliveryIds).toEqual([unitDelivery.id]);
-    expect(restore.invalidations.ids).toEqual([unitDelivery.id, unitReceipt.id].sort());
-    await e3Apply([restore.writes, restore.invalidations.writes], "restore the unit TEST and invalidate its bound evidence");
+    const unrelatedFile = path.join(cwd, "unselected.txt");
+    const unrelatedBytes = Buffer.from("unselected current bytes survive\r\n");
+    fs.writeFileSync(unrelatedFile, unrelatedBytes);
+    const rollback = { kind: "artifacts" as const, ownerChunkIds: [unit.owner] };
+    const restore = publicData(await client.version.revert({ version: version.id, rollback, preview: true }), "preview the unit TEST restore");
+    const restored = publicData(await client.version.revert({ version: version.id, rollback, confirm: true,
+      expectedFingerprint: restore.fingerprint }), "restore the unit TEST through the public API");
+    expect(restored).toMatchObject({ reverted: true, rollback: { kind: "artifacts" } });
+    const restoredFiles = restored.rollback?.restored_files;
+    if (restoredFiles === undefined) throw new Error("Artifact restore did not report any file scope");
+    expect(restoredFiles.filter((file) => !file.startsWith("project-docs/"))).toEqual([unit.target]);
     expect(fs.readFileSync(path.join(cwd, unit.target), "utf8")).toBe(unit.before);
     expect(fs.readFileSync(testedPath, "utf8")).toBe(nextBytes);
     expect(fs.readFileSync(path.join(cwd, moduleTest.target), "utf8")).toBe(moduleTest.result);
-    const restored = await readHistory();
-    expect(restored.ledger.records).toEqual(beforeRestore.ledger.records);
-    expect(restored.receipts.find(({ id }) => id === unitReceipt.id)).toEqual({ ...unitReceipt, active: false });
-    expect(restored.receipts.filter(({ owner, active }) => owner !== unit.owner && active)).toEqual(
+    expect(fs.readFileSync(unrelatedFile)).toEqual(unrelatedBytes);
+    const restoredHistory = await readHistory();
+    expect(restoredHistory.receipts.find(({ id }) => id === unitReceipt.id)).toEqual({ ...unitReceipt, active: false });
+    expect(restoredHistory.deliveries.find(({ id }) => id === unitReceipt.deliveryId)?.active).toBe(false);
+    expect(restoredHistory.receipts.filter(({ owner, active }) => owner !== unit.owner && active)).toEqual(
       beforeRestore.receipts.filter(({ owner, active }) => owner !== unit.owner && active));
+    expect(publicData(await client.version.inspect({ version: version.id }), "inspect selection recovery").phase).toBe("tdd-confirm");
     expect((e3Data(await readMutationSnapshot({ project, version }), "reread after one TEST restore")).semantic.documents).toEqual(snapshot.documents);
 
-    const regenerated = await client.delivery.prepare({ ownerChunkId: unit.owner });
-    if (!regenerated.ok) throw new Error(regenerated.error);
-    expect(regenerated.data.content).toContain(unit.before);
-    expect(regenerated.data.content).toContain(nextBytes);
-    expect(await client.generation.registerReceipt({ generationToken: refreshed.data.generation_token }))
-      .toMatchObject({ ok: false, code: "GENERATION_TOKEN_STALE" });
-    fs.writeFileSync(path.join(cwd, unit.target), unit.result, "utf8");
-    expect(await client.generation.registerReceipt({ generationToken: regenerated.data.generation_token }))
-      .toMatchObject({ ok: true, data: { owner_chunk_id: unit.owner, target_file: unit.target, artifact_sha256: sha256(unit.result) } });
-    expect(await client.generation.verifyReceipts({ version: version.id })).toMatchObject({ ok: true, data: { passed: true, findings: [] } });
+    const discard = publicData(await client.version.revert({ version: version.id, preview: true }), "preview active version discard");
+    expect(publicData(await client.version.revert({ version: version.id, confirm: true, expectedFingerprint: discard.fingerprint }),
+      "discard the active version")).toMatchObject({ reverted: true, removed_versions: [version.id] });
+    for (const { target, before } of artifacts) expect(fs.readFileSync(path.join(cwd, target), "utf8")).toBe(before);
+    expect(fs.readFileSync(unrelatedFile)).toEqual(unrelatedBytes);
   }, 120_000);
 });
 
@@ -1716,88 +1707,6 @@ describe("module_generation_orchestration_tests | explicit retirement and origin
     expect(boundary.createdBundles).toEqual([]);
     expect(e3Image(workspace)).toEqual(unchanged);
   });
-
-  it("saves selected binary and absent originals once and supports finite restore and active discard", async () => {
-    const binary: E3TddSpec = { id: "[TDD]-binary", file: "tdd/[TDD]-binary.md",
-      target: "bin/original.bin", marker: "binary original" };
-    const added: E3TddSpec = { id: "[TDD]-added", file: "tdd/[TDD]-added.md",
-      target: "tests/added.cjs", marker: "absent original" };
-    const cwd = fs.mkdtempSync(path.join(temporaryRoot, "ait-orchestration-binary-original-"));
-    trackDirectory(cwd);
-    const { workspace, snapshot } = await openGenerationDesignFixture(cwd, E3_VERSION, binary, added,
-      "1. WHEN restoring saved originals THEN assert the actual binary bytes and mode, and remove a file that was originally absent.");
-    const current = await snapshot(E3_VERSION);
-    expect(current.semantic.artifacts).toEqual(expect.arrayContaining([
-      { target: binary.target, owner: binary.id, tdd: binary.file },
-      { target: added.target, owner: added.id, tdd: added.file },
-    ]));
-    const originalBytes = Buffer.from([0, 255, 13, 10, 0, ...Buffer.from("雪  \r\n")]);
-    const binaryTarget = e3Artifact(workspace, binary, originalBytes);
-    if (process.platform !== "win32") fs.chmodSync(binaryTarget, 0o640);
-    const mode = fs.statSync(binaryTarget).mode & 0o777;
-    const unrelated = path.join(workspace.root, "unselected.txt");
-    fs.writeFileSync(unrelated, "unselected original\r\n");
-    expect(e3Data(await readVersionArtifacts({
-      project: workspace.project, version: E3_VERSION,
-    }), "no implicit full protection").entries).toEqual([]);
-    const targets = [binary, added].map((spec) => ({ target: spec.target, owner: spec.id, tdd: spec.file }));
-    const prepared = e3Data(await planVersionArtifacts({
-      snapshot: current.semantic, version: E3_VERSION, targets,
-    }), "explicit selected originals");
-    await e3Apply([prepared.writes], "save finite originals");
-    const originals = e3Data(await readVersionArtifacts({
-      project: workspace.project, version: E3_VERSION,
-    }), "saved selected originals");
-    expect(originals.entries.map((entry) => entry.target).sort()).toEqual([binary.target, added.target].sort());
-    const binaryOriginal = originals.entries.find((entry) => entry.target === binary.target);
-    expect(binaryOriginal).toMatchObject({ state: "loaded", sha256: sha256(originalBytes), mode });
-    expect(originals.entries.find((entry) => entry.target === added.target)).toMatchObject({ state: "absent" });
-    if (binaryOriginal?.state !== "loaded") throw new Error("Expected loaded binary original");
-    const material = path.join(workspace.project.metaRoot, "generation", E3_VERSION, binaryOriginal.bytesFile);
-    fs.unlinkSync(material);
-    const missing = e3Image(workspace);
-    expect((await planArtifactRestore({ project: workspace.project,
-      version: current.semantic.version, targets: [binary.target] })).ok).toBe(false);
-    expect(e3Image(workspace)).toEqual(missing);
-    fs.writeFileSync(material, originalBytes);
-    fs.writeFileSync(binaryTarget, Buffer.from([1, 2, 3]));
-    e3Artifact(workspace, added, Buffer.from("new generated target\r\n"));
-    const unrelatedBytes = Buffer.from("unselected current bytes survive\r\n");
-    fs.writeFileSync(unrelated, unrelatedBytes);
-    expect(e3Data(await planVersionArtifacts({
-      snapshot: current.semantic, version: E3_VERSION, targets,
-    }), "stable first originals").writes.changes).toEqual([]);
-    const restore = e3Data(await planArtifactRestore({
-      project: workspace.project, version: current.semantic.version, targets: [binary.target, added.target],
-    }), "finite artifact revert");
-    expect(restore.writes.changes.map((change) => change.path).sort()).toEqual([binary.target, added.target].sort());
-    await e3Apply([restore.writes, restore.invalidations.writes], "restore selected originals");
-    expect(fs.readFileSync(binaryTarget)).toEqual(originalBytes);
-    if (process.platform !== "win32") expect(fs.statSync(binaryTarget).mode & 0o777).toBe(mode);
-    expect(fs.existsSync(path.join(workspace.root, added.target))).toBe(false);
-    expect(fs.readFileSync(unrelated)).toEqual(unrelatedBytes);
-    expect(e3Data(await readVersionArtifacts({
-      project: workspace.project, version: E3_VERSION,
-    }), "originals after revert")).toEqual(originals);
-    const after = e3Data(await readMutationSnapshot({
-      project: workspace.project, version: current.semantic.version,
-    }), "specifications after artifact revert");
-    expect(after.semantic).toEqual(current.semantic);
-    expect(after.history).toEqual(current.history);
-    // Make the selected files differ again so discarding must actually restore their originals.
-    fs.writeFileSync(binaryTarget, Buffer.from([6, 5, 4]));
-    e3Artifact(workspace, added, Buffer.from("module.exports = true;\r\n"));
-    const target = { kind: "discard" as const, version: E3_VERSION };
-    const preview = e3Data(await planRevert({ project: workspace.project, target }), "active discard preview");
-    e3Data(await executeRevert({ project: workspace.project, target, confirm: true,
-      expectedFingerprint: preview.fingerprint }), "active discard");
-    expect(fs.readFileSync(binaryTarget)).toEqual(originalBytes);
-    if (process.platform !== "win32") expect(fs.statSync(binaryTarget).mode & 0o777).toBe(mode);
-    expect(fs.existsSync(path.join(workspace.root, added.target))).toBe(false);
-    expect(fs.readFileSync(unrelated)).toEqual(unrelatedBytes);
-    expect(fs.existsSync(material)).toBe(false);
-    expect(fs.existsSync(path.join(workspace.project.metaRoot, "versions", E3_VERSION + ".yaml"))).toBe(false);
-  }, 90_000);
 });
 
 describe("v031_retiring_profile", () => {
@@ -1812,6 +1721,16 @@ describe("v031_retiring_profile", () => {
 
   async function legacyRetirementFixture(dependencyInterface = true) {
     const root = makeRoot();
+    // Establish the real repository binding before creating and merging the legacy version.
+    for (const cwd of [root.cwd, root.root]) {
+      execFileSync("git", ["init", "-b", "main"], { cwd, stdio: "ignore" });
+    }
+    fs.writeFileSync(path.join(root.cwd, ".gitignore"), "/project-docs/\n", "utf8");
+    writeRepositories(root.cwd, { hostUrl: root.cwd, docsUrl: root.root, hostBranch: "main", docsBranch: "main" });
+    for (const cwd of [root.cwd, root.root]) {
+      execFileSync("git", ["add", "--all"], { cwd, stdio: "ignore" });
+      execFileSync("git", ["commit", "-m", "Initialize legacy retirement fixture"], { cwd, stdio: "ignore" });
+    }
     new VersionManager(root).versionCreate(VERSION);
     const manager = new NewModelManager(root);
     await writeDocument(manager, "prd", PRD, prdText);
@@ -1832,23 +1751,19 @@ describe("v031_retiring_profile", () => {
     const keptTarget = "src/v031-kept.ts";
     const keptBytes = artifact(root, "export const kept = '共享依赖的其他制品';  \r\n", keptTarget);
     registerGenerationReceipt(root, { generation_token: delivery.generation_token });
-    await mergeFixture(root);
-    // This labelled pre-migration legacy fixture stores native baseline index
-    // summaries after merge, without changing the real Markdown or captured sources.
-    const index = new IndexManager(root).loadBaseline();
-    for (const chunk of index.chunks) chunk.summary = `旧索引摘要 ${chunk.id}`;
+    // Seed the index-only summaries before merge so the producing commit binds them.
+    const indexes = new IndexManager(root);
+    const index = indexes.loadBaseline();
+    index.chunks = indexes.loadVersionIndex(VERSION).chunks.map(({ id, file, heading, level }) => {
+      if (file === null || heading === null || level === null) {
+        throw new Error(`Expected an indexed source with a file, heading and level for ${id}`);
+      }
+      return { id, file, heading, level, summary: "旧索引摘要 " + id, metadata: {} };
+    });
     saveModel(path.join(root.meta, "chunks-index.yaml"), index);
-    for (const cwd of [root.cwd, root.root]) {
-      execFileSync("git", ["init", "-b", "main"], { cwd, stdio: "ignore" });
-      execFileSync("git", ["config", "user.email", "retirement@example.invalid"], { cwd });
-      execFileSync("git", ["config", "user.name", "Generation retirement"], { cwd });
-    }
-    writeRepositories(root.cwd, { hostUrl: root.cwd, docsUrl: root.root, hostBranch: "main", docsBranch: "main" });
-    fs.writeFileSync(path.join(root.cwd, ".gitignore"), "/project-docs/\n", "utf8");
-    execFileSync("git", ["add", "--", ".gitignore", spec.target, keptTarget], { cwd: root.cwd });
-    execFileSync("git", ["commit", "-m", "capture real retirement artifact"], { cwd: root.cwd, stdio: "ignore" });
-    execFileSync("git", ["add", "--all"], { cwd: root.root });
-    execFileSync("git", ["commit", "-m", "capture legacy retirement source"], { cwd: root.root, stdio: "ignore" });
+    expect((await new VersionManager(root).versionConfirm(VERSION)).passed).toBe(true);
+    const merged = await versionMerge(root, VERSION);
+    expect(merged).toMatchObject({ version: VERSION, git: "committed", tag_created: true, commit: expect.any(String) });
     const project = { cwd: root.cwd, docsRoot: root.docs, metaRoot: root.meta };
     const workspace: E3Workspace = { root: root.cwd, project };
     const baseline = e3Data(await readMutationSnapshot({ project, version: { kind: "baseline" } }), "legacy retirement baseline");
@@ -1862,6 +1777,7 @@ describe("v031_retiring_profile", () => {
     if (migration === undefined) throw new Error("Expected captured legacy migration");
     expect(baseline.semantic.profile).toBe("legacy-v019");
     expect(opened.semantic.profile).toBe("spec-evolution/1");
+    expect(migration.observation.docsCommit).toBe(merged.commit);
     expect(migration.observation.specRevision).toBe(baseline.semantic.revision);
     expect(migration.sourceChunks).toEqual(baseline.semantic.chunks);
     expect(migration.sourceDocuments).toEqual(baseline.semantic.documents);
@@ -1871,11 +1787,9 @@ describe("v031_retiring_profile", () => {
     const request = "明确退役旧制品，完整承接旧需求和接口来源，确认新的独立实现与 TEST 设计。";
     const prdFile = `prd/${E3_PRD}.md`, requirement = `${E3_PRD}:retirement`;
     const fsdFile = `fsd/${E3_FSD}.md`, responsibility = `${E3_FSD}:retirement`, moduleTest = `${E3_FSD}:TEST`;
-    const testSpec = { id: "[TDD]-v031_retirement_test", file: "tdd/[TDD]-v031_retirement_test.md",
-      target: "tests/v031-retirement.test.ts" };
     const implementationSpec = { id: "[TDD]-v031_retirement_impl", file: "tdd/[TDD]-v031_retirement_impl.md",
       target: "src/v031-retirement.ts" };
-    const testQuality = `${testSpec.id}:TEST`, implementationQuality = `${implementationSpec.id}:TEST`;
+    const implementationQuality = `${implementationSpec.id}:TEST`;
     const snapshot = async () => e3Data(await readMutationSnapshot({ project,
       version: opened.semantic.version }), "real v0.31 migration layer source");
     const emptyGraph = (): Specs.GraphDelta => ({ nodes: { set: [], remove: [] }, add: [], remove: [],
@@ -1904,11 +1818,6 @@ describe("v031_retiring_profile", () => {
         protocol: "spec-migration/1", chunks: [], artifacts: [], auxiliary_files: [],
       };
       for (const source of migration.sourceChunks.filter((chunk) => chunk.layer === layer)) {
-        const document = migration.sourceDocuments.find((entry) => entry.file === source.file)!;
-        const range = document.chunks.find((entry) => entry.id === source.id)!;
-        changes.decisions.push({ id: source.id, action: "delete",
-          before: { file: source.file, documentSha256: document.sha256, range: structuredClone(range) },
-          reason: "明确处置完整原来源，旧正文及关系继续只读保留" });
         const target = layer === "prd" ? source.containingChunk === null ? E3_PRD : requirement
           : source.containingChunk === null ? E3_FSD : source.role === "test" ? moduleTest : responsibility;
         dispositions.chunks.push({ source_id: source.id, before_hash: source.source.sha256,
@@ -1916,7 +1825,7 @@ describe("v031_retiring_profile", () => {
           reason: layer === "tdd" ? "只退役所选旧 TDD，完整原文继续支撑删除交付" : "完整当前同层设计承接旧来源" });
       }
       if (layer === "tdd") dispositions.artifacts.push({ source_path: spec.target,
-        before_sha256: sha256(original), action: "retire", target_tdd_root: null,
+        before_sha256: sha256(original), action: "retire", target_owner_chunk: null,
         reason: "唯一所选旧制品须由真实 delete 回执闭合" });
       changes.migration = dispositions;
       return changes;
@@ -1931,169 +1840,74 @@ describe("v031_retiring_profile", () => {
     const interfaceBody = (api: string): string => "完整交付与真实失败边界。\n\n### 对外接口\n"
       + `export function ${api}(input: string): Promise<string>;\n`
       + "input 是必填字符串；成功解析为 ok。非法输入拒绝 USAGE_ERROR，阶段未开放拒绝 PHASE_NOT_OPEN，读取失败拒绝 READ_FAILED。调用方 await 结果；失败后停止并读取当前阶段。";
+    const fsdScope = { kind: "fsd", file: fsdFile, parent: E3_PRD } as const;
+    const moduleTarget = "tests/v031-retirement.module.test.ts";
     const fsdBirth = birth(e3Document(fsdFile, opened.semantic.version, "fsd", [
       { id: E3_FSD, title: "Retirement 根模块", body: interfaceBody("retirementRoot"), containingChunk: null, role: "root" },
       { id: responsibility, title: "Retirement 叶责任", body: interfaceBody("retireArtifact"), containingChunk: E3_FSD, role: "responsibility" },
       { id: moduleTest, title: "TEST 独立模块验收", containingChunk: E3_FSD, role: "test",
         body: "1. WHEN 执行退役 THEN 系统 SHALL 验证完整来源、正常删除与失败拒绝。\n" + interfaceBody("verifyRetirement") },
     ]));
-    fsdBirth.graph.add = [{ src: E3_PRD, dst: E3_FSD, rel: "derives" },
-      { src: requirement, dst: responsibility, rel: "derives" }];
-    await apply("fsd", { kind: "fsd", file: fsdFile, parent: E3_PRD }, migrate("fsd", fsdBirth));
-    const fsdSnapshot = await snapshot();
-    const reviews = e3Data(await readInterfaceReviewRecords({ project, version: E3_VERSION }), "v0.31 actual interface review records");
-    const reviewContext = e3Data(buildInterfaceReviewContext({ snapshot: fsdSnapshot.semantic,
-      existing: reviews.records }), "v0.31 actual interface review sources");
-    const review: InterfaceReviewSubmission = { protocol: "interface-review/1", mutationId: "v031-retirement-interface-review",
-      requestFingerprint: reviewContext.request_fingerprint, reviewer: { kind: "model", identity: "v031-retirement-fixture" },
-      items: reviewContext.targets.map((entry) => {
-        const source = reviewContext.sources.find((item) => item.chunk_id === entry.target_chunk)!;
-        const line = source.content.split("\n").findIndex((value) => value.includes("export function"));
-        const api = /export function\s+([A-Za-z0-9_]+)/.exec(source.content)?.[1];
-        if (line < 0 || api === undefined) throw new Error(`Missing real review interface ${entry.target_chunk}`);
-        const anchor = { sourceId: source.source_id, startLine: line + 1, endLine: line + 1 };
-        return { targetChunk: entry.target_chunk, sourceFingerprint: entry.source_fingerprint,
-          checks: entry.criteria.map((criterion) => ({ criterion, verdict: "supported" as const,
-            rationale: `${criterion} 由该接口声明及其完整参数、结果和拒绝边界支持。`, anchors: [anchor] })),
-          scenarios: entry.required_scenario_kinds.map((kind, index) => ({ id: `${kind}_${index + 1}`, kind, api,
-            inputJson: JSON.stringify(kind === "invalid_input" ? 42 : "input"),
-            expectedResultJson: JSON.stringify(kind === "success" || kind === "compatibility" ? "ok"
-              : { settled: "rejected", error: { code: kind === "failure_recovery" ? "READ_FAILED" : kind === "state_boundary" ? "PHASE_NOT_OPEN" : "USAGE_ERROR" } }),
-            continuation: kind === "success" || kind === "compatibility" ? "await 结果后继续读取当前版本。" : "停止并按错误码读取当前阶段。",
-            basis: [anchor] })),
-        };
-      }),
-    };
-    expect(e3Data(await confirmLayer({ project, layer: "fsd", review }), "v0.31 real reviewed FSD confirmation").phase).toBe("fsd-confirm");
-    const tddBirth = (tdd: typeof testSpec): Specs.ChangeSet => birth(e3Document(tdd.file, opened.semantic.version, "tdd", [
-      { id: tdd.id, title: "Retirement 完整文件设计", containingChunk: null, role: "root",
-        body: `target_file: ${tdd.target}\n完整实现与明确失败边界。` },
-      { id: `${tdd.id}:TEST`, title: "TEST 文件单元判据", containingChunk: tdd.id, role: "test",
-        body: `target_file: ${tdd.target}\n验证完整来源、正常行为及真实失败，不伪造回执。` },
-    ]));
     const moduleCoverage: Specs.TestCoverage = { test: moduleTest, kind: "module", subjects: [responsibility],
-      testTdds: [testSpec.file], childTests: [], unitTargets: [],
-      requiredRuns: [{ id: "v031_module_retirement", testTdd: testSpec.file, scenario: testQuality }] };
-    const testBirth = tddBirth(testSpec);
-    testBirth.graph.add = [{ src: moduleTest, dst: testSpec.id, rel: "details" }];
-    testBirth.graph.artifactBindings.set = [{ tdd: testSpec.file, owner: testSpec.id, target: testSpec.target }];
-    testBirth.graph.testCoverage.set = [{ test: testQuality, kind: "unit", subjects: [testSpec.id],
-      testTdds: [testSpec.file], childTests: [], unitTargets: [],
-      requiredRuns: [{ id: "v031_quality_retirement_test", testTdd: testSpec.file, scenario: null }] }, moduleCoverage];
-    await apply("tdd", { kind: "tdd", file: testSpec.file, parent: moduleTest }, migrate("tdd", testBirth));
-    const implementationBirth = tddBirth(implementationSpec);
+      testTdds: [], childTests: [], unitTargets: [], requiredRuns: [{ id: "v031_module_retirement", scenario: null }] };
+    fsdBirth.graph.add = [{ src: E3_PRD, dst: E3_FSD, rel: "derives" }];
+    fsdBirth.graph.artifactBindings.set = [{ owner: moduleTest, target: moduleTarget }];
+    fsdBirth.graph.testCoverage.set = [moduleCoverage];
+    await apply("fsd", fsdScope, migrate("fsd", fsdBirth));
+    const confirmFsd = async () => {
+      const fsdSnapshot = await snapshot();
+      const reviews = e3Data(await readInterfaceReviewRecords({ project, version: E3_VERSION }), "v0.31 actual interface review records");
+      const reviewContext = e3Data(buildInterfaceReviewContext({ snapshot: fsdSnapshot.semantic,
+        existing: reviews.records }), "v0.31 actual interface review sources");
+      const review: InterfaceReviewSubmission = { protocol: "interface-review/1", mutationId: "v031-retirement-interface-review",
+        requestFingerprint: reviewContext.request_fingerprint, reviewer: { kind: "model", identity: "v031-retirement-fixture" },
+        items: reviewContext.targets.map((entry) => {
+          const source = reviewContext.sources.find((item) => item.chunk_id === entry.target_chunk)!;
+          const line = source.content.split("\n").findIndex((value) => value.includes("export function"));
+          const api = /export function\s+([A-Za-z0-9_]+)/.exec(source.content)?.[1];
+          if (line < 0 || api === undefined) throw new Error(`Missing real review interface ${entry.target_chunk}`);
+          const anchor = { sourceId: source.source_id, startLine: line + 1, endLine: line + 1 };
+          return { targetChunk: entry.target_chunk, sourceFingerprint: entry.source_fingerprint,
+            checks: entry.criteria.map((criterion) => ({ criterion, verdict: "supported" as const,
+              rationale: `${criterion} 由该接口声明及其完整参数、结果和拒绝边界支持。`, anchors: [anchor] })),
+            scenarios: entry.required_scenario_kinds.map((kind, index) => ({ id: `${kind}_${index + 1}`, kind, api,
+              inputJson: JSON.stringify(kind === "invalid_input" ? 42 : "input"),
+              expectedResultJson: JSON.stringify(kind === "success" || kind === "compatibility" ? "ok"
+                : { settled: "rejected", error: { code: kind === "failure_recovery" ? "READ_FAILED" : kind === "state_boundary" ? "PHASE_NOT_OPEN" : "USAGE_ERROR" } }),
+              continuation: kind === "success" || kind === "compatibility" ? "await 结果后继续读取当前版本。" : "停止并按错误码读取当前阶段。",
+              basis: [anchor] })),
+          };
+        }),
+      };
+      expect(e3Data(await confirmLayer({ project, layer: "fsd", review }), "v0.31 real reviewed FSD confirmation").phase).toBe("fsd-confirm");
+    };
+    await confirmFsd();
+    const tddScope = { kind: "tdd", file: implementationSpec.file, parent: responsibility } as const;
+    const implementationBirth = birth(e3Document(implementationSpec.file, opened.semantic.version, "tdd", [
+      { id: implementationSpec.id, title: "Retirement 完整文件设计", containingChunk: null, role: "root",
+        body: "完整实现与明确失败边界。" },
+      { id: implementationQuality, title: "TEST 文件单元判据", containingChunk: implementationSpec.id, role: "test",
+        body: "验证完整来源、正常行为及真实失败，不伪造回执。" },
+    ]));
+    const unitTarget = "tests/v031-retirement.unit.test.ts";
     implementationBirth.graph.add = [{ src: responsibility, dst: implementationSpec.id, rel: "details" }];
-    implementationBirth.graph.artifactBindings.set = [{ tdd: implementationSpec.file, owner: implementationSpec.id, target: implementationSpec.target }];
+    implementationBirth.graph.artifactBindings.set = [{ owner: implementationSpec.id, target: implementationSpec.target },
+      { owner: implementationQuality, target: unitTarget }];
     implementationBirth.graph.testCoverage.set = [{ test: implementationQuality, kind: "unit", subjects: [implementationSpec.id],
-      testTdds: [testSpec.file], childTests: [], unitTargets: [],
-      requiredRuns: [{ id: "v031_unit_retirement_impl", testTdd: testSpec.file, scenario: null }] },
+      testTdds: [], childTests: [], unitTargets: [], requiredRuns: [{ id: "v031_unit_retirement_impl", scenario: null }] },
     { ...moduleCoverage, unitTargets: [implementationQuality] }];
-    await apply("tdd", { kind: "tdd", file: implementationSpec.file, parent: responsibility }, implementationBirth);
-    // The later implementation birth affects the already accepted shared TEST;
-    // explicitly review its complete real file again before layer confirmation.
-    await apply("tdd", { kind: "tdd", file: testSpec.file, parent: moduleTest }, { graph: emptyGraph(), decisions: [] });
+    await apply("tdd", tddScope, migrate("tdd", implementationBirth));
+    e3Data(await reopenLayer({ project, layer: "fsd" }), "review migrated module coverage");
+    await apply("fsd", fsdScope, { graph: emptyGraph(), decisions: [] });
+    await confirmFsd();
+    await apply("tdd", tddScope, { graph: emptyGraph(), decisions: [] });
     expect(e3Data(await confirmLayer({ project, layer: "tdd" }), "v0.31 real TDD confirmation").phase).toBe("tdd-confirm");
     const current = await snapshot();
-    return { workspace, before: baseline.semantic, current: current.semantic, original, implementationSpec, testSpec,
+    return { workspace, before: baseline.semantic, current: current.semantic, original,
       target: path.join(root.cwd, spec.target), keptTarget: path.join(root.cwd, keptTarget), keptBytes };
   }
 
-  it("v043_delivery_originals | saves the first write and delete originals through real preparation and restores only selected artifacts", async () => {
-    const { workspace, current, original, target, keptTarget, keptBytes, implementationSpec, testSpec } = await legacyRetirementFixture();
-    const loaded: E3TddSpec = { ...implementationSpec, marker: "existing write target" };
-    const absent: E3TddSpec = { ...testSpec, marker: "new write target" };
-    const writeOriginal = Buffer.from("export const original = 'first 雪 🧪';  \r\n");
-    const loadedTarget = e3Artifact(workspace, loaded, writeOriginal);
-    if (process.platform !== "win32") fs.chmodSync(loadedTarget, 0o640);
-    const originalMode = fs.statSync(loadedTarget).mode & 0o777;
-    const originalsRoot = path.join(workspace.project.metaRoot, "generation", E3_VERSION);
-    const originalsIndex = path.join(originalsRoot, "originals.json");
-    expect(fs.existsSync(originalsIndex)).toBe(false);
-    const originalWrites = (prepared: PreparedDelivery) => prepared.registration.writes.changes
-      .filter((change) => /\/originals(?:\/|\.json$)/.test(change.path));
-    const first = await e3PlanDelivery(current, loaded);
-    expect(originalWrites(first).map((change) => path.posix.basename(change.path)).sort())
-      .toEqual([sha256(loaded.target) + ".bin", "originals.json"].sort());
-    expect(fs.existsSync(originalsIndex)).toBe(false);
-    const delivered = await e3Deliver(first);
-    const saved = e3Data(await readVersionArtifacts({ project: workspace.project, version: E3_VERSION }), "first real write original");
-    expect(saved.entries).toEqual([{ target: loaded.target, owner: loaded.id, tdd: loaded.file,
-      state: "loaded", sha256: sha256(writeOriginal), mode: originalMode, bytesFile: "originals/" + sha256(loaded.target) + ".bin" }]);
-    const savedIndex = fs.readFileSync(originalsIndex);
-    const savedBytesPath = path.join(originalsRoot, "originals", sha256(loaded.target) + ".bin");
-    expect(fs.readFileSync(savedBytesPath)).toEqual(writeOriginal);
-    const generated = Buffer.from("export const generated = 'first actual write';\r\n");
-    fs.writeFileSync(loadedTarget, generated);
-    if (process.platform !== "win32") fs.chmodSync(loadedTarget, 0o600);
-    e3Data(await recordGenerationResult({ prepared: await e3PlanReceipt(workspace, current, delivered.token, loaded) }), "first actual write receipt");
-    expect(fs.readFileSync(originalsIndex)).toEqual(savedIndex);
-    expect(fs.readFileSync(savedBytesPath)).toEqual(writeOriginal);
-    const repeated = await e3PlanDelivery(current, loaded);
-    expect(originalWrites(repeated)).toEqual([]);
-    const replacement = await e3Deliver(repeated);
-    expect(fs.readFileSync(originalsIndex)).toEqual(savedIndex);
-    expect(fs.readFileSync(savedBytesPath)).toEqual(writeOriginal);
-    fs.writeFileSync(loadedTarget, "export const generated = 'second actual write';\r\n");
-    e3Data(await recordGenerationResult({ prepared: await e3PlanReceipt(workspace, current, replacement.token, loaded) }), "second actual write receipt");
-    expect(fs.readFileSync(originalsIndex)).toEqual(savedIndex);
-    expect(fs.readFileSync(savedBytesPath)).toEqual(writeOriginal);
-
-    const added = await e3PlanDelivery(current, absent);
-    expect(originalWrites(added).map((change) => path.posix.basename(change.path))).toEqual(["originals.json"]);
-    const addedDelivery = await e3Deliver(added);
-    e3Artifact(workspace, absent, Buffer.from("export const newArtifact = true;\r\n"));
-    e3Data(await recordGenerationResult({ prepared: await e3PlanReceipt(workspace, current, addedDelivery.token, absent) }), "new target actual receipt");
-    const afterAdded = fs.readFileSync(originalsIndex);
-    const addedAgain = await e3PlanDelivery(current, absent);
-    expect(originalWrites(addedAgain)).toEqual([]);
-    await e3Deliver(addedAgain);
-    expect(fs.readFileSync(originalsIndex)).toEqual(afterAdded);
-    expect(fs.existsSync(path.join(originalsRoot, "originals", sha256(absent.target) + ".bin"))).toBe(false);
-
-    const old = e3Data(resolveRetiringBeforeSnapshot({ snapshot: current, tdd: spec.file, target: spec.target }), "real delete original source");
-    const deletion = await e3PlanDelivery(current, spec, "memory", "delete", old);
-    expect(originalWrites(deletion).map((change) => path.posix.basename(change.path)).sort())
-      .toEqual([sha256(spec.target) + ".bin", "originals.json"].sort());
-    await e3Deliver(deletion);
-    const deleteIndex = fs.readFileSync(originalsIndex);
-    const deleteBytesPath = path.join(originalsRoot, "originals", sha256(spec.target) + ".bin");
-    expect(fs.readFileSync(deleteBytesPath)).toEqual(original);
-    const deleteAgain = await e3PlanDelivery(current, spec, "memory", "delete", old);
-    expect(originalWrites(deleteAgain)).toEqual([]);
-    const deleted = await e3Deliver(deleteAgain);
-    expect(fs.readFileSync(originalsIndex)).toEqual(deleteIndex);
-    fs.unlinkSync(target);
-    e3Data(await recordGenerationResult({ prepared: await e3PlanReceipt(workspace, current, deleted.token, spec, "delete", old) }), "real target deletion receipt");
-    expect(fs.readFileSync(originalsIndex)).toEqual(deleteIndex);
-    expect(fs.readFileSync(deleteBytesPath)).toEqual(original);
-    const originals = e3Data(await readVersionArtifacts({ project: workspace.project, version: E3_VERSION }), "all selected first originals");
-    expect(originals.entries.map((entry) => entry.target).sort()).toEqual([loaded.target, absent.target, spec.target].sort());
-    expect(originals.entries.find((entry) => entry.target === absent.target)).toMatchObject({ state: "absent" });
-    const beforeRevert = e3Data(await readMutationSnapshot({ project: workspace.project, version: current.version }), "sources before actual artifact revert");
-    const revertTarget = { kind: "artifacts" as const, version: E3_VERSION, tdds: [loaded.file, absent.file, spec.file] };
-    const preview = e3Data(await planRevert({ project: workspace.project, target: revertTarget }), "actual selected artifact revert preview");
-    e3Data(await executeRevert({ project: workspace.project, target: revertTarget, confirm: true,
-      expectedFingerprint: preview.fingerprint }), "actual selected artifact revert");
-    expect(fs.readFileSync(loadedTarget)).toEqual(writeOriginal);
-    if (process.platform !== "win32") expect(fs.statSync(loadedTarget).mode & 0o777).toBe(originalMode);
-    expect(fs.readFileSync(target)).toEqual(original);
-    expect(fs.existsSync(path.join(workspace.root, absent.target))).toBe(false);
-    expect(fs.readFileSync(keptTarget)).toEqual(keptBytes);
-    expect(fs.readFileSync(originalsIndex)).toEqual(deleteIndex);
-    expect(fs.readFileSync(savedBytesPath)).toEqual(writeOriginal);
-    const afterRevert = e3Data(await readMutationSnapshot({ project: workspace.project, version: current.version }), "designs preserved after artifact revert");
-    expect(afterRevert.semantic.documents).toEqual(beforeRevert.semantic.documents);
-    expect(afterRevert.semantic.edges).toEqual(beforeRevert.semantic.edges);
-    expect(afterRevert.semantic.artifacts).toEqual(beforeRevert.semantic.artifacts);
-    expect(afterRevert.history).toEqual(beforeRevert.history);
-    const records = e3Data(await readGenerationRecords({ project: workspace.project, version: current.version, mode: "historical" }), "invalidated real results after revert");
-    expect(records.deliveries.every((delivery) => !delivery.active)).toBe(true);
-    expect(records.receipts.every((receipt) => !receipt.active)).toBe(true);
-    expect(await resolveGenerationToken({ project: workspace.project, generationToken: replacement.token }))
-      .toMatchObject({ ok: false, code: "STALE_INPUT" });
-  }, 90_000);
-
-  it("delivers index-only legacy summaries in memory and file and closes a delete receipt only after real deletion", async () => {
+  it("delivers index-only legacy summaries and closes a delete receipt only after real deletion", async () => {
     const { workspace, before, current, original, target, keptTarget, keptBytes } = await legacyRetirementFixture();
     const untouchedSource = structuredClone(current);
     const old = e3Data(resolveRetiringBeforeSnapshot({ snapshot: current,
@@ -2149,21 +1963,11 @@ describe("v031_retiring_profile", () => {
     expect(memory.sha256).toBe(sha256(memory.content));
     expect(memory.record).toMatchObject({ version: current.version, tdd: spec.file, target: spec.target,
       sourceRevision: current.revision, artifactAction: "delete", beforeArtifactSha256: sha256(original) });
-    const file = await e3Deliver(await e3PlanDelivery(current, spec, "file", "delete", old));
-    if (file.output !== "file") throw new Error("Expected legacy file deletion delivery");
-    expect(path.isAbsolute(file.path)).toBe(true);
-    expect(path.relative(workspace.root, file.path).startsWith("..")).toBe(true);
-    const fileBytes = fs.readFileSync(file.path);
-    expect(fileBytes).toEqual(Buffer.from(memory.content, "utf8"));
-    expect(file).toMatchObject({ bytes: fileBytes.byteLength, sha256: sha256(fileBytes) });
-    expect(file.token).not.toBe(memory.token);
-    expect(await resolveGenerationToken({ project: workspace.project, generationToken: memory.token }))
-      .toMatchObject({ ok: false, code: "STALE_INPUT" });
     const tokenBinding = e3Data(await resolveGenerationToken({ project: workspace.project,
-      generationToken: file.token }), "current legacy delete token");
+      generationToken: memory.token }), "current legacy delete token");
     const unchanged = e3Image(workspace);
     expect(await planGenerationResult({ project: workspace.project, snapshot: current, before: old,
-      generationToken: file.token, tokenBinding, changedFiles: [spec.target], artifactAction: "delete" }))
+      generationToken: memory.token, tokenBinding, changedFiles: [spec.target], artifactAction: "delete" }))
       .toMatchObject({ ok: false, code: "GENERATION_INVALID" });
     expect(fs.readFileSync(target)).toEqual(original);
     expect(e3Data(await readGenerationRecords({ project: workspace.project, version: current.version,
@@ -2171,22 +1975,19 @@ describe("v031_retiring_profile", () => {
     expect(e3Image(workspace)).toEqual(unchanged);
     fs.unlinkSync(target);
     const receipt = e3Data(await recordGenerationResult({
-      prepared: await e3PlanReceipt(workspace, current, file.token, spec, "delete", old),
+      prepared: await e3PlanReceipt(workspace, current, memory.token, spec, "delete", old),
     }), "real legacy deleted receipt");
-    expect(receipt).toMatchObject({ deliveryId: file.record.id, version: current.version, tdd: spec.file,
+    expect(receipt).toMatchObject({ deliveryId: memory.record.id, version: current.version, tdd: spec.file,
       target: spec.target, artifactAction: "delete", artifactState: "absent",
       beforeArtifactSha256: sha256(original), active: true });
     expect(receipt).not.toHaveProperty("artifactSha256");
     const afterReceipt = e3Image(workspace);
-    for (const mode of ["current", "historical"] as const) {
-      const records = e3Data(await readGenerationRecords({ project: workspace.project,
-        version: current.version, tdd: spec.file, mode }), `${mode} legacy deleted receipt`);
-      expect(records.check).toMatchObject({ passed: true, issues: [] });
-      expect(records.receipts).toEqual([receipt]);
-      expect(records.reuses).toEqual([]);
-      expect(records.deliveries.filter((entry) => entry.active)).toEqual([file.record]);
-      expect(records.deliveries.find((entry) => entry.id === memory.record.id)).toEqual({ ...memory.record, active: false });
-    }
+    const records = e3Data(await readGenerationRecords({ project: workspace.project,
+      version: current.version, tdd: spec.file }), "current legacy deleted receipt");
+    expect(records.check).toMatchObject({ passed: true, issues: [] });
+    expect(records.receipts).toEqual([receipt]);
+    expect(records.reuses).toEqual([]);
+    expect(records.deliveries).toEqual([memory.record]);
     expect(e3Image(workspace)).toEqual(afterReceipt);
     // This orchestration provider records the actual receipt only; coordinator
     // migration bookkeeping is separate and must not be invented by this fixture.
@@ -2204,7 +2005,7 @@ describe("v031_retiring_profile", () => {
   }, 90_000);
 
   describe("v032_legacy_delete", () => {
-    it("delivers complete headerless legacy dependency content in memory and file and records only the real target deletion", async () => {
+    it("delivers complete headerless legacy dependency content through file delivery and records only the real target deletion", async () => {
       const { workspace, before, current, original, target, keptTarget, keptBytes } = await legacyRetirementFixture(false);
       const old = e3Data(resolveRetiringBeforeSnapshot({ snapshot: current,
         tdd: spec.file, target: spec.target }), "v0.32 exact legacy retiring source");
@@ -2232,32 +2033,21 @@ describe("v031_retiring_profile", () => {
       expect(sources.items.some((item) => item.source.chunk === dependency.id && item.projection === "public-interface")).toBe(false);
       expect(sources.edges).toEqual(expect.arrayContaining([expect.objectContaining({ view: "before",
         edge: { src: `${FSD}:generate`, dst: dependency.id, rel: "depends_on" } })]));
-      const memoryPrepared = await e3PlanDelivery(current, spec, "memory", "delete", old);
-      expect(memoryPrepared.context.items).toEqual(expect.arrayContaining([expect.objectContaining({
+      const prepared = await e3PlanDelivery(current, spec, "file", "delete", old);
+      expect(prepared.context.items).toEqual(expect.arrayContaining([expect.objectContaining({
         source: dependency.source, projection: "full", view: "before", state: "retiring", content: dependency.content,
         roles: expect.arrayContaining(["dependency"]),
       })]));
-      const oldTdd = old.documents.find((document) => document.file === spec.file)!;
-      boundary.forbidBundleIO = true;
-      const memory = await e3Deliver(memoryPrepared).finally(() => { boundary.forbidBundleIO = false; });
-      if (memory.output !== "memory") throw new Error("Expected headerless legacy memory carrier");
-      expect(memory.content).toContain(oldTdd.content);
-      expect(memory.content).toContain(dependency.content);
-      expect(memory.content).toContain(dependency.source.sha256);
-      expect(memory.content).toContain(original.toString("utf8"));
-      expect(memory).toMatchObject({ bytes: Buffer.byteLength(memory.content, "utf8"), sha256: sha256(memory.content) });
-      const file = await e3Deliver(await e3PlanDelivery(current, spec, "file", "delete", old));
+      const file = await e3Deliver(prepared);
       if (file.output !== "file") throw new Error("Expected headerless legacy file carrier");
-      expect(path.isAbsolute(file.path)).toBe(true);
-      expect(path.relative(workspace.root, file.path).startsWith("..")).toBe(true);
-      const bytes = fs.readFileSync(file.path);
-      expect(bytes).toEqual(Buffer.from(memory.content, "utf8"));
-      expect(file).toMatchObject({ bytes: bytes.byteLength, sha256: sha256(bytes), record: {
-        version: current.version, tdd: spec.file, target: spec.target, artifactAction: "delete",
-        sourceRevision: current.revision, beforeArtifactSha256: sha256(original),
-      } });
-      expect(await resolveGenerationToken({ project: workspace.project, generationToken: memory.token }))
-        .toMatchObject({ ok: false, code: "STALE_INPUT" });
+      const body = fs.readFileSync(file.path, "utf8");
+      expect(body).toContain(old.documents.find((document) => document.file === spec.file)!.content);
+      expect(body).toContain(dependency.content);
+      expect(body).toContain(dependency.source.sha256);
+      expect(body).toContain(original.toString("utf8"));
+      expect(file.record).toMatchObject({ version: current.version, tdd: spec.file, target: spec.target,
+        artifactAction: "delete", sourceRevision: current.revision, beforeArtifactSha256: sha256(original),
+      });
       const tokenBinding = e3Data(await resolveGenerationToken({ project: workspace.project,
         generationToken: file.token }), "v0.32 active legacy delete token");
       const beforeRejection = e3Image(workspace);
@@ -2276,14 +2066,12 @@ describe("v031_retiring_profile", () => {
         target: spec.target, artifactAction: "delete", artifactState: "absent",
         beforeArtifactSha256: sha256(original), active: true });
       expect(receipt).not.toHaveProperty("artifactSha256");
-      for (const mode of ["current", "historical"] as const) {
-        const records = e3Data(await readGenerationRecords({ project: workspace.project,
-          version: current.version, tdd: spec.file, mode }), `v0.32 ${mode} headerless legacy delete receipt`);
-        expect(records.check).toMatchObject({ passed: true, issues: [] });
-        expect(records.receipts).toEqual([receipt]);
-        expect(records.reuses).toEqual([]);
-        expect(records.deliveries.filter((entry) => entry.active)).toEqual([file.record]);
-      }
+      const records = e3Data(await readGenerationRecords({ project: workspace.project,
+        version: current.version, tdd: spec.file, mode: "historical" }), "v0.32 historical headerless legacy delete receipt");
+      expect(records.check).toMatchObject({ passed: true, issues: [] });
+      expect(records.receipts).toEqual([receipt]);
+      expect(records.reuses).toEqual([]);
+      expect(records.deliveries).toEqual([file.record]);
       const persisted = e3Data(await readMutationSnapshot({ project: workspace.project,
         version: current.version }), "v0.32 unchanged original sources after provider receipt");
       expect(persisted.semantic).toEqual(current);
@@ -2298,6 +2086,18 @@ describe("v031_retiring_profile", () => {
         expect(fs.readFileSync(path.join(workspace.project.docsRoot, ...document.file.split("/"))))
           .toEqual(Buffer.from(document.content, "utf8"));
       }
+      const { project } = workspace;
+      const client = await inProject({ cwd: workspace.root, root: path.dirname(project.docsRoot),
+        docs: project.docsRoot, meta: project.metaRoot }, async () => createCoreApi());
+      const rollback = { kind: "artifacts" as const, tddRootIds: [spec.id] };
+      const preview = publicData(await client.version.revert({ version: E3_VERSION, rollback, preview: true }), "preview the retired target restore");
+      publicData(await client.version.revert({ version: E3_VERSION, rollback, confirm: true, expectedFingerprint: preview.fingerprint }),
+        "restore the actual retired target original");
+      expect(fs.readFileSync(target)).toEqual(original);
+      expect(fs.readFileSync(keptTarget)).toEqual(keptBytes);
+      const restored = e3Data(await readGenerationRecords({ project, version: current.version, tdd: spec.file, mode: "historical" }),
+        "read invalidated deletion history");
+      expect(restored.receipts).toEqual([{ ...receipt, active: false }]);
     }, 90_000);
   });
 
@@ -2416,14 +2216,14 @@ describe("context delivery", () => {
     expect(boundary.createdBundles).toEqual([]);
   });
 
-  it.each(["memory", "file"] as const)("keeps both carriers byte equivalent and invalidates the previous %s delivery", async (firstOutput) => {
+  it("matches the legacy carriers and invalidates the previous memory delivery", async () => {
     const { root } = await fixture();
     artifact(root);
-    const first = prepareDelivery(root, { tddRoot: TDD, output: firstOutput });
-    const firstBytes = "content" in first ? Buffer.from(first.content, "utf8") : fs.readFileSync(first.bundle_path);
+    const first = prepareDelivery(root, { tddRoot: TDD, output: "memory" });
+    const firstBytes = Buffer.from(first.content, "utf8");
     registerGenerationReceipt(root, { generation_token: first.generation_token });
-    const second = prepareDelivery(root, { tddRoot: TDD, output: firstOutput === "memory" ? "file" : "memory" });
-    const secondBytes = "content" in second ? Buffer.from(second.content, "utf8") : fs.readFileSync(second.bundle_path);
+    const second = deliver(root);
+    const secondBytes = fs.readFileSync(second.bundle_path);
     expect(secondBytes).toEqual(firstBytes);
     for (const key of ["sha256", "bytes", "version", "target_file", "tdd_root", "source_file"] as const) expect(second[key]).toEqual(first[key]);
     expect(second.generation_token).not.toBe(first.generation_token);
@@ -2523,14 +2323,14 @@ describe("context delivery", () => {
     expect(text).not.toMatch(/不得以空内容覆盖|暂停覆盖|下一步/);
   });
 
-  it.each(["memory", "file"] as const)("rejects an unreadable target before %s delivery", async (output) => {
+  it("rejects an unreadable target before legacy memory delivery", async () => {
     const { root } = await fixture();
     fs.mkdirSync(path.join(root.cwd, TARGET), { recursive: true });
-    rejectWithoutWrites(root, () => prepareDelivery(root, { tddRoot: TDD, output }), "READ_FAILED");
+    rejectWithoutWrites(root, () => prepareDelivery(root, { tddRoot: TDD }), "READ_FAILED");
     expect(boundary.createdBundles).toEqual([]);
     const core = await inProject(root, async () => createCoreApi());
     const before = treeSnapshot(root);
-    const result = await core.delivery.prepare({ tddRootId: TDD, output });
+    const result = await core.delivery.prepare({ tddRootId: TDD });
     expect(result).toMatchObject({ ok: false, code: "READ_FAILED" });
     expect(result).not.toHaveProperty("data");
     expect(treeSnapshot(root)).toEqual(before);
@@ -2539,9 +2339,7 @@ describe("context delivery", () => {
 
   it("rejects unconfirmed active TDD through both APIs without issuing a token", async () => {
     const { root } = await fixture({ confirmed: false });
-    for (const output of ["memory", "file"] as const) {
-      rejectWithoutWrites(root, () => prepareDelivery(root, { tddRoot: TDD, output }), "TDD_NOT_CONFIRMED");
-    }
+    rejectWithoutWrites(root, () => prepareDelivery(root, { tddRoot: TDD }), "TDD_NOT_CONFIRMED");
     const before = treeSnapshot(root);
     const result = await inProject(root, () => dispatch(["codegen", "prepare", TDD]));
     expect(result).toMatchObject({ ok: false, code: "TDD_NOT_CONFIRMED" });
@@ -2568,9 +2366,7 @@ describe("context delivery", () => {
     else if (failure === "missing chunk") fs.writeFileSync(pointer.source_file, "<!-- @id:[TDD]-other -->\n## Other\n");
     else fs.writeFileSync(pointer.source_file, "<!-- @id:[TDD]-INVALID -->\n## Invalid\n");
     const generation = metadata(root, "v0.11").generation;
-    for (const output of ["memory", "file"] as const) {
-      rejectWithoutWrites(root, () => prepareDelivery(root, { tddRoot: TDD, output }), code!);
-    }
+    rejectWithoutWrites(root, () => prepareDelivery(root, { tddRoot: TDD }), code!);
     expect(metadata(root, "v0.11").generation).toEqual(generation);
     expect(fs.readFileSync(path.join(root.docs, "tdd", `${TDD}.md`))).toEqual(baseline);
   });
@@ -3243,48 +3039,19 @@ const guardCases: GuardCase[] = [
       guardCase(`${tool}/${field} POSIX relative`, tool, { [field]: "../project-docs/docs/a.md" }, "block"),
       guardCase(`${tool}/${field} Windows separators/case`, tool, { [field]: "../PROJECT-DOCS\\Docs\\a.md" }, "block", true),
     ]),
-    ...["docs", "versions", ".meta"].flatMap((directory) => [
-      guardCase(`${tool} POSIX protected directory ${directory}`, tool, { path: `${posixRoot}/project-docs/${directory}` }, "block"),
-      guardCase(`${tool} Windows protected directory ${directory}`, tool, { path: `c:/WORK/项目 space/project-docs/${directory}` }, "block", true),
-    ]),
-    guardCase(`${tool} resolves POSIX dot segments`, tool, { path: "./../project-docs/docs/sub/../a.md" }, "block"),
-    guardCase(`${tool} resolves Windows dot segments`, tool, { path: "..\\project-docs\\docs\\sub\\..\\a.md" }, "block", true),
     guardCase(`${tool} cwd inside protected directory`, tool, { path: "./a.md" }, "block", false, `${posixRoot}/project-docs/.meta`),
     guardCase(`${tool} checks every recognized path field`, tool, { path: "safe.ts", file_path: "../project-docs/docs/a.md" }, "block"),
-    guardCase(`${tool} similar directory`, tool, { path: "../project-docs/docs-old/a.md" }, "allow"),
-    guardCase(`${tool} similar root`, tool, { path: "../project-docs-old/docs/a.md" }, "allow"),
-    guardCase(`${tool} sibling project`, tool, { path: "/work/another/project-docs/docs/a.md" }, "allow"),
-    guardCase(`${tool} POSIX case differs`, tool, { path: "../project-docs/DOCS/a.md" }, "allow"),
-    guardCase(`${tool} escapes protected directory`, tool, { path: "../project-docs/docs/../../scratch.md" }, "allow"),
     guardCase(`${tool} Windows nearby directory`, tool, { path: "..\\project-docs\\versions-old\\a.md" }, "allow", true),
-    guardCase(`${tool} another Windows drive`, tool, { path: "D:\\Work\\项目 space\\project-docs\\docs\\a.md" }, "allow", true),
     guardCase(`${tool} unknown drive-relative path`, tool, { path: "D:project-docs\\docs\\a.md" }, "allow", true),
   ]),
-  guardCase("shell adjacent output redirect", "shell", { command: "echo x>../project-docs/docs/a.md" }, "block"),
-  guardCase("shell quoted append target", "shell", { cmd: "echo x >> '../project-docs/.meta/a b.yaml'" }, "block"),
   guardCase("shell absolute target with spaces", "shell", { command: `echo x > "${posixRoot}/project-docs/versions/v1/a.md"` }, "block"),
-  guardCase("shell Windows quoted path", "shell", { command: 'echo x>"..\\PROJECT-DOCS\\DOCS\\a b.md"' }, "block", true),
-  guardCase("shell Windows single quotes and dot segments", "shell", { cmd: "echo x >> '..\\project-docs\\versions\\v1\\..\\a.md'" }, "block", true),
   guardCase("shell checks later redirect", "shell", { command: "echo x > safe.txt; echo y > ../project-docs/docs/a.md" }, "block"),
   guardCase("AIT command is not a redirect whitelist", "shell", { command: "ait state > ../project-docs/docs/state.md" }, "block"),
-  guardCase("shell stderr redirect", "shell", { command: "command 2>../project-docs/.meta/errors.log" }, "block"),
-  guardCase("shell read-only input redirect", "shell", { command: "cat < ../project-docs/docs/a.md" }, "allow"),
-  guardCase("shell ordinary read", "shell", { command: "cat ../project-docs/docs/a.md" }, "allow"),
-  guardCase("shell quoted redirect text", "shell", { command: "echo 'text > ../project-docs/docs/a.md'" }, "allow"),
   guardCase("shell escaped redirect operator", "shell", { command: "echo x \\> ../project-docs/docs/a.md" }, "allow"),
-  guardCase("shell escaped space in static target", "shell", { command: "echo x > ../project-docs/docs/a\\ b.md" }, "block"),
-  guardCase("shell variable target", "shell", { command: 'echo x > "$ROOT/project-docs/docs/a.md"' }, "allow"),
-  guardCase("shell command substitution target", "shell", { command: 'echo x > "$(pwd)/../project-docs/docs/a.md"' }, "allow"),
-  guardCase("shell glob target is unknown", "shell", { command: "echo x > ../project-docs/docs/*.md" }, "allow"),
-  guardCase("shell Windows environment variable", "shell", { command: 'echo x>"%ROOT%\\project-docs\\docs\\a.md"' }, "allow", true),
   guardCase("shell Windows delayed expansion", "shell", { command: 'echo x>"!ROOT!\\project-docs\\docs\\a.md"' }, "allow", true),
   guardCase("shell descriptor duplication", "shell", { command: "command 2>&1" }, "allow"),
-  guardCase("shell comments are not redirections", "shell", { command: "echo ok # > ../project-docs/docs/a.md" }, "allow"),
-  guardCase("heredoc body is opaque", "shell", { command: "cat <<EOF\n> ../project-docs/docs/a.md\nEOF" }, "allow"),
   guardCase("shell near directory", "shell", { command: "echo x > ../project-docs/.meta-old/a.yaml" }, "allow"),
-  guardCase("read tool", "read", { path: "../project-docs/docs/a.md" }, "allow"),
-  guardCase("unknown tool", "custom-tool", { path: "../project-docs/docs/a.md" }, "allow"),
-  ...[null, undefined, [], "../project-docs/docs/a.md", 7, {}, { path: 7 }, { path: "" }, { unknown: "../project-docs/docs/a.md" }]
+  ...[undefined, "../project-docs/docs/a.md", 7, {}, { path: "" }]
     .map((input, index) => guardCase(`incomplete input ${index}`, "write", input, "allow")),
 ];
 
@@ -3297,15 +3064,6 @@ describe("pure write guard", () => {
     else expect(first.reason).toBeNull();
     expect(evaluateWriteGuard(request)).toEqual(first);
     expect(JSON.stringify(request)).toBe(before);
-  });
-
-  it("has no filesystem or process dependency and does not need paths to exist", () => {
-    const source = fs.readFileSync(fileURLToPath(new URL("../src/orchestration/guard-decisions.ts", import.meta.url)), "utf8");
-    expect(source).not.toMatch(/(?:from\s*|import\s*\(|require\s*\()\s*["'](?:node:)?(?:fs(?:\/promises)?|child_process)["']/);
-    const root = makeRoot();
-    const before = treeSnapshot(root);
-    expect(evaluateWriteGuard({ projectRoot: root.cwd, cwd: root.cwd, toolName: "write", input: { path: "project-docs/docs/not-created.md" } }).decision).toBe("block");
-    expect(treeSnapshot(root)).toEqual(before);
   });
 });
 

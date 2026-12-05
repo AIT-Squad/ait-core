@@ -417,292 +417,6 @@ function writeVersionMetadata(
 	);
 }
 
-describe("keyword_search 命中", () => {
-	it("多 chunk 命中，含 chunkId/file/heading/匹配行，按 (file, chunkId, 行号) 稳定排序", () => {
-		const root = makeProject((projDocs) => {
-			// beta 物理位置在 alpha 之前，但排序应按 chunkId：alpha 先于 beta。
-			writeFile(
-				path.join(projDocs, "docs", "fsd", "a.md"),
-				[
-					"# FSD A",
-					"<!-- @id:[FSD]-beta -->",
-					"## Beta heading",
-					"beta has a portal.",
-					"<!-- @id:[FSD]-alpha -->",
-					"## Alpha heading",
-					"The PORTAL opens here.",
-					"nothing here.",
-					"portal closes too.",
-				].join("\n"),
-			);
-			writeFile(
-				path.join(projDocs, "docs", "prd", "p.md"),
-				[
-					"# PRD",
-					"<!-- @id:[PRD]-alpha -->",
-					"## PRD Alpha",
-					"A portal requirement.",
-				].join("\n"),
-			);
-		});
-
-		const hits = searchChunks(root, "portal");
-
-		const expected: SearchHit[] = [
-			{
-				chunkId: "[FSD]-alpha",
-				file: "docs/fsd/a.md",
-				heading: "Alpha heading",
-				version: null,
-				matches: [
-					{ line: 7, text: "The PORTAL opens here." },
-					{ line: 9, text: "portal closes too." },
-				],
-			},
-			{
-				chunkId: "[FSD]-beta",
-				file: "docs/fsd/a.md",
-				heading: "Beta heading",
-				version: null,
-				matches: [{ line: 4, text: "beta has a portal." }],
-			},
-			{
-				chunkId: "[PRD]-alpha",
-				file: "docs/prd/p.md",
-				heading: "PRD Alpha",
-				version: null,
-				matches: [{ line: 4, text: "A portal requirement." }],
-			},
-		];
-		expect(hits).toEqual(expected);
-	});
-
-	it("大小写不敏感：大小写变体 query 命中相同集合", () => {
-		const root = makeProject((projDocs) => {
-			writeFile(
-				path.join(projDocs, "docs", "fsd", "a.md"),
-				[
-					"<!-- @id:[FSD]-alpha -->",
-					"## Alpha heading",
-					"The PORTAL opens here.",
-				].join("\n"),
-			);
-		});
-
-		const lower = searchChunks(root, "portal");
-		const mixed = searchChunks(root, "PoRtAl");
-		expect(mixed).toEqual(lower);
-		expect(lower).toHaveLength(1);
-		expect(lower[0]?.matches).toEqual([
-			{ line: 3, text: "The PORTAL opens here." },
-		]);
-	});
-});
-
-describe("keyword_search scope", () => {
-	const withVersionWorkspace = (projDocs: string): void => {
-		writeFile(
-			path.join(projDocs, "docs", "fsd", "a.md"),
-			[
-				"<!-- @id:[FSD]-alpha -->",
-				"## Alpha heading",
-				"portal baseline.",
-			].join("\n"),
-		);
-		writeFile(
-			path.join(projDocs, "versions", "v9.9", "fsd", "a.md"),
-			[
-				"<!-- @id:[FSD]-alpha -->",
-				"## Alpha heading v2",
-				"portal version edit.",
-			].join("\n"),
-		);
-	};
-
-	it("scope=baseline（含缺省）只查 docs/，不含版本命中", () => {
-		const root = makeProject(withVersionWorkspace);
-
-		const explicit = searchChunks(root, "portal", { scope: "baseline" });
-		const implicit = searchChunks(root, "portal");
-		expect(implicit).toEqual(explicit);
-		expect(explicit).toEqual([
-			{
-				chunkId: "[FSD]-alpha",
-				file: "docs/fsd/a.md",
-				heading: "Alpha heading",
-				version: null,
-				matches: [{ line: 3, text: "portal baseline." }],
-			},
-		]);
-	});
-
-	it("scope=all 追加版本工作区命中并标注 version 来源", () => {
-		const root = makeProject(withVersionWorkspace);
-
-		const hits = searchChunks(root, "portal", { scope: "all" });
-		expect(hits).toEqual([
-			{
-				chunkId: "[FSD]-alpha",
-				file: "docs/fsd/a.md",
-				heading: "Alpha heading",
-				version: null,
-				matches: [{ line: 3, text: "portal baseline." }],
-			},
-			{
-				chunkId: "[FSD]-alpha",
-				file: "versions/v9.9/fsd/a.md",
-				heading: "Alpha heading v2",
-				version: "v9.9",
-				matches: [{ line: 3, text: "portal version edit." }],
-			},
-		]);
-	});
-});
-
-describe("keyword_search 边界", () => {
-	it("空/纯空白 query 结构化拒绝（SearchError, SEARCH_EMPTY_QUERY）", () => {
-		const root = makeProject((projDocs) => {
-			writeFile(
-				path.join(projDocs, "docs", "fsd", "a.md"),
-				["<!-- @id:[FSD]-alpha -->", "## Alpha heading", "portal."].join("\n"),
-			);
-		});
-
-		for (const query of ["", "   ", "\t\n "]) {
-			let err: unknown = null;
-			try {
-				searchChunks(root, query);
-			} catch (e) {
-				err = e;
-			}
-			expect(err).toBeInstanceOf(SearchError);
-			expect((err as SearchError).code).toBe("SEARCH_EMPTY_QUERY");
-		}
-	});
-
-	it("无命中返回空数组（不报错）", () => {
-		const root = makeProject((projDocs) => {
-			writeFile(
-				path.join(projDocs, "docs", "fsd", "a.md"),
-				["<!-- @id:[FSD]-alpha -->", "## Alpha heading", "portal."].join("\n"),
-			);
-		});
-
-		expect(searchChunks(root, "no-such-keyword")).toEqual([]);
-	});
-
-	it("无活动版本时 scope=all 等同 baseline（不报错）", () => {
-		const root = makeProject((projDocs) => {
-			// 不创建 versions/ 目录。
-			writeFile(
-				path.join(projDocs, "docs", "fsd", "a.md"),
-				["<!-- @id:[FSD]-alpha -->", "## Alpha heading", "portal."].join("\n"),
-			);
-		});
-
-		const all = searchChunks(root, "portal", { scope: "all" });
-		expect(all).toEqual(searchChunks(root, "portal", { scope: "baseline" }));
-		expect(all.every((h) => h.version === null)).toBe(true);
-	});
-});
-
-describe("keyword_search regexp", () => {
-	/**
-	 * 语料：同一文件内既含大小写变体的普通词，也含形如版本号的文本，
-	 * 使"字面量无命中、正则有命中"与"大小写不敏感"两态可在同一 fixture 上对照。
-	 */
-	const withRegexpCorpus = (projDocs: string): void => {
-		writeFile(
-			path.join(projDocs, "docs", "fsd", "a.md"),
-			[
-				"<!-- @id:[FSD]-alpha -->",
-				"## Alpha heading",
-				"THE PORTAL opens here.",
-				"portal closes too.",
-				"version v9.9 shipped.",
-				"UPGRADE V10.1 now.",
-			].join("\n"),
-		);
-	};
-
-	it("同一 query 下正则命中与字面量命中不同", () => {
-		const root = makeProject(withRegexpCorpus);
-
-		// 字面量：语料中不存在 "v\d+\.\d+" 这段字符序列，故无命中。
-		expect(searchChunks(root, "v\\d+\\.\\d+")).toEqual([]);
-
-		// 正则：同一 query 解释为模式后命中两行版本号文本。
-		expect(searchChunks(root, "v\\d+\\.\\d+", { regexp: true })).toEqual([
-			{
-				chunkId: "[FSD]-alpha",
-				file: "docs/fsd/a.md",
-				heading: "Alpha heading",
-				version: null,
-				matches: [
-					{ line: 5, text: "version v9.9 shipped." },
-					{ line: 6, text: "UPGRADE V10.1 now." },
-				],
-			},
-		]);
-
-		// 反向对照：不含元字符的 query 两态一致，差异只来自正则解释。
-		expect(searchChunks(root, "portal", { regexp: true })).toEqual(
-			searchChunks(root, "portal"),
-		);
-	});
-
-	it("regexp 模式仍大小写不敏感", () => {
-		const root = makeProject(withRegexpCorpus);
-
-		const upper = searchChunks(root, "PORTAL", { regexp: true });
-		const lower = searchChunks(root, "portal", { regexp: true });
-		expect(lower).toEqual(upper);
-		expect(upper).toHaveLength(1);
-		expect(upper[0]?.matches).toEqual([
-			{ line: 3, text: "THE PORTAL opens here." },
-			{ line: 4, text: "portal closes too." },
-		]);
-
-		// 模式内部大小写变体同样不敏感：小写模式命中全大写文本。
-		const versionHits = searchChunks(root, "v\\d+\\.\\d+", { regexp: true });
-		expect(versionHits[0]?.matches.map((m) => m.line)).toEqual([5, 6]);
-	});
-
-	it("非法正则抛 SearchError(INVALID_REGEXP)，不返回部分结果", () => {
-		const root = makeProject(withRegexpCorpus);
-
-		for (const query of ["(", "*portal", "[unclosed"]) {
-			let err: unknown = null;
-			try {
-				searchChunks(root, query, { regexp: true });
-			} catch (e) {
-				err = e;
-			}
-			expect(err).toBeInstanceOf(SearchError);
-			expect((err as SearchError).code).toBe("INVALID_REGEXP");
-			// 未抛错时 err 保持 null，上面两条断言即失败，不会误判为通过。
-			expect(err).not.toBeNull();
-		}
-	});
-
-	it("空/纯空白 query 在 regexp 模式下仍优先报 SEARCH_EMPTY_QUERY", () => {
-		const root = makeProject(withRegexpCorpus);
-
-		for (const query of ["", "   ", "\t\n "]) {
-			let err: unknown = null;
-			try {
-				searchChunks(root, query, { regexp: true });
-			} catch (e) {
-				err = e;
-			}
-			expect(err).toBeInstanceOf(SearchError);
-			// 空白被视为空 query 而非非法正则。
-			expect((err as SearchError).code).toBe("SEARCH_EMPTY_QUERY");
-			expect(err).not.toBeNull();
-		}
-	});
-});
-
 describe("quality_search_tests | 严格快照、只读边界与故障观察", () => {
 	it("canonical codec 与 production reader 往返真实 UTF-8/CRLF 字节", async () => {
 		const fixture = await makeStrictSearchFixture();
@@ -767,6 +481,65 @@ describe("quality_search_tests | 严格快照、只读边界与故障观察", ()
 });
 
 describe("unit_keyword_search | 新快照检索与 legacy 当前版本事实", () => {
+	it("legacy 多 chunk 命中，含 chunkId/file/heading/匹配行，按 (file, chunkId, 行号) 稳定排序", () => {
+		const root = makeProject((projDocs) => {
+			// beta 物理位置在 alpha 之前，但排序应按 chunkId：alpha 先于 beta。
+			writeFile(
+				path.join(projDocs, "docs", "fsd", "a.md"),
+				[
+					"# FSD A",
+					"<!-- @id:[FSD]-beta -->",
+					"## Beta heading",
+					"beta has a portal.",
+					"<!-- @id:[FSD]-alpha -->",
+					"## Alpha heading",
+					"The PORTAL opens here.",
+					"nothing here.",
+					"portal closes too.",
+				].join("\n"),
+			);
+			writeFile(
+				path.join(projDocs, "docs", "prd", "p.md"),
+				[
+					"# PRD",
+					"<!-- @id:[PRD]-alpha -->",
+					"## PRD Alpha",
+					"A portal requirement.",
+				].join("\n"),
+			);
+		});
+
+		const hits = searchChunks(root, "portal");
+
+		const expected: SearchHit[] = [
+			{
+				chunkId: "[FSD]-alpha",
+				file: "docs/fsd/a.md",
+				heading: "Alpha heading",
+				version: null,
+				matches: [
+					{ line: 7, text: "The PORTAL opens here." },
+					{ line: 9, text: "portal closes too." },
+				],
+			},
+			{
+				chunkId: "[FSD]-beta",
+				file: "docs/fsd/a.md",
+				heading: "Beta heading",
+				version: null,
+				matches: [{ line: 4, text: "beta has a portal." }],
+			},
+			{
+				chunkId: "[PRD]-alpha",
+				file: "docs/prd/p.md",
+				heading: "PRD Alpha",
+				version: null,
+				matches: [{ line: 4, text: "A portal requirement." }],
+			},
+		];
+		expect(hits).toEqual(expected);
+	});
+
 	it("新接口逐行返回 flat {source,line,text}，legacy 接口保持 chunk 分组 matches", async () => {
 		const fixture = await makeStrictSearchFixture();
 		const result = searchSpecContent({ snapshot: fixture.snapshot, query: "PoRtAl" });
@@ -806,7 +579,8 @@ describe("unit_keyword_search | 新快照检索与 legacy 当前版本事实", (
 		if (!result.ok) throw new Error(result.error);
 		expect(Object.keys(result.data.hits[0] ?? {}).sort()).toEqual(["line", "source", "text"]);
 
-		expect(searchChunks(legacyRoot(fixture.project), "portal")).toEqual([
+		const legacy = legacyRoot(fixture.project);
+		const grouped: SearchHit[] = [
 			{
 				chunkId: "[FSD]-search",
 				file: "docs/fsd/zeta.md",
@@ -829,16 +603,28 @@ describe("unit_keyword_search | 新快照检索与 legacy 当前版本事实", (
 				version: null,
 				matches: [{ line: 3, text: "portal implementation 保留混合换行。" }],
 			},
-		]);
+		];
+		expect(searchChunks(legacy, "PoRtAl")).toEqual(grouped);
+		expect(searchChunks(legacy, "PoRtAl", { scope: "all" })).toEqual(grouped);
+
+		const chinese = "已启用";
+		expect(searchSpecContent({ snapshot: fixture.snapshot, query: chinese })).toEqual({
+			ok: true,
+			data: { hits: expected.filter((hit) => hit.text.includes(chinese)) },
+		});
+		expect(searchChunks(legacy, chinese)).toEqual(
+			grouped.filter((hit) => hit.chunkId === "[PRD]-search"),
+		);
 	});
 
 	it("literal 与 regexp 语义独立，regexp 大小写不敏感且按真实文件行排序", async () => {
 		const { snapshot } = await makeStrictSearchFixture();
-		expect(searchSpecContent({ snapshot, query: "v\\d+\\.\\d+" })).toEqual({
+		const query = "v\\d+\\.\\d+";
+		expect(searchSpecContent({ snapshot, query })).toEqual({
 			ok: true,
 			data: { hits: [] },
 		});
-		expect(searchSpecContent({ snapshot, query: "v\\d+\\.\\d+", regexp: true }))
+		expect(searchSpecContent({ snapshot, query, regexp: true }))
 			.toEqual({
 				ok: true,
 				data: {
@@ -866,6 +652,33 @@ describe("unit_keyword_search | 新快照检索与 legacy 当前版本事实", (
 					],
 				},
 			});
+
+		const legacy = makeProject((projDocs) => {
+			writeFile(
+				path.join(projDocs, "docs", "fsd", "a.md"),
+				[
+					"<!-- @id:[FSD]-alpha -->",
+					"## Alpha heading",
+					"THE PORTAL opens here.",
+					"portal closes too.",
+					"version v9.9 shipped.",
+					"UPGRADE V10.1 now.",
+				].join("\n"),
+			);
+		});
+		expect(searchChunks(legacy, query)).toEqual([]);
+		expect(searchChunks(legacy, query, { regexp: true })).toEqual([
+			{
+				chunkId: "[FSD]-alpha",
+				file: "docs/fsd/a.md",
+				heading: "Alpha heading",
+				version: null,
+				matches: [
+					{ line: 5, text: "version v9.9 shipped." },
+					{ line: 6, text: "UPGRADE V10.1 now." },
+				],
+			},
+		]);
 	});
 
 	it("layers 省略为全量、空数组为空，选择层去重且不改变稳定排序", async () => {
@@ -948,6 +761,48 @@ describe("unit_keyword_search | 新快照检索与 legacy 当前版本事实", (
 		expect(current.hits.every((hit) => !hit.source.chunk.includes("history"))).toBe(true);
 	});
 
+	it("legacy baseline/default 只查 docs，all 兼容唯一无元数据工作区", () => {
+		const root = makeProject((projDocs) => {
+			writeFile(
+				path.join(projDocs, "docs", "fsd", "a.md"),
+				[
+					"<!-- @id:[FSD]-alpha -->",
+					"## Alpha heading",
+					"portal baseline.",
+				].join("\n"),
+			);
+			writeFile(
+				path.join(projDocs, "versions", "v9.9", "fsd", "a.md"),
+				[
+					"<!-- @id:[FSD]-alpha -->",
+					"## Alpha heading v2",
+					"portal version edit.",
+				].join("\n"),
+			);
+		});
+		const baseline: SearchHit[] = [
+			{
+				chunkId: "[FSD]-alpha",
+				file: "docs/fsd/a.md",
+				heading: "Alpha heading",
+				version: null,
+				matches: [{ line: 3, text: "portal baseline." }],
+			},
+		];
+		expect(searchChunks(root, "portal")).toEqual(baseline);
+		expect(searchChunks(root, "portal", { scope: "baseline" })).toEqual(baseline);
+		expect(searchChunks(root, "portal", { scope: "all" })).toEqual([
+			...baseline,
+			{
+				chunkId: "[FSD]-alpha",
+				file: "versions/v9.9/fsd/a.md",
+				heading: "Alpha heading v2",
+				version: "v9.9",
+				matches: [{ line: 3, text: "portal version edit." }],
+			},
+		]);
+	});
+
 	it("legacy scope=all 使用唯一未合入事实，不选择编号更高的 merged 工作区", () => {
 		const root = makeProject((projDocs) => {
 			writeFile(
@@ -995,6 +850,27 @@ describe("unit_keyword_search | 新快照检索与 legacy 当前版本事实", (
 		expect(() => searchChunks(missing, "portal", { scope: "all" })).toThrowError(
 			expect.objectContaining({ code: "SOURCE_MISSING" }),
 		);
+	});
+
+	it("legacy 在定位来源前抛出带错误码的 SearchError", () => {
+		const root = makeProject((projDocs) => {
+			writeVersionMetadata(projDocs, "v3.0", { phase: "fsd-creating", mergedAt: null });
+		});
+		for (const { query, regexp, code } of [
+			{ query: "", regexp: false, code: "SEARCH_EMPTY_QUERY" },
+			{ query: "   ", regexp: false, code: "SEARCH_EMPTY_QUERY" },
+			{ query: "\t\n ", regexp: true, code: "SEARCH_EMPTY_QUERY" },
+			{ query: "(", regexp: true, code: "INVALID_REGEXP" },
+		]) {
+			let error: unknown;
+			try {
+				searchChunks(root, query, { scope: "all", regexp });
+			} catch (thrown) {
+				error = thrown;
+			}
+			expect(error).toBeInstanceOf(SearchError);
+			expect(error).toHaveProperty("code", code);
+		}
 	});
 
 	it("legacy malformed metadata 明确 SOURCE_INVALID，不回退猜目录", () => {

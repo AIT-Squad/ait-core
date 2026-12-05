@@ -320,7 +320,7 @@ function preserveUserChanges(directory: string, label: string): () => void {
 }
 
 
-async function commitObservedDocumentTree(input: Project.CommitSpecificationCheckpointInput): Promise<Project.Binding> {
+async function observeDocumentCommit(input: Project.CommitSpecificationCheckpointInput) {
   const trace = path.join(temporaryRoot("ait-repository-history-trace-"), "git-events.jsonl");
   const previous = process.env.GIT_TRACE2_EVENT;
   setEnvironment("GIT_TRACE2_EVENT", trace.replaceAll("\\", "/"));
@@ -328,8 +328,6 @@ async function commitObservedDocumentTree(input: Project.CommitSpecificationChec
     if (previous === undefined) clearEnvironment("GIT_TRACE2_EVENT");
     else setEnvironment("GIT_TRACE2_EVENT", previous);
   });
-  const binding = data(result, "commit the approved document batch");
-
   const events = fs.readFileSync(trace, "utf8").trimEnd().split(/\r?\n/u).map((line) => JSON.parse(line) as {
     event: string;
     sid: string;
@@ -337,6 +335,12 @@ async function commitObservedDocumentTree(input: Project.CommitSpecificationChec
     argv?: string[];
   });
   const commands = events.filter(({ event }) => event === "cmd_name");
+  return { result, events, commands };
+}
+
+async function commitObservedDocumentTree(input: Project.CommitSpecificationCheckpointInput): Promise<Project.Binding> {
+  const { result, events, commands } = await observeDocumentCommit(input);
+  const binding = data(result, "commit the approved document batch");
   const adds = commands.filter(({ name }) => name === "add");
   expect(adds).toHaveLength(1);
   expect(events.find(({ event, sid }) => event === "start" && sid === adds[0]!.sid)?.argv)
@@ -477,6 +481,57 @@ describe("unit_repository_history", () => {
     expect(gitBuffer(docs, ["ls-files", "--stage", "-z", "--", STAGED_PATH])).toEqual(outsideIndex);
     expect(gitBuffer(docs, ["show", `${docsCommit}:${STAGED_PATH}`])).toEqual(Buffer.from("docs-staged-a\n"));
     checkUserChanges();
+  });
+
+  it("rejects a local document path conflict before writing to either repository", { timeout: 180_000 }, async () => {
+    const { root, docsRepository: docs, hostA, project } = createFixture();
+    writeFile(docs, METADATA_PATH, versionMetadata(HISTORICAL_VERSION, hostA));
+    preserveUserChanges(root, "host document conflict");
+    preserveUserChanges(docs, "docs document conflict");
+    const blockingFile = "docs/approved/unselected file";
+    const approved = blockingFile + "/approved.txt";
+    writeFile(docs, blockingFile, "user owns this path\n");
+
+    const readRefs = () => [root, docs].map((cwd) => ({
+      head: fs.readFileSync(path.join(cwd, ".git", "HEAD")),
+      refs: gitBuffer(cwd, ["show-ref", "--head"]),
+    }));
+    const readIndexes = () => [root, docs].map((cwd) => fs.readFileSync(path.join(cwd, ".git", "index")));
+    const readWorktree = () => {
+      const files = new Map<string, Buffer>();
+      const visit = (directory: string): void => {
+        for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+          if (entry.name === ".git") continue;
+          const absolute = path.join(directory, entry.name);
+          if (entry.isDirectory()) visit(absolute);
+          else if (entry.isFile()) files.set(path.relative(root, absolute), fs.readFileSync(absolute));
+        }
+      };
+      visit(root);
+      return files;
+    };
+    const refsBefore = readRefs();
+    const indexesBefore = readIndexes();
+    const worktreeBefore = readWorktree();
+
+    const { result, commands } = await observeDocumentCommit({
+      project, docsPaths: [METADATA_PATH, approved], binding: { hostCommit: hostA },
+      message: "reject overlapping approved path", version: HISTORICAL_VERSION, metadataPath: METADATA_PATH,
+    });
+    const error = `Selected path conflicts with an unselected user path: ${approved}`;
+    expect(result).toEqual({
+      ok: false, code: "REVERT_PRECHECK_FAILED", error, details: {
+        effect: "none", retryable: false,
+        issues: [{ code: "REVERT_PRECHECK_FAILED", message: error, severity: "block", file: approved }],
+      },
+    });
+    const writes = new Set(["read-tree", "add", "write-tree", "hash-object", "mktree", "commit-tree",
+      "update-index", "update-ref", "checkout-index", "tag"]);
+    expect(commands).toContainEqual(expect.objectContaining({ name: "show-ref" }));
+    expect(commands.filter(({ name }) => name !== undefined && writes.has(name))).toEqual([]);
+    expect(readRefs()).toEqual(refsBefore);
+    expect(readIndexes()).toEqual(indexesBefore);
+    expect(readWorktree()).toEqual(worktreeBefore);
   });
 
   it("rejects an empty approval and tags the existing commit when approved documents are unchanged", { timeout: 180_000 }, async () => {

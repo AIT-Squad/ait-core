@@ -105,7 +105,6 @@ interface FreshReaderSummary {
 }
 
 function unwrap<T>(result: Protocol.Result<T>): T {
-  expect(result.ok).toBe(true);
   if (!result.ok) throw new Error(result.error);
   return result.data;
 }
@@ -353,28 +352,35 @@ function makeScopedRecord<V extends EvidenceVersion>(
   };
 }
 
-function copyRecord(
-  value: EvidenceRecord,
-  changes: Partial<
-    Omit<EvidenceRecord, "payload" | "manifest">
-  > & {
-    payload?: Uint8Array;
-    manifest?: Manifest;
-  } = {},
+function makeRoundRecord(
+  fixture: Fixture,
+  purpose: AcceptanceRoundPurpose,
+  roundId: string,
+  id: string,
+  recordedAt: string,
+  execution: {
+    run: string;
+    outcome: "passed" | "failed";
+    prerequisiteRecordIds: string[];
+  },
 ): EvidenceRecord {
-  return {
-    id: changes.id ?? value.id,
-    kind: changes.kind ?? value.kind,
-    schema: changes.schema ?? value.schema,
-    version: changes.version ?? value.version,
-    recordedAt: changes.recordedAt ?? value.recordedAt,
-    payload: new Uint8Array(changes.payload ?? value.payload),
-    payloadHash: changes.payloadHash ?? value.payloadHash,
-    manifest:
-      changes.manifest === undefined
-        ? copyManifest(value.manifest)
-        : copyManifest(changes.manifest),
-  };
+  const sources = makeManifest(fixture);
+  return makeRecord(fixture, "acceptance", id, {
+    recordedAt,
+    payload: Buffer.from(JSON.stringify(execution), "utf8"),
+    manifest: manifestFromSources([
+      ...sources.sources,
+      {
+        kind: "command",
+        id: `acceptance-round:${purpose}:${roundId}`,
+        view: "current",
+        projection: "record",
+        version: { kind: "version", id: VERSION },
+        state: "loaded",
+        sha256: sources.fingerprint,
+      },
+    ]),
+  });
 }
 
 function evidenceScopeKey(version: EvidenceVersion): string {
@@ -539,6 +545,7 @@ async function appendRecord(
 async function withFailedBusinessRename<T>(
   target: string,
   work: () => Promise<T>,
+  observeFailure?: (completedRenames: readonly string[]) => void,
 ): Promise<{ result: T; failures: number }> {
   const promises = mutableFs.promises as unknown as Record<string, unknown>;
   const descriptor = Object.getOwnPropertyDescriptor(promises, "rename");
@@ -546,6 +553,8 @@ async function withFailedBusinessRename<T>(
     throw new Error("node:fs promises.rename is unavailable");
   }
   const original = descriptor.value as typeof fs.promises.rename;
+  const targetPath = path.resolve(target);
+  const completedRenames: string[] = [];
   let failures = 0;
   Object.defineProperty(promises, "rename", {
     ...descriptor,
@@ -553,17 +562,19 @@ async function withFailedBusinessRename<T>(
       if (
         failures === 0 &&
         path.basename(String(source)).startsWith(".tmp-") &&
-        path.resolve(String(destination)) === path.resolve(target)
+        path.resolve(String(destination)) === targetPath
       ) {
         failures += 1;
+        observeFailure?.(completedRenames);
         const error = new Error(
-          "EACCES: injected evidence record rename failure",
+          "EACCES: injected evidence rename failure",
         ) as NodeJS.ErrnoException;
         error.code = "EACCES";
         error.syscall = "rename";
         throw error;
       }
       await original(source, destination);
+      completedRenames.push(String(destination));
     },
   });
   try {
@@ -1004,20 +1015,6 @@ describe("module_evidence_registry_evidence_registry_tests", () => {
       },
     ]);
     expect(fs.readFileSync(recordPath)).toEqual(originalRecordBytes);
-    expect(
-      proposeRecord({
-        project: fixture.project,
-        record: copyRecord(record),
-        existing: inactive,
-      }),
-    ).toEqual({
-      ok: true,
-      data: {
-        scope: { root: fixture.project.cwd },
-        changes: [],
-      },
-    });
-
     const restarted = readInFreshProcess(fixture, VERSION, "review");
     expect(restarted.ok).toBe(true);
     expect(restarted.data).toMatchObject({
@@ -1138,91 +1135,74 @@ describe("module_evidence_registry_evidence_registry_tests", () => {
     ).toBe(false);
   });
 
-  it("rolls back the updated index when the appended record write fails and preserves old history byte-for-byte", async () => {
+  it("preserves existing acceptance history when the append fails at the index or record rename", async () => {
     const fixture = makeFixture();
-    const oldRecord = makeRecord(
-      fixture,
-      "acceptance",
-      "acceptance-history-old-0001",
+    const { project } = fixture;
+    const kind = "acceptance";
+    const purpose = "version.confirm";
+    const roundId = "append-faults";
+    const oldRecord = makeRoundRecord(
+      fixture, purpose, roundId, "acceptance-history-old-0001",
+      "2026-11-06T00:00:00.000Z",
+      { run: "shared-unit", outcome: "passed", prerequisiteRecordIds: [] },
     );
     const oldSnapshot = await appendRecord(fixture, oldRecord);
-    const ledgerRoot = absoluteFromRelative(
-      fixture,
-      ledgerBaseRelative("acceptance"),
+    const unrelated = makeRecord(fixture, "generation", "generation-unrelated-to-append");
+    const unrelatedSnapshot = await appendRecord(fixture, unrelated);
+    const newRecord = makeRoundRecord(
+      fixture, purpose, roundId, "acceptance-history-new-0001",
+      "2026-11-06T00:00:02.000Z",
+      { run: "module", outcome: "passed", prerequisiteRecordIds: [oldRecord.id] },
     );
-    const oldTree = snapshotFiles(ledgerRoot);
-    const oldRecordBytes = fs.readFileSync(
-      absoluteFromRelative(
-        fixture,
-        recordRelative(oldRecord.kind, oldRecord.id),
-      ),
-    );
+    const proposal = unwrap(proposeTransition({
+      project, existing: oldSnapshot, append: [newRecord, oldRecord], invalidations: [],
+    }));
+    const recordFile = recordRelative(kind, newRecord.id);
+    const indexFile = oldSnapshot.index.path;
+    expect(proposal.changes.map(({ path }) => path)).toEqual([recordFile, indexFile]);
+    const indexWrite = proposal.changes.find(({ path }) => path === indexFile);
+    if (indexWrite?.action !== "write") throw new Error("Expected an acceptance index write");
+    const indexPath = absoluteFromRelative(fixture, indexFile);
+    const indexBefore = fs.readFileSync(indexPath);
+    const indexAfter = Buffer.from(indexWrite.bytes);
+    expect(indexAfter).not.toEqual(indexBefore);
+    const treeBefore = snapshotFiles(fixture.root);
+    const pathsBefore = fs.readdirSync(fixture.root, { recursive: true }).sort();
 
-    const newRecord = makeRecord(
-      fixture,
-      "acceptance",
-      "acceptance-history-new-0001",
-      {
-        recordedAt: "2026-11-06T00:00:02.000Z",
-        payload: Buffer.from("new-append-that-must-rollback", "utf8"),
-      },
-    );
-    const proposal = unwrap(
-      proposeRecord({
-        project: fixture.project,
-        record: newRecord,
-        existing: oldSnapshot,
-      }),
-    );
-    expect(proposal.changes.map((change) => change.path)).toEqual([
-      recordRelative(newRecord.kind, newRecord.id),
-      indexRelative(newRecord.kind),
-    ]);
-    const faulted = await withFailedBusinessRename(
-      absoluteFromRelative(
-        fixture,
-        recordRelative(newRecord.kind, newRecord.id),
-      ),
-      () => commitWriteSet({ writeSet: proposal }),
-    );
-    expect(faulted.failures).toBe(1);
-    expect(faulted.result).toMatchObject({
-      ok: false,
-      code: "WRITE_FAILED",
-      error: expect.stringContaining("EACCES: injected evidence record rename failure"),
-      details: {
-        effect: "rolled-back",
-        retryable: false,
-        issues: [
-          { code: "WRITE_FAILED", severity: "block" },
-        ],
-      },
-    });
-    expect(snapshotFiles(ledgerRoot)).toEqual(oldTree);
-    expect(
-      fs.readFileSync(
-        absoluteFromRelative(
-          fixture,
-          recordRelative(oldRecord.kind, oldRecord.id),
-        ),
-      ),
-    ).toEqual(oldRecordBytes);
-    expect(
-      fs.existsSync(
-        absoluteFromRelative(
-          fixture,
-          recordRelative(newRecord.kind, newRecord.id),
-        ),
-      ),
-    ).toBe(false);
+    for (const { file, effect, renamesBeforeFailure, indexAtFailure } of [
+      { file: indexFile, effect: "none", renamesBeforeFailure: [], indexAtFailure: indexBefore },
+      { file: recordFile, effect: "rolled-back", renamesBeforeFailure: [indexPath], indexAtFailure: indexAfter },
+    ]) {
+      const observations: Array<{ renames: string[]; indexBytes: Buffer }> = [];
+      const faulted = await withFailedBusinessRename(
+        absoluteFromRelative(fixture, file),
+        () => commitWriteSet({ writeSet: proposal }),
+        (renames) => observations.push({ renames: [...renames], indexBytes: fs.readFileSync(indexPath) }),
+      );
+      expect(faulted.failures).toBe(1);
+      const message = `Unable to write ${file}: EACCES: injected evidence rename failure`;
+      expect(faulted.result).toEqual({
+        ok: false,
+        code: "WRITE_FAILED",
+        error: message,
+        details: { effect, retryable: false, issues: [
+          { code: "WRITE_FAILED", severity: "block", message, file },
+        ] },
+      });
+      expect(observations).toEqual([{ renames: renamesBeforeFailure, indexBytes: indexAtFailure }]);
+      expect(fs.readFileSync(indexPath)).toEqual(indexBefore);
+      expect(snapshotFiles(fixture.root)).toEqual(treeBefore);
+      expect(fs.readdirSync(fixture.root, { recursive: true }).sort()).toEqual(pathsBefore);
+      expect(await readLedger(fixture, kind)).toEqual(oldSnapshot);
+      expect(await readLedger(fixture, unrelated.kind)).toEqual(unrelatedSnapshot);
+    }
 
-    const restored = await readLedger(fixture, "acceptance");
-    expect(restored.records.map((record) => record.id)).toEqual([
-      oldRecord.id,
-    ]);
-    expect(restored.activeIds).toEqual([oldRecord.id]);
-    expect(restored.invalidations).toEqual([]);
-    expect(restored.fingerprint).toBe(oldSnapshot.fingerprint);
+    await executeLedgerWrite(proposal);
+    const recovered = await readLedger(fixture, kind);
+    expect(recovered.records).toEqual([newRecord, oldRecord]);
+    expect(recovered.activeIds).toEqual([newRecord.id, oldRecord.id]);
+    expect(recovered.invalidations).toEqual([]);
+    expect(await readLedger(fixture, unrelated.kind)).toEqual(unrelatedSnapshot);
   });
 });
 
@@ -1317,7 +1297,7 @@ describe("module_evidence_registry_evidence_registry_tests | baseline history an
     expect(fs.readFileSync(versionRecordPath)).toEqual(versionRecordBytes);
   });
 
-  it("commits one append-plus-invalidation transition with one index and keeps all retries immutable", async () => {
+  it("commits one append-plus-invalidation transition with one index and retries the complete transition", async () => {
     const fixture = makeFixture();
     const retired = makeRecord(
       fixture,
@@ -1351,68 +1331,24 @@ describe("module_evidence_registry_evidence_registry_tests | baseline history an
       invalidationRelative(invalidation.kind, invalidation.id),
       indexRelative(replacement.kind),
     ]);
-    expect(
-      transition.changes.filter(
-        (change) => change.path === indexRelative(replacement.kind),
-      ),
-    ).toHaveLength(1);
     await executeLedgerWrite(transition);
 
     const after = await readLedger(fixture, "generation");
-    expect(after.records.map((record) => record.id)).toEqual([
-      replacement.id,
-      retired.id,
-    ]);
+    expect(after.records).toEqual([replacement, retired]);
     expect(after.invalidations).toEqual([invalidation]);
     expect(after.activeIds).toEqual([replacement.id]);
-    expect(
-      proposeTransition({
-        project: fixture.project,
-        existing: after,
-        append: [copyRecord(replacement)],
-        invalidations: [{ ...invalidation, recordIds: [...invalidation.recordIds] }],
-      }),
-    ).toEqual({
-      ok: true,
-      data: { scope: { root: fixture.project.cwd }, changes: [] },
-    });
-    expect(
-      proposeTransition({
-        project: fixture.project,
-        existing: after,
-        append: [copyRecord(retired)],
-        invalidations: [],
-      }),
-    ).toEqual({
-      ok: true,
-      data: { scope: { root: fixture.project.cwd }, changes: [] },
-    });
-
-    const changedPayload = Buffer.from("same-id-different-content", "utf8");
-    expectFailure(
-      proposeTransition({
-        project: fixture.project,
-        existing: after,
-        append: [copyRecord(replacement, {
-          payload: changedPayload,
-          payloadHash: sha256(changedPayload),
-        })],
-        invalidations: [],
-      }),
-      "MUTATION_CONFLICT",
-    );
-    expectFailure(
-      proposeTransition({
-        project: fixture.project,
-        existing: after,
-        append: [],
-        invalidations: [{ ...invalidation, reason: "different-reason" }],
-      }),
-      "MUTATION_CONFLICT",
-    );
-    const unchanged = await readLedger(fixture, "generation");
-    expect(unchanged.fingerprint).toBe(after.fingerprint);
-    expect(unchanged.activeIds).toEqual([replacement.id]);
+    expect(after.index.before).not.toEqual(activeBefore.index.before);
+    const committedTree = snapshotFiles(fixture.root);
+    const retry = unwrap(proposeTransition({
+      project: fixture.project,
+      existing: after,
+      append: [replacement],
+      invalidations: [invalidation],
+    }));
+    expect(retry).toEqual({ scope: { root: fixture.project.cwd }, changes: [] });
+    await executeLedgerWrite(retry);
+    expect(await readLedger(fixture, "generation")).toEqual(after);
+    expect(snapshotFiles(fixture.root)).toEqual(committedTree);
   });
 
   it("rolls back the index and invalidation when the appended replacement write fails", async () => {
@@ -1460,7 +1396,7 @@ describe("module_evidence_registry_evidence_registry_tests | baseline history an
     expect(faulted.result).toMatchObject({
       ok: false,
       code: "WRITE_FAILED",
-      error: expect.stringContaining("EACCES: injected evidence record rename failure"),
+      error: expect.stringContaining("EACCES: injected evidence rename failure"),
       details: {
         effect: "rolled-back",
         retryable: false,
@@ -1587,37 +1523,6 @@ describe("module_evidence_registry_evidence_registry_tests | direct TEST ownersh
 });
 
 describe("module_evidence_registry_evidence_registry_tests | acceptance rounds", () => {
-  function makeRoundRecord(
-    fixture: Fixture,
-    purpose: AcceptanceRoundPurpose,
-    roundId: string,
-    id: string,
-    recordedAt: string,
-    execution: {
-      run: string;
-      outcome: "passed" | "failed";
-      prerequisiteRecordIds: string[];
-    },
-  ): EvidenceRecord {
-    const sources = makeManifest(fixture);
-    return makeRecord(fixture, "acceptance", id, {
-      recordedAt,
-      payload: Buffer.from(JSON.stringify(execution), "utf8"),
-      manifest: manifestFromSources([
-        ...sources.sources,
-        {
-          kind: "command",
-          id: `acceptance-round:${purpose}:${roundId}`,
-          view: "current",
-          projection: "record",
-          version: { kind: "version", id: VERSION },
-          state: "loaded",
-          sha256: sources.fingerprint,
-        },
-      ]),
-    });
-  }
-
   it("appends a same-round retry and preserves its shared predecessor, other rounds, and legacy history", async () => {
     const fixture = makeFixture();
     const scope = { project: fixture.project, version: VERSION };
@@ -1709,15 +1614,6 @@ describe("module_evidence_registry_evidence_registry_tests | acceptance rounds",
 
     const latest = await readConfirmationRound();
     expect(latest.records).toEqual([failed, retried, passed, shared]);
-    expect(unwrap(proposeAcceptanceRound({
-      project: fixture.project, existing: latest, append: [retried],
-    })).changes).toEqual([]);
-    const rewritten = Buffer.from('{"outcome":"altered"}', "utf8");
-    expectFailure(proposeAcceptanceRound({
-      project: fixture.project,
-      existing: latest,
-      append: [copyRecord(retried, { payload: rewritten, payloadHash: sha256(rewritten) })],
-    }), "MUTATION_CONFLICT");
     expect(unwrap(await readAcceptanceRound({ ...scope, purpose: "acceptance.run" })).records)
       .toEqual([independent]);
 

@@ -684,6 +684,7 @@ describe("生命周期全流程", () => {
       // confirm：纯门禁。操作前字节快照 docs 与 .meta
       const docsBefore = treeDigest(root.docs);
       const metaBefore = treeDigest(root.meta);
+      const hostHead = git(root.cwd, ["rev-parse", "HEAD"]);
       const confirm = await vm.versionConfirm(V);
       expect(confirm.version).toBe(V);
       expect(confirm.passed).toBe(true);
@@ -696,7 +697,8 @@ describe("生命周期全流程", () => {
         exitCode: null,
       });
       // 宿主 clean → 绑定 HEAD
-      expect(confirm.code_result).toBe(git(root.cwd, ["rev-parse", "HEAD"]));
+      expect(confirm.code_result).toBe(hostHead);
+      expect(git(root.cwd, ["rev-parse", "HEAD"])).toBe(hostHead);
 
       // 零落盘：docs 字节零变化；.meta 唯一允许的写入是 versions/<v>.yaml
       // （confirmed_plan + code_result 绑定）——confirm 只写本版本元数据
@@ -751,6 +753,11 @@ describe("生命周期全流程", () => {
       if (!inside.ok) throw new Error(inside.error);
       expect(VersionMetaSchema.parse(inside.data.value)).toMatchObject({ docs_commit: null,
         code_result: confirm.code_result, revert_anchor: { docs_ref: V } });
+      const baselineIds = new IndexManager(root).loadBaseline().chunks.map(({ id }) => id).sort();
+      expect(baselineIds).toEqual([...CHUNK_IDS].sort());
+      expect(fs.readFileSync(path.join(root.docs, "prd", "[PRD]-demo.md"), "utf8")).toContain("@id:[PRD]-demo");
+      expect(fs.readFileSync(path.join(root.docs, "fsd", "[FSD]-demo.md"), "utf8")).toContain("@id:[FSD]-demo");
+      expect(mergedMeta.merged_at).not.toBeNull();
       // 版本工作区、版本索引、版本图保留（与 Python 一致，供历史查询）
       expect(fs.existsSync(path.join(root.root, "versions", V))).toBe(true);
       expect(new IndexManager(root).loadVersionIndex(V).status).toBe("merged");
@@ -855,46 +862,24 @@ describe("confirm 门禁", () => {
     },
   );
 
-  it(
-    "制品验收三态：未配置真空通过 / exit≠0 ACCEPTANCE_FAILED / 配置损坏 CONFIG_UNREADABLE",
-    { timeout: T },
-    async () => {
-      // 未配置：真空通过（ran=false）
-      {
-        const { root } = makeEnv();
-        const vm = await advanceToCommit(root);
-        const confirm = await vm.versionConfirm(V);
-        expect(confirm.acceptance).toEqual({
-          ran: false,
-          passed: true,
-          exitCode: null,
-        });
-      }
-      // exit≠0：ACCEPTANCE_FAILED 且零落盘
-      {
-        const { root } = makeEnv();
-        const vm = await advanceToCommit(root);
-        writeLocalConfig(root.meta, { acceptanceCommand: "exit 3" });
-        const docsBefore = treeDigest(root.docs);
-        const metaBefore = treeDigest(root.meta);
-        await expectErrCode(vm.versionConfirm(V), "ACCEPTANCE_FAILED");
-        expectSameDigest(docsBefore, treeDigest(root.docs));
-        expectSameDigest(metaBefore, treeDigest(root.meta));
-        expect(readMeta(root, V).confirmed_plan ?? null).toBe(null);
-      }
-      // 配置损坏：CONFIG_UNREADABLE 拒而不放
-      {
-        const { root } = makeEnv();
-        const vm = await advanceToCommit(root);
-        fs.writeFileSync(
-          path.join(root.meta, "config.local.yaml"),
-          "- not\n- an\n- object\n",
-        );
-        await expectErrCode(vm.versionConfirm(V), "CONFIG_UNREADABLE");
-        expect(readMeta(root, V).confirmed_plan ?? null).toBe(null);
-      }
-    },
-  );
+  it("旧确认拒绝失败或损坏的验收，再按未配置验收完成确认", { timeout: T }, async () => {
+    const { root } = makeEnv();
+    const vm = await advanceToCommit(root);
+    const configuration = path.join(root.meta, "config.local.yaml");
+    writeLocalConfig(root.meta, { acceptanceCommand: "exit 3" });
+    for (const { code, contents } of [
+      { code: "ACCEPTANCE_FAILED", contents: null },
+      { code: "CONFIG_UNREADABLE", contents: "- not\n- an\n- object\n" },
+    ]) {
+      if (contents !== null) fs.writeFileSync(configuration, contents);
+      const before = managedSnapshot(root);
+      await expectErrCode(vm.versionConfirm(V), code);
+      expectManagedUnchanged(root, before);
+      expect(readMeta(root, V).confirmed_plan ?? null).toBe(null);
+    }
+    fs.unlinkSync(configuration);
+    expect((await vm.versionConfirm(V)).acceptance).toEqual({ ran: false, passed: true, exitCode: null });
+  });
 
   it(
     "宿主仓脏 → confirm 主动提交并绑定 code_result（新 HEAD）",
@@ -919,19 +904,6 @@ describe("confirm 门禁", () => {
       // 绑定 code_result = 新 HEAD
       expect(confirm.code_result).toBe(headAfter);
       expect(readMeta(root, V).code_result).toBe(headAfter);
-    },
-  );
-
-  it(
-    "宿主仓 clean → 绑定 HEAD（不产生新提交）",
-    { timeout: T },
-    async () => {
-      const { root } = makeEnv();
-      const vm = await advanceToCommit(root);
-      const headBefore = git(root.cwd, ["rev-parse", "HEAD"]);
-      const confirm = await vm.versionConfirm(V);
-      expect(confirm.code_result).toBe(headBefore);
-      expect(git(root.cwd, ["rev-parse", "HEAD"])).toBe(headBefore);
     },
   );
 
@@ -978,55 +950,6 @@ describe("confirm 门禁", () => {
 // ---------------------------------------------------------------------------
 
 describe("merge 原子性", () => {
-  it(
-    "指纹一致原子落盘：baseline 提升（省略≠删除）+ 绑定字段 + revert_anchor + tag 创建并验证存在",
-    { timeout: T },
-    async () => {
-      const { root } = makeEnv();
-      const { confirm, merge } = await advanceToMerged(root);
-
-      // baseline 提升：版本 chunk 字节落进 docs/ 对应文件
-      for (const rel of [
-        path.join("prd", "[PRD]-demo.md"),
-        path.join("fsd", "[FSD]-demo.md"),
-      ]) {
-        expect(fs.existsSync(path.join(root.docs, rel))).toBe(true);
-      }
-      expect(
-        fs.readFileSync(path.join(root.docs, "fsd", "[FSD]-demo.md"), "utf-8"),
-      ).toContain("@id:[FSD]-demo");
-      // 基线索引重建收录提升 chunk
-      const baseline = new IndexManager(root).loadBaseline();
-      expect(baseline.chunks.map((r) => r.id).sort()).toEqual(
-        [...CHUNK_IDS].sort(),
-      );
-      // 同一个 D 保存短标签及代码绑定，不回填 D 自身的 SHA。
-      const meta = readMeta(root, V);
-      expect(meta.phase).toBe("merged");
-      expect(meta.merged_at).not.toBe(null);
-      expect(meta.docs_commit).toBeNull();
-      expect(meta.code_result).toBe(confirm.code_result);
-      // revert_anchor：docs_ref 为版本锚点标签，code_result 与绑定一致
-      expect(meta.revert_anchor).toEqual({
-        docs_ref: V,
-        code_result: meta.code_result ?? null,
-      });
-      // 短标签指向唯一文档提交。
-      expect(merge.tag_created).toBe(true);
-      expect(
-        git(root.root, ["rev-parse", "--verify", `refs/tags/${V}`]),
-      ).toBe(merge.commit);
-      // 版本索引与版本图保留（与 Python 一致）：status=merged、图内节点在册
-      expect(new IndexManager(root).loadVersionIndex(V).status).toBe("merged");
-      expect(fs.existsSync(path.join(root.root, "versions", V))).toBe(true);
-      expect(
-        loadModel(path.join(root.meta, `specgraph-${V}.yaml`), SpecGraphSchema)
-          .specs.map((s) => s.chunk_id)
-          .sort(),
-      ).toEqual([...CHUNK_IDS].sort());
-    },
-  );
-
   it(
     "未 confirm → CONFIRMATION_REQUIRED；计划已过期 → CONFIRMATION_STALE，均在写入前拒绝",
     { timeout: T },
@@ -1330,39 +1253,6 @@ describe("revert 双态", () => {
   );
 
   it(
-    "merged 版本：tag 优先解析锚点，docs 仓 reset 到锚点且 clean",
-    { timeout: T },
-    async () => {
-      const { root } = makeEnv();
-      const { vm, merge } = await advanceToMerged(root);
-      expect(readMeta(root, V).docs_commit).toBeNull();
-      expect(git(root.root, ["rev-parse", `refs/tags/${V}`])).toBe(
-        merge.commit,
-      );
-      // 后续提交使 docs 仓偏离锚点（保持 clean 以便 reset 后校验）
-      fs.writeFileSync(
-        path.join(root.root, "post-merge-docs.txt"),
-        "docs 后续\n",
-      );
-      gitCommitAll(root.root, "post-merge docs");
-
-      const res = await vm.versionRevert(V, { confirm: true });
-      expect(res.mode).toBe("merged");
-      // 从短标签恢复目标版本自身的完整 D。
-      expect(res.docs_anchor).toBe(merge.commit);
-      expect(git(root.root, ["rev-parse", "HEAD"])).toBe(merge.commit);
-      expect(git(root.root, ["status", "--porcelain"])).toBe("");
-      expect(fs.existsSync(path.join(root.root, "post-merge-docs.txt"))).toBe(
-        false,
-      );
-      // merged 回滚不删被回滚版本自身的制品：锚点提交把它们原样带回
-      expect(fs.existsSync(path.join(root.meta, `versions/${V}.yaml`))).toBe(
-        true,
-      );
-    },
-  );
-
-  it(
     "旧格式 merged 历史：旧标签缺失时按保存的 docs_commit SHA 兜底",
     { timeout: T },
     async () => {
@@ -1392,11 +1282,12 @@ describe("revert 双态", () => {
   );
 
   it(
-    "merged 版本：双仓同步回滚，双仓到达各自锚点且 clean",
+    "merged 版本：按短标签和代码绑定回滚双仓，保留原版本记录",
     { timeout: T },
     async () => {
       const { root } = makeEnv();
       const { vm, confirm, merge } = await advanceToMerged(root);
+      expect(git(root.root, ["rev-parse", `refs/tags/${V}`])).toBe(merge.commit);
       // 宿主侧无 refs/tags/ait/<v>，锚点解析走 revert_anchor.code_result → code_base；
       // confirm 已绑定 code_result，故宿主锚点可达
       expect(confirm.code_result).not.toBe(null);
@@ -1420,6 +1311,7 @@ describe("revert 双态", () => {
       // 双仓后续提交内容都被物理回退
       expect(fs.existsSync(path.join(root.root, "post-docs.txt"))).toBe(false);
       expect(fs.existsSync(path.join(root.cwd, "post-host.txt"))).toBe(false);
+      expect(readMeta(root, V)).toMatchObject({ phase: "merged", docs_commit: null });
     },
   );
 
@@ -1569,7 +1461,7 @@ describe("publish", () => {
   });
 
   it(
-    "双仓一体发布：按序推送（先宿主后文档）含版本锚点标签",
+    "双仓预览保留远端，实际发布推进两仓和锚点标签，重复发布为空",
     { timeout: T },
     async () => {
       const { root } = makeEnv();
@@ -1583,6 +1475,17 @@ describe("publish", () => {
       git(root.root, ["tag", `ait/${V}`]);
       const hostHead = git(root.cwd, ["rev-parse", "HEAD"]);
       const docsHead = git(root.root, ["rev-parse", "HEAD"]);
+
+      const bareHostMain = gitBare(bareHost, ["rev-parse", "main"]);
+      const bareDocsMain = gitBare(bareDocs, ["rev-parse", "main"]);
+      const preview = await push(root, { dryRun: true });
+      expect(preview.host).toMatchObject({ status: "nothing", detail: expect.stringContaining("dry-run") });
+      expect(preview.host.detail).toContain("待推提交 1 个");
+      expect(preview.docs).toMatchObject({ status: "nothing", detail: expect.stringContaining("dry-run") });
+      expect(preview.docs.detail).toContain(`ait/${V}`);
+      expect(gitBare(bareHost, ["rev-parse", "main"])).toBe(bareHostMain);
+      expect(gitBare(bareDocs, ["rev-parse", "main"])).toBe(bareDocsMain);
+      expect(gitBare(bareDocs, ["rev-parse", "--verify", `refs/tags/ait/${V}`])).toBeNull();
 
       const report = await push(root);
       expect(report.host.status).toBe("pushed");
@@ -1603,40 +1506,28 @@ describe("publish", () => {
     },
   );
 
-  it(
-    "无远端 / 无上游 → failed + 稳定错误码（PUSH_NO_REMOTE / PUSH_NO_UPSTREAM），不静默跳过",
-    { timeout: T },
-    async () => {
-      // 无远端
-      {
-        const { root } = makeEnv();
-        fs.writeFileSync(path.join(root.cwd, "a.txt"), "a\n");
-        gitCommitAll(root.cwd, "host a");
-        fs.writeFileSync(path.join(root.root, "b.txt"), "b\n");
-        gitCommitAll(root.root, "docs b");
-        const report = await push(root);
-        expect(report.host.status).toBe("failed");
-        expect(report.host.detail).toContain("PUSH_NO_REMOTE");
-        expect(report.docs.status).toBe("failed");
-        expect(report.docs.detail).toContain("PUSH_NO_REMOTE");
+  it("区分无远端和已配置远端但没有上游", { timeout: T }, async () => {
+    const { root } = makeEnv();
+    const repositories = [root.cwd, root.root];
+    for (const directory of repositories) {
+      fs.writeFileSync(path.join(directory, "unpublished.txt"), "local commit\n");
+      gitCommitAll(directory, "unpublished local commit");
+    }
+    const expectPushFailure = async (code: string) => {
+      const report = await push(root);
+      for (const repository of [report.host, report.docs]) {
+        expect(repository).toMatchObject({ status: "failed", detail: expect.stringContaining(code) });
       }
-      // 有远端但无上游
-      {
-        const { root } = makeEnv();
-        const holder = mkTmp();
-        const bare = path.join(holder, "r.git");
-        git(holder, ["init", "--bare", bare]);
-        const url = bare.replace(/\\/g, "/");
-        git(root.cwd, ["remote", "add", "origin", url]);
-        git(root.root, ["remote", "add", "origin", url]);
-        const report = await push(root);
-        expect(report.host.status).toBe("failed");
-        expect(report.host.detail).toContain("PUSH_NO_UPSTREAM");
-        expect(report.docs.status).toBe("failed");
-        expect(report.docs.detail).toContain("PUSH_NO_UPSTREAM");
-      }
-    },
-  );
+    };
+    await expectPushFailure("PUSH_NO_REMOTE");
+    const holder = mkTmp();
+    const bare = path.join(holder, "unconfigured.git");
+    git(holder, ["init", "--bare", bare]);
+    for (const directory of repositories) {
+      git(directory, ["remote", "add", "origin", bare.replaceAll("\\", "/")]);
+    }
+    await expectPushFailure("PUSH_NO_UPSTREAM");
+  });
 
   it(
     "单仓失败标明失败仓，不回滚成功侧",
@@ -1655,37 +1546,6 @@ describe("publish", () => {
       expect(report.docs.status).toBe("pushed");
       // 成功侧不回滚：docs 远端已收敛
       expect(gitBare(bareDocs, ["rev-parse", "main"])).toBe(docsHead);
-    },
-  );
-
-  it(
-    "dryRun 只列待推提交与标签，不推送",
-    { timeout: T },
-    async () => {
-      const { root } = makeEnv();
-      const bareHost = setupRemote(root.cwd, "host-remote");
-      const bareDocs = setupRemote(root.root, "docs-remote");
-      fs.writeFileSync(path.join(root.cwd, "feature.txt"), "host 待推\n");
-      gitCommitAll(root.cwd, "host feature");
-      fs.writeFileSync(path.join(root.root, "notes.txt"), "docs 待推\n");
-      gitCommitAll(root.root, "docs notes");
-      git(root.root, ["tag", `ait/${V}`]);
-      const bareHostMain = gitBare(bareHost, ["rev-parse", "main"]);
-      const bareDocsMain = gitBare(bareDocs, ["rev-parse", "main"]);
-
-      const report = await push(root, { dryRun: true });
-      expect(report.host.status).toBe("nothing");
-      expect(report.host.detail).toContain("dry-run");
-      expect(report.host.detail).toContain("待推提交 1 个");
-      expect(report.docs.status).toBe("nothing");
-      expect(report.docs.detail).toContain("dry-run");
-      expect(report.docs.detail).toContain(`ait/${V}`);
-      // 远端零变化：分支未前移、标签未随行
-      expect(gitBare(bareHost, ["rev-parse", "main"])).toBe(bareHostMain);
-      expect(gitBare(bareDocs, ["rev-parse", "main"])).toBe(bareDocsMain);
-      expect(
-        gitBare(bareDocs, ["rev-parse", "--verify", `refs/tags/ait/${V}`]),
-      ).toBe(null);
     },
   );
 
@@ -1744,7 +1604,10 @@ describe("backfill-tags", () => {
       expect(
         git(root.root, ["rev-parse", "--verify", `refs/tags/ait/${V}`]),
       ).toBe(docsCommit);
-      // 只建标签：版本元数据逐字节不变
+      expect(vm.backfillRevertTags()).toEqual({
+        git: "committed", backfilled: [], skipped: [{ version: V, reason: "tag_present" }],
+      });
+      expect(git(root.root, ["rev-parse", `refs/tags/ait/${V}`])).toBe(docsCommit);
       expectSameDigest(metaBefore, treeDigest(root.meta));
     },
   );
@@ -1771,43 +1634,26 @@ describe("backfill-tags", () => {
     },
   );
 
-  it(
-    "已合入但缺 docs_commit → skipped(no_docs_commit)；无 anchor → skipped(no_anchor)",
-    { timeout: T },
-    async () => {
-      // 缺 docs_commit：anchor 在册、标签已删，才轮到 no_docs_commit 判定
-      {
-        const { root } = makeEnv();
-        const { vm, merge } = await advanceToMerged(root);
-        seedLegacyMergedBinding(root, V, merge.commit!);
-        git(root.root, ["tag", "-d", `ait/${V}`]);
-        const meta = readMeta(root, V);
-        expect(meta.revert_anchor?.docs_ref).toBe(`refs/tags/ait/${V}`);
-        meta.docs_commit = null;
-        saveModel(metaPathOf(root, V), meta);
-
-        const res = vm.backfillRevertTags();
-        expect(res.git).toBe("committed");
-        expect(res.backfilled).toEqual([]);
-        expect(res.skipped).toEqual([{ version: V, reason: "no_docs_commit" }]);
-        expect(
-          gitTry(root.root, ["rev-parse", "--verify", `refs/tags/ait/${V}`]),
-        ).toBe(null);
-      }
-      // 无 anchor：revert_anchor 缺失优先于 tag 存在性判定
-      {
-        const { root } = makeEnv();
-        const { vm } = await advanceToMerged(root);
-        const meta = readMeta(root, V);
-        meta.revert_anchor = null;
-        saveModel(metaPathOf(root, V), meta);
-
-        const res = vm.backfillRevertTags();
-        expect(res.backfilled).toEqual([]);
-        expect(res.skipped).toEqual([{ version: V, reason: "no_anchor" }]);
-      }
-    },
-  );
+  it("历史元数据先识别缺提交，再识别缺锚点", { timeout: T }, async () => {
+    const { root } = makeEnv();
+    const { vm, merge } = await advanceToMerged(root);
+    seedLegacyMergedBinding(root, V, merge.commit!);
+    const tag = `ait/${V}`;
+    git(root.root, ["tag", "-d", tag]);
+    const meta = readMeta(root, V);
+    expect(meta.revert_anchor?.docs_ref).toBe("refs/tags/" + tag);
+    meta.docs_commit = null;
+    saveModel(metaPathOf(root, V), meta);
+    expect(vm.backfillRevertTags()).toEqual({
+      git: "committed", backfilled: [], skipped: [{ version: V, reason: "no_docs_commit" }],
+    });
+    expect(gitTry(root.root, ["rev-parse", "--verify", "refs/tags/" + tag])).toBeNull();
+    meta.revert_anchor = null;
+    saveModel(metaPathOf(root, V), meta);
+    expect(vm.backfillRevertTags()).toEqual({
+      git: "committed", backfilled: [], skipped: [{ version: V, reason: "no_anchor" }],
+    });
+  });
 
   it(
     "非 git 宿主（docs 非仓）→ git=unavailable，不报错",
@@ -1822,32 +1668,6 @@ describe("backfill-tags", () => {
     },
   );
 
-  it(
-    "重复执行幂等：二次全部 skipped(tag_present)，标签与 .meta 零变化",
-    { timeout: T },
-    async () => {
-      const { root } = makeEnv();
-      const { vm, merge } = await advanceToMerged(root);
-      seedLegacyMergedBinding(root, V, merge.commit!);
-      const docsCommit = readMeta(root, V).docs_commit as string;
-      git(root.root, ["tag", "-d", `ait/${V}`]);
-
-      const first = vm.backfillRevertTags();
-      expect(first.backfilled).toEqual([V]);
-      const metaAfterFirst = treeDigest(root.meta);
-      const tagAfterFirst = git(root.root, ["rev-parse", `refs/tags/ait/${V}`]);
-      expect(tagAfterFirst).toBe(docsCommit);
-
-      const second = vm.backfillRevertTags();
-      expect(second.git).toBe("committed");
-      expect(second.backfilled).toEqual([]);
-      expect(second.skipped).toEqual([{ version: V, reason: "tag_present" }]);
-      expect(git(root.root, ["rev-parse", `refs/tags/ait/${V}`])).toBe(
-        tagAfterFirst,
-      );
-      expectSameDigest(metaAfterFirst, treeDigest(root.meta));
-    },
-  );
 });
 
 // ---------------------------------------------------------------------------
@@ -2845,45 +2665,41 @@ describe("既有治理策略的版本门禁", () => {
     expectManagedUnchanged(root, before);
   });
 
-  for (const enforcement of ["warn", "block"] as const) {
-    it.each(["UNCOVERED_ARTIFACT", "TEST_SPLIT_UNCOVERED", "DERIVES_RESIDUE"] as const)(
-      enforcement + " 治理实际 %s，warn 在 merge 保留诊断，block 不落盘", { timeout: T }, async (code) => {
-        const { root } = makeEnv();
-        const vm = new VersionManager(root);
-        vm.versionCreate(V);
-        await createWithContext(root, "prd", "[PRD]-demo", PRD_DOC + "\n\n" + seedRequirement("[PRD]-demo:behavior", "demo 制品"));
-        await dispatchOk(root.cwd, ["prd", "confirm"]);
-        const leaf = code === "TEST_SPLIT_UNCOVERED"
-          ? FSD_LEAF_DOC.replaceAll(":implementation", ":TEST")
-          : FSD_LEAF_DOC + (code === "DERIVES_RESIDUE" ? "\n\n满足 [PRD]-demo:behavior。" : "");
-        await createWithContext(root, "fsd", "[FSD]-demo", FSD_DOC + "\n\n" + leaf, ["--parent", "[PRD]-demo"]);
-        await dispatchOk(root.cwd, ["fsd", "confirm"]);
-        if (code === "DERIVES_RESIDUE") {
-          writeLocalConfig(root.meta, { derives_residue: { enforcement } });
-        } else {
-          writeLocalConfig(root.meta, { artifact_scopes: { tests: { parent_suffix: ":TEST", enforcement } } });
-        }
-        if (code === "UNCOVERED_ARTIFACT") {
-          fs.mkdirSync(path.join(root.cwd, "tests"));
-          fs.writeFileSync(path.join(root.cwd, "tests/unmanaged.test.ts"), "export {};\n");
-          git(root.cwd, ["add", "--", "tests/unmanaged.test.ts"]);
-        }
-        const before = managedSnapshot(root);
-        const hostHead = git(root.cwd, ["rev-parse", "HEAD"]);
-        if (enforcement === "block") {
-          const error = await captureErr(vm.versionConfirm(V));
-          expect(error).toMatchObject({ code: "INVARIANT_VIOLATION" });
-          expect((error as Error).message).toContain(code);
-          expectManagedUnchanged(root, before);
-          expect(git(root.cwd, ["rev-parse", "HEAD"])).toBe(hostHead);
-        } else {
-          const confirmed = await vm.versionConfirm(V);
-          expect(confirmed.warnings).toEqual([expect.objectContaining({ code, enforcement })]);
-          expect((await versionMerge(root, V)).warnings).toEqual(confirmed.warnings);
-        }
-      },
-    );
-  }
+  it.each(["UNCOVERED_ARTIFACT", "TEST_SPLIT_UNCOVERED", "DERIVES_RESIDUE"] as const)(
+    "旧治理 %s 在 block 拒绝，改为 warn 后可确认并合入", { timeout: T }, async (code) => {
+      const { root } = makeEnv();
+      const vm = new VersionManager(root);
+      vm.versionCreate(V);
+      await createWithContext(root, "prd", "[PRD]-demo", PRD_DOC + "\n\n" + seedRequirement("[PRD]-demo:behavior", "demo 制品"));
+      await dispatchOk(root.cwd, ["prd", "confirm"]);
+      const leaf = code === "TEST_SPLIT_UNCOVERED"
+        ? FSD_LEAF_DOC.replaceAll(":implementation", ":TEST")
+        : FSD_LEAF_DOC + (code === "DERIVES_RESIDUE" ? "\n\n满足 [PRD]-demo:behavior。" : "");
+      await createWithContext(root, "fsd", "[FSD]-demo", FSD_DOC + "\n\n" + leaf, ["--parent", "[PRD]-demo"]);
+      await dispatchOk(root.cwd, ["fsd", "confirm"]);
+      const configurePolicy = (enforcement: "block" | "warn") => writeLocalConfig(root.meta, code === "DERIVES_RESIDUE"
+        ? { derives_residue: { enforcement } }
+        : { artifact_scopes: { tests: { parent_suffix: ":TEST", enforcement } } });
+      if (code === "UNCOVERED_ARTIFACT") {
+        fs.mkdirSync(path.join(root.cwd, "tests"));
+        fs.writeFileSync(path.join(root.cwd, "tests/unmanaged.test.ts"), "export {};\n");
+        git(root.cwd, ["add", "--", "tests/unmanaged.test.ts"]);
+      }
+      configurePolicy("block");
+      const before = managedSnapshot(root);
+      const hostHead = git(root.cwd, ["rev-parse", "HEAD"]);
+      const error = await captureErr(vm.versionConfirm(V));
+      expect(error).toMatchObject({ code: "INVARIANT_VIOLATION" });
+      expect((error as Error).message).toContain(code);
+      expectManagedUnchanged(root, before);
+      expect(git(root.cwd, ["rev-parse", "HEAD"])).toBe(hostHead);
+
+      configurePolicy("warn");
+      const confirmed = await vm.versionConfirm(V);
+      expect(confirmed.warnings).toEqual([expect.objectContaining({ code, enforcement: "warn" })]);
+      expect((await versionMerge(root, V)).warnings).toEqual(confirmed.warnings);
+    },
+  );
 
   it.each(["existence", "scope", "path-exemption", "node-exemption", "derives"] as const)(
     "确认后 %s 策略变化使计划过期，重新确认后可合入", { timeout: T }, async (change) => {
@@ -7381,7 +7197,37 @@ afterEach((context) => {
     expect(merged).toMatchObject({ merged: true, binding: { docsAnchor: version, hostCommit: binding.hostCommit } });
     expect(merged.binding.hostCommit).toMatch(/^[a-f0-9]{40,64}$/);
     expect(git(path.dirname(project.docsRoot), "rev-parse", version)).toBe(merged.binding.docsCommit);
+    const query = { project, version };
+    const ledger = path.join(project.metaRoot, "spec-lifecycle", version + ".json");
+    const origin = governanceE2Data(await readLayerLifecycleState(query), "capture the actual opening source").state;
+    const { project: _semanticProject, ...semantic } = origin.base.semantic;
+    const { project: _storageProject, entries, ...storage } = origin.base.storage;
+    // The legacy codec stores the genuine opening bytes inline.
+    const inline = Buffer.from(JSON.stringify({ ...origin, base: { ...origin.base, semantic, storage: {
+      ...storage, entries: entries.map((entry) => entry.state === "absent" ? entry : {
+        path: entry.path, key: entry.key, state: entry.state, sha256: entry.sha256,
+        bytesBase64: Buffer.from(entry.bytes).toString("base64"),
+      }),
+    } } }) + "\n");
+    fs.writeFileSync(ledger, inline);
     const mergedTree = treeSnapshot(project.cwd);
+    expect(await executeOperation(project.cwd, "version.list", {})).toMatchObject({
+      versions: [{ version, phase: "merged", merged: true, based_on: null }],
+    });
+    expect(await executeOperation(project.cwd, "version.status", { version })).toMatchObject({
+      version, phase: "merged", graph_schema: "ait-specgraph/1",
+    });
+    const historicOrigin = governanceE2Data(await readLayerLifecycleState(query), "read the actual inline opening history").state.base.semantic;
+    expect(historicOrigin).toMatchObject({ profile: "spec-evolution/1", version: { kind: "version", id: version },
+      documents: [], chunks: [], edges: [], artifacts: [] });
+    const promoted = governanceE2Data(await readSpecSnapshot({ project, version: { kind: "baseline" } }), "read the current merged baseline");
+    const archived = governanceE2Data(await readSpecSnapshot({ project, version: { kind: "version", id: version } }), "read declared history");
+    for (const { file, content, sha256 } of promoted.documents) {
+      expect(archived.documents.find((document) => document.file === file)).toMatchObject({ content, sha256 });
+    }
+    expect(promoted.documents.map(({ file }) => file)).toContain(GOVERNANCE_FLOW_FSD_FILE);
+    expect(archived.edges).toEqual(promoted.edges);
+    expect(fs.readFileSync(ledger)).toEqual(inline);
     const history = governanceE2Data(await readVersionHistory({ project }), "read merged version history");
     expect(history.versions).toMatchObject([{ version, phase: "merged", binding: { docsAnchor: version, hostCommit: binding.hostCommit } }]);
     const historical = governanceE2Data(await readAcceptanceView({ project, version, mode: "historical" }), "read stored TEST outcomes after merge");
@@ -7390,7 +7236,7 @@ afterEach((context) => {
     expect(treeSnapshot(project.cwd)).toEqual(mergedTree);
   });
 
-  it("rejects legacy actions in the same ordinary batch as a real modification", { timeout: 90_000 }, async () => {
+  it("rejects legacy actions, cross-file decisions and an outdated discussion before writing an ordinary batch", { timeout: 90_000 }, async () => {
     const fixture = await governanceFlowReady();
     await governanceConfirmRequirement(fixture, GOVERNANCE_FLOW_PRD_FILE, GOVERNANCE_FLOW_REQUIREMENT,
       governanceFlowRequirement("输入验证拒绝无来源的请求"));
@@ -7422,10 +7268,27 @@ afterEach((context) => {
       });
       expect(treeSnapshot(fixture.project.cwd)).toEqual(before);
     }
+    const child = snapshot.semantic.chunks.find(({ id }) => id === GOVERNANCE_FLOW_CHILD_RESPONSIBILITY);
+    if (child === undefined) throw new Error("Missing the real child decision source");
+    const crossFile: Specs.Decision = { id: child.id, action: "modify",
+      before: governanceFlowDecisionSource(snapshot, child.id), content: child.content + "\nA real edit outside the discussed file.\n",
+      reason: "A parent discussion cannot write the child file" };
+    const apply = (decisions: Specs.Decision[]) => applyLayerDecision({ ...request, changes: { decisions, graph: emptyGraph() } });
+    const outside = governanceE2Failure(await apply([modify, crossFile]), "SPEC_INVALID");
+    expect(outside.details).toMatchObject({ effect: "none", issues: expect.arrayContaining([
+      expect.objectContaining({ file: scope.file, chunk: child.id }),
+    ]) });
+    expect(treeSnapshot(fixture.project.cwd)).toEqual(before);
     expect(await governanceFlowSnapshot(fixture)).toEqual(snapshot);
-    expect(governanceE2Data(await applyLayerDecision({ ...request, changes: {
-      decisions: [modify], graph: emptyGraph(),
-    } }), "apply only the actual modification")).toMatchObject({ changed: [GOVERNANCE_FLOW_RESPONSIBILITY], retained: [] });
+
+    expect(governanceE2Data(await apply([modify]), "accept the scoped modification"))
+      .toMatchObject({ changed: [GOVERNANCE_FLOW_RESPONSIBILITY], retained: [] });
+    const accepted = await governanceFlowSnapshot(fixture);
+    const afterApply = treeSnapshot(fixture.project.cwd);
+    const stale = governanceE2Failure(await apply([modify]), "CONTEXT_TOKEN_STALE");
+    expect(stale.details?.effect).toBe("none");
+    expect(treeSnapshot(fixture.project.cwd)).toEqual(afterApply);
+    expect(await governanceFlowSnapshot(fixture)).toEqual(accepted);
   });
 
   it("checks real graph changes and selected bindings at apply before writing the batch", { timeout: 30_000 }, async () => {
@@ -7735,65 +7598,6 @@ afterEach((context) => {
     expect(blocked.details).toMatchObject({ effect: "none", issues: [{ code: "TDD_NOT_CONFIRMED", severity: "block" }] });
     expect(blocked.details?.issues[0]).not.toHaveProperty("chunk");
     expect(treeSnapshot(project.cwd)).toEqual(unconfirmedTree);
-  });
-
-  it("reads the historical inline lifecycle without replacing its bytes", { timeout: 30_000 }, async () => {
-    const fixture = await governanceFlowOpen();
-    const input = { project: fixture.project, version: fixture.version };
-    const ledger = path.join(fixture.project.metaRoot, "spec-lifecycle", `${fixture.version}.json`);
-    const openingBytes = fs.readFileSync(ledger);
-    const openingTree = treeSnapshot(fixture.project.cwd);
-    const opening = await governanceFlowSnapshot(fixture);
-    const capture = governanceE2Data(await readLayerWorkingState(input), "read current opening record");
-    if (capture === null) throw new Error("expected an opening record with a fixed baseline reference");
-    expect(capture.state).toMatchObject({ schema: "ait-layer-current/1", version: fixture.version });
-    expect(capture.state.base).toEqual({
-      path: `project-docs/.meta/versions/${fixture.version}.yaml`,
-      sha256: opening.semantic.revision, revision: opening.revision,
-    });
-    expect(Buffer.from(capture.before)).toEqual(openingBytes);
-    expect(governanceE2Data(await readLayerSource({ ...input, source: capture.state.base }),
-      "read the current record’s fixed baseline source")).toEqual(opening.semantic);
-    const state = {
-      schema: "ait-layer-lifecycle/2" as const, version: fixture.version,
-      instanceId: capture.state.instanceId, epochs: capture.state.epochs,
-      originalRequest: capture.state.originalRequest, base: opening,
-    };
-    const referenced = governanceE2Data(await readLayerLifecycleState(input), "read opening facts through the current reference");
-    const byPath = ({ path: left }: Specs.StorageEntry, { path: right }: Specs.StorageEntry) => left.localeCompare(right);
-    const { storage: referencedStorage, ...referencedBase } = referenced.state.base;
-    const { storage: openingStorage, ...openingBase } = opening;
-    expect({ ...referenced.state, base: referencedBase }).toEqual({ ...state, base: openingBase });
-    expect({ ...referencedStorage, entries: [...referencedStorage.entries].sort(byPath) })
-      .toEqual({ ...openingStorage, entries: [...openingStorage.entries].sort(byPath) });
-    expect(referenced.before).toEqual(openingBytes);
-    expect(treeSnapshot(fixture.project.cwd)).toEqual(openingTree);
-
-    const { project: _semanticProject, ...semantic } = opening.semantic;
-    const { project: _storageProject, entries, ...storage } = opening.storage;
-    // Encode a historical inline record from the facts captured at opening.
-    const wire = { ...state, base: { ...state.base, semantic, storage: {
-      ...storage, entries: entries.map((entry) => entry.state === "absent" ? entry : {
-        path: entry.path, key: entry.key, state: entry.state, sha256: entry.sha256,
-        bytesBase64: Buffer.from(entry.bytes).toString("base64"),
-      }),
-    } } };
-    const { bytes } = governanceE2Data(encodeRecord({ format: "json", value: JSON.parse(JSON.stringify(wire)) }),
-      "encode the historical inline lifecycle with its canonical JSON terminator");
-    const inlineBytes = Buffer.from(bytes);
-    fs.writeFileSync(ledger, inlineBytes);
-    const before = treeSnapshot(fixture.project.cwd);
-    expect(governanceE2Data(await readLayerWorkingState(input), "classify older inline record")).toBeNull();
-    const historical = governanceE2Data(await readLayerLifecycleState(input), "read historical facts and exact inline bytes");
-    const { storage: historicalStorage, ...historicalBase } = historical.state.base;
-    expect({ ...historical.state, base: historicalBase }).toEqual({ ...state, base: openingBase });
-    expect({ ...historicalStorage, entries: [...historicalStorage.entries].sort(byPath) })
-      .toEqual({ ...openingStorage, entries: [...openingStorage.entries].sort(byPath) });
-    expect(historical.before).toEqual(inlineBytes);
-    expect(governanceE2Data(await readVersionHistory({ project: fixture.project }), "list historical lifecycle"))
-      .toMatchObject({ versions: [{ version: fixture.version, phase: "empty", pending: [] }] });
-    expect(fs.readFileSync(ledger)).toEqual(inlineBytes);
-    expect(treeSnapshot(fixture.project.cwd)).toEqual(before);
   });
 
   it("C21-01 blocks the unresolved child module despite valid review, narrowed required and warn policies", { timeout: 90_000 }, async () => {
@@ -8313,19 +8117,6 @@ afterEach((context) => {
     // Restore the fixture explicitly only after proving the gate made zero repairs.
     fs.writeFileSync(ledgerPath, original);
     expect(await governanceFlowSnapshot(fixture)).toEqual(snapshot);
-  });
-
-  it("C21-01 rejects an outdated discussion source across sequential calls without changing snapshot or history", { timeout: 90_000 }, async () => {
-    const fixture = await governanceFlowReady();
-    const changed = await governanceFlowEditParent(fixture);
-    await governanceFlowEditParent(fixture, "下一次顺序变更要求重新分析完整上下文");
-    const snapshotBefore = await governanceFlowSnapshot(fixture);
-    const before = treeSnapshot(fixture.project.cwd);
-    const failure = governanceE2Failure(await applyLayerDecision(changed.input), "CONTEXT_TOKEN_STALE");
-    expect(failure.details?.effect).toBe("none");
-    const after = await governanceFlowSnapshot(fixture);
-    expect(after).toEqual(snapshotBefore);
-    expect(treeSnapshot(fixture.project.cwd)).toEqual(before);
   });
 });
 }

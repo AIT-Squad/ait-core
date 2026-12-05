@@ -32,8 +32,10 @@ import {
 } from "../src/doc-model/schemas.js";
 import type * as Protocol from "../src/protocol/types.js";
 import {
+  IndexError,
   IndexManager,
   rebuildBaseline,
+  VersionIndexError,
   type VersionChunkEntry,
   type VersionIndex,
 } from "../src/indexing/index-manager.js";
@@ -76,6 +78,72 @@ function setup(base: string): {
   fs.mkdirSync(path.join(metaRoot, "versions"), { recursive: true });
   const im = new IndexManager(resolveProjectRoot(base));
   return { im, docsRoot, metaRoot };
+}
+
+const ALPHA_MD = `# Alpha 文档
+
+<!-- @id:[PRD]-alpha -->
+## Alpha 需求
+alpha 正文第一行，非空且不是任何摘要。
+
+<!-- @id:[PRD]-beta -->
+## Beta 需求
+beta 正文。
+`;
+
+const GAMMA_MD = `# Gamma 文档
+
+<!-- @id:[FSD]-gamma -->
+## Gamma 分解
+gamma 正文。
+`;
+
+const DELTA_MD = `# Delta 文档
+
+<!-- @id:[TDD]-delta -->
+## Delta 设计
+delta 正文。
+`;
+
+/** 写入含若干 chunk 的 prd/fsd/tdd 文件。 */
+function writeDocs(docsRoot: string): void {
+  fs.writeFileSync(path.join(docsRoot, "prd", "alpha.md"), ALPHA_MD, "utf8");
+  fs.writeFileSync(path.join(docsRoot, "fsd", "gamma.md"), GAMMA_MD, "utf8");
+  fs.writeFileSync(path.join(docsRoot, "tdd", "delta.md"), DELTA_MD, "utf8");
+}
+
+/** 取某 chunk 的正文区间（用于人工在文档里插 @summary 注释）。 */
+const BETA_BLOCK = `<!-- @id:[PRD]-beta -->
+## Beta 需求
+beta 正文。`;
+
+/** 把 alpha.md 里 beta chunk 的正文替换为给定块，返回写回的完整文本。 */
+function alphaWithBetaBlock(block: string): string {
+  return ALPHA_MD.replace(BETA_BLOCK, block);
+}
+
+/** 读基线索引文件为裸对象（用于人工注入既有摘要）。 */
+function readBaselineModel(metaRoot: string): {
+  chunks: { id: string; summary: string | null }[];
+} {
+  const text = fs.readFileSync(path.join(metaRoot, "chunks-index.yaml"), "utf8");
+  return parseYaml(text) as { chunks: { id: string; summary: string | null }[] };
+}
+
+/** 把基线索引里某 id 的摘要改写为给定值（含 null），写回磁盘。 */
+function patchBaselineSummary(
+  metaRoot: string,
+  chunkId: string,
+  summary: string | null,
+): void {
+  const p = path.join(metaRoot, "chunks-index.yaml");
+  const model = readBaselineModel(metaRoot);
+  const entry = model.chunks.find((c) => c.id === chunkId);
+  if (entry === undefined) {
+    throw new Error(`基线索引缺少 chunk: ${chunkId}`);
+  }
+  entry.summary = summary;
+  fs.writeFileSync(p, JSON.stringify(model, null, 2), "utf8");
 }
 
 function versionEntry(
@@ -780,14 +848,24 @@ describe("unit_index_manager | legacy-v019 兼容读取与受控重建", () => {
 
   it("实际非 no-op 重建只改派生索引，保留图字节；重复调用幂等，坏正文零写入", async () => {
     const fixture = e1LegacyFixture();
+    const tddFile = "tdd/legacy.md";
+    const tddPath = path.join(fixture.project.docsRoot, tddFile);
+    const baseline = { kind: "baseline" } as const;
+    fs.writeFileSync(tddPath, "<!-- @id:[TDD]-legacy -->\n## Legacy design\n\n```yaml\ntarget_file: src/legacy.ts\n```\n");
     const first = e1Data(await rebuildBaseline({ project: fixture.project }), "first legacy rebuild");
     expect(first.index.chunks.map((chunk) => chunk.id)).toEqual([
       "[FSD]-legacy",
       "[PRD]-legacy",
+      "[TDD]-legacy",
     ]);
     expect(fs.existsSync(fixture.indexPath)).toBe(true);
 
-    e1Data(await syncSpecgraph({ project: fixture.project }), "seed legacy graph");
+    const { graph } = e1Data(await syncSpecgraph({ project: fixture.project }), "seed legacy graph");
+    const edge: Specs.Edge = { src: "[FSD]-legacy", dst: "[TDD]-legacy", rel: "details" };
+    const nodeUri = (id: string) => graph.specs.find((spec) => spec.chunk_id === id)!.uri;
+    fs.writeFileSync(fixture.graphPath, dumpModel({ ...graph,
+      edges: [{ src: nodeUri(edge.src), dst: nodeUri(edge.dst), rel: edge.rel, weight: 1, metadata: {} }],
+    }));
     const graphBefore = fs.readFileSync(fixture.graphPath);
     const indexBeforeChange = fs.readFileSync(fixture.indexPath);
     fs.writeFileSync(
@@ -804,6 +882,9 @@ describe("unit_index_manager | legacy-v019 兼容读取与受控重建", () => {
       .toBe("explicit legacy summary");
     expect(fs.readFileSync(fixture.indexPath).equals(indexBeforeChange)).toBe(false);
     expect(fs.readFileSync(fixture.graphPath).equals(graphBefore)).toBe(true);
+    const snapshot = e1Data(await readSpecSnapshot({ project: fixture.project, version: baseline }), "read preserved legacy bindings");
+    expect(snapshot.edges).toEqual([edge]);
+    expect(snapshot.artifacts).toEqual([{ tdd: tddFile, owner: edge.dst, target: "src/legacy.ts" }]);
 
     const stableIndex = fs.readFileSync(fixture.indexPath);
     const repeated = e1Data(await rebuildBaseline({ project: fixture.project }), "idempotent rebuild");
@@ -811,6 +892,7 @@ describe("unit_index_manager | legacy-v019 兼容读取与受控重建", () => {
     expect(fs.readFileSync(fixture.indexPath).equals(stableIndex)).toBe(true);
     expect(fs.readFileSync(fixture.graphPath).equals(graphBefore)).toBe(true);
 
+    const prdBytes = fs.readFileSync(fixture.prdPath);
     fs.appendFileSync(
       fixture.prdPath,
       "\n<!-- @id:[PRD]-legacy -->\n## Duplicate\ninvalid duplicate source\n",
@@ -821,6 +903,16 @@ describe("unit_index_manager | legacy-v019 兼容读取与受控重建", () => {
     if (!rejected.ok) expect(rejected.code).toBe("SPEC_INVALID");
     expect(fs.readFileSync(fixture.indexPath).equals(stableIndex)).toBe(true);
     expect(fs.readFileSync(fixture.graphPath).equals(graphBefore)).toBe(true);
+
+    fs.writeFileSync(fixture.prdPath, prdBytes);
+    fs.unlinkSync(tddPath);
+    const missing = e1TreeDigests(fixture.base);
+    expect(await rebuildBaseline({ project: fixture.project })).toMatchObject({
+      ok: false, code: "SOURCE_MISSING", details: { effect: "none",
+        issues: expect.arrayContaining([expect.objectContaining({ file: tddFile, chunk: edge.dst })]),
+      },
+    });
+    expect(e1TreeDigests(fixture.base)).toEqual(missing);
   });
 
   it("reports a real index write failure and preserves the source files", async () => {
@@ -991,7 +1083,10 @@ describe("effective index and historical changes", () => {
       const layout = e1Layout(version);
       const root = path.dirname(project.docsRoot);
       const childIndex = e1ProjectFile(project, layout.indexPath);
-      const parentPath = e1ProjectFile(project, e1Layout(parent).indexPath);
+      const parentLayout = e1Layout(parent);
+      const parentPath = e1ProjectFile(project, parentLayout.indexPath);
+      const indexScope = { files: [], ids: [] };
+      const documentScope = { files: [], ids: [id] };
       const parentBytes = fs.readFileSync(parentPath);
       const before = e1TreeDigests(root);
       const capture = await e1ObserveIndexedRead(project, async () => ({
@@ -1004,16 +1099,24 @@ describe("effective index and historical changes", () => {
           "read the empty index delta",
         ),
         changes: index.loadVersionIndex(version.id),
+        row: index.queryVersion(version.id, id),
       }));
       expect(capture.markdown).toEqual([]);
       expect(capture.value.current.index).toEqual(capture.value.parent.index);
       expect(capture.value.current.index.chunks.find((row) => row.id === id)).toMatchObject({ title: "Widget product", file });
       expect(capture.value.changes.chunks).toEqual([]);
-      expect(capture.value.changes.stats.total_chunks).toBe(0);
+      expect(capture.value.changes.stats).toEqual({ total_chunks: 0, by_action: {}, by_state: {}, tasks_summary: {} });
+      expect(capture.value.row).toBeNull();
       expect(fs.existsSync(childIndex)).toBe(false);
       expect(e1TreeDigests(root)).toEqual(before);
 
-      const mutation = e1Data(await readMutationSnapshot({ project, version, scope: { ids: [id], files: [] } }), "read the changed file");
+      const inherited = await e1ObserveIndexedRead(project, () => readMutationSnapshot({
+        project, version, scope: documentScope,
+      }));
+      const mutation = e1Data(inherited.value, "read the one inherited source needed for the change");
+      expect(inherited.markdown).toContain(`project-docs/docs/${file}`);
+      expect(inherited.markdown.every((candidate) => candidate.endsWith(`/${file}`))).toBe(true);
+      expect(mutation.documents.map((entry) => entry.file)).toEqual([file]);
       expect(capture.value.current.revision).toBe(mutation.revision);
       const document = mutation.documents[0]!;
       const row = mutation.index.chunks.find((entry) => entry.id === id)!;
@@ -1063,41 +1166,250 @@ describe("effective index and historical changes", () => {
       const historyFile = e1ProjectFile(project, layout.historyPath);
       const historicalBytes = e1Data(encodeIndexedHistory(historical), "encode the original history with keep");
       fs.writeFileSync(historyFile, historicalBytes);
-      const stored = e1Data(await readMutationSnapshot({ project, version, scope: { ids: [], files: [] } }), "read the imported history from storage");
+      const stored = e1Data(await readMutationSnapshot({ project, version, scope: indexScope }), "read the imported history from storage");
       expect(stored.history?.batches.at(-1)?.changes.decisions).toEqual([keepDecision]);
       expect(stored.revision).toBe(changed.revision);
       const after = e1TreeDigests(root);
       const modified = await e1ObserveIndexedRead(project, async () => ({
         current: e1Data(
-          await readMutationSnapshot({ project, version, scope: { files: [], ids: [] } }),
+          await readMutationSnapshot({ project, version, scope: indexScope, expectedMutationRevision: stored.mutationRevision }),
           "read the modified index",
         ),
         changes: index.loadVersionIndex(version.id),
+        row: index.queryVersion(version.id, id),
+        stale: await readMutationSnapshot({ project, version, scope: indexScope, expectedMutationRevision: capture.value.current.mutationRevision }),
       }));
       expect(modified.markdown).toEqual([]);
       expect(modified.value.current.revision).toBe(stored.revision);
       expect(modified.value.current.index.chunks.map((entry) => entry.id)).toEqual(capture.value.parent.index.chunks.map((entry) => entry.id));
-      expect(modified.value.current.index.chunks.find((entry) => entry.id === id)).toMatchObject({ title, file });
-      expect(modified.value.changes.chunks.map(({ id, action }) => [id, action])).toEqual([[id, "modify"]]);
-      expect(modified.value.changes.stats).toMatchObject({ total_chunks: 1 });
-      expect(modified.value.changes.stats.by_action).toEqual({ modify: 1 });
+      expect(modified.value.current.index.chunks.find((entry) => entry.id === id)).toMatchObject({
+        title, file, range: { sha256: e1Sha256(content) },
+      });
+      expect(modified.value.current.index.chunks.filter((entry) => entry.id !== id)).toEqual(
+        capture.value.current.index.chunks.filter((entry) => entry.id !== id),
+      );
+      expect(modified.value.current.index.documents.filter((entry) => entry.file !== file)).toEqual(
+        capture.value.current.index.documents.filter((entry) => entry.file !== file),
+      );
+      expect(modified.value.changes.chunks).toEqual([expect.objectContaining({ id, action: "modify", heading: title })]);
+      expect(modified.value.row).toEqual(modified.value.changes.chunks[0]);
+      expect(modified.value.changes.stats).toEqual({
+        total_chunks: 1, by_action: { modify: 1 }, by_state: { working: 1 }, tasks_summary: {},
+      });
+      expect(modified.value.stale).toMatchObject({ ok: false, code: "STALE_INPUT", details: { effect: "none" } });
       expect(fs.readFileSync(historyFile)).toEqual(Buffer.from(historicalBytes));
       expect(fs.readFileSync(parentPath)).toEqual(parentBytes);
       expect(e1TreeDigests(root)).toEqual(after);
+
+      const target = `${layout.documentsRoot}/${file}`;
+      const selected = await e1ObserveIndexedRead(project, async () => ({
+        current: e1Data(await readMutationSnapshot({ project, version, scope: documentScope }), "read edited document"),
+        parent: e1Data(await readMutationSnapshot({ project, version: parent, scope: documentScope }), "read original document"),
+      }));
+      expect(selected.markdown).toEqual([`${parentLayout.documentsRoot}/${file}`, target].sort());
+      expect(selected.value.current.documents[0]?.content).toContain(title);
+      expect(selected.value.parent.documents[0]?.content).toBe(document.content);
+      expect(e1TreeDigests(root)).toEqual(after);
+
+      const childIndexBytes = fs.readFileSync(childIndex);
+      fs.writeFileSync(childIndex, "{broken: [", "utf8");
+      for (const code of ["SOURCE_INVALID", "SOURCE_MISSING"]) {
+        const damaged = e1TreeDigests(root);
+        const blocked = await e1ObserveIndexedRead(project, async () => ({
+          current: await readMutationSnapshot({ project, version, scope: indexScope }),
+          parent: e1Data(await readMutationSnapshot({ project, version: parent, scope: indexScope }), "read unfaulted parent"),
+        }));
+        expect(blocked.markdown).toEqual([]);
+        expect(blocked.value.current).toMatchObject({ ok: false, code,
+          details: { effect: "none", issues: expect.arrayContaining([expect.objectContaining({ file: layout.indexPath })]) },
+        });
+        expect(blocked.value.parent.index).toEqual(capture.value.parent.index);
+        expect(blocked.value.parent.revision).toBe(capture.value.parent.revision);
+        expect(e1TreeDigests(root)).toEqual(damaged);
+        if (code === "SOURCE_INVALID") fs.unlinkSync(childIndex);
+      }
+      fs.writeFileSync(childIndex, childIndexBytes);
+      fs.unlinkSync(e1ProjectFile(project, target));
+      const missing = e1TreeDigests(root);
+      expect(await readMutationSnapshot({ project, version, scope: documentScope })).toMatchObject({
+        ok: false, code: "SOURCE_MISSING", error: expect.stringContaining(target),
+        details: { effect: "none", issues: expect.arrayContaining([expect.objectContaining({ file, chunk: id })]) },
+      });
+      expect(e1TreeDigests(root)).toEqual(missing);
+
+      fs.unlinkSync(parentPath);
+      const missingParent = e1TreeDigests(root);
+      const unresolved = await e1ObserveIndexedRead(project, () => readMutationSnapshot({ project, version, scope: indexScope }));
+      expect(unresolved.markdown).toEqual([]);
+      expect(unresolved.value).toMatchObject({ ok: false, code: "SOURCE_MISSING",
+        details: { effect: "none", issues: expect.arrayContaining([expect.objectContaining({ file: parentLayout.indexPath })]) },
+      });
+      expect(e1TreeDigests(root)).toEqual(missingParent);
+    });
+  });
+});
+
+describe("legacy IndexManager compatibility", () => {
+  it("rebuilds and queries a baseline from the three managed layers", () => {
+    const { im, docsRoot, metaRoot } = setup(mkTmp());
+    writeDocs(docsRoot);
+    fs.writeFileSync(path.join(docsRoot, "loose.md"), "<!-- @id:[PRD]-loose -->\n## Loose\n正文。\n");
+    const original = im.rebuildBaseline();
+    expect(original).toEqual({
+      version: 1,
+      scope: "global",
+      updated: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/),
+      chunks: [
+        { id: "[FSD]-gamma", file: "fsd/gamma", heading: "Gamma 分解", level: 2, summary: null, metadata: {} },
+        { id: "[PRD]-alpha", file: "prd/alpha", heading: "Alpha 需求", level: 2, summary: null, metadata: {} },
+        { id: "[PRD]-beta", file: "prd/alpha", heading: "Beta 需求", level: 2, summary: null, metadata: {} },
+        { id: "[TDD]-delta", file: "tdd/delta", heading: "Delta 设计", level: 2, summary: null, metadata: {} },
+      ],
+    });
+    expect(parseYaml(fs.readFileSync(path.join(metaRoot, "chunks-index.yaml"), "utf8"))).toEqual(original);
+    expect(im.queryBaseline("[TDD]-delta")).toEqual(original.chunks[3]);
+    expect(im.queryBaseline("[PRD]-ghost")).toBeNull();
+    expect(im.rebuildBaseline()).toEqual({ ...original, updated: expect.any(String) });
+  });
+
+  it("carries legacy summaries forward and uses an explicit summary from the document", () => {
+    const { im, docsRoot, metaRoot } = setup(mkTmp());
+    writeDocs(docsRoot);
+    im.rebuildBaseline();
+    patchBaselineSummary(metaRoot, "[PRD]-alpha", "人工摘要");
+    patchBaselineSummary(metaRoot, "[PRD]-beta", "旧摘要");
+    fs.writeFileSync(path.join(docsRoot, "prd", "alpha.md"), alphaWithBetaBlock(`<!-- @id:[PRD]-beta -->
+<!-- @summary: 新摘要 -->
+## Beta 需求
+beta 正文。`), "utf8");
+
+    const rebuilt = im.rebuildBaseline();
+    expect(rebuilt.chunks.map(({ id, summary }) => [id, summary])).toEqual([
+      ["[FSD]-gamma", null], ["[PRD]-alpha", "人工摘要"], ["[PRD]-beta", "新摘要"], ["[TDD]-delta", null],
+    ]);
+    expect(im.loadBaseline()).toEqual(rebuilt);
+  });
+
+  it("recalculates every statistic on each developing version save and retains every action row", () => {
+    const { im } = setup(mkTmp());
+    const original = makeVersionIndex();
+    im.saveVersionIndex(original);
+    const loaded = im.loadVersionIndex(original.version_name);
+    expect(loaded.chunks).toEqual(original.chunks);
+    expect(loaded.stats).toEqual({
+      total_chunks: 6,
+      by_action: { add: 1, modify: 4, delete: 1 },
+      by_state: { working: 2, staged: 1, committed: 3 },
+      tasks_summary: {},
+    });
+
+    const chunks = [versionEntry({ id: "[PRD]-alpha", state: "staged" })];
+    im.saveVersionIndex({ ...loaded, chunks });
+    const saved = im.loadVersionIndex(original.version_name);
+    expect(saved.chunks).toEqual(chunks);
+    expect(saved.stats).toEqual({
+      total_chunks: 1, by_action: { modify: 1 }, by_state: { staged: 1 }, tasks_summary: {},
     });
   });
 
-  it("lists historical commits and versions numerically and retains the delete action", () => {
+  it("rejects saves before changing a merged legacy index or recalculating the candidate stats", () => {
     const { im, metaRoot } = setup(mkTmp());
-    const history = makeVersionIndex();
-    im.saveVersionIndex(history);
-    const old = im.allVersionRecords("v9.9", "[PRD]-alpha");
-    expect(old.map(({ commit_id }) => commit_id)).toEqual([null, null, "c2", "c10"]);
-    expect(im.queryVersion("v9.9", "[PRD]-alpha")?.commit_id).toBe("c10");
-    expect(im.loadVersionIndex("v9.9").stats).toMatchObject({
-      total_chunks: history.chunks.length, by_action: { delete: 1 },
-    });
-    for (const version of ["v0.10", "v0.9"]) fs.writeFileSync(path.join(metaRoot, "versions", `${version}.yaml`), "version: " + version + "\n");
-    expect(im.listVersions()).toEqual(["v0.9", "v0.10"]);
+    const developing = makeVersionIndex();
+    im.saveVersionIndex(developing);
+    const merged = { ...im.loadVersionIndex(developing.version_name), status: "merged" as const };
+    const indexPath = path.join(metaRoot, `chunks-index-${merged.version_name}.yaml`);
+    fs.writeFileSync(indexPath, dumpModel(merged));
+    expect(im.loadVersionIndex(merged.version_name)).toEqual(merged);
+    const before = e1TreeDigests(metaRoot);
+
+    const candidate = { ...makeVersionIndex(), chunks: [] };
+    expect(() => im.saveVersionIndex(candidate)).toThrow(expect.objectContaining({
+      constructor: IndexError, code: "INDEX_READONLY", message: expect.stringContaining(indexPath),
+    }));
+    expect(candidate.stats.total_chunks).toBe(99);
+    expect(e1TreeDigests(metaRoot)).toEqual(before);
+  });
+
+  it("retains duplicate committed, staged and working rows in stored order and queries by precedence", () => {
+    const { im } = setup(mkTmp());
+    const index = makeVersionIndex();
+    const version = index.version_name;
+    const id = "[PRD]-alpha";
+    im.saveVersionIndex(index);
+    const rows = im.allVersionRecords(version, id);
+    expect(rows.map(({ heading, state, commit_id }) => [heading, state, commit_id])).toEqual([
+      ["Alpha 需求 v1", "working", null], ["Alpha 需求 v2", "staged", null],
+      ["Alpha 需求 v3", "committed", "c2"], ["Alpha 需求 v4", "committed", "c10"],
+    ]);
+    expect(im.queryVersion(version, "[FSD]-gamma")).toEqual(index.chunks[4]);
+    expect(im.queryVersion(version, "[TDD]-ghost")).toBeNull();
+    expect(im.allVersionRecords(version, "[PRD]-beta")).toEqual([]);
+
+    const [working, staged, c2, c10] = rows as [VersionChunkEntry, VersionChunkEntry, VersionChunkEntry, VersionChunkEntry];
+    const latestWorking = { ...working, heading: "Latest working entry" };
+    const latestStaged = { ...staged, heading: "Latest staged entry" };
+    const ordered = [c10, c2, staged, working, latestStaged, latestWorking];
+    im.saveVersionIndex({ ...index, chunks: ordered });
+    expect(im.allVersionRecords(version, id)).toEqual(ordered);
+    expect(im.queryVersion(version, id)).toEqual(c10);
+    im.saveVersionIndex({ ...index, chunks: [staged, working, latestStaged, latestWorking] });
+    expect(im.queryVersion(version, id)).toEqual(latestStaged);
+    im.saveVersionIndex({ ...index, chunks: [working, latestWorking] });
+    expect(im.queryVersion(version, id)).toEqual(latestWorking);
+  });
+
+  it("lists legacy versions in numerical order and handles empty and absent version directories", () => {
+    const { im, metaRoot } = setup(mkTmp());
+    const versions = path.join(metaRoot, "versions");
+    expect(im.listVersions()).toEqual([]);
+    fs.rmdirSync(versions);
+    expect(im.listVersions()).toEqual([]);
+    fs.mkdirSync(versions);
+    for (const name of ["v2.10.yaml", "v1.0.yaml", "v2.9.yaml", "v10.1.yaml", "notes.txt", "other.yaml"]) {
+      fs.writeFileSync(path.join(versions, name), "version: x\n");
+    }
+    expect(im.listVersions()).toEqual(["v1.0", "v2.9", "v2.10", "v10.1"]);
+  });
+
+  it("returns an empty missing baseline and reports an absent version through every legacy read", () => {
+    const { im } = setup(mkTmp());
+    const id = "[PRD]-alpha";
+    expect(im.loadBaseline()).toEqual({ version: 1, scope: "global", updated: null, chunks: [] });
+    expect(im.queryBaseline(id)).toBeNull();
+    for (const read of [
+      () => im.loadVersionIndex("v0.0"),
+      () => im.queryVersion("v0.0", id),
+      () => im.allVersionRecords("v0.0", id),
+    ]) {
+      expect(read).toThrow(expect.objectContaining({ constructor: VersionIndexError, code: "VERSION_NOT_FOUND" }));
+    }
+  });
+
+  it("rejects malformed baseline YAML and invalid version index schemas through legacy reads and writes", () => {
+    const { im, docsRoot, metaRoot } = setup(mkTmp());
+    writeDocs(docsRoot);
+    const baselinePath = path.join(metaRoot, "chunks-index.yaml");
+    const versionPath = path.join(metaRoot, "chunks-index-v1.0.yaml");
+    const damagedVersionPath = path.join(metaRoot, "chunks-index-v2.0.yaml");
+    fs.writeFileSync(baselinePath, "ok: 1\nbad: [unclosed\n");
+    fs.writeFileSync(versionPath, "version: v1.0\nrecords: not-a-list\n");
+    fs.writeFileSync(damagedVersionPath, "status: [unclosed\n");
+    const before = e1TreeDigests(path.dirname(metaRoot));
+
+    const brokenBaseline = expect.objectContaining({ constructor: IndexError, code: "INDEX_UNREADABLE",
+      message: expect.stringContaining(baselinePath) });
+    expect(() => im.loadBaseline()).toThrow(brokenBaseline);
+    expect(() => im.queryBaseline("[PRD]-alpha")).toThrow(brokenBaseline);
+    expect(() => im.rebuildBaseline()).toThrow(brokenBaseline);
+    const brokenVersion = expect.objectContaining({ constructor: IndexError, code: "INDEX_UNREADABLE",
+      message: expect.stringContaining(versionPath) });
+    expect(() => im.loadVersionIndex("v1.0")).toThrow(brokenVersion);
+    const candidate = { ...makeVersionIndex(), version_name: "v1.0" };
+    expect(() => im.saveVersionIndex(candidate)).toThrow(brokenVersion);
+    expect(candidate.stats.total_chunks).toBe(99);
+    expect(() => im.saveVersionIndex({ ...makeVersionIndex(), version_name: "v2.0" })).toThrow(
+      expect.objectContaining({ constructor: IndexError, code: "INDEX_UNREADABLE", message: expect.stringContaining(damagedVersionPath) }),
+    );
+    expect(e1TreeDigests(path.dirname(metaRoot))).toEqual(before);
   });
 });

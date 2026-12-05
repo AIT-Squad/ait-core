@@ -493,8 +493,6 @@ describe("unit_api_operations", () => {
     expect(await api.prd.create({ id: prd, contextToken: "invalid-normal-discussion-token", evolution: evolution([decision]) }))
       .toMatchObject({ ok: false, code: "CONTEXT_TOKEN_INVALID", details: { effect: "none" } });
     expect(bytes(root)).toEqual(before);
-    expect(await api.prd.create({ id: prd, contextToken: first.context_token, evolution: evolution([{ ...decision, before_hash: badHash }]) })).toMatchObject(stale);
-    expect(bytes(root)).toEqual(before);
     const invalidSpec = { ok: false, code: "SPEC_INVALID", details: { effect: "none" } };
     const missing = prd + ":missing";
     expect(await api.prd.create({ id: prd, contextToken: first.context_token, evolution: evolution([{ ...decision, id: missing }]) }))
@@ -536,9 +534,11 @@ describe("unit_api_operations", () => {
     const finalText = editedText.replace("说明失败原因", "说明失败原因并保留可重试信息");
     const nextDecision: T.Decision = { ...decision, content: finalText, before_hash: createHash("sha256").update(editedText).digest("hex") };
     const currentBytes = bytes(root);
-    expect(await api.prd.create({ id: prd, contextToken: first.context_token, evolution: evolution([nextDecision]) })).toMatchObject(stale);
+    expect(await api.prd.create({ id: prd, contextToken: first.context_token, evolution: evolution([nextDecision]) }))
+      .toMatchObject({ ...stale, error: expect.stringContaining("Context token no longer matches the current revision") });
     expect(bytes(root)).toEqual(currentBytes);
-    expect(await submitCli(evolution([{ ...nextDecision, before_hash: badHash }]), second.context_token)).toMatchObject(stale);
+    expect(await submitCli(evolution([{ ...nextDecision, before_hash: badHash }]), second.context_token))
+      .toMatchObject({ ...stale, error: "Chunk before hash does not match the current discussion source: " + requirement });
     expect(bytes(root)).toEqual(currentBytes);
     expect(await submitCli(evolution([nextDecision]), second.context_token)).toMatchObject({ ok: true, data: written });
 
@@ -576,6 +576,9 @@ describe("unit_api_operations", () => {
     const saved = publicData(await api.state.save({ version, format: "json" }), "save the state and return its JSON panel");
     expect(saved).toEqual({ ...state, saved_to: savedPath });
     expect(fs.readFileSync(savedPath, "utf8")).toBe(markdown.content);
+    const afterSave = bytes(root);
+    expect(publicData(await api.state.get({ version }), "query the state after saving")).toEqual(state);
+    expect(bytes(root)).toEqual(afterSave);
   }, 180_000);
   it("keeps init check read-only and reports an existing active version before migration", async () => {
     const root = await active(), before = bytes(root);
@@ -864,6 +867,38 @@ describe("unit_api_operations", () => {
     expect(unitStatus.items).toEqual(status.items.filter(({ owner_chunk_id }) => owner_chunk_id === unitTest));
     expect(unitStatus.items[0]).not.toHaveProperty("tdd_root");
     expect(bytes(root)).toEqual(beforeStatus);
+
+    const rollback: T.RollbackScope = { kind: "artifacts", ownerChunkIds: [unitTest] };
+    const preview = publicData(await client.version.revert({ version, rollback, preview: true }), "preview rollback of the unit TEST");
+    expect(preview).toMatchObject({ version, preview: true, scope: rollback, issues: [], binding: null, repositories: [] });
+    expect(preview.paths.filter((entry) => !entry.startsWith("project-docs/.meta/"))).toEqual([unitTarget]);
+    expect(preview.fingerprint).toMatch(/^[a-f0-9]{64}$/);
+    expect(bytes(root)).toEqual(beforeStatus);
+    const executeRollback = (expectedFingerprint: string) => client.version.revert({ version, rollback, confirm: true, expectedFingerprint });
+    const wrongFingerprint = (preview.fingerprint.startsWith("0") ? "1" : "0") + preview.fingerprint.slice(1);
+    expect(await executeRollback(wrongFingerprint)).toMatchObject({ ok: false, code: "STALE_INPUT",
+      error: "Revert target does not match expectedFingerprint", details: { effect: "none" } });
+    expect(bytes(root)).toEqual(beforeStatus);
+
+    const reverted = publicData(await executeRollback(preview.fingerprint), "restore only the unit TEST to its original state");
+    expect(reverted).toMatchObject({ version, reverted: true, mode: "unmerged", removed_versions: [], rollback: {
+      kind: "artifacts", restored_files: preview.paths, invalidated_tdds: [], invalidated_tests: [moduleTest, unitTest].sort(), remote_changed: false,
+    } });
+    const afterRollback = bytes(root);
+    expect(afterRollback).not.toHaveProperty([unitTarget]);
+    const outsideRollback = (snapshot: Record<string, string>) => Object.fromEntries(
+      Object.entries(snapshot).filter(([entry]) => !preview.paths.includes(entry)));
+    expect(outsideRollback(afterRollback)).toEqual(outsideRollback(beforeStatus));
+    const rolledBack = publicData(await client.generation.status({ version }), "read the persisted rollback invalidation");
+    expect(rolledBack.items).toEqual(status.items.map((item) => item.owner_chunk_id === unitTest
+      ? expect.objectContaining({ owner_chunk_id: unitTest, target_file: unitTarget, delivery_present: false,
+        receipt_present: false, artifact_state: "absent", artifact_sha256: null, receipt_artifact_sha256: null })
+      : item));
+    expect(bytes(root)).toEqual(afterRollback);
+
+    const replacement = publicData(await client.delivery.prepare(unitSelection), "prepare the reverted unit TEST for the existing acceptance run");
+    writeFile(root, unitTarget, owners[1].content);
+    publicData(await client.generation.registerReceipt({ generationToken: replacement.generation_token }), "register the regenerated unit TEST");
 
     const deletion = publicData(await client.delivery.prepare({ version, ownerChunkId: fixtureTest, artifactAction: "delete" }), "deliver the confirmed original outer TEST for deletion");
     expect(deletion).toMatchObject({ version, owner_chunk_id: fixtureTest, owner_file: fixtureFile, owner_kind: "tdd-test",

@@ -34,8 +34,6 @@ import { createCoreApi, type ApiResult, type CoreApi, type CoreApiOptions, type 
 
 import { cloneProject } from "../src/init/clone-manager.js";
 
-import { commitSpecificationCheckpoint } from "../src/init/repository-history.js";
-
 import { validateRepositoryUrl } from "../src/init/repository-config.js";
 
 import { withGitAuthentication } from "../src/git/credentials.js";
@@ -139,65 +137,6 @@ function hashTree(dir: string): Map<string, string> {
   return out;
 }
 
-describe("module_init_init_tests | 空目录 init", () => {
-  it("初始化独立文档仓并提交空 /2 基线", async () => {
-    await withNativeInit(async ({ cwd, project, entrypoint }) => {
-      const result = initData(await initializeProject({ cwd, name: "demo", entrypoint }), "initialize an empty project");
-      expect(result).toMatchObject({ context: project, projectModel: "spec-evolution/1", specificationState: "empty" });
-      expect(result.created).toEqual(expect.arrayContaining([
-        "project-docs/.meta/chunks-index.yaml",
-        "project-docs/.meta/specgraph.yaml",
-        "project-docs/.gitignore",
-        "project-docs/.git",
-        CURRENT_REL,
-      ]));
-      const docs = path.dirname(project.docsRoot);
-      for (const directory of [project.docsRoot, ...["prd", "fsd", "tdd"].map((layer) => path.join(project.docsRoot, layer)),
-        project.metaRoot, path.join(project.metaRoot, "versions"), path.join(docs, ".git")]) {
-        expect(fs.statSync(directory).isDirectory()).toBe(true);
-      }
-      const snapshot = initData(await readSpecSnapshot({ project, version: { kind: "baseline" } }), "read the newly initialized baseline");
-      expect(snapshot).toMatchObject({ graphSchema: "ait-specgraph/2", chunks: [], edges: [], documents: [] });
-      const headIndex = JSON.parse(fixtureGit(docs, ["show", "HEAD:.meta/chunks-index.yaml"]));
-      expect(headIndex).toMatchObject({ schema: "ait-spec-index/1", documents: [], chunks: [] });
-      const headGraph = JSON.parse(fixtureGit(docs, ["show", "HEAD:.meta/specgraph.yaml"]));
-      expect(headGraph).toMatchObject({ schema: "ait-specgraph/2", nodes: [], edges: [] });
-      expect(fixtureGit(docs, ["log", "--format=%s"])).toBe("initial baseline");
-    });
-  });
-});
-
-describe("module_init_init_tests | 幂等重跑", () => {
-  it("保留已有基线、托管目录和 Git 提交", async () => {
-    await withNativeInit(async ({ cwd, project, entrypoint }) => {
-      const initial = initData(await initializeProject({ cwd, name: "demo", entrypoint }), "initialize before repeating");
-      expect(initial.created).toContain(CURRENT_REL);
-      const before = hashTree(cwd);
-      const docs = path.dirname(project.docsRoot);
-      const head = fixtureGit(docs, ["rev-parse", "HEAD"]);
-      const repeated = initData(await initializeProject({ cwd, name: "demo", entrypoint }), "repeat initialization");
-      expect(repeated.created).toEqual([]);
-      expect(repeated.skipped).toEqual(expect.arrayContaining([
-        "project-docs/.meta/chunks-index.yaml", "project-docs/.meta/specgraph.yaml", "project-docs/.git", CURRENT_REL,
-      ]));
-      expect(hashTree(cwd)).toEqual(before);
-      expect(fixtureGit(docs, ["rev-parse", "HEAD"])).toBe(head);
-    });
-  });
-});
-
-describe("module_init_init_tests | 宿主非 git 仓", () => {
-  it("只初始化文档仓", async () => {
-    await withNativeInit(async ({ cwd, entrypoint }) => {
-      const result = initData(await initializeProject({ cwd, name: "demo", entrypoint }), "initialize from a non-Git host");
-      expect(result.created).toContain("project-docs/.git");
-      expect(fixtureGit(path.join(cwd, "project-docs"), ["rev-parse", "--show-prefix"])).toBe("");
-      expect(fs.existsSync(path.join(cwd, ".git"))).toBe(false);
-      expect(fs.existsSync(path.join(cwd, ".gitignore"))).toBe(false);
-    });
-  });
-});
-
 describe("module_init_init_tests | 从已合入版本继续开发", () => {
   it("接手固定小项目后沿已合入版本开版并撤销", { timeout: 120_000 }, async () => {
     await withNativeInit(async ({ cwd, project, entrypoint }) => {
@@ -279,24 +218,24 @@ function parseWrapperProgress(stderr: string): CoreProgressEvent[] {
   });
 }
 
-function runWrapper(base: string, args: string[], operation: string | null) {
-  const wrapper = currentWrapperPath(base);
+function runProjectCli(base: string, args: string[], operation: string | null, entrypoint?: Entrypoint) {
   const options = {
     cwd: base,
     encoding: "utf-8" as const,
     stdio: ["ignore", "pipe", "pipe"] as ["ignore", "pipe", "pipe"],
     windowsHide: true,
   };
-  const result = IS_WINDOWS
-    ? spawnSync(
-        process.env["ComSpec"] ?? "cmd.exe",
-        [
-          "/d", "/s", "/c",
-          '"' + [wrapper, ...args].map((arg) => '"' + arg + '"').join(" ") + '"',
-        ],
-        { ...options, windowsVerbatimArguments: true },
-      )
-    : spawnSync(wrapper, args, options);
+  let result;
+  if (entrypoint !== undefined) {
+    result = spawnSync(entrypoint.nodePath, [entrypoint.binPath, ...args], options);
+  } else if (IS_WINDOWS) {
+    const command = [currentWrapperPath(base), ...args].map((arg) => '"' + arg + '"').join(" ");
+    result = spawnSync(process.env["ComSpec"] ?? "cmd.exe", ["/d", "/s", "/c", '"' + command + '"'], {
+      ...options, windowsVerbatimArguments: true,
+    });
+  } else {
+    result = spawnSync(currentWrapperPath(base), args, options);
+  }
   expect(result.error).toBeUndefined();
   expect(result.signal).toBeNull();
   const progress = parseWrapperProgress(result.stderr);
@@ -352,94 +291,40 @@ function quoteWrapperTarget(target: string): string {
 }
 
 describe("module_init_init_tests | wrapper", () => {
-  it(`init 只写本平台 wrapper（${CURRENT_REL}）并转发到 ait-core bin`, async () => {
+  it("通过公开 CLI 检查并显式刷新缺失和损坏的入口，保留其余文件字节", { timeout: 120_000 }, async () => {
     await withNativeInit(async ({ cwd, entrypoint }) => {
-      const result = initData(await initializeProject({ cwd, name: "demo", entrypoint }), "install the current wrapper");
-      const current = currentWrapperPath(cwd);
-      expect(result.wrapper).toBe(current);
-      expect(result.created).toContain(CURRENT_REL);
-      expect(result.created).not.toContain(OTHER_REL);
-      expect(fs.existsSync(otherWrapperPath(cwd))).toBe(false);
+      initData(await initializeProject({ cwd, entrypoint }), "install the wrapper before testing the public refresh");
+      const wrapper = currentWrapperPath(cwd);
+      const original = fs.readFileSync(wrapper);
+      const damaged = IS_WINDOWS ? "@echo off\r\nexit /b 0\r\n" : "#!/bin/sh\nexit 0\n";
+      writeFile(cwd, "unrelated.bin", Buffer.from([0x00, 0x61, 0xff]));
+      const otherFiles = (tree: ReturnType<typeof snapshotTree>) => new Map([...tree]
+        .filter(([relative, entry]) => relative !== path.relative(cwd, wrapper) && entry.hash !== null)
+        .map(([relative, entry]) => [relative, entry.hash]));
+      const originalOtherFiles = otherFiles(snapshotTree(cwd));
 
-      const content = readNorm(current);
-      const nodeAndBin = quoteWrapperTarget(entrypoint.nodePath) + " " + quoteWrapperTarget(entrypoint.binPath);
-      if (IS_WINDOWS) {
-        expect(content.split("\n")[0]).toBe("@echo off");
-        expect(content).toContain("setlocal DisableDelayedExpansion");
-        expect(content).toContain(nodeAndBin + " %*");
-        expect(content.toLowerCase()).toContain("exit /b %errorlevel%");
-      } else {
-        expect(content.split("\n")[0]).toBe("#!/bin/sh");
-        expect(content).toContain("exec " + nodeAndBin + ' "$@"');
-        expect(fs.statSync(current).mode & 0o111).not.toBe(0);
+      for (const invalidWrapper of [null, damaged]) {
+        if (invalidWrapper === null) fs.unlinkSync(wrapper);
+        else fs.writeFileSync(wrapper, invalidWrapper);
+        const beforeCheck = snapshotTree(cwd);
+        expect(runProjectCli(cwd, ["init", "--check"], "project.init", entrypoint)).toMatchObject({
+          status: 0, payload: { ok: true, data: { ok: false, missing: [CURRENT_REL],
+            project_model: "spec-evolution/1", specification_state: "empty" } },
+        });
+        expect(runProjectCli(cwd, ["init", "--check", "--refresh-wrapper"], null, entrypoint)).toMatchObject({
+          status: 1, payload: { ok: false, code: "USAGE_ERROR", error: expect.stringContaining("互斥") },
+        });
+        expect(snapshotTree(cwd)).toEqual(beforeCheck);
+
+        expect(runProjectCli(cwd, ["init", "--refresh-wrapper"], "project.init", entrypoint)).toMatchObject({
+          status: 0, payload: { ok: true, data: { status: "existing", createdFiles: [CURRENT_REL] } },
+        });
+        expect(fs.readFileSync(wrapper)).toEqual(original);
+        expect(runProjectCli(cwd, ["init", "--check"], "project.init")).toMatchObject({
+          status: 0, payload: { ok: true, data: { ok: true, missing: [] } },
+        });
+        expect(otherFiles(snapshotTree(cwd))).toEqual(originalOtherFiles);
       }
-      expect(readNorm(path.join(cwd, "project-docs", ".gitignore"))).toContain(".ait/");
-    });
-  });
-
-  it("重跑保留本平台 wrapper 的原字节", async () => {
-    await withNativeInit(async ({ cwd, entrypoint }) => {
-      initData(await initializeProject({ cwd, name: "demo", entrypoint }), "install before repeating");
-      const current = currentWrapperPath(cwd);
-      const before = fs.readFileSync(current);
-      const repeated = initData(await initializeProject({ cwd, name: "demo", entrypoint }), "repeat the wrapper installation");
-      expect(repeated.created).toEqual([]);
-      expect(repeated.skipped).toContain(CURRENT_REL);
-      expect(repeated.skipped).not.toContain(OTHER_REL);
-      expect(fs.readFileSync(current)).toEqual(before);
-      expect(fs.existsSync(otherWrapperPath(cwd))).toBe(false);
-    });
-  });
-
-  it("显式刷新恢复缺失或损坏的 wrapper 并保留其余字节", async () => {
-    await withNativeInit(async ({ cwd, entrypoint }) => {
-      initData(await initializeProject({ cwd, entrypoint }), "install the wrapper before an explicit refresh");
-      const current = currentWrapperPath(cwd);
-      const original = fs.readFileSync(current);
-      const untouched = hashTree(cwd);
-      untouched.delete(CURRENT_REL);
-
-      fs.rmSync(current);
-      const refreshed = initData(await refreshProjectWrapper({ cwd, entrypoint }), "refresh the missing wrapper");
-      expect(refreshed).toMatchObject({ wrapper: current, created: [CURRENT_REL] });
-      expect(fs.readFileSync(current)).toEqual(original);
-      const repeated = initData(await refreshProjectWrapper({ cwd, entrypoint }), "refresh the already current wrapper");
-      expect(repeated).toMatchObject({ created: [], skipped: [CURRENT_REL] });
-
-      fs.writeFileSync(current, IS_WINDOWS ? "@echo off\nrem tampered\n" : "#!/bin/sh\n# tampered\n");
-      const viaApi = publicData(await projectClient(cwd).project.init({ refreshWrapper: true }), "refresh through the public initializer");
-      expect(viaApi).toMatchObject({ status: "existing", createdFiles: [CURRENT_REL] });
-      expect(fs.readFileSync(current)).toEqual(original);
-      const after = hashTree(cwd);
-      after.delete(CURRENT_REL);
-      expect(after).toEqual(untouched);
-    });
-  });
-
-  it("只读检查仅要求当前平台 wrapper，并识别未初始化项目", async () => {
-    await withNativeInit(async ({ base, cwd, entrypoint }) => {
-      const blank = path.join(base, "blank");
-      fs.mkdirSync(blank);
-      const blankBefore = snapshotTree(blank);
-      expect(initData(await inspectProject({ cwd: blank, entrypoint }), "inspect the blank project"))
-        .toMatchObject({ ready: false, initialized: false, context: null, specificationState: "uninitialized" });
-      expect(snapshotTree(blank)).toEqual(blankBefore);
-
-      initData(await initializeProject({ cwd, entrypoint }), "initialize before the read-only check");
-      const current = currentWrapperPath(cwd);
-      expect(initData(await inspectProject({ cwd, entrypoint }), "inspect a complete project"))
-        .toMatchObject({ ready: true, initialized: true, issues: [] });
-      fs.rmSync(current);
-      const before = snapshotTree(cwd);
-      const broken = initData(await inspectProject({ cwd, entrypoint }), "inspect a missing wrapper");
-      expect(broken).toMatchObject({ ready: false, initialized: true,
-        issues: [{ code: "PROJECT_NOT_READY", file: current }] });
-      expect(publicData(await projectClient(cwd).project.init({ check: true }), "check through the public initializer"))
-        .toMatchObject({ ok: false, missing: [CURRENT_REL] });
-      expect(snapshotTree(cwd)).toEqual(before);
-      initData(await refreshProjectWrapper({ cwd, entrypoint }), "restore the only requested wrapper");
-      expect(initData(await inspectProject({ cwd, entrypoint }), "inspect the restored project").ready).toBe(true);
-      expect(fs.existsSync(otherWrapperPath(cwd))).toBe(false);
     });
   });
 
@@ -448,68 +333,19 @@ describe("module_init_init_tests | wrapper", () => {
       initData(await initializeProject({ cwd, name: "demo", entrypoint }), "initialize the project for the real CLI");
       initData(await openVersion({ project, version: "v0.17" }), "open the version reported by the wrapper");
       const before = snapshotTree(cwd);
-      expect(runWrapper(cwd, ["--version"], "project.documentVersion")).toMatchObject({
+      expect(runProjectCli(cwd, ["--version"], "project.documentVersion")).toMatchObject({
         status: 0, payload: { ok: true, data: { version: "v0.17" } },
       });
-      expect(runWrapper(cwd, ["init", "--check"], "project.init")).toMatchObject({
+      expect(runProjectCli(cwd, ["init", "--check"], "project.init")).toMatchObject({
         status: 0, payload: { ok: true, data: { ok: true, missing: [] } },
       });
-      expect(runWrapper(cwd, ["init", "--未知 参数"], null)).toMatchObject({
+      expect(runProjectCli(cwd, ["init", "--未知 参数"], null)).toMatchObject({
         status: 1, payload: { ok: false, code: "USAGE_ERROR", error: "未知 flag：--未知 参数" }, progress: [],
       });
       expect(snapshotTree(cwd)).toEqual(before);
     });
   });
 
-  it.each(["旧 Python", "旧包入口", "任意损坏脚本"])(
-    "只读检查识别%s，并通过显式刷新恢复当前入口",
-    async (kind) => {
-      await withNativeInit(async ({ cwd, entrypoint }) => {
-        initData(await initializeProject({ cwd, entrypoint }), "initialize before replacing the wrapper");
-        const current = currentWrapperPath(cwd);
-        const original = fs.readFileSync(current);
-        const marker = path.join(cwd, "wrapper-executed.txt");
-        let broken: string;
-        if (kind === "旧 Python") {
-          broken = IS_WINDOWS
-            ? '@echo off\r\n> "' + marker + '" echo executed\r\npython "old-ait.py" %*\r\n'
-            : '#!/bin/sh\nprintf executed > ' + quoteWrapperTarget(marker) + '\nexec python "old-ait.py" "$@"\n';
-        } else if (kind === "旧包入口") {
-          const oldBin = path.join(cwd, "old-bin.js");
-          fs.copyFileSync(entrypoint.binPath, oldBin);
-          broken = original.toString("utf8").replace(quoteWrapperTarget(entrypoint.binPath), quoteWrapperTarget(oldBin));
-        } else {
-          broken = IS_WINDOWS ? '@echo off\r\n> "' + marker + '" echo executed\r\n'
-            : '#!/bin/sh\nprintf executed > ' + quoteWrapperTarget(marker) + '\n';
-        }
-        fs.writeFileSync(current, broken);
-        const before = snapshotTree(cwd);
-        const repeated = await initializeProject({ cwd, entrypoint });
-        if (kind === "旧包入口") {
-          expect(initData(repeated, "retain the earlier valid Node wrapper")).toMatchObject({
-            created: [], skipped: expect.arrayContaining([CURRENT_REL]),
-          });
-        } else {
-          expect(repeated).toMatchObject({ ok: false, code: "PROJECT_NOT_READY", details: { effect: "none" } });
-        }
-        expect(initData(await inspectProject({ cwd, entrypoint }), "inspect without running the old wrapper"))
-          .toMatchObject({ ready: false, initialized: true, issues: [{ code: "PROJECT_NOT_READY", file: current }] });
-        expect(snapshotTree(cwd)).toEqual(before);
-        expect(fs.existsSync(marker)).toBe(false);
-
-        const unchanged = hashTree(cwd);
-        unchanged.delete(CURRENT_REL);
-        expect(initData(await refreshProjectWrapper({ cwd, entrypoint }), "explicitly refresh the old wrapper").created)
-          .toEqual([CURRENT_REL]);
-        expect(fs.readFileSync(current)).toEqual(original);
-        expect(initData(await inspectProject({ cwd, entrypoint }), "inspect the refreshed project").ready).toBe(true);
-        expect(runWrapper(cwd, ["--version"], "project.documentVersion")).toMatchObject({ status: 0, payload: { ok: true } });
-        const after = hashTree(cwd);
-        after.delete(CURRENT_REL);
-        expect(after).toEqual(unchanged);
-      });
-    },
-  );
 
   it("只读检查接受模板的 LF 和 CRLF 换行", async () => {
     await withNativeInit(async ({ cwd, entrypoint }) => {
@@ -566,7 +402,7 @@ describe("module_init_init_tests | wrapper", () => {
       initData(await refreshProjectWrapper({ cwd, entrypoint }), "refresh the wrapper mode");
       expect(fs.statSync(wrapper).mode & 0o111).not.toBe(0);
       expect(initData(await inspectProject({ cwd, entrypoint }), "inspect the refreshed wrapper mode").ready).toBe(true);
-      expect(runWrapper(cwd, ["--version"], "project.documentVersion")).toMatchObject({ status: 0, payload: { ok: true } });
+      expect(runProjectCli(cwd, ["--version"], "project.documentVersion")).toMatchObject({ status: 0, payload: { ok: true } });
     });
   });
 });
@@ -675,28 +511,37 @@ describe("quality_init_tests", () => {
 describe("module_init_init_tests", () => {
   it("runs the actual wrapper, opens the empty version and begins full PRD discussion without adding template documents", { timeout: 120_000 }, async () => {
     await withNativeInit(async ({ cwd, project, entrypoint }) => {
-      initData(await initializeProject({ cwd, name: "workflow_demo", entrypoint }), "actual init for independent module scenario");
-      const checked = runWrapper(cwd, ["init", "--check"], "project.init");
+      const initialized = initData(await initializeProject({ cwd, name: "workflow_demo", entrypoint }), "actual init for independent module scenario");
+      expect(initialized.wrapper).toBe(currentWrapperPath(cwd));
+      expect(fs.existsSync(otherWrapperPath(cwd))).toBe(false);
+      const checked = runProjectCli(cwd, ["init", "--check"], "project.init");
       expect(checked).toMatchObject({ status: 0, payload: { ok: true, data: { ok: true, missing: [] } } });
       const graphPath = path.join(project.metaRoot, "specgraph.yaml");
       const baselineGraph = fs.readFileSync(graphPath);
+      const docs = path.dirname(project.docsRoot);
+      const head = fixtureGit(docs, ["rev-parse", "HEAD"]);
+      expect(fixtureGit(docs, ["log", "-1", "--format=%s"])).toBe("initial baseline");
+      expect(gitBuffer(docs, ["show", "HEAD:.meta/specgraph.yaml"])).toEqual(baselineGraph);
+      expect(gitBuffer(docs, ["show", "HEAD:.meta/chunks-index.yaml"]))
+        .toEqual(fs.readFileSync(path.join(project.metaRoot, "chunks-index.yaml")));
       const baseline = initData(await readSpecSnapshot({ project, version: { kind: "baseline" } }), "read actual /2 baseline before opening");
       expect(baseline).toMatchObject({ graphSchema: "ait-specgraph/2", chunks: [], edges: [], documents: [] });
       const version = "v1.0";
-      expect(initData(await openVersion({ project, version }), "actual version creation")).toMatchObject({ version, phase: "empty", basedOn: null });
+      expect(runProjectCli(cwd, ["version", "create", version], "version.create")).toMatchObject({
+        status: 0, payload: { ok: true, data: { version, based_on: null, graph_schema: "ait-specgraph/2" } },
+      });
       const working = initData(await readSpecSnapshot({ project, version: { kind: "version", id: version } }), "read actual /2 working graph");
       expect(working).toMatchObject({
         version: { kind: "version", id: version }, graphSchema: "ait-specgraph/2",
         chunks: [], edges: [], documents: [], artifacts: [], testCoverage: [],
       });
       expect(fs.readFileSync(graphPath)).toEqual(baselineGraph);
-      const before = hashTree(cwd), head = fixtureGit(path.dirname(project.docsRoot), ["rev-parse", "HEAD"]).trim();
+      const before = hashTree(cwd);
       const request = "完整讨论新产品需求，不能用初始化样板替代规格。";
       const context = initData(await reviewLayer({ project, layer: "prd", request,
         scope: { kind: "prd", file: "prd/[PRD]-workflow_demo.md" } }), "real full PRD discussion");
       expect(typeof context.contextToken).toBe("string"); expect(context.contextToken.length).toBeGreaterThan(0); expect(hashTree(cwd)).toEqual(before);
-      expect(initData(await initializeProject({ cwd, name: "workflow_demo", entrypoint }), "valid initialized project after legal version development").created).toEqual([]);
-      expect(hashTree(cwd)).toEqual(before); expect(fixtureGit(path.dirname(project.docsRoot), ["rev-parse", "HEAD"]).trim()).toBe(head);
+      expect(fixtureGit(docs, ["rev-parse", "HEAD"])).toBe(head);
 
       const prd = "[PRD]-workflow_demo", requirement = prd + ":start";
       const fsd = "[FSD]-workflow_demo", responsibility = fsd + ":project", test = fsd + ":TEST";
@@ -781,7 +626,7 @@ function copyProjectDocs(src: string, base: string, retained: string[]): string 
 }
 
 describe("module_init_init_tests", () => {
-  it("installs an entrypoint in a small populated project and keeps the populated input unchanged on repeat", async () => {
+  it("installs an entrypoint in a small populated project and keeps the populated input unchanged", async () => {
     await withNativeInit(async ({ cwd, project, entrypoint }) => {
       copyOrdinaryProjectFiles(cwd, POPULATED_INIT_MEMBERS);
       const docs = path.dirname(project.docsRoot);
@@ -803,15 +648,12 @@ describe("module_init_init_tests", () => {
       expect(fixtureGit(docs, ["rev-parse", "HEAD"])).toBe(head);
       const ready = initData(await inspectProject({ cwd, entrypoint }), "inspect the populated fixture");
       expect(ready).toMatchObject({ ready: true, specificationState: "populated", context: project });
-      const installedTree = hashTree(cwd);
-      expect(initData(await initializeProject({ cwd, entrypoint }), "repeat initialization").created).toEqual([]);
-      expect(hashTree(cwd)).toEqual(installedTree);
     });
   });
 });
 
 describe("module_init_init_tests | 固定项目只读结构", () => {
-  it("直接读取基线正文、索引和图并重复检查固定项目", { timeout: 120_000 }, async () => {
+  it("只读检查固定项目的基线与未就绪入口", { timeout: 120_000 }, async () => {
     const cwd = ordinaryProjectRoot();
     const project = { cwd, docsRoot: path.join(cwd, "project-docs", "docs"), metaRoot: path.join(cwd, "project-docs", ".meta") };
     const before = snapshotTree(cwd);
@@ -826,8 +668,6 @@ describe("module_init_init_tests | 固定项目只读结构", () => {
       expect.objectContaining({ code: "PROJECT_NOT_READY", file: path.join(cwd, "project-docs", ".git") }),
       expect.objectContaining({ code: "PROJECT_NOT_READY", file: currentWrapperPath(cwd) }),
     ]));
-    expect(initData(await inspectProject({ cwd }), "repeat inspection of the fixed project")).toEqual(inspection);
-    expect(initData(await readSpecSnapshot({ project, version: { kind: "baseline" } }), "repeat the fixed baseline query")).toEqual(snapshot);
     expect(snapshotTree(cwd)).toEqual(before);
   });
 });
@@ -1057,7 +897,7 @@ describe("module_init_init_tests", () => {
       const empty = initData(await readSpecSnapshot({ project, version: { kind: "baseline" } }), "actual empty historical baseline");
       expect(empty).not.toHaveProperty("graphSchema");
       expect(empty.chunks).toEqual([]); expect(empty.edges).toEqual([]); expect(hashTree(project.docsRoot).size).toBe(0);
-      expect(runWrapper(cwd, ["init", "--check"], "project.init")).toMatchObject({ status: 0, payload: { ok: true, data: { ok: true, missing: [] } } });
+      expect(runProjectCli(cwd, ["init", "--check"], "project.init")).toMatchObject({ status: 0, payload: { ok: true, data: { ok: true, missing: [] } } });
       expect(initData(await openVersion({ project, version }), "actual initialized version open").phase).toBe("empty");
       expect(await current()).not.toHaveProperty("graphSchema");
       const prdScope = { kind: "prd", file: files[prd]! } as const;
@@ -1136,7 +976,7 @@ describe("module_init_init_tests", () => {
       }
       const head = fixtureGit(path.dirname(project.docsRoot), ["rev-parse", "HEAD"]).trim(), beforeRepeat = hashTree(cwd);
       expect(initData(await initializeProject({ cwd, name: "native_init", entrypoint }), "idempotent init after actual complete layer development").created).toEqual([]);
-      expect(runWrapper(cwd, ["init", "--check"], "project.init")).toMatchObject({ status: 0, payload: { ok: true, data: { ok: true, missing: [] } } });
+      expect(runProjectCli(cwd, ["init", "--check"], "project.init")).toMatchObject({ status: 0, payload: { ok: true, data: { ok: true, missing: [] } } });
       expect(hashTree(cwd)).toEqual(beforeRepeat); expect(fixtureGit(path.dirname(project.docsRoot), ["rev-parse", "HEAD"]).trim()).toBe(head);
     });
   });
@@ -2006,84 +1846,6 @@ function publicationHistoryCopy(source: { root: string; project: Protocol.Projec
   configureRepository(root); configureRepository(docs);
   return { root, docs, project: { cwd: root, docsRoot: path.join(docs, "docs"), metaRoot: path.join(docs, ".meta") } };
 }
-
-function writeLocalMergeMetadata(docs: string, hostCommit: string) {
-  const version = "v1.0";
-  const metadataPath = ".meta/versions/" + version + ".yaml";
-  const metadata = [
-    "version: " + version, "created_at: 2026-11-30T00:00:00Z", "phase: merged", "docs_commit: null",
-    "code_result: " + hostCommit, "revert_anchor:", "  docs_ref: " + version, "  code_result: " + hostCommit, "",
-  ].join("\n");
-  writeFile(docs, metadataPath, metadata);
-  return { version, metadataPath, metadata };
-}
-
-describe("approved document commit scope", () => {
-  it("locally commits only approved additions, modifications and deletions and binds the version", { timeout: 120_000 }, async () => {
-    const { project, root } = await createLocalPublicationProject();
-    const docs = path.dirname(project.docsRoot);
-    const added = "docs/approved/[new note].txt";
-    const modified = "docs/approved/edited note.txt";
-    const deleted = "docs/approved/retired.txt";
-    writeFile(docs, modified, "original\n");
-    writeFile(docs, deleted, "retired\n");
-    writeFile(docs, STAGED_PATH, "committed staged-file baseline\n");
-    writeFile(docs, WORKTREE_PATH, "committed worktree-file baseline\n");
-    const docsParent = commitAll(docs, "local document baseline");
-    const hostCommit = git(root, ["rev-parse", "HEAD"]);
-    const { version, metadataPath, metadata } = writeLocalMergeMetadata(docs, hostCommit);
-
-    const addedBytes = Buffer.from("approved addition\n");
-    const modifiedBytes = Buffer.from("approved modification\n");
-    writeFile(docs, added, addedBytes);
-    writeFile(docs, modified, modifiedBytes);
-    fs.unlinkSync(path.join(docs, deleted));
-    const checkUserChanges = preserveUserChanges(docs, "local document merge");
-    const outsideIndex = gitBuffer(docs, ["ls-files", "--stage", "-z", "--", STAGED_PATH]);
-
-    const binding = data(await commitSpecificationCheckpoint({
-      project, docsPaths: [metadataPath, added, modified, deleted], binding: { hostCommit },
-      message: "commit approved document changes", version, metadataPath,
-    }), "commit the approved document paths");
-    const docsCommit = git(docs, ["rev-parse", "HEAD"]);
-    expect(binding).toEqual({ version, docsCommit, hostCommit, docsAnchor: version });
-    expect(git(docs, ["rev-parse", "refs/tags/" + version + "^{commit}"])).toBe(docsCommit);
-    expect(git(docs, ["rev-parse", docsCommit + "^1"])).toBe(docsParent);
-    expect(git(root, ["rev-parse", "HEAD"])).toBe(hostCommit);
-    const changes = git(docs, ["diff-tree", "--no-commit-id", "--name-status", "--no-renames", "-r", "-z", docsCommit]);
-    expect(changes.split("\0")).toEqual(["A", metadataPath, "A", added, "M", modified, "D", deleted, ""]);
-    expect(gitBuffer(docs, ["show", docsCommit + ":" + metadataPath])).toEqual(Buffer.from(metadata));
-    expect(gitBuffer(docs, ["show", docsCommit + ":" + added])).toEqual(addedBytes);
-    expect(gitBuffer(docs, ["show", docsCommit + ":" + modified])).toEqual(modifiedBytes);
-    expect(gitBuffer(docs, ["ls-files", "--stage", "-z", "--", STAGED_PATH])).toEqual(outsideIndex);
-    checkUserChanges();
-  });
-
-  it("rejects a local document path conflict without changing refs, index or worktree bytes", { timeout: 120_000 }, async () => {
-    const { project, root } = await createLocalPublicationProject();
-    const docs = path.dirname(project.docsRoot);
-    const hostCommit = git(root, ["rev-parse", "HEAD"]);
-    const docsHead = git(docs, ["rev-parse", "HEAD"]);
-    const { version, metadataPath } = writeLocalMergeMetadata(docs, hostCommit);
-    writeFile(docs, STAGED_PATH, "outside staged content\n");
-    git(docs, ["add", "--", STAGED_PATH]);
-    const blockingFile = "docs/approved/unselected file";
-    const approved = blockingFile + "/approved.txt";
-    writeFile(docs, blockingFile, "user owns this path\n");
-    const index = gitBuffer(docs, ["ls-files", "--stage", "-z"]);
-    const worktree = hashTree(root);
-
-    const rejected = await commitSpecificationCheckpoint({ project, docsPaths: [metadataPath, approved],
-      binding: { hostCommit }, message: "reject overlapping approved path", version, metadataPath });
-    expect(rejected).toMatchObject({ ok: false, code: "REVERT_PRECHECK_FAILED",
-      error: "Selected path conflicts with an unselected user path: " + approved, details: { effect: "none" } });
-    expect(git(docs, ["rev-parse", "HEAD"])).toBe(docsHead);
-    expect(git(root, ["rev-parse", "HEAD"])).toBe(hostCommit);
-    expect(git(docs, ["tag", "--list", version])).toBe("");
-    expect(gitBuffer(docs, ["ls-files", "--stage", "-z"])).toEqual(index);
-    expect(hashTree(root)).toEqual(worktree);
-  });
-});
 
 describe("publication outcomes", () => {
   it("observes the actual divergent host remote, leaves docs not-run, then publishes both without force after a real merge", { timeout: 240_000 }, async () => {

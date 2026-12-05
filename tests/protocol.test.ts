@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,12 +6,10 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { parseSpecDocument, readChunk } from "../src/doc-model/chunk-parser.js";
-import { hashSnapshot, materializeSpecStorage, type Specs } from "../src/doc-model/schemas.js";
-import { commitWriteSet } from "../src/foundation/io.js";
-import type { ProjectContext, Result, VersionRef } from "../src/protocol/types.js";
-import { emptySpecState, readStoredGraph } from "../src/specgraph/graph-model.js";
-import { readMutationSnapshot } from "../src/specgraph/snapshot.js";
+import type { ProjectContext } from "../src/protocol/types.js";
+import { readStoredGraph } from "../src/specgraph/graph-model.js";
+
+import { ordinaryProjectRoot } from "./fixtures/lifecycle.js";
 
 const TEST_FILE = fileURLToPath(import.meta.url);
 const UNIT_TEST_FILE = path.join(path.dirname(TEST_FILE), "protocol-types.unit.test.ts");
@@ -159,35 +156,6 @@ function collectDisabledTestCalls(sourceFile: ts.SourceFile): string[] {
   return disabled;
 }
 
-function graphData<T>(result: Result<T>, operation: string): T {
-  if (!result.ok) throw new Error(operation + " (" + result.code + "): " + result.error);
-  return result.data;
-}
-
-function protocolDocument(
-  version: VersionRef,
-  file: string,
-  parts: readonly { id: string; role: Specs.Chunk["role"]; title: string; body?: string }[],
-): { document: Specs.DocumentSnapshot; chunks: Specs.Chunk[] } {
-  const content = parts.map(({ id, title, body }) =>
-    ["<!-- @id:" + id + " -->", "## " + title, "", body ?? "Retain the declared protocol facts.", "", ""].join("\n"),
-  ).join("");
-  const parsed = graphData(parseSpecDocument({ file, version, content }), "parse " + file);
-  const [layer] = parsed.document.file.split("/", 1);
-  if (layer !== "prd" && layer !== "fsd" && layer !== "tdd") {
-    throw new Error("Unexpected protocol fixture layer: " + parsed.document.file);
-  }
-  const root = parts[0]?.id;
-  return {
-    document: parsed.document,
-    chunks: parsed.chunks.map((chunk, index) => {
-      const part = parts[index];
-      if (!part || root === undefined || chunk.id !== part.id) throw new Error("Unexpected protocol fixture chunk");
-      return { ...chunk, file: parsed.document.file, layer, role: part.role, containingChunk: part.role === "root" ? null : root };
-    }),
-  };
-}
-
 afterEach(() => {
   for (const directory of [...fixtureDirectories]) {
     cleanFixtureDirectory(directory);
@@ -268,6 +236,13 @@ describe("quality_protocol_tests", () => {
 });
 
 describe("module_protocol_protocol_tests", () => {
+  const cwd = ordinaryProjectRoot();
+  const project: ProjectContext = {
+    cwd,
+    docsRoot: path.join(cwd, "project-docs", "docs"),
+    metaRoot: path.join(cwd, "project-docs", ".meta"),
+  };
+
   it("compiles normal file protocols with explicit roots and byte values", () => {
     const compilation = compileConsumer(`
       import type { Before, CommitResult, FileState, JsonValue, NormalizedPath,
@@ -507,139 +482,86 @@ describe("module_protocol_protocol_tests", () => {
     ]);
   });
 
-  it("exports the four /2 business relations separately from ownership and reads historical graph data", { timeout: 20_000 }, async () => {
-    const cwd = createFixtureDirectory();
-    const project: ProjectContext = {
-      cwd,
-      docsRoot: path.join(cwd, "project-docs", "docs"),
-      metaRoot: path.join(cwd, "project-docs", ".meta"),
-    };
-    fs.mkdirSync(project.docsRoot, { recursive: true });
-    fs.mkdirSync(project.metaRoot, { recursive: true });
-    const initialized = graphData(emptySpecState({ project }), "initialize graph fixture");
-    graphData(await commitWriteSet({ writeSet: initialized.writes }), "persist empty graph fixture");
-    const version: VersionRef = { kind: "baseline" };
-    const before = graphData(await readMutationSnapshot({ project, version }), "read empty graph fixture");
-
-    const prd = "[PRD]-protocol_fixture";
-    const fsd = "[FSD]-protocol_fixture";
-    const boundary = fsd + ":graph";
-    const leaf = "[FSD]-protocol_fixture-leaf";
-    const provider = leaf + ":read";
-    const consumer = leaf + ":report";
-    const test = leaf + ":TEST";
-    const tdd = "[TDD]-protocol_reader";
-    const contract = "export function read(input: string): string;";
-    const leafFile = "fsd/" + leaf + ".md";
-    const binding = { owner: test, target: "tests/protocol-fixture.test.ts" };
-    const coverage: Specs.TestCoverage = {
-      test, kind: "module", subjects: [provider, consumer], testTdds: [], childTests: [],
-      unitTargets: [], requiredRuns: [{ id: "module_protocol_fixture", scenario: null }],
-    };
-    const use = {
-      consumer, provider, boundaryConsumer: consumer, boundaryProvider: provider, symbols: ["read"],
-    };
-    const documents = [
-      protocolDocument(version, "prd/" + prd + ".md", [
-        { id: prd, role: "root", title: "Keep protocol facts queryable" },
-      ]),
-      protocolDocument(version, "fsd/" + fsd + ".md", [
-        { id: fsd, role: "root", title: "Protocol fixture module" },
-        { id: boundary, role: "responsibility", title: "Export graph facts" },
-      ]),
-      protocolDocument(version, leafFile, [
-        { id: leaf, role: "root", title: "Protocol graph exporter" },
-        { id: provider, role: "responsibility", title: "Read the selected graph", body: "### 对外接口\n\n" + contract },
-        { id: consumer, role: "responsibility", title: "Report the exported graph" },
-        { id: test, role: "test", title: "Graph export acceptance", body: "### 验收标准\n\n1. WHEN a graph is exported THEN its four business relations are preserved." },
-      ]),
-      protocolDocument(version, "tdd/" + tdd + ".md", [
-        { id: tdd, role: "root", title: "Implement the graph reader" },
-      ]),
-    ];
-    const edges: Specs.Edge[] = [
-      { src: prd, dst: fsd, rel: "derives" },
-      { src: boundary, dst: leaf, rel: "decomposes" },
-      { src: provider, dst: tdd, rel: "details" },
-      { src: consumer, dst: provider, rel: "depends_on" },
-    ];
-    const semantic: Omit<Specs.Snapshot, "revision"> = {
-      graphSchema: "ait-specgraph/2", profile: "spec-evolution/1", project, version, edges,
-      chunks: documents.flatMap(({ chunks }) => chunks), documents: documents.map(({ document }) => document),
-      artifacts: [binding, { owner: tdd, target: "src/protocol-reader.ts" }], testCoverage: [coverage],
-      interfaceExports: [], dependencyUses: [use], retiring: [],
-    };
-    const projected = graphData(readChunk({
-      snapshot: { ...semantic, revision: graphData(hashSnapshot(semantic), "hash the interface source") },
-      chunk: provider,
-      projection: "public-interface",
-    }), "read the provider interface source");
-    if (projected.state !== "present") throw new Error("Protocol graph fixture lacks its provider interface");
-    const exportedInterface = {
-      boundary: provider, definition: provider, implementation: tdd, symbol: "read",
-      contractSha256: createHash("sha256").update(projected.content).digest("hex"),
-    };
-    semantic.interfaceExports.push(exportedInterface);
-    const { writes } = graphData(materializeSpecStorage({
-      before,
-      after: { ...semantic, revision: graphData(hashSnapshot(semantic), "hash the direct graph") },
-      history: null,
-      profileState: before.profileState,
-    }), "materialize the /2 graph fixture");
-    graphData(await commitWriteSet({ writeSet: writes }), "persist the /2 graph fixture");
-
-    const graphPath = path.join(project.metaRoot, "specgraph.yaml");
-    const directBytes = fs.readFileSync(graphPath);
-    expect(JSON.parse(directBytes.toString("utf8"))).toMatchObject({ schema: "ait-specgraph/2" });
-    const { graph } = graphData(await readStoredGraph({ project }), "export the direct graph");
-    const ids = new Map(graph.specs.map(({ uri, chunk_id }) => [uri, chunk_id]));
-    expect(graph.edges.map(({ src, dst, rel }) => ({ src: ids.get(src), dst: ids.get(dst), rel })))
-      .toEqual(expect.arrayContaining(edges));
-    expect(graph.edges).toHaveLength(edges.length);
-    const nodes = new Map(graph.specs.map((node) => [node.chunk_id, node]));
-    expect(nodes.get(test)).toMatchObject({ chunk_id: test, file: leafFile, metadata: {
-      containingChunk: leaf,
-      artifact_binding: binding,
-      test_coverage: { test, kind: "module", requiredRuns: coverage.requiredRuns },
-    } });
-    expect(nodes.get(provider)?.metadata.interface_exports).toEqual([exportedInterface]);
-    expect(nodes.get(consumer)?.metadata.dependency_uses).toEqual([use]);
-    expect(nodes.get(leaf)?.metadata.containingChunk).toBeNull();
-    expect(nodes.get(boundary)?.metadata.containingChunk).toBe(fsd);
-
-    // These two records and their edge are from the v0.22 stored graph format.
-    const oldVersion = "v0.22";
-    const oldModule = "[FSD]-ait-core-doc_model:TEST";
-    const oldDesign = "[TDD]-protocol_tests";
-    const oldGraph: Specs.StoredGraph = {
-      version: 1, updated: "2026-11-12T07:33:23.992Z",
-      specs: [
-        { uri: "spec:fsd:v0.22:" + oldModule, title: "数据模块 TEST", type: "fsd", version: oldVersion,
-          chunk_id: oldModule, file: "fsd/[FSD]-ait-core-doc_model",
-          metadata: { source: "version", state: "committed", action: "modify", commit_id: "c2", fsd_declaration_overrides: {} } },
-        { uri: "spec:tdd:v0.22:" + oldDesign, title: "tests/protocol.test.ts 完整文件设计", type: "tdd", version: oldVersion,
-          chunk_id: oldDesign, file: "tdd/[TDD]-protocol_tests",
-          metadata: { source: "version", state: "committed", action: "modify", commit_id: "c4" } },
-      ],
-      edges: [{ src: "spec:fsd:v0.22:" + oldModule, dst: "spec:tdd:v0.22:" + oldDesign,
-        rel: "details", weight: 1, metadata: { source: "new-model-cli" } }],
-    };
-    const historicalPath = path.join(project.metaRoot, "specgraph-" + oldVersion + ".yaml");
-    const historicalBytes = JSON.stringify(oldGraph) + "\n";
-    fs.writeFileSync(historicalPath, historicalBytes);
-    expect(graphData(await readStoredGraph({ project, version: oldVersion }), "export the historical graph").graph)
-      .toEqual(oldGraph);
-    expect(nodes.has(oldDesign)).toBe(false);
-
-    fs.writeFileSync(graphPath, '{"schema":"ait-specgraph/unknown"}\n');
-    expect(await readStoredGraph({ project })).toMatchObject({
-      ok: false, code: "GRAPH_UNREADABLE", error: expect.stringContaining("specgraph.yaml"),
+  it("serializes a real exported relation, artifact owner, and TEST coverage and rejects an unknown graph schema", async () => {
+    const result = await readStoredGraph({ project });
+    const dto: unknown = JSON.parse(JSON.stringify(result));
+    const test = "[FSD]-greeting:TEST";
+    const subject = "[FSD]-greeting:format";
+    expect(dto).toStrictEqual({
+      ok: true,
+      data: {
+        graph: expect.objectContaining({
+          updated: null,
+          edges: expect.arrayContaining([
+            expect.objectContaining({
+              src: `spec:fsd:baseline:${subject}`,
+              dst: "spec:tdd:baseline:[TDD]-greeting",
+              rel: "details",
+            }),
+          ]),
+          specs: expect.arrayContaining([
+            expect.objectContaining({
+              chunk_id: test,
+              metadata: expect.objectContaining({
+                artifact_binding: { owner: test, target: "tests/cli.test.mjs" },
+                test_coverage: expect.objectContaining({
+                  test,
+                  subjects: [subject],
+                  requiredRuns: [{ id: "greeting-cli", scenario: null }],
+                }),
+              }),
+            }),
+          ]),
+        }),
+      },
     });
-    expect(graphData(await readStoredGraph({ project, version: oldVersion }), "read unaffected history").graph)
-      .toEqual(oldGraph);
-    fs.writeFileSync(graphPath, directBytes);
-    expect(graphData(await readStoredGraph({ project }), "read the restored direct graph").graph).toEqual(graph);
-    expect(fs.readFileSync(historicalPath, "utf8")).toBe(historicalBytes);
+
+
+    const failureRoot = createFixtureDirectory();
+    const failureProject: ProjectContext = {
+      cwd: failureRoot,
+      docsRoot: path.join(failureRoot, "project-docs", "docs"),
+      metaRoot: path.join(failureRoot, "project-docs", ".meta"),
+    };
+    const graphFile = "project-docs/.meta/specgraph.yaml";
+    const absoluteGraphFile = path.join(failureRoot, graphFile);
+    const unsupportedGraph = '{"schema":"ait-specgraph/unknown"}\n';
+    fs.mkdirSync(failureProject.metaRoot, { recursive: true });
+    fs.writeFileSync(absoluteGraphFile, unsupportedGraph, "utf8");
+    const entries = fs.readdirSync(failureRoot, { recursive: true }).sort();
+    const mtime = fs.statSync(absoluteGraphFile).mtimeMs;
+
+    const failure = await readStoredGraph({ project: failureProject });
+    expect(failure).toMatchObject({
+      ok: false,
+      code: "GRAPH_UNREADABLE",
+      error: expect.stringContaining(`${graphFile} has an unsupported graph format`),
+      details: { effect: "none", issues: [expect.objectContaining({ file: graphFile })] },
+    });
+    expect(fs.readdirSync(failureRoot, { recursive: true }).sort()).toEqual(entries);
+    expect(fs.readFileSync(absoluteGraphFile, "utf8")).toBe(unsupportedGraph);
+    expect(fs.statSync(absoluteGraphFile).mtimeMs).toBe(mtime);
+  });
+
+  it("serializes a rejected null selection as a failure envelope", async () => {
+    const input = { project, version: null };
+    const result = await readStoredGraph(input as unknown as Parameters<typeof readStoredGraph>[0]);
+    const dto: unknown = JSON.parse(JSON.stringify(result));
+    expect(dto).toStrictEqual({
+      ok: false,
+      code: "USAGE_ERROR",
+      error: expect.stringMatching(/\S/u),
+      details: {
+        issues: [{
+          code: "USAGE_ERROR",
+          message: expect.stringMatching(/\S/u),
+          severity: "block",
+          field: "version",
+        }],
+        retryable: false,
+        effect: "none",
+      },
+    });
   });
 
   it.each([

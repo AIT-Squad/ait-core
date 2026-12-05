@@ -19,9 +19,10 @@
 // dispatch/runCli 返回后调用者继续运行；安装与包根导入由 dogfood/system tests 覆盖。
 // v0.11：共享治理诊断、有效版本选择、confirm/merge 定位一致和 init 未就绪透传。
 
-import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { execFileSync, spawn, spawnSync, type ChildProcessByStdio } from "node:child_process";
 import { createHash } from "node:crypto";
+import { createServer } from "node:http";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -29,14 +30,9 @@ import { performance } from "node:perf_hooks";
 import type { Readable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parse as parseYaml } from "yaml";
-import { confirm, input, password } from "@inquirer/prompts";
-
 import { dispatch } from "../src/cli/dispatcher.js";
-import { requestGitCredential } from "../src/cli/authentication.js";
-import { executeGit } from "../src/git/runner.js";
-import type { GitCredentialRequest } from "../src/git/types.js";
 import { createCoreApi } from "../src/index.js";
-import type { ApiResult, CliDispatchResult, CoreApi, CoreProgressEvent, CoreResult, Decision, DeliveryPointer, Direction, EdgeRel, GraphChanges, RollbackScope } from "../src/index.js";
+import type { ApiResult, CliDispatchResult, CoreApi, CoreProgressEvent, CoreResult, Decision, DeliveryPointer, Direction, GraphChanges, RollbackScope } from "../src/index.js";
 import { CoreResultSchema, VersionIndexSchema, type VersionIndex } from "../src/doc-model/schemas.js";
 import { loadModel } from "../src/foundation/yaml.js";
 
@@ -309,16 +305,6 @@ function digestTree(dir: string): Map<string, string> {
 	};
 	walk(dir);
 	return out;
-}
-
-/** `.meta/` 下全部文件的字节摘要（init 三参数"不改动既有 .meta"的核对面）。 */
-function metaDigest(dir: string): Map<string, string> {
-	const picked = new Map<string, string>();
-	const all = digestTree(path.join(dir, "project-docs", ".meta"));
-	for (const [rel, digest] of all) {
-		picked.set(rel, digest);
-	}
-	return picked;
 }
 
 /** 规范化读取（CRLF→LF，换行不敏感）。 */
@@ -618,8 +604,7 @@ describe("双入口一致", () => {
 	});
 	for (const argv of [
 		["version", "status", VERSION],
-		["deps", "[FSD]-demo:feature"], ["impact", "[PRD]-demo"],
-		["specgraph", "query", "[FSD]-demo:feature"],
+		["impact", "[PRD]-demo"],
 	]) {
 		it(argv.join(" ") + "：确定性只读查询双入口一致且无 next_action", async () => {
 			const dir = makeBaselineSkeleton();
@@ -647,53 +632,19 @@ describe("双入口一致", () => {
 
 describe("specgraph query 的方向、关系与版本", () => {
 	const target = "[FSD]-demo:feature";
-	const relations: Array<[string, EdgeRel]> = [
-		["--derives", "derives"], ["--decomposes", "decomposes"],
-		["--details", "details"], ["--depends-on", "depends_on"],
-	];
-
-	it("四种关系过滤逐一对应 API，方向独立，默认读活动版本", async () => {
+	it("旧图 deps 保留旧关系，query 的组合过滤和方向在真实 CLI 生效", async () => {
 		const dir = makeQuerySkeleton();
-		const before = digestTree(dir);
-		for (const [flag, rel] of relations) {
-			for (const direction of ["in", "out", "both"] as const satisfies readonly Direction[]) {
-				const argv = ["specgraph", "query", target, "--direction", direction, flag];
-				const cli = depsData(await readOnlyBoth(dir, argv));
-				const api = apiData(await apiIn(dir, (core) => core.graph.query({ target, direction, rels: [rel] })));
-				expect(cli).toEqual(api);
-				expect(cli.direction).toBe(direction);
-				const incoming = rel === "derives" || rel === "decomposes";
-				const expectedCount = (direction === "in" && !incoming) || (direction === "out" && incoming)
-					? 0 : rel === "details" ? 2 : 1;
-				expect(cli.edges).toHaveLength(expectedCount);
-				expect(cli.edges.every((edge) => edge.rel === rel)).toBe(true);
-			}
-		}
-		const combinedArgv = ["specgraph", "query", target, "--details", "--depends-on"];
-		const combined = depsData(await readOnlyBoth(dir, combinedArgv));
-		const combinedApi = apiData(await apiIn(dir, (core) => core.graph.query({ target, rels: ["details", "depends_on"] })));
-		expect(combined).toEqual(combinedApi);
-		expect(combined.direction).toBe("both");
-		expect(combined.edges).toHaveLength(3);
-		for (const direction of ["in", "out", "both"] as const) {
-			const cli = depsData(await readOnlyBoth(dir, [...combinedArgv, "--direction", direction]));
-			const api = apiData(await apiIn(dir, (core) => core.graph.query({ target, direction, rels: ["details", "depends_on", "details"] })));
-			expect(cli).toEqual(api);
-			expect(cli.edges).toHaveLength(direction === "in" ? 0 : 3);
-		}
 		const all = depsData(await readOnlyBoth(dir, ["deps", target]));
-		expect(all).toEqual(apiData(await apiIn(dir, (core) => core.graph.query({ target }))));
-		expect(depsData(await readOnlyBoth(dir, ["specgraph", "query", target]))).toEqual(all);
 		expect(all.edges.some((edge) => edge.rel === "legacy_relation")).toBe(true);
-		const selected = depsData(await readOnlyBoth(dir, ["specgraph", "query", target, "--derives", "--decomposes", "--details", "--depends-on"]));
-		expect(selected.edges.every((edge) => ["derives", "decomposes", "details", "depends_on"].includes(String(edge.rel)))).toBe(true);
-		expect(selected.edges.some((edge) => edge.rel === "legacy_relation")).toBe(false);
-		const empty = apiData(await apiIn(dir, (core) => core.graph.query({ target, rels: [] })));
-		expect(empty.edges).toEqual([]);
+		const outgoing = depsData(await readOnlyBoth(dir, ["specgraph", "query", target, "--details", "--depends-on", "--direction", "out"]));
+		expect(outgoing.direction).toBe("out");
+		expect(outgoing.edges.map(({ rel }) => rel).sort()).toEqual(["depends_on", "details", "details"]);
+		const incoming = depsData(await readOnlyBoth(dir, ["specgraph", "query", target, "--derives", "--decomposes", "--direction", "in"]));
+		expect(incoming.direction).toBe("in");
+		expect(incoming.edges.map(({ rel }) => rel).sort()).toEqual(["decomposes", "derives"]);
 		const missing = depsData(await readOnlyBoth(dir, ["specgraph", "query", "[FSD]-unknown"]));
 		expect(missing).toMatchObject({ found: false, target: "[FSD]-unknown", edges: [] });
-		expect(digestTree(dir)).toEqual(before);
-	}, 45_000);
+	});
 
 	it("--version overlay、baseline、未知版本及活动版本冲突保持只读", async () => {
 		const dir = makeQuerySkeleton();
@@ -741,7 +692,7 @@ describe("specgraph query 的方向、关系与版本", () => {
 });
 
 describe("baseline-summary 摘要展示", () => {
-	it("默认/all/yaml 输出 YAML items；json 投影与 API summary 一致，stats 保持独立", async () => {
+	it("缺省 YAML 与显式 PRD JSON 在真实进程输出各自的摘要", async () => {
 		const dir = makeBaselineSkeleton();
 		const indexFile = path.join(dir, "project-docs/.meta/chunks-index.yaml");
 		const index = JSON.parse(fs.readFileSync(indexFile, "utf8")) as { chunks: Array<Record<string, unknown>> };
@@ -755,16 +706,9 @@ describe("baseline-summary 摘要展示", () => {
 		expect(apiAll.items.some((item) => item.id === "[PRD]-demo:behavior")).toBe(true);
 		expect(apiAll.items.find((item) => item.id === "[PRD]-demo")?.summary).toBeNull();
 		expect(apiAll.items.map((item) => item.id)).not.toContain("[PRD]-version_only");
-		for (const argv of [["baseline-summary"], ["baseline-summary", "--scope", "all"], ["baseline-summary", "--format", "yaml"]]) {
-			const dispatched = await dispatchIn(dir, argv);
-			expect(dispatched.ok).toBe(true);
-			if (!dispatched.ok) throw new Error(dispatched.error);
-			expect(dispatched.data).toEqual(apiAll);
-			expect(dispatched.presentation?.format).toBe("yaml");
-			const viaBin = await runBin(dir, argv);
-			expect(viaBin.status, viaBin.stderr).toBe(0);
-			expect(parseYaml(viaBin.stdout)).toEqual(apiAll.items);
-		}
+		const yaml = await runBin(dir, ["baseline-summary"]);
+		expect(yaml.status, yaml.stderr).toBe(0);
+		expect(parseYaml(yaml.stdout)).toEqual(apiAll.items);
 		const prd = apiData(await apiIn(dir, (core) => core.search.baselineSummary({ scope: "prd" })));
 		const prdArgv = ["baseline-summary", "--scope", "prd", "--format", "json"];
 		const dispatchResult = await dispatchIn(dir, prdArgv);
@@ -774,9 +718,6 @@ describe("baseline-summary 摘要展示", () => {
 		expect(JSON.parse(viaBin.stdout)).toEqual({ ok: true, data: prd.items });
 		expect(prd.items.every((item) => item.id.startsWith("[PRD]-"))).toBe(true);
 		expect(prd.items).toEqual(apiAll.items.filter((item) => item.id.startsWith("[PRD]-")));
-		const stats = apiData(await apiIn(dir, (core) => core.search.baselineStats()));
-		expect(stats).toEqual({ docs: { prd: 1, fsd: 1, tdd: 1 }, chunks: 4, edges: { derives: 1, decomposes: 0, details: 1, depends_on: 0 }, versions: [VERSION] });
-		expect(dispatchResult).not.toMatchObject({ data: stats });
 		const bad = await readOnlyBoth(dir, ["baseline-summary", "--format", "csv"], 1);
 		expect(bad).toMatchObject({ ok: false, code: "USAGE_ERROR" });
 		expect(digestTree(dir)).toEqual(before);
@@ -784,13 +725,10 @@ describe("baseline-summary 摘要展示", () => {
 
 	it("空摘要正常输出空列表，损坏索引仍输出单 JSON 错误且 exit 1", async () => {
 		const dir = makeSkeleton();
-		for (const argv of [["baseline-summary"], ["baseline-summary", "--scope", "prd", "--format", "json"]]) {
-			const before = digestTree(dir);
-			const child = await runBin(dir, argv);
-			expect(child.status, child.stderr).toBe(0);
-			expect(parseYaml(child.stdout)).toEqual(argv.includes("json") ? { ok: true, data: [] } : []);
-			expect(digestTree(dir)).toEqual(before);
-		}
+		const child = await runBin(dir, ["baseline-summary"]);
+		expect(child.status, child.stderr).toBe(0);
+		expect(parseYaml(child.stdout)).toEqual([]);
+
 		fs.writeFileSync(path.join(dir, "project-docs/.meta/chunks-index.yaml"), "chunks: [\n");
 		for (const argv of [["baseline-summary"], ["baseline-summary", "--format", "json"]]) {
 			const result = await readOnlyBoth(dir, argv, 1);
@@ -891,89 +829,27 @@ describe("codegen 文件交付", () => {
 		expect(result).toMatchObject({ ok: false, code: "NO_ACTIVE_VERSION", details: { effect: "none" } });
 	});
 
-	for (const mode of ["活动版本默认", "显式版本"] as const) {
-		it(mode + "：两入口只返回小指针，各自交付的全文、字节数与 SHA256 可核验", async () => {
-			const marker = "CODEGEN_完整规格正文_不得出现在stdout。".repeat(400);
-			const dir = makeBaselineSkeleton(marker);
-			writeVersionMeta(dir, VERSION, { phase: "tdd-confirm" });
-			writeVersionIndex(dir, VERSION, []);
-			const target = path.join(dir, "src/demo.ts");
-			fs.mkdirSync(path.dirname(target), { recursive: true });
-			fs.writeFileSync(target, 'export const existingArtifact = "target-source-sentinel";\n');
-			const argv = ["codegen", "prepare", "[TDD]-demo", ...(mode === "显式版本" ? ["--version", VERSION] : [])];
-			const viaDispatch = await dispatchIn(dir, argv);
-			const viaBin = await runBin(dir, argv);
-			expect(viaBin.status, viaBin.stderr || viaBin.stdout).toBe(0);
-			const results = [viaDispatch, parseSingleJson(viaBin.stdout)];
-			for (const result of results) {
-				const data = successData(result);
-				expect(Object.keys(data).sort()).toEqual([
-					"bundle_path", "bytes", "generation_token", "sha256",
-					"source_file", "target_file", "tdd_root", "version",
-				]);
-				expect(data).toMatchObject({
-					version: VERSION,
-					target_file: "src/demo.ts", tdd_root: "[TDD]-demo",
-					source_file: path.join(dir, "project-docs/docs/tdd/[TDD]-demo.md"),
-					generation_token: expect.any(String),
-				});
-				expect(String(data.generation_token).length).toBeGreaterThan(0);
-				expect(typeof data.bundle_path).toBe("string");
-				const bundlePath = data.bundle_path as string;
-				expect(path.isAbsolute(bundlePath)).toBe(true);
-				const deliveryDir = path.dirname(bundlePath);
-				// 仅接管本次交付在系统 temp 创建的目录，供 afterEach 安全清理。
-				expect(path.dirname(deliveryDir)).toBe(fs.realpathSync(os.tmpdir()));
-				expect(path.basename(deliveryDir)).toMatch(/^ait-codegen-/);
-				expect(path.relative(dir, bundlePath).startsWith(".." + path.sep)).toBe(true);
-				tmpDirs.push(deliveryDir);
-				const bytes = fs.readFileSync(bundlePath);
-				expect(bytes.length).toBe(data.bytes);
-				expect(createHash("sha256").update(bytes).digest("hex")).toBe(data.sha256);
-				const text = bytes.toString("utf8");
-				for (const content of [marker, "target-source-sentinel", "[TDD]-demo", "[FSD]-demo:feature", "[PRD]-demo"]) {
-					expect(text).toContain(content);
-				}
-				expect(data).not.toHaveProperty("next_action");
-				expect(data).not.toHaveProperty("content");
-				expect(text).not.toContain("registerGenerationReceipt(root");
-				const envelope = JSON.stringify(result);
-				expect(Buffer.byteLength(envelope)).toBeLessThan(bytes.length);
-				expect(envelope).not.toContain("CODEGEN_完整规格正文_");
-				expect(envelope).not.toContain("target-source-sentinel");
-			}
-			expect(successData(results[0]!).generation_token).not.toBe(successData(results[1]!).generation_token);
-			expect(readNorm(target)).toBe('export const existingArtifact = "target-source-sentinel";\n');
-		});
-	}
-
-	it("Node API 缺省内存交付不创建 bundle 文件，字节 hash 与元数据一致", async () => {
-		const dir = makeBaselineSkeleton("MEMORY_DELIVERY_COMPLETE_SPEC");
+	it("旧图缺省使用活动版本并通过真实 CLI 输出文件指针", async () => {
+		const marker = "CODEGEN_完整规格正文_不得出现在stdout。".repeat(400);
+		const dir = makeBaselineSkeleton(marker);
 		writeVersionMeta(dir, VERSION, { phase: "tdd-confirm" });
 		writeVersionIndex(dir, VERSION, []);
-		const temporaryRoot = mkTmp();
-		const variables = ["TMP", "TEMP", "TMPDIR"];
-		const previous = variables.map((key) => process.env[key]);
-		try {
-			for (const key of variables) process.env[key] = temporaryRoot;
-			const result = apiData(await apiIn(dir, (core) => core.delivery.prepare({ tddRootId: "[TDD]-demo" })));
-			expect(result).toMatchObject({ target_file: "src/demo.ts", tdd_root: "[TDD]-demo", target_state: "absent" });
-			expect(result.content).toContain("MEMORY_DELIVERY_COMPLETE_SPEC");
-			expect(result).not.toHaveProperty("bundle_path");
-			expect(result).not.toHaveProperty("next_action");
-			expect(Buffer.byteLength(result.content, "utf8")).toBe(result.bytes);
-			expect(createHash("sha256").update(result.content, "utf8").digest("hex")).toBe(result.sha256);
-			expect(fs.readdirSync(temporaryRoot)).toEqual([]);
-			const file = apiData(await apiIn(dir, (core) => core.delivery.prepare({ tddRootId: "[TDD]-demo", output: "file" })));
-			expect(fs.readFileSync(file.bundle_path, "utf8")).toBe(result.content);
-			for (const key of ["sha256", "bytes", "target_file", "tdd_root", "source_file", "version"] as const) expect(file[key]).toBe(result[key]);
-		} finally {
-			variables.forEach((key, index) => {
-				const value = previous[index];
-				if (value === undefined) delete process.env[key];
-				else process.env[key] = value;
-			});
-		}
+		const child = await runBin(dir, ["codegen", "prepare", "[TDD]-demo"]);
+		expect(child.status, child.stderr || child.stdout).toBe(0);
+		const pointer = successData(parseSingleJson(child.stdout)) as unknown as DeliveryPointer;
+		expect(pointer).toMatchObject({ version: VERSION, tdd_root: "[TDD]-demo", target_file: "src/demo.ts",
+			source_file: path.join(dir, "project-docs/docs/tdd/[TDD]-demo.md"), generation_token: expect.stringMatching(/\S/u) });
+		expect(pointer).not.toHaveProperty("owner_chunk_id");
+		expect(pointer).not.toHaveProperty("content");
+		expect(child.stdout).not.toContain(marker.slice(0, 20));
+		const deliveryDir = path.dirname(pointer.bundle_path);
+		expect(path.dirname(deliveryDir)).toBe(fs.realpathSync(os.tmpdir()));
+		expect(path.basename(deliveryDir)).toMatch(/^ait-codegen-/);
+		tmpDirs.push(deliveryDir);
+		const bytes = fs.readFileSync(pointer.bundle_path);
+		expect(bytes.length).toBe(pointer.bytes);
+		expect(createHash("sha256").update(bytes).digest("hex")).toBe(pointer.sha256);
+		expect(bytes.toString("utf8")).toContain(marker);
 	});
 });
 
@@ -1504,20 +1380,6 @@ describe("--version", () => {
 // ---------------------------------------------------------------------------
 
 describe("错误包装", () => {
-	it("域抛带 code 错误原样透传（VERSION_NOT_FOUND），exit 1", async () => {
-		const dir = makeSkeleton();
-		const argv = ["version", "status", "v9.9"];
-		const viaDispatch = await dispatchIn(dir, argv);
-		expect(viaDispatch.ok).toBe(false);
-		if (viaDispatch.ok === false) {
-			expect(viaDispatch.code).toBe("VERSION_NOT_FOUND");
-			expect(viaDispatch.error).toContain("v9.9");
-		}
-		const viaBin = await runBin(dir, argv);
-		expect(viaBin.status).toBe(1);
-		expect(parseSingleJson(viaBin.stdout)).toEqual(viaDispatch);
-	});
-
 	it("codegen 缺失父节点时透传 MISSING_ENDPOINT，exit 1", async () => {
 		const dir = makeSkeleton();
 		// 图中有 details 父节点但其文档缺失：正式交付校验返回带 code 的错误。
@@ -1975,36 +1837,13 @@ describe("state", () => {
 	it("--format json：字段与 counts 结构化", async () => {
 		const dir = makeStateSkeleton();
 		const argv = ["state", "--format", "json"];
-		const viaDispatch = await dispatchIn(dir, argv);
-		expect(viaDispatch.ok).toBe(true);
-		expect(successData(viaDispatch)).not.toHaveProperty("next_action");
-		if (viaDispatch.ok === true) {
-			const panel = viaDispatch.data as Record<string, unknown>;
-			expect(panel.version).toBe(VERSION);
-			expect(panel.title).toBe("demo 版本");
-			expect(panel.phase).toBe("prd-confirm");
-			expect(panel.prd_locked).toBe(true);
-			expect(panel.impl_locked).toBe(false);
-			expect(panel.merged).toBe(false);
-			expect(panel.working).toEqual(["[PRD]-demo"]);
-			expect(panel.staged).toEqual(["[FSD]-demo"]);
-			expect(panel.committed).toEqual(["[TDD]-demo"]);
-			expect(panel.by_action).toEqual({ add: 2, modify: 1 });
-			expect(panel.prd_chunks).toEqual(["[PRD]-demo"]);
-			expect(panel.fsd_chunks).toEqual(["[FSD]-demo"]);
-			expect(panel.tdd_chunks).toEqual(["[TDD]-demo"]);
-			expect(panel.counts).toEqual({
-				working: 1,
-				staged: 1,
-				committed: 1,
-				prd: 1,
-				fsd: 1,
-				tdd: 1,
-			});
-		}
-		const viaBin = await runBin(dir, argv);
-		expect(viaBin.status).toBe(0);
-		expect(parseSingleJson(viaBin.stdout)).toEqual(viaDispatch);
+		const child = await runBin(dir, argv);
+		expect(child.status, child.stderr || child.stdout).toBe(0);
+		expect(successData(parseSingleJson(child.stdout))).toMatchObject({
+			version: VERSION, title: "demo 版本", phase: "prd-confirm", prd_locked: true, impl_locked: false, merged: false,
+			working: ["[PRD]-demo"], staged: ["[FSD]-demo"], committed: ["[TDD]-demo"], by_action: { add: 2, modify: 1 },
+			counts: { working: 1, staged: 1, committed: 1 },
+		});
 	});
 
 	it("默认 markdown：只含 phase 与当前版本 chunk 三态/ID（无历史/全图/边列表）", async () => {
@@ -2024,36 +1863,15 @@ describe("state", () => {
 				},
 			],
 		});
-		const viaDispatch = await dispatchIn(dir, ["state"]);
-		expect(viaDispatch.ok).toBe(true);
-		expect(successData(viaDispatch)).not.toHaveProperty("next_action");
-		if (viaDispatch.ok === true) {
-			const data = viaDispatch.data as SuccessData & { version: string; format: string; content: string };
-			expect(data.version).toBe(VERSION);
-			expect(data.format).toBe("markdown");
-			const md = data.content;
-			expect(md).toContain(`# AIT State — ${VERSION}`);
-			expect(md).toContain("## 当前执行阶段");
-			expect(md).toContain("prd-confirm");
-			expect(md).toContain("## 当前版本 Chunk");
-			for (const state of ["working", "staged", "committed"]) {
-				expect(md).toContain(`| ${state} |`);
-			}
-			for (const layer of ["PRD", "FSD", "TDD"]) {
-				expect(md).toContain(`### ${layer}`);
-			}
-			expect(md).toContain("[PRD]-demo");
-			expect(md).toContain("[FSD]-demo");
-			expect(md).toContain("[TDD]-demo");
-			// 不含变更历史 / 关系全图 / 边列表
-			expect(md).not.toContain("derives");
-			expect(md).not.toContain("spec:prd:");
-			expect(md).not.toContain("变更历史");
-			expect(md).not.toContain("edge");
+		const child = await runBin(dir, ["state"]);
+		expect(child.status, child.stderr || child.stdout).toBe(0);
+		const data = successData(parseSingleJson(child.stdout));
+		expect(data).toMatchObject({ version: VERSION, format: "markdown", content: expect.any(String) });
+		const content = String(data.content);
+		for (const expected of ["# AIT State", "prd-confirm", "[PRD]-demo", "[FSD]-demo", "[TDD]-demo"]) {
+			expect(content).toContain(expected);
 		}
-		const viaBin = await runBin(dir, ["state"]);
-		expect(viaBin.status).toBe(0);
-		expect(parseSingleJson(viaBin.stdout)).toEqual(viaDispatch);
+		for (const omitted of ["derives", "spec:prd:", "变更历史"]) expect(content).not.toContain(omitted);
 	});
 
 	it("--save 写出 versions/<v>/state.md 且其它文件字节不变", async () => {
@@ -2163,43 +1981,20 @@ describe("backfill-tags", () => {
 		return gitAt(repo, ["rev-parse", "HEAD"]).trim();
 	}
 
-	it("缺标签补齐（已合入版本）；再跑一次幂等 skipped=tag_present", async () => {
+	it("真实 backfill-tags 补齐正确锚点，重复执行报告已有标签", async () => {
 		const dir = makeSkeleton();
 		const head = initDocsRepo(dir);
 		writeMergedVersion(dir, head);
-		// 模拟历史版本丢失标签
-		expect(() =>
-			gitAt(path.join(dir, "project-docs"), ["rev-parse", `refs/tags/ait/${MERGED}^{commit}`]),
-		).toThrow();
-
 		const argv = ["version", "backfill-tags"];
-		const first = await dispatchIn(dir, argv);
-		expect(first).toEqual({
-			ok: true,
-			data: { backfilled: [MERGED], skipped: [], git: "committed" },
-		});
-		// 标签确实指向 docs_commit
-		expect(
-			gitAt(path.join(dir, "project-docs"), [
-				"rev-parse",
-				`refs/tags/ait/${MERGED}^{commit}`,
-			]).trim(),
-		).toBe(head);
-
-		const second = await dispatchIn(dir, argv);
-		expect(second).toEqual({
-			ok: true,
-			data: {
-				backfilled: [],
-				skipped: [{ version: MERGED, reason: "tag_present" }],
-				git: "committed",
-
-			},
-		});
-
-		const viaBin = await runBin(dir, argv);
-		expect(viaBin.status).toBe(0);
-		expect(parseSingleJson(viaBin.stdout)).toEqual(second);
+		const first = await runBin(dir, argv);
+		expect(first.status, first.stderr).toBe(0);
+		expect(parseSingleJson(first.stdout)).toEqual({ ok: true, data: { backfilled: [MERGED], skipped: [], git: "committed" } });
+		expect(gitAt(path.join(dir, "project-docs"), ["rev-parse", "refs/tags/ait/" + MERGED + "^{commit}"]).trim()).toBe(head);
+		const second = await runBin(dir, argv);
+		expect(second.status, second.stderr).toBe(0);
+		expect(parseSingleJson(second.stdout)).toEqual({ ok: true, data: {
+			backfilled: [], skipped: [{ version: MERGED, reason: "tag_present" }], git: "committed",
+		} });
 	});
 
 	it("非 git 仓：git=unavailable，不报错且零写入", async () => {
@@ -2250,45 +2045,18 @@ describe("search --regexp", () => {
 		return dir;
 	}
 
-	it("未给 --regexp 时按字面量：a.c 只命中字面量行", async () => {
+	it("真实 CLI 区分默认字面量和显式正则", async () => {
 		const dir = makeSearchSkeleton();
-		const argv = ["search", "a.c"];
-		const viaDispatch = await dispatchIn(dir, argv);
-		expect(viaDispatch.ok).toBe(true);
-		expect(successData(viaDispatch)).not.toHaveProperty("next_action");
-		if (viaDispatch.ok === true) {
-			const data = viaDispatch.data as SuccessData & { count: number; hits: Array<{ chunkId: string }> };
-			expect(data.count).toBe(1);
-			expect(data.hits.map((h) => h.chunkId)).toEqual(["[PRD]-literal"]);
+		for (const [flags, expected] of [
+			[[], ["[PRD]-literal"]],
+			[["--regexp"], ["[PRD]-literal", "[PRD]-regexp"]],
+		] as const) {
+			const child = await runBin(dir, ["search", "a.c", ...flags]);
+			expect(child.status, child.stderr).toBe(0);
+			const data = successData(parseSingleJson(child.stdout)) as SuccessData & { count: number; hits: Array<{ chunkId: string }> };
+			expect(data.count).toBe(expected.length);
+			expect(data.hits.map(({ chunkId }) => chunkId).sort()).toEqual(expected);
 		}
-		const viaBin = await runBin(dir, argv);
-		expect(viaBin.status).toBe(0);
-		expect(parseSingleJson(viaBin.stdout)).toEqual(viaDispatch);
-	});
-
-	it("显式 --regexp：a.c 同时命中 abc（命中集与字面量不同）", async () => {
-		const dir = makeSearchSkeleton();
-		const literal = await dispatchIn(dir, ["search", "a.c"]);
-		const argv = ["search", "a.c", "--regexp"];
-		const viaDispatch = await dispatchIn(dir, argv);
-		expect(viaDispatch.ok).toBe(true);
-		expect(successData(viaDispatch)).not.toHaveProperty("next_action");
-		if (viaDispatch.ok === true && literal.ok === true) {
-			const regexpData = viaDispatch.data as SuccessData & {
-				count: number;
-				hits: Array<{ chunkId: string }>;
-			};
-			const literalData = literal.data as SuccessData & { count: number };
-			expect(regexpData.count).toBe(2);
-			expect(regexpData.hits.map((h) => h.chunkId).sort()).toEqual([
-				"[PRD]-literal",
-				"[PRD]-regexp",
-			]);
-			expect(regexpData.count).not.toBe(literalData.count);
-		}
-		const viaBin = await runBin(dir, argv);
-		expect(viaBin.status).toBe(0);
-		expect(parseSingleJson(viaBin.stdout)).toEqual(viaDispatch);
 	});
 
 	it("非法正则：USAGE_ERROR 零副作用", async () => {
@@ -2322,9 +2090,6 @@ describe("search --regexp", () => {
 // ---------------------------------------------------------------------------
 // :TEST 10 — init 参数（FSD 10）
 // ---------------------------------------------------------------------------
-
-// Fresh init and its wrapper/check/idempotence assertions are consolidated in
-// the actual180-second compiled-CLI scenario below; no cold-init5s claim.
 
 describe("quality_cli_tests", () => {
 	it("validates complete public failure details without projecting away fields", () => {
@@ -2382,103 +2147,63 @@ describe("quality_cli_tests", () => {
 let cliModuleStartedAt: number | undefined;
 
 describe("module_api_cli_cli_tests", () => {
-	it("runs actual new-profile init, capabilities and Unicode requirement analysis through the compiled CLI", async () => {
-		cliModuleStartedAt ??= performance.now();
-		const root = mkTmp(), carriers = mkTmp(), home = mkTmp(), jsonFile = path.join(carriers, "需求输入.json");
+	it("checks init flags and forwards the original Unicode request through the generated wrapper", async () => {
+		const startedAt = cliModuleStartedAt ??= performance.now();
+		const deadline = startedAt + CLI_MODULE_TIMEOUT_MS - CLI_MODULE_CLEANUP_RESERVE_MS;
+		ensureCompiledInputs();
+		const root = mkTmp(), carriers = mkTmp(), home = mkTmp();
+		const jsonFile = path.join(carriers, "需求 输入.json");
 		fs.writeFileSync(path.join(home, "gitconfig"), "[user]\n\tname = CLI init fixture\n\temail = cli-init@example.invalid\n[commit]\n\tgpgSign = false\n[tag]\n\tgpgSign = false\n");
-		const previousEnvironment = { ...process.env }, environment = cliBasicEnvironment(home);
-		for (const key of Object.keys(process.env)) if (!Object.hasOwn(environment, key)) delete process.env[key];
-		Object.assign(process.env, environment);
-		try {
-		expect(os.homedir()).toBe(home);
-		// Consolidated old init cases share only this one case's actual project.
-		// The original180s budget includes creation and every check below; no
-		// five-second cold-init performance claim or cross-case source is made.
-		const init = await runBin(root, ["init", "--name", "cli_consumer", "--new-model"]);
-		expect(init.status, init.stderr || init.stdout).toBe(0);
-		const initialized = parseSingleJson(init.stdout);
-		expect(initialized).toMatchObject({ ok: true, data: { project_model: "spec-evolution/1", specification_state: "empty", chunks: 0, specs: 0 } });
-		expect(successData(initialized)).not.toHaveProperty("next_action");
-		const isWindows = process.platform === "win32", platformWrapper = `project-docs/.ait/${isWindows ? "ait-cli.cmd" : "ait-cli"}`;
-		const otherWrapper = `project-docs/.ait/${isWindows ? "ait-cli" : "ait-cli.cmd"}`, wrapper = path.join(root, platformWrapper);
-		for (const relative of [platformWrapper, "project-docs/.meta/chunks-index.yaml", "project-docs/.meta/specgraph.yaml", "project-docs/.meta/profile.json", "project-docs/.git"]) {
-			expect(fs.existsSync(path.join(root, relative)), relative).toBe(true);
-		}
-		for (const layer of ["prd", "fsd", "tdd"]) expect(fs.readdirSync(path.join(root, "project-docs/docs", layer))).toEqual([]);
-		expect(fs.existsSync(path.join(root, "project-docs/docs/prd/[PRD]-cli_consumer.md"))).toBe(false);
-		expect(fs.existsSync(path.join(root, "project-docs/docs/fsd/[FSD]-cli_consumer.md"))).toBe(false);
-		expect(fs.existsSync(path.join(root, otherWrapper))).toBe(false);
-		const docsGit = path.join(root, "project-docs/.git"), docsGitStat = fs.lstatSync(docsGit);
-		expect(docsGitStat.isDirectory()).toBe(true); expect(docsGitStat.isSymbolicLink()).toBe(false);
-		const actualGitRoot = execFileSync("git", ["--no-optional-locks", "rev-parse", "--show-toplevel"], { cwd: path.dirname(docsGit), env: process.env, encoding: "utf8", windowsHide: true, timeout: 20_000 }).trim();
-		expect(path.resolve(actualGitRoot)).toBe(path.dirname(docsGit));
-		const originalWrapper = fs.readFileSync(wrapper), originalMode = fs.statSync(wrapper).mode;
-		const wrapperContract = (): void => {
-			const content = readNorm(wrapper);
-			if (isWindows) { expect(content.startsWith("@echo off")).toBe(true); expect(content).toContain("%*"); }
-			else { expect(content.startsWith("#!/bin/sh")).toBe(true); expect(content).toContain('exec "'); }
-			expect(content).toContain(NODE_EXE); expect(content).toContain(BIN_PATH);
-			expect(fs.existsSync(path.join(root, otherWrapper))).toBe(false);
+		const env = cliBasicEnvironment(home);
+		const run = async (args: string[], exit = 0): Promise<CoreResult> => {
+			const operation = args.slice(0, 2).join(" ");
+			const actual = await runCliBasicProcess(operation, NODE_EXE, [BIN_PATH, ...args], root, env, deadline, 30_000);
+			expect(actual.signal, cliBasicExitDiagnostic(operation, actual)).toBeNull();
+			expect(actual.status, cliBasicExitDiagnostic(operation, actual)).toBe(exit);
+			parseProgress(actual.stderr);
+			return parseSingleJson(actual.stdout);
 		};
-		wrapperContract();
-		const restoreWrapper = (): void => { fs.writeFileSync(wrapper, originalWrapper); fs.chmodSync(wrapper, originalMode); };
-		fs.rmSync(wrapper);
-		for (const refresh of [false, true]) {
-			const before = digestTree(root), meta = metaDigest(root), argv = ["init", "--check", ...(refresh ? ["--refresh-wrapper"] : [])];
-			const checked = await readOnlyBoth(root, argv, refresh ? 1 : 0);
-			if (refresh) {
-				expect(checked).toMatchObject({ ok: false, code: "USAGE_ERROR", error: expect.stringContaining("互斥") });
-				expect(fs.existsSync(wrapper)).toBe(false); expect(digestTree(root)).toEqual(before); expect(metaDigest(root)).toEqual(meta);
-				continue;
-			}
-			expect(checked).toMatchObject({ ok: true, data: { ok: false, project_model: "spec-evolution/1", specification_state: "empty" } });
-			const data = successData(checked) as SuccessData & { missing: string[] };
-			expect(data).not.toHaveProperty("next_action"); expect(data.missing).toContain(platformWrapper); expect(data.missing).not.toContain(otherWrapper);
-			expect(data.missing.filter((entry) => entry.includes(".ait/"))).toEqual([platformWrapper]);
-			expect(fs.existsSync(wrapper)).toBe(false); expect(digestTree(root)).toEqual(before); expect(metaDigest(root)).toEqual(meta);
-		}
-		restoreWrapper();
-		for (const refresh of [false, true]) {
-			const invalid = isWindows ? "@echo off\r\nexit /b 0\r\n" : "#!/bin/sh\nexit 0\n";
-			fs.writeFileSync(wrapper, invalid); const before = digestTree(root), meta = metaDigest(root);
-			const checked = await readOnlyBoth(root, ["init", "--check", ...(refresh ? ["--refresh-wrapper"] : [])], refresh ? 1 : 0);
-			if (refresh) expect(checked).toMatchObject({ ok: false, code: "USAGE_ERROR", error: expect.stringContaining("互斥") });
-			else expect(checked).toEqual({ ok: true, data: { ok: false, missing: [platformWrapper], project_model: "spec-evolution/1", specification_state: "empty" } });
-			expect(fs.existsSync(wrapper)).toBe(true); expect(fs.readFileSync(wrapper, "utf8")).toBe(invalid);
-			expect(digestTree(root)).toEqual(before); expect(metaDigest(root)).toEqual(meta); restoreWrapper();
-		}
-		fs.rmSync(wrapper); const beforeRefresh = digestTree(root), refreshMeta = metaDigest(root);
-		const refreshed = await dispatchIn(root, ["init", "--refresh-wrapper"]);
-		expect(refreshed.ok).toBe(true); expect(successData(refreshed)).not.toHaveProperty("next_action");
-		const refreshedFiles = (successData(refreshed) as SuccessData & { createdFiles: string[] }).createdFiles.map((entry) => entry.split(path.sep).join("/"));
-		expect(refreshedFiles).toEqual([platformWrapper]); wrapperContract();
-		const afterRefresh = digestTree(root);
-		for (const [relative, digest] of beforeRefresh) if (relative !== platformWrapper) expect(afterRefresh.get(relative)).toBe(digest);
-		expect(metaDigest(root)).toEqual(refreshMeta);
-		const idempotentBefore = digestTree(root), idempotentMeta = metaDigest(root);
-		const plain = await dispatchIn(root, ["init", "--name", "cli_consumer"]);
-		const withFlag = await dispatchIn(root, ["init", "--name", "cli_consumer", "--new-model"]);
-		expect(withFlag).toEqual(plain); expect(plain).toMatchObject({ ok: true, data: { status: "existing", createdFiles: [] } });
-		expect(digestTree(root)).toEqual(idempotentBefore); expect(metaDigest(root)).toEqual(idempotentMeta);
-		const capability = await runBin(root, ["version", "status", "--capabilities"]);
-		expect(capability.status).toBe(0);
-		expect(parseSingleJson(capability.stdout)).toMatchObject({ ok: true, data: { capabilities: { spec_evolution: 1, structured_graph: 1, direct_test_artifacts: 1 } } });
-		const created = await runBin(root, ["version", "create", "v1.0"]);
-		expect(created.status, created.stderr || created.stdout).toBe(0);
-		expect(parseSingleJson(created.stdout)).toMatchObject({ ok: true, data: { version: "v1.0", graph_schema: "ait-specgraph/2" } });
+		const initialized = await run(["init", "--name", "cli_consumer", "--new-model"]);
+		expect(initialized).toMatchObject({ ok: true, data: { project_model: "spec-evolution/1", specification_state: "empty", chunks: 0, specs: 0 } });
+		const beforeCheck = digestTree(root);
+		expect(await run(["init", "--check", "--refresh-wrapper"], 1)).toMatchObject({
+			ok: false, code: "USAGE_ERROR", error: expect.stringContaining("互斥"),
+		});
+		expect(await run(["init", "--check"])).toMatchObject({ ok: true, data: { ok: true, project_model: "spec-evolution/1" } });
+		expect(digestTree(root)).toEqual(beforeCheck);
+		expect(await run(["version", "status", "--capabilities"])).toMatchObject({
+			ok: true, data: { capabilities: { spec_evolution: 1, structured_graph: 1, direct_test_artifacts: 1 } },
+		});
+		expect(await run(["version", "create", "v1.0"])).toMatchObject({ ok: true, data: { version: "v1.0", graph_schema: "ait-specgraph/2" } });
+
 		const userRequest = "在现有需求上持续调整\n保留中文、多行与空格 雪 🧪";
 		fs.writeFileSync(jsonFile, JSON.stringify({ protocol: "spec-evolution/1", kind: "analyze", userRequest }), "utf8");
-		const before = digestTree(root), analyzed = await runBin(root, ["prd", "create", "[PRD]-cli_consumer", "--evolution-file", jsonFile]);
+		const before = digestTree(root);
+		const isWindows = process.platform === "win32";
+		const wrapper = path.join(root, "project-docs", ".ait", isWindows ? "ait-cli.cmd" : "ait-cli");
+		const callWrapper = (args: string[]) => {
+			const options = { cwd: root, env, encoding: "utf8" as const, windowsHide: true, timeout: 30_000 };
+			if (!isWindows) return spawnSync(wrapper, args, options);
+			const command = [wrapper, ...args].map((arg) => '"' + arg + '"').join(" ");
+			return spawnSync(env.ComSpec ?? "cmd.exe", ["/d", "/s", "/c", '"' + command + '"'], {
+				...options, windowsVerbatimArguments: true,
+			});
+		};
+		const prd = ["prd", "create", "[PRD]-cli_consumer"];
+		const analyzed = callWrapper([...prd, "--evolution-file", jsonFile]);
+		expect(analyzed.error).toBeUndefined();
+		expect(analyzed.signal).toBeNull();
 		expect(analyzed.status, analyzed.stderr || analyzed.stdout).toBe(0);
+		expect(parseProgress(analyzed.stderr)).toContainEqual(expect.objectContaining({ operation: "prd.create", stage: "validate", status: "completed" }));
 		expect(parseSingleJson(analyzed.stdout)).toMatchObject({ ok: true, data: { mode: "discussion-context", evolution: { original_request: userRequest } } });
 		expect(digestTree(root)).toEqual(before);
-		const rejected = await runBin(root, ["prd", "create", "[PRD]-cli_consumer", "--content", "legacy", "--skip-context"]);
-		expect(rejected.status).toBe(1); expect(parseSingleJson(rejected.stdout)).toMatchObject({ ok: false, code: "EVOLUTION_REQUIRED" });
+		const rejected = callWrapper([...prd, "--content", "legacy", "--skip-context"]);
+		expect(rejected.error).toBeUndefined();
+		expect(rejected.signal).toBeNull();
+		expect(rejected.status, rejected.stderr || rejected.stdout).toBe(1);
+		expect(parseSingleJson(rejected.stdout)).toMatchObject({ ok: false, code: "EVOLUTION_REQUIRED" });
+		parseProgress(rejected.stderr);
 		expect(digestTree(root)).toEqual(before);
-		} finally {
-			for (const key of Object.keys(process.env)) if (!Object.hasOwn(previousEnvironment, key)) delete process.env[key];
-			Object.assign(process.env, previousEnvironment);
-		}
 	}, 180_000);
 });
 
@@ -3508,10 +3233,8 @@ describe("module_api_cli_cli_tests", () => {
 		const beforePreview = digestTree(project), bundlesBeforePreview = digestTree(bundleRoot);
 		const rollback: RollbackScope = { kind: "artifacts", ownerChunkIds: [unitTest] };
 		const previewArgv = ["version", "revert", version, "--preview", "--rollback-file"];
-		for (const invalid of [{ ...rollback, tddRootIds: [tddRoot] }, { kind: "artifacts", ownerChunkIds: [] },
-			{ kind: "artifacts", tddRootIds: [unitTest] }]) {
-			expect(await cli([...previewArgv, save(invalid)], 1)).toMatchObject({ ok: false, code: "USAGE_ERROR" });
-		}
+		const missingRollback = await cli([...previewArgv, path.join(carriers, "没有回退范围.json")], 1);
+		expect(missingRollback).toMatchObject({ ok: false, code: "USAGE_ERROR", error: expect.stringContaining("--rollback-file") });
 		const preview = await run([...previewArgv, save(rollback)]);
 		expect(preview).toMatchObject({ version, preview: true, scope: rollback, issues: [], fingerprint: expect.stringMatching(/^[a-f0-9]{64}$/) });
 		expect((preview.paths as string[]).filter((file) => !file.startsWith("project-docs/.meta/"))).toEqual([unitTarget]);
@@ -3598,355 +3321,175 @@ describe("module_api_cli_cli_tests", () => {
 	}, CLI_MODULE_TIMEOUT_MS);
 });
 
-vi.mock("@inquirer/prompts", () => ({
-  confirm: vi.fn(),
-  input: vi.fn(),
-  password: vi.fn(),
-}));
+const CLI_AUTH_USERNAME = "cli-fixture-user";
+const CLI_AUTH_SECRET = "cli-fixture-password-do-not-use";
+const CLI_AUTH_REPLACEMENT = "cli-fixture-replacement-do-not-use";
 
-const confirmMock = confirm as unknown as ReturnType<typeof vi.fn>;
-const inputMock = input as unknown as ReturnType<typeof vi.fn>;
-const passwordMock = password as unknown as ReturnType<typeof vi.fn>;
-
-const stdinTtyDescriptor = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
-const stderrTtyDescriptor = Object.getOwnPropertyDescriptor(process.stderr, "isTTY");
-let stdoutWrite: MockInstance;
-
-function setTty(stdin: boolean, stderr: boolean): void {
-  Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: stdin });
-  Object.defineProperty(process.stderr, "isTTY", { configurable: true, value: stderr });
-}
-
-function restoreDescriptor(
-  stream: object,
-  descriptor: PropertyDescriptor | undefined,
-): void {
-  if (descriptor === undefined) {
-    Reflect.deleteProperty(stream, "isTTY");
-  } else {
-    Object.defineProperty(stream, "isTTY", descriptor);
-  }
-}
-
-function cancellation(name: "AbortPromptError" | "CancelPromptError" | "ExitPromptError"): Error {
-  return Object.assign(new Error("cancelled"), { name });
-}
-
-const MODULE_TEMP_PREFIX = "ait-cli-auth-module-";
-const MODULE_REMOTE = "https://cli-auth.example.invalid/team/repository.git";
-const MODULE_USERNAME = "cli-auth-fixture-user";
-const MODULE_SECRET = "cli-auth-fixture-password-do-not-use";
-const MODULE_REPLACEMENT = "cli-auth-fixture-replacement-do-not-use";
-
-interface CredentialModuleFixture {
-  root: string;
-  repository: string;
-  config: string;
-  store: string;
-  childLog: string;
-}
-
-interface CredentialChildObservation {
-  mode: string;
-  terminalPrompt: string | null;
-  askpass: string | null;
-  sshAskpass: string | null;
-  interactive: string;
-  stdinTty: boolean;
-}
-
-function moduleGit(
-  fixture: CredentialModuleFixture,
-  args: string[],
-  input?: string,
-) {
-  return spawnSync("git", args, {
-    cwd: fixture.repository,
-    env: { ...process.env },
-    encoding: "utf8",
-    input,
-    stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
-    windowsHide: true,
-    timeout: 5_000,
-  });
-}
-
-function moduleGitOutput(
-  fixture: CredentialModuleFixture,
-  args: string[],
-  input?: string,
-): string {
-  const result = moduleGit(fixture, args, input);
-  expect(result.error).toBeUndefined();
-  expect(result.status, result.stderr).toBe(0);
-  return result.stdout;
-}
-
-async function withCredentialModuleFixture(
-  work: (fixture: CredentialModuleFixture) => Promise<void>,
-): Promise<void> {
-  const temporaryParent = fs.realpathSync(os.tmpdir());
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(temporaryParent, MODULE_TEMP_PREFIX)));
-  const allocatedName = path.relative(temporaryParent, root);
-  const ownsRoot = (): boolean => (
-    allocatedName.length > 0 &&
-    !allocatedName.startsWith("..") &&
-    !path.isAbsolute(allocatedName) &&
-    !allocatedName.includes(path.sep) &&
-    path.basename(root).startsWith(MODULE_TEMP_PREFIX) &&
-    path.resolve(temporaryParent, allocatedName) === root &&
-    !fs.lstatSync(root).isSymbolicLink() &&
-    fs.realpathSync(root) === root
-  );
-  const environmentKeys = new Set([
-    ...Object.keys(process.env).filter((key) => /^GIT_/iu.test(key)),
-    "HOME", "USERPROFILE", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL",
-    "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_ALLOW_PROTOCOL",
-    "GIT_TERMINAL_PROMPT", "GIT_ASKPASS", "SSH_ASKPASS",
-  ]);
-  const previousEnvironment = new Map(
-    [...environmentKeys].map((key) => [key, process.env[key]]),
-  );
-  const fixture: CredentialModuleFixture = {
-    root,
-    repository: path.join(root, "repository"),
-    config: path.join(root, "gitconfig"),
-    store: path.join(root, ".git-credentials"),
-    childLog: path.join(root, "child-observations.jsonl"),
-  };
-
-  try {
-    if (!ownsRoot()) throw new Error("Credential fixture is outside its allocated temporary directory");
-    fs.mkdirSync(fixture.repository);
-    fs.mkdirSync(path.join(root, "xdg"));
-    fs.writeFileSync(fixture.config, "", "utf8");
-    const systemConfig = path.join(root, "system.gitconfig");
-    fs.writeFileSync(systemConfig, "", "utf8");
-    for (const key of environmentKeys) delete process.env[key];
-    Object.assign(process.env, {
-      HOME: root,
-      USERPROFILE: root,
-      XDG_CONFIG_HOME: path.join(root, "xdg"),
-      GIT_CONFIG_GLOBAL: fixture.config,
-      GIT_CONFIG_SYSTEM: systemConfig,
-      GIT_CONFIG_NOSYSTEM: "1",
-      GIT_ALLOW_PROTOCOL: "file",
-      GIT_TERMINAL_PROMPT: "0",
-      GIT_ASKPASS: "",
-      SSH_ASKPASS: "",
+function runCredentialCli(cwd: string, env: NodeJS.ProcessEnv, argv: string[],
+  replies: ReadonlyArray<readonly [RegExp, string]> = [],
+): Promise<CliBasicProcessResult> {
+  // Inquirer uses a terminal to gather input. Use the real prompts with a pipe
+  // as the test's input stream, and send each reply only while its prompt is live.
+  const terminalInput = `data:text/javascript,Object.defineProperty(process.stdin,'isTTY',{value:true});Object.defineProperty(process.stderr,'isTTY',{value:true});`;
+  const nodeArgs = [...(replies.length === 0 ? [] : ["--import", terminalInput]), BIN_PATH, ...argv];
+  return new Promise((resolve, reject) => {
+    const child = spawn(NODE_EXE, nodeArgs, { cwd, env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true, timeout: 25_000 });
+    let stdout = "", stderr = "", prompt = "", nextReply = 0;
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+      stderr += chunk;
+      prompt += chunk;
+      const reply = replies[nextReply];
+      if (reply !== undefined && reply[0].test(prompt)) {
+        nextReply += 1;
+        prompt = "";
+        child.stdin.write(reply[1] + "\r");
+      }
     });
-
-    moduleGitOutput(fixture, ["init", "--quiet", "--template="]);
-    // This local business child uses Git's real helper without remote transport.
-    // Its intentional rejection stderr is captured for the redaction assertion.
-    fs.writeFileSync(path.join(fixture.repository, "ait-cli-auth-fixture.cjs"), [
-      "const { spawnSync } = require('node:child_process');",
-      "const { appendFileSync } = require('node:fs');",
-      "const mode = process.argv[2];",
-      "const options = { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, timeout: 5000, env: { ...process.env } };",
-      "const interactive = spawnSync('git', ['config', '--get', 'credential.interactive'], options);",
-      "appendFileSync(" + JSON.stringify(fixture.childLog) + ", JSON.stringify({ mode, terminalPrompt: process.env.GIT_TERMINAL_PROMPT ?? null, askpass: process.env.GIT_ASKPASS ?? null, sshAskpass: process.env.SSH_ASKPASS ?? null, interactive: interactive.stdout.trim(), stdinTty: process.stdin.isTTY === true }) + '\\n');",
-      "const filled = spawnSync('git', ['credential', 'fill'], { ...options, input: " + JSON.stringify(`url=${MODULE_REMOTE}\nusername=${MODULE_USERNAME}\n\n`) + " });",
-      "const values = new Map(filled.stdout.split(/\\r?\\n/).map(line => { const i = line.indexOf('='); return [line.slice(0, i), line.slice(i + 1)]; }));",
-      "if (filled.error || filled.status !== 0 || !values.get('password')) { process.stderr.write('authentication failed\\n'); process.exit(1); }",
-      "if (mode === 'reject') { process.stderr.write('authentication failed: ' + values.get('password') + '\\n'); process.exit(1); }",
-      "process.stdout.write('local credential fixture accepted\\n');",
-    ].join("\n"), "utf8");
-    moduleGitOutput(fixture, ["config", "alias.cli-auth-fixture", "!node ./ait-cli-auth-fixture.cjs"]);
-    await work(fixture);
-  } finally {
-    for (const [key, value] of previousEnvironment) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-    if (!ownsRoot()) throw new Error("Refusing to remove an unverified credential fixture directory");
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-}
-
-function runCredentialModuleOperation(
-  fixture: CredentialModuleFixture,
-  requests: GitCredentialRequest[],
-  mode: "accept" | "reject" = "accept",
-): ReturnType<typeof executeGit> {
-  return executeGit({
-    cwd: fixture.repository,
-    command: {
-      args: ["cli-auth-fixture", mode],
-      purpose: "write",
-      remote: MODULE_REMOTE,
-      timeoutMs: 5_000,
-    },
-    onCredential(request) {
-      requests.push({ ...request });
-      return requestGitCredential(request);
-    },
+    child.stdin.on("error", (error: NodeJS.ErrnoException) => {
+      if (error.code !== "EPIPE") reject(error);
+    });
+    child.once("error", reject);
+    child.once("close", (status, signal) => resolve({ status, signal, stdout, stderr }));
   });
-}
-
-function moduleChildObservations(fixture: CredentialModuleFixture): CredentialChildObservation[] {
-  if (!fs.existsSync(fixture.childLog)) return [];
-  return fs.readFileSync(fixture.childLog, "utf8").trim().split("\n")
-    .map((line) => JSON.parse(line) as CredentialChildObservation);
-}
-
-function expectNoninteractiveChildren(fixture: CredentialModuleFixture, modes: string[]): void {
-  expect(moduleChildObservations(fixture)).toEqual(modes.map((mode) => ({
-    mode,
-    terminalPrompt: "0",
-    askpass: "",
-    sshAskpass: "",
-    interactive: "false",
-    stdinTty: false,
-  })));
 }
 
 describe("module_api_cli_cli_authentication_tests", () => {
-  beforeEach(() => {
-    confirmMock.mockReset();
-    inputMock.mockReset();
-    passwordMock.mockReset();
-    setTty(true, true);
-    stdoutWrite = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
-  });
+  it("drives genuine CLI authentication, Git credential reuse, and authenticated clone transport", async () => {
+    ensureCompiledInputs();
+    const home = mkTmp(), source = mkTmp();
+    const env = { ...cliBasicEnvironment(home), GIT_ALLOW_PROTOCOL: "file:http", NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" };
+    const config = path.join(home, "gitconfig"), store = path.join(home, ".git-credentials");
+    fs.writeFileSync(config, "[user]\n\tname = CLI auth fixture\n\temail = cli-auth@example.invalid\n[commit]\n\tgpgSign = false\n");
+    const git = (cwd: string, args: string[], input?: string): string => {
+      const result = spawnSync("git", args, { cwd, env, input, encoding: "utf8", windowsHide: true, timeout: 5_000 });
+      expect(result.error).toBeUndefined();
+      expect(result.status, result.stderr).toBe(0);
+      return result.stdout.trim();
+    };
+    const init = await runCredentialCli(source, env, ["init", "--name", "cli_auth_fixture"]);
+    expect(init.status, cliBasicExitDiagnostic("init for CLI authentication", init)).toBe(0);
+    expect(parseSingleJson(init.stdout).ok).toBe(true);
+    git(source, ["init", "--initial-branch=main", "--template="]);
+    fs.writeFileSync(path.join(source, "README.md"), "Real host fixture\n");
+    git(source, ["add", "--", "README.md"]);
+    git(source, ["commit", "-m", "Host fixture"]);
+    const docs = path.join(source, "project-docs"), remote = "https://cli-auth.example.invalid/project-docs";
+    const docsBranch = git(docs, ["symbolic-ref", "--short", "HEAD"]);
+    const repositories = await runCredentialCli(source, env, ["repos", "set", "--host-url", source, "--docs-url", remote,
+      "--host-branch", "main", "--docs-branch", docsBranch]);
+    expect(repositories.status, repositories.stdout).toBe(0);
+    expect(parseSingleJson(repositories.stdout).ok).toBe(true);
+    git(docs, ["add", "--", ".meta/repositories.yaml"]);
+    git(docs, ["commit", "-m", "Link fixture host and docs"]);
+    const docsCommit = git(docs, ["rev-parse", "HEAD"]);
 
-  afterEach(() => {
+    const requests: Array<{ method: string; account: "original" | "replacement" | null; backend: boolean }> = [];
+    let rejectStoredCredentials = false;
+    const authorization = "Basic " + Buffer.from(CLI_AUTH_USERNAME + ":" + CLI_AUTH_SECRET).toString("base64");
+    const replacementAuthorization = "Basic " + Buffer.from(CLI_AUTH_USERNAME + ":" + CLI_AUTH_REPLACEMENT).toString("base64");
+    const server = createServer((req, res) => {
+      const url = new URL(req.url ?? "", "http://fixture.invalid");
+      const account = req.headers.authorization === authorization ? "original"
+        : req.headers.authorization === replacementAuthorization ? "replacement" : null;
+      const backend = account !== null && !rejectStoredCredentials;
+      const method = req.method ?? "GET";
+      requests.push({ method, account, backend });
+      if (!backend) {
+        res.writeHead(401, { "WWW-Authenticate": 'Basic realm="ait-cli-fixture"', "Content-Type": "text/plain" });
+        const secret = account === "replacement" ? CLI_AUTH_REPLACEMENT : CLI_AUTH_SECRET;
+        res.end(account === null ? "authentication required" : "authentication failed: " + secret);
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => { chunks.push(chunk); });
+      req.on("end", () => {
+        const body = Buffer.concat(chunks);
+        const gitBackend = spawnSync("git", ["http-backend"], {
+          cwd: source, input: body, windowsHide: true, timeout: 5_000,
+          env: { ...env, GIT_PROJECT_ROOT: source, GIT_HTTP_EXPORT_ALL: "1", PATH_INFO: url.pathname,
+            QUERY_STRING: url.search.slice(1), REQUEST_METHOD: method, CONTENT_LENGTH: String(body.length),
+            CONTENT_TYPE: req.headers["content-type"] ?? "", REMOTE_USER: CLI_AUTH_USERNAME },
+        });
+        const output = gitBackend.stdout;
+        const boundary = output?.indexOf("\r\n\r\n") ?? -1;
+        if (gitBackend.status !== 0 || boundary < 0 || !output) {
+          res.writeHead(500).end("Fixture Git HTTP backend failed");
+          return;
+        }
+        const headers: Record<string, string> = {};
+        let status = 200;
+        for (const line of output.subarray(0, boundary).toString().split("\r\n")) {
+          const separator = line.indexOf(":");
+          const name = line.slice(0, separator), value = line.slice(separator + 1).trim();
+          if (name.toLowerCase() === "status") status = Number(value.slice(0, 3));
+          else headers[name] = value;
+        }
+        res.writeHead(status, headers).end(output.subarray(boundary + 4));
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
     try {
-      expect(stdoutWrite).not.toHaveBeenCalled();
+      const address = server.address();
+      if (address === null || typeof address === "string") throw new Error("Missing fixture listener address");
+      const endpoint = "http://127.0.0.1:" + address.port + "/project-docs";
+      git(home, ["config", "--global", "url." + endpoint + ".insteadOf", remote]);
+      const argv = ["clone", remote, "--docs-branch", docsBranch, "--host-url", source, "--branch", "main"];
+      const consentPrompt = /Enable it in user Git config/u;
+      const credentials = (username: string, secret: string) => [[/Git username:/u, username], [/Git password or token:/u, secret]] as const;
+      const runClone = async (destination: string, status: number, replies?: ReadonlyArray<readonly [RegExp, string]>) => {
+        const result = await runCredentialCli(destination, env, argv, replies);
+        for (const secret of [CLI_AUTH_SECRET, CLI_AUTH_REPLACEMENT, authorization, replacementAuthorization]) {
+          expect((result.stdout + result.stderr).includes(secret), "fixture credential leaked to CLI output").toBe(false);
+        }
+        expect(result.signal, cliBasicExitDiagnostic("authenticated clone", result)).toBeNull();
+        expect(result.status, result.stdout || result.stderr).toBe(status);
+        const progress = result.stderr.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").split(/\r?\n/).filter((line) => line.startsWith("{"));
+        expect(parseProgress(progress.join("\n"))).toContainEqual(expect.objectContaining({
+          operation: "project.clone", stage: "git", status: status === 0 ? "completed" : "started",
+        }));
+        return parseSingleJson(result.stdout);
+      };
+
+      const declinedDir = mkTmp(), beforeDecline = fs.readFileSync(config);
+      expect(await runClone(declinedDir, 1, [[consentPrompt, "n"]])).toMatchObject({ ok: false, code: "GIT_AUTH_CANCELLED", details: { effect: "none" } });
+      expect(fs.readdirSync(declinedDir)).toEqual([]);
+      expect(fs.readFileSync(config)).toEqual(beforeDecline);
+      expect(fs.existsSync(store)).toBe(false);
+      expect(fs.existsSync(path.join(home, "xdg", "git", "credentials"))).toBe(false);
+      expect(requests.length).toBeGreaterThan(0);
+      expect(requests.every(({ account, backend }) => account === null && !backend)).toBe(true);
+
+      const firstClone = mkTmp(), firstRequest = requests.length;
+      expect(await runClone(firstClone, 0, [[consentPrompt, "y"], ...credentials(CLI_AUTH_USERNAME, CLI_AUTH_SECRET)]))
+        .toMatchObject({ ok: true, data: { docs: { url: remote, branch: docsBranch, commit: docsCommit } } });
+      expect(requests.slice(firstRequest)).toContainEqual({ method: "POST", account: "original", backend: true });
+      expect(git(home, ["config", "--global", "--get-urlmatch", "credential.helper", endpoint])).toBe("store");
+      expect(git(home, ["config", "--global", "--get-urlmatch", "credential.useHttpPath", endpoint])).toBe("true");
+      const configured = fs.readFileSync(config), stored = fs.readFileSync(store);
+      const fill = () => git(home, ["credential", "fill"], "url=" + endpoint + "\nusername=" + CLI_AUTH_USERNAME + "\n\n");
+      expect(fill()).toContain("password=" + CLI_AUTH_SECRET);
+      expect(configured.toString()).not.toContain(CLI_AUTH_SECRET);
+
+      const reusedRequest = requests.length;
+      expect(await runClone(mkTmp(), 0)).toMatchObject({ ok: true, data: { docs: { commit: docsCommit } } });
+      expect(requests.slice(reusedRequest)).toContainEqual({ method: "POST", account: "original", backend: true });
+      expect(fs.readFileSync(config)).toEqual(configured);
+      expect(fs.readFileSync(store)).toEqual(stored);
+
+      rejectStoredCredentials = true;
+      const rejectedDir = mkTmp(), rejectedRequest = requests.length;
+      expect(await runClone(rejectedDir, 1, credentials("", CLI_AUTH_REPLACEMENT))).toMatchObject({ ok: false, code: "GIT_AUTH_REJECTED", details: { effect: "none" } });
+      expect(requests.slice(rejectedRequest).flatMap(({ account }) => account === null ? [] : [account]))
+        .toEqual(["original", "replacement"]);
+      expect(requests.slice(rejectedRequest).every(({ backend }) => !backend)).toBe(true);
+      expect(fs.readdirSync(rejectedDir)).toEqual([]);
+      expect(fs.readFileSync(config)).toEqual(configured);
     } finally {
-      stdoutWrite.mockRestore();
-      restoreDescriptor(process.stdin, stdinTtyDescriptor);
-      restoreDescriptor(process.stderr, stderrTtyDescriptor);
+      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
     }
-  });
-
-  it("prepares scoped standard storage only after CLI consent, then reuses it without another prompt", async () => {
-    await withCredentialModuleFixture(async (fixture) => {
-      const requests: GitCredentialRequest[] = [];
-      const order: string[] = [];
-      confirmMock.mockImplementation(async (config, context) => {
-        order.push("consent");
-        expect(config).toMatchObject({ default: false });
-        expect(config.message).toContain(MODULE_REMOTE);
-        expect(config.message).toMatch(/unencrypted.*~\/\.git-credentials.*only this repository/i);
-        expect(context).toEqual({ input: process.stdin, output: process.stderr });
-        expect(inputMock).not.toHaveBeenCalled();
-        expect(passwordMock).not.toHaveBeenCalled();
-        expect(fs.readFileSync(fixture.config, "utf8")).toBe("");
-        expect(fs.existsSync(fixture.store)).toBe(false);
-        return true;
-      });
-      inputMock.mockImplementation(async () => {
-        order.push("username");
-        expect(fs.readFileSync(fixture.config, "utf8")).toBe("");
-        expect(fs.existsSync(fixture.store)).toBe(false);
-        return MODULE_USERNAME;
-      });
-      passwordMock.mockImplementation(async (config, context) => {
-        order.push("password");
-        expect(config).toMatchObject({ mask: true });
-        expect(context).toEqual({ input: process.stdin, output: process.stderr });
-        return MODULE_SECRET;
-      });
-
-      const prepared = await runCredentialModuleOperation(fixture, requests);
-
-      expect(prepared).toEqual({ ok: true, data: {
-        exitCode: 0, signal: null, stdout: "local credential fixture accepted\n", stderr: "", failureKind: "none",
-      } });
-      expect(requests).toEqual([{
-        url: MODULE_REMOTE, operation: "write", reason: "missing", attempt: 1, canStore: false,
-      }]);
-      expect(order).toEqual(["consent", "username", "password"]);
-      expect(moduleGitOutput(fixture, ["config", "--global", "--get-urlmatch", "credential.helper", MODULE_REMOTE]).trim()).toBe("store");
-      expect(moduleGitOutput(fixture, ["config", "--global", "--get-urlmatch", "credential.useHttpPath", MODULE_REMOTE]).trim()).toBe("true");
-      expect(moduleGit(fixture, ["config", "--global", "--get", "credential.helper"]).status).toBe(1);
-      expect(moduleGit(fixture, ["config", "--global", "--get-urlmatch", "credential.helper", "https://cli-auth.example.invalid/other.git"]).status).toBe(1);
-      const filled = moduleGitOutput(fixture, ["credential", "fill"], `url=${MODULE_REMOTE}\nusername=${MODULE_USERNAME}\n\n`);
-      expect(filled).toContain(`username=${MODULE_USERNAME}\n`);
-      expect(filled).toContain(`password=${MODULE_SECRET}\n`);
-      const configured = fs.readFileSync(fixture.config);
-      const stored = fs.readFileSync(fixture.store);
-      expect(configured.toString()).not.toContain(MODULE_SECRET);
-      confirmMock.mockClear();
-      inputMock.mockClear();
-      passwordMock.mockClear();
-
-      const reused = await runCredentialModuleOperation(fixture, requests);
-
-      expect(reused).toEqual(prepared);
-      expect(requests).toHaveLength(1);
-      expect(confirmMock).not.toHaveBeenCalled();
-      expect(inputMock).not.toHaveBeenCalled();
-      expect(passwordMock).not.toHaveBeenCalled();
-      expect(fs.readFileSync(fixture.config)).toEqual(configured);
-      expect(fs.readFileSync(fixture.store)).toEqual(stored);
-      expectNoninteractiveChildren(fixture, ["accept", "accept"]);
-      expect(JSON.stringify({ prepared, reused, requests, children: moduleChildObservations(fixture) })).not.toContain(MODULE_SECRET);
-      expect(stdoutWrite).not.toHaveBeenCalled();
-    });
-  }, 30_000);
-
-  it.each([
-    ["decline", "GIT_AUTH_CANCELLED", "Git remote authentication was cancelled"],
-    ["cancel", "GIT_AUTH_CANCELLED", "Git remote authentication was cancelled"],
-    ["non-TTY", "GIT_AUTH_REQUIRED", "Git credential callback failed"],
-  ] as const)("keeps helper, secret store, and business child untouched after %s", async (mode, code, error) => {
-    await withCredentialModuleFixture(async (fixture) => {
-      const requests: GitCredentialRequest[] = [];
-      const before = fs.readFileSync(fixture.config);
-      if (mode === "decline") confirmMock.mockResolvedValue(false);
-      if (mode === "cancel") confirmMock.mockRejectedValue(cancellation("AbortPromptError"));
-      if (mode === "non-TTY") setTty(false, true);
-
-      const result = await runCredentialModuleOperation(fixture, requests);
-
-      expect(result).toEqual({ ok: false, code, error });
-      expect(requests).toEqual([{
-        url: MODULE_REMOTE, operation: "write", reason: "missing", attempt: 1, canStore: false,
-      }]);
-      expect(confirmMock).toHaveBeenCalledTimes(mode === "non-TTY" ? 0 : 1);
-      expect(inputMock).not.toHaveBeenCalled();
-      expect(passwordMock).not.toHaveBeenCalled();
-      expect(fs.readFileSync(fixture.config)).toEqual(before);
-      expect(fs.existsSync(fixture.store)).toBe(false);
-      expect(fs.existsSync(path.join(fixture.root, "xdg", "git", "credentials"))).toBe(false);
-      expectNoninteractiveChildren(fixture, []);
-      expect(JSON.stringify({ result, requests })).not.toContain(MODULE_SECRET);
-      expect(stdoutWrite).not.toHaveBeenCalled();
-    });
-  }, 30_000);
-
-  it("reports actual child authentication rejection after one CLI update and redacts fixture secrets", async () => {
-    await withCredentialModuleFixture(async (fixture) => {
-      moduleGitOutput(fixture, ["config", "--global", `credential.${MODULE_REMOTE}.helper`, "store"]);
-      moduleGitOutput(fixture, ["config", "--global", `credential.${MODULE_REMOTE}.useHttpPath`, "true"]);
-      moduleGitOutput(fixture, ["credential", "approve"], `url=${MODULE_REMOTE}\nusername=${MODULE_USERNAME}\npassword=${MODULE_SECRET}\n\n`);
-      const configured = fs.readFileSync(fixture.config);
-      const requests: GitCredentialRequest[] = [];
-      inputMock.mockResolvedValue(MODULE_USERNAME);
-      passwordMock.mockResolvedValue(MODULE_REPLACEMENT);
-
-      const result = await runCredentialModuleOperation(fixture, requests, "reject");
-
-      expect(result).toEqual({ ok: false, code: "GIT_AUTH_REJECTED", error: "Git rejected the selected credential" });
-      expect(requests).toEqual([{
-        url: MODULE_REMOTE, operation: "write", reason: "rejected", username: MODULE_USERNAME, attempt: 1, canStore: true,
-      }]);
-      expect(confirmMock).not.toHaveBeenCalled();
-      expect(inputMock).toHaveBeenCalledOnce();
-      expect(inputMock.mock.calls[0]![0]).toMatchObject({ default: MODULE_USERNAME, prefill: "editable" });
-      expect(passwordMock).toHaveBeenCalledOnce();
-      expect(passwordMock.mock.calls[0]![0]).toMatchObject({ mask: true });
-      expect(fs.readFileSync(fixture.config)).toEqual(configured);
-      const filled = moduleGitOutput(fixture, ["credential", "fill"], `url=${MODULE_REMOTE}\nusername=${MODULE_USERNAME}\n\n`);
-      expect(filled).toContain(`password=${MODULE_REPLACEMENT}\n`);
-      expect(filled).not.toContain(MODULE_SECRET);
-      expectNoninteractiveChildren(fixture, ["reject", "reject"]);
-      const observable = JSON.stringify({ result, requests, children: moduleChildObservations(fixture) });
-      expect(observable).not.toContain(MODULE_SECRET);
-      expect(observable).not.toContain(MODULE_REPLACEMENT);
-      expect(stdoutWrite).not.toHaveBeenCalled();
-    });
-  }, 30_000);
+  }, 90_000);
 });

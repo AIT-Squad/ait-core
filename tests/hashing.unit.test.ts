@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 
-import { chunkHash, fingerprint } from "../src/foundation/hash.js";
+import { chunkHash, fileHash, fingerprint } from "../src/foundation/hash.js";
 
 describe("unit_hashing", () => {
   it("keeps raw and semantic hashes distinct without changing legacy identities", () => {
@@ -13,10 +13,9 @@ describe("unit_hashing", () => {
     const rawCr = fingerprint({ mode: "raw", bytes: cr });
     const specCrlf = fingerprint({ mode: "spec-text", bytes: crlf });
     const specSha256 = createHash("sha256").update(lf).digest("hex");
+    const rawSha256 = createHash("sha256").update(crlf).digest("hex");
 
-    expect(rawCrlf).toEqual({ ok: true, data: {
-      sha256: createHash("sha256").update(crlf).digest("hex"),
-    } });
+    expect(rawCrlf).toEqual({ ok: true, data: { sha256: rawSha256 } });
     expect(rawCrlf).not.toEqual(rawLf);
     expect(rawCr).not.toEqual(rawLf);
     expect(rawCr).not.toEqual(rawCrlf);
@@ -29,6 +28,29 @@ describe("unit_hashing", () => {
     const legacyHash = chunkHash(crlf.toString());
     expect(legacyHash).toHaveLength(8);
     expect(legacyHash).toBe(specSha256.slice(0, 8));
+    expect(fileHash(crlf.toString("utf8"))).toBe(specSha256);
+    expect(fileHash(crlf)).toBe(rawSha256);
+
+    const legacyFileCrlf = "a\r\nb";
+    const legacyTextCases = [
+      ["a\r\nb\r\nc", "a\nb\nc"],
+      ["a\nb\nc", "a\nb\nc"],
+      ["  hello \n", "hello"],
+      ["hello", "hello"],
+      ["anything", "anything"],
+      ["", ""],
+      [legacyFileCrlf, "a\nb"],
+    ] as const;
+    for (const [text, normalizedText] of legacyTextCases) {
+      const sha256 = createHash("sha256").update(normalizedText, "utf8").digest("hex");
+      expect(chunkHash(text), JSON.stringify(text)).toBe(sha256.slice(0, 8));
+      expect(fileHash(text), JSON.stringify(text)).toBe(sha256);
+    }
+
+    const legacyFileBytes = Buffer.from(legacyFileCrlf, "utf8");
+    const legacyRawHash = fileHash(legacyFileBytes);
+    expect(legacyRawHash).toBe(createHash("sha256").update(legacyFileBytes).digest("hex"));
+    expect(legacyRawHash).not.toBe(fileHash(legacyFileCrlf));
   });
 
   it("rejects malformed UTF-8 for semantic hashing but hashes its actual raw bytes", () => {

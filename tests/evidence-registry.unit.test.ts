@@ -744,6 +744,21 @@ describe("unit_evidence_registry", () => {
       }),
       "MUTATION_CONFLICT",
     );
+    const changedPayload = Buffer.from("different generation payload", "utf8");
+    expectDiagnostic(
+      proposeRecord({
+        project: fixture.project,
+        record: copyRecord(record, {
+          payload: changedPayload,
+          payloadHash: sha256(changedPayload),
+        }),
+        existing: after,
+      }),
+      "MUTATION_CONFLICT",
+      { field: "input.append[0].id" },
+      `Evidence record ID ${record.id} already has different immutable content`,
+    );
+    expect((await readLedger(fixture, record.kind)).records).toEqual([record]);
     expect(
       snapshotFiles(
         absoluteFromRelative(fixture, ledgerBaseRelative(record.kind)),

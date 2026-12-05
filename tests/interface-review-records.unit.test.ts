@@ -25,7 +25,7 @@ import {
   type ReviewScenario,
 } from "../src/evidence/interface-review.js";
 import { prepareInterfaceReviewFacts, readInterfaceReviewFacts, readInterfaceReviewRecords } from "../src/evidence/interface-review-records.js";
-import { bindSources, proposeRecord, readRecords } from "../src/evidence/registry.js";
+import { bindSources, proposeInvalidation, proposeRecord, readRecords } from "../src/evidence/registry.js";
 import { commitWriteSet } from "../src/foundation/io.js";
 import { applyLayerDecision, confirmLayer, reopenLayer, reviewLayer, type SpecScope } from "../src/new-model/model-manager.js";
 import type * as Protocol from "../src/protocol/types.js";
@@ -666,7 +666,7 @@ async function persistRecordsForReview(
   project: Protocol.ProjectContext,
   context: InterfaceReviewContext,
   submission: InterfaceReviewSubmission,
-): Promise<InterfaceReviewRecord[]> {
+): Promise<{ records: InterfaceReviewRecord[]; recordPath: Protocol.ProjectPath }> {
   const version = { kind: "version" as const, id: context.version };
   const ledger = expectOk(await readRecords({ project, version: context.version, kind: "review" }), "read the fixture review ledger");
   const manifest = expectOk(bindSources({ policyVersion: context.rule_version, sources: context.sources.map((source) => ({
@@ -694,7 +694,9 @@ async function persistRecordsForReview(
       manifest,
     },
   }), "propose the fixture review entry");
-  expectOk(await commitWriteSet({ writeSet }), "commit the fixture review entry");
+  const committed = expectOk(await commitWriteSet({ writeSet }), "commit the fixture review entry");
+  const recordPath = committed.changed.find((file) => file !== ledger.index.path);
+  if (recordPath === undefined) throw new Error("The review write did not save a record payload");
   const records = await readRecordsForReview(project);
   expect(records).toHaveLength(submission.items.length);
   for (const record of records) {
@@ -711,7 +713,7 @@ async function persistRecordsForReview(
   const reread = expectOk(await readRecords({ project, version: context.version, kind: "review" }), "reread the unchanged fixture review entry");
   expect(reread.records).toHaveLength(1);
   expect(Buffer.from(reread.records[0]!.payload)).toEqual(payload);
-  return records;
+  return { records, recordPath };
 }
 
 const LIFECYCLE_REQUEST = "确认真实接口审阅的来源与门禁，复用仍有效的零目标结论。";
@@ -851,7 +853,7 @@ describe("unit_interface_review", () => {
     const context = buildContext(makeReviewSnapshot(project));
     const submission = makeSubmission(context);
     submission.items = [findItem(submission, CONSUMER)];
-    const [record] = await persistRecordsForReview(project, context, submission);
+    const { records: [record] } = await persistRecordsForReview(project, context, submission);
     if (record === undefined) throw new Error("The consumer record was not read back");
     const evaluated = expectOk(
       evaluateInterfaceReview({ context, existing: [record] }),
@@ -876,7 +878,7 @@ describe("unit_interface_review", () => {
     const staleItem = findItem(submission, CONSUMER);
     staleItem.sourceFingerprint = "f".repeat(64);
     submission.items = [staleItem];
-    const [staleRecord] = await persistRecordsForReview(project, context, submission);
+    const { records: [staleRecord] } = await persistRecordsForReview(project, context, submission);
     if (staleRecord === undefined) throw new Error("The historical consumer record was not read back");
 
     const evaluated = expectOk(
@@ -901,7 +903,7 @@ describe("unit_interface_review", () => {
     const check = provider.checks.find((candidate) => candidate.criterion === "D19.03")!;
     check.verdict = "blocked";
     check.rationale = "The delivered ProviderInput retry union still lacks an explanation of the maximum value range.";
-    const records = await persistRecordsForReview(project, context, submission);
+    const { records } = await persistRecordsForReview(project, context, submission);
     const evaluated = expectOk(
       evaluateInterfaceReview({ context, existing: records }),
       "evaluate recorded unresolved type conclusion",
@@ -919,6 +921,56 @@ describe("unit_interface_review", () => {
         message: expect.stringContaining(check.rationale),
       }),
     ]));
+  });
+
+  it("propagates the original errors for corrupt review payload, index, and invalidation files", async () => {
+    const project = makeReviewProject();
+    const context = buildContext(makeReviewSnapshot(project));
+    const submission = makeSubmission(context);
+    const { records, recordPath } = await persistRecordsForReview(project, context, submission);
+    expect(expectOk(evaluateInterfaceReview({ context, existing: records }), "evaluate the intact review").status)
+      .toMatchObject({ state: "valid", valid_targets: [CONSUMER, PROVIDER] });
+
+    const ledgerInput = { project, version: VERSION_ID, kind: "review" as const };
+    const ledger = expectOk(await readRecords(ledgerInput), "read the intact review ledger");
+    const corruptBytes = Buffer.from('{"corrupt":true}\n', "utf8");
+
+    async function expectCorruptRead(file: Protocol.ProjectPath) {
+      const absolute = path.resolve(project.cwd, ...file.split("/"));
+      const original = fs.readFileSync(absolute);
+      try {
+        fs.writeFileSync(absolute, corruptBytes);
+        const failure = await readRecords(ledgerInput);
+        expect(failure, file).toMatchObject({
+          ok: false,
+          code: "SOURCE_INVALID",
+          details: {
+            effect: "none",
+            issues: expect.arrayContaining([expect.objectContaining({ file })]),
+          },
+        });
+        expect(await readInterfaceReviewRecords({ project, version: VERSION_ID }), file).toEqual(failure);
+        expect(fs.readFileSync(absolute), file).toEqual(corruptBytes);
+      } finally {
+        fs.writeFileSync(absolute, original);
+      }
+    }
+
+    await expectCorruptRead(recordPath);
+    await expectCorruptRead(ledger.index.path);
+
+    const writeSet = expectOk(proposeInvalidation({
+      project,
+      records: ledger,
+      ids: [submission.mutationId],
+      reason: "The current review source changed.",
+      invalidationId: "corrupt-review-invalidation-fixture",
+    }), "propose invalidating the saved review");
+    const committed = expectOk(await commitWriteSet({ writeSet }), "save the review invalidation");
+    const invalidationPath = committed.changed.find((file) => file !== ledger.index.path);
+    if (invalidationPath === undefined) throw new Error("The invalidation write did not save an event payload");
+    expect(await readRecordsForReview(project)).toEqual([]);
+    await expectCorruptRead(invalidationPath);
   });
 
   it("reuses a confirmed zero-target review without opening specification bodies and detects changed sources", { timeout: 60_000 }, async () => {

@@ -19,6 +19,7 @@ import { commitWriteSet, toPosixRel } from "../src/foundation/io.js";
 import * as fileIo from "../src/foundation/io.js";
 import type * as Foundation from "../src/foundation/types.js";
 import { dumpModel } from "../src/foundation/yaml.js";
+import * as recordCodec from "../src/foundation/yaml.js";
 import { parseSpecDocument, readChunk } from "../src/doc-model/chunk-parser.js";
 import {
   VersionMetaSchema,
@@ -1888,34 +1889,242 @@ describe("indexed snapshot source and logical version identity", () => {
       expect(fs.existsSync(e1ProjectFile(project, layout.indexPath))).toBe(false);
     });
   });
+});
 
-  it("reads only top-level version identity across a CRLF Unicode payload and distinguishes malformed and competing identities", async () => {
-    const { project } = e1ProjectFixture();
-    const current = "v0.9";
-    const historical = "v0.10";
-    const meta = (version: string) => path.join(project.metaRoot, "versions", `${version}.yaml`);
-    const write = (version: string, fields: string[]) => fs.writeFileSync(meta(version), fields.join("\r\n") + "\r\n");
-    const hugePayload = ["snapshot: |-", "  version: v0.999", "  phase: merged", "  注".repeat(150_000)];
-    const fields = [`version: ${current}`, "phase: prd-creating", "merged_at: null", "dependencies:", `  based_on: ${historical}`];
-    write(current, [...fields, ...hugePayload]);
-    write(historical, [`version: ${historical}`, "phase: merged", "merged_at: '2026-11-01T00:00:00.000Z'", "dependencies:", "  based_on: null"]);
-    const initial = e1TreeDigests(path.dirname(project.docsRoot));
+describe("version identity metadata", () => {
+  const current = "v0.9";
+  const historical = "v0.10";
+  const createdAt = "2026-11-01T00:00:00.000Z";
+  const mergedAt = "2026-11-02T00:00:00.000Z";
+  const version = { kind: "version", id: current } as const;
+  const metadataPath = (id: string) => `project-docs/.meta/versions/${id}.yaml`;
+  const currentPath = metadataPath(current);
+  const historicalPath = metadataPath(historical);
+
+  // These isolated records exercise the reader's accepted storage formats and damaged inputs.
+  function writeRecord(project: Protocol.ProjectContext, id: string, bytes: string | Uint8Array) {
+    fs.writeFileSync(e1ProjectFile(project, metadataPath(id)), bytes);
+  }
+
+  it("decodes only necessary fields from current and historical CRLF Unicode records", async () => {
+    const { project, base } = e1ProjectFixture();
+    const currentIdentity = { version: current, phase: "prd-creating", merged_at: null,
+      dependencies: { based_on: historical } };
+    const historicalIdentity = { version: historical, phase: "merged", merged_at: mergedAt,
+      dependencies: { based_on: null } };
+    const retainedText = "历史变更 🧪 Ω";
+    const recordBytes = (identity: typeof currentIdentity | typeof historicalIdentity) => dumpModel(VersionMetaSchema.parse({
+      ...identity, created_at: createdAt,
+      changes: ["嵌套内容\nversion: v0.999\nphase: merged\nmerged_at: null\ndependencies:\n  based_on: v0.998\n",
+        retainedText.repeat(16_000)],
+      snapshot: "原始快照\nversion: v0.997\nphase: merged\n",
+      generation: { epoch: "历史交付 🧪", deliveries: [] },
+    })).replaceAll("\n", "\r\n");
+    writeRecord(project, current, recordBytes(currentIdentity));
+    const archived = recordBytes(historicalIdentity);
+    writeRecord(project, historical, archived);
+    const before = e1TreeDigests(base);
+    const decode = vi.spyOn(recordCodec, "decodeRecord");
+    const completeMetadata = vi.spyOn(VersionMetaSchema, "safeParse");
+    const expectProjections = (...values: object[]) => {
+      expect(decode.mock.calls.map(([{ format }]) => format)).toEqual(values.map(() => "yaml"));
+      expect(decode.mock.results.map(({ value }) => value)).toEqual(values.map((value) => ({ ok: true, data: { value } })));
+      expect(completeMetadata).not.toHaveBeenCalled();
+      decode.mockClear();
+    };
+    try {
+      const direct = await e1ObserveIndexedRead(project, () => readVersionIdentity({ project, version: current }));
+      expect(direct.value).toEqual({ ok: true,
+        data: { version: current, phase: "prd-creating", merged: false, basedOn: historical } });
+      expect(direct.requests).toEqual([{ path: currentPath, range: undefined }]);
+      expectProjections(currentIdentity);
+      const archive = await e1ObserveIndexedRead(project, () => readVersionIdentity({ project, version: historical }));
+      expect(archive.value).toEqual({ ok: true,
+        data: { version: historical, phase: "merged", merged: true, basedOn: null } });
+      expect(archive.requests).toEqual([{ path: historicalPath, range: undefined }]);
+      expectProjections(historicalIdentity);
+
+      const active = await e1ObserveIndexedRead(project, () => readActiveVersionIdentity({ project }));
+      const identity = e1Data(active.value, "select around the archive");
+      expect(identity).toEqual({ version: current, sourceFingerprint: expect.stringMatching(/^[0-9a-f]{64}$/) });
+      expect(active.requests).toEqual([historicalPath, currentPath].map((path) => ({ path, range: undefined })));
+      expectProjections(historicalIdentity, currentIdentity);
+      expect(e1TreeDigests(base)).toEqual(before);
+
+      writeRecord(project, historical, archived.replace(retainedText, "历次变更 🧪 Ω"));
+      const editedFixture = e1TreeDigests(base);
+      expect(editedFixture.get(historicalPath)).not.toBe(before.get(historicalPath));
+      const changed = e1Data(await readActiveVersionIdentity({ project }), "bind the changed historical bytes");
+      expect(changed.version).toBe(current);
+      expect(changed.sourceFingerprint).not.toBe(identity.sourceFingerprint);
+      expectProjections(historicalIdentity, currentIdentity);
+      expect(e1TreeDigests(base)).toEqual(editedFixture);
+    } finally {
+      completeMetadata.mockRestore();
+      decode.mockRestore();
+    }
+  });
+
+  it.each(["canonical block", "legacy JSON flow", "legacy document markers"])(
+    "preserves omitted identity defaults and complete reads for %s metadata", async (format) => {
+      const { project, base } = e1ProjectFixture();
+      const minimal = { version: current, created_at: createdAt };
+      const block = dumpModel(minimal);
+      const text = format === "legacy JSON flow" ? JSON.stringify(minimal) + "\n"
+        : format === "legacy document markers" ? `---\n${block}...\n` : block;
+      writeRecord(project, current, text);
+      const before = e1TreeDigests(base);
+      const decode = vi.spyOn(recordCodec, "decodeRecord");
+      const completeMetadata = vi.spyOn(VersionMetaSchema, "safeParse");
+      try {
+        expect(await readVersionIdentity({ project, version: current })).toEqual({ ok: true,
+          data: { version: current, phase: "empty", merged: false, basedOn: null } });
+        expect(e1Data(await readActiveVersionIdentity({ project }), "select defaulted current metadata").version).toBe(current);
+        const decodedText = format === "canonical block" ? `version: ${current}\n` : text;
+        expect(decode.mock.calls.map(([{ format, bytes }]) => ({ format, text: Buffer.from(bytes).toString("utf8") })))
+          .toEqual([{ format: "yaml", text: decodedText }, { format: "yaml", text: decodedText }]);
+        expect(completeMetadata).toHaveBeenCalledTimes(format === "canonical block" ? 0 : 2);
+
+        const semantic = e1Data(await readSpecSnapshot({ project, version }), "read the complete historical-format source");
+        expect(semantic).toMatchObject({ profile: "legacy-v019", version, documents: [], chunks: [], edges: [] });
+        expect(e1Data(await readMutationSnapshot({ project, version }), "read the complete mutation source").semantic).toEqual(semantic);
+        expect(e1TreeDigests(base)).toEqual(before);
+      } finally {
+        completeMetadata.mockRestore();
+        decode.mockRestore();
+      }
+    },
+  );
+
+  it.each(["prd_locked", "impl_locked", "coding", "recovery-pending"])(
+    "accepts the historical %s phase for active selection and complete reads", async (phase) => {
+      const { project, base } = e1ProjectFixture();
+      writeRecord(project, current, dumpModel({ version: current, created_at: createdAt, phase }));
+      const before = e1TreeDigests(base);
+      expect(await readVersionIdentity({ project, version: current })).toMatchObject({ ok: false, code: "SOURCE_INVALID",
+        details: { effect: "none", issues: [expect.objectContaining({ field: `${currentPath}.phase` })] } });
+      expect(e1Data(await readActiveVersionIdentity({ project }), "select a legacy active phase").version).toBe(current);
+      expect(await readSpecSnapshot({ project, version })).toMatchObject({ ok: true,
+        data: { version, profile: "legacy-v019", chunks: [], edges: [] } });
+      expect(e1TreeDigests(base)).toEqual(before);
+    },
+  );
+
+  it.each([
+    { phase: "merged", merged_at: null },
+    { phase: "prd-creating", merged_at: mergedAt },
+  ])("filters merged metadata with phase=$phase and merged_at=$merged_at", async ({ phase, merged_at }) => {
+    const { project, base } = e1ProjectFixture();
+    writeRecord(project, current, dumpModel({ version: current, created_at: createdAt, phase, merged_at,
+      dependencies: { based_on: historical } }));
+    const before = e1TreeDigests(base);
     expect(await readVersionIdentity({ project, version: current })).toEqual({ ok: true,
-      data: { version: current, phase: "prd-creating", merged: false, basedOn: historical } });
-    expect(await readVersionIdentity({ project, version: historical })).toEqual({ ok: true,
-      data: { version: historical, phase: "merged", merged: true, basedOn: null } });
-    expect(await readActiveVersionIdentity({ project })).toMatchObject({ ok: true,
-      data: { version: current, sourceFingerprint: expect.stringMatching(/^[0-9a-f]{64}$/) } });
-    expect(e1TreeDigests(path.dirname(project.docsRoot))).toEqual(initial);
-    write(current, [...fields, "phase: empty", ...hugePayload]);
-    expect(await readVersionIdentity({ project, version: current })).toMatchObject({ ok: false, code: "SOURCE_INVALID",
-      details: { issues: expect.arrayContaining([expect.objectContaining({ field: "phase" })]) } });
-    write(current, [`version: ${current}`, "phase: invalid-phase", "merged_at: null"]);
-    expect(await readVersionIdentity({ project, version: current })).toMatchObject({ ok: false, code: "SOURCE_INVALID" });
-    write(current, fields);
-    write(historical, [`version: ${historical}`, "phase: empty", "merged_at: null"]);
-    expect(await readActiveVersionIdentity({ project })).toMatchObject({ ok: false, code: "ACTIVE_VERSION_CONFLICT" });
-    expect(await readVersionIdentity({ project, version: "v0.11" })).toMatchObject({ ok: false, code: "VERSION_NOT_FOUND" });
+      data: { version: current, phase, merged: true, basedOn: historical } });
+    expect(await readActiveVersionIdentity({ project })).toMatchObject({ ok: false, code: "NO_ACTIVE_VERSION", details: { effect: "none" } });
+    expect(e1TreeDigests(base)).toEqual(before);
+  });
+
+  it("rejects malformed identity arguments before accessing real metadata", async () => {
+    const { project, base } = e1ProjectFixture();
+    writeRecord(project, current, Buffer.from([0xff]));
+    const before = e1TreeDigests(base);
+    const observed = await e1ObserveIndexedRead(project, async () => {
+      const directInputs: unknown[] = [null, { project }, { project, version: current, unexpected: true },
+        ...["v00.9", "v0.09", "../v0.9", "baseline", version].map((version) => ({ project, version }))];
+      for (const input of directInputs) {
+        expect(await readVersionIdentity(input as Parameters<typeof readVersionIdentity>[0]))
+          .toMatchObject({ ok: false, code: "USAGE_ERROR", details: { effect: "none" } });
+      }
+      for (const input of [null, {}, { project, version: current }]) {
+        expect(await readActiveVersionIdentity(input as Parameters<typeof readActiveVersionIdentity>[0]))
+          .toMatchObject({ ok: false, code: "USAGE_ERROR", details: { effect: "none" } });
+      }
+    });
+    expect(observed.requests).toEqual([]);
+    expect(e1TreeDigests(base)).toEqual(before);
+  });
+
+  it("distinguishes absent and competing identities and reports damaged metadata before a conflict", async () => {
+    const { project, base } = e1ProjectFixture();
+    const empty = e1TreeDigests(base);
+    for (const result of [await readVersionIdentity({ project, version: current }),
+      await readSpecSnapshot({ project, version }), await readMutationSnapshot({ project, version })]) {
+      expect(result).toMatchObject({ ok: false, code: "VERSION_NOT_FOUND", details: { effect: "none",
+        issues: [expect.objectContaining({ file: currentPath })] } });
+    }
+    expect(await readActiveVersionIdentity({ project })).toMatchObject({ ok: false, code: "NO_ACTIVE_VERSION", details: { effect: "none" } });
+    expect(e1TreeDigests(base)).toEqual(empty);
+
+    const competing = "v0.8";
+    for (const id of [current, competing]) writeRecord(project, id, dumpModel({ version: id, created_at: createdAt }));
+    const candidates = e1TreeDigests(base);
+    expect(await readActiveVersionIdentity({ project })).toMatchObject({ ok: false, code: "ACTIVE_VERSION_CONFLICT",
+      error: expect.stringContaining(`${competing}, ${current}`), details: { effect: "none" } });
+    expect(e1TreeDigests(base)).toEqual(candidates);
+
+    const damaged = "v0.99";
+    writeRecord(project, damaged, dumpModel({ version: damaged, created_at: createdAt, phase: "bad-phase" }));
+    const corrupted = e1TreeDigests(base);
+    expect(await readActiveVersionIdentity({ project })).toMatchObject({ ok: false, code: "SOURCE_INVALID",
+      details: { effect: "none", issues: [expect.objectContaining({ field: `${metadataPath(damaged)}.phase` })] } });
+    expect(await readVersionIdentity({ project, version: current })).toMatchObject({ ok: true, data: { version: current } });
+    expect(e1TreeDigests(base)).toEqual(corrupted);
+  });
+
+  it("reports an unreadable version file and preserves its actual path", async () => {
+    const { project, base } = e1ProjectFixture();
+    const blocked = e1ProjectFile(project, currentPath);
+    fs.mkdirSync(blocked);
+    const before = e1TreeDigests(base);
+    expect(await readVersionIdentity({ project, version: current })).toMatchObject({ ok: false, code: "READ_FAILED",
+      details: { effect: "none", issues: [expect.objectContaining({ file: currentPath })] } });
+    expect(fs.lstatSync(blocked).isDirectory()).toBe(true);
+    expect(e1TreeDigests(base)).toEqual(before);
+  });
+
+  const validRecord = `version: ${current}\ncreated_at: ${createdAt}\nphase: prd-creating\nmerged_at: null\ndependencies:\n  based_on: null\n`;
+  it.each([
+    { fault: "missing version", bytes: validRecord.replace(`version: ${current}\n`, ""), field: "version" },
+    { fault: "invalid version type", bytes: validRecord.replace(`version: ${current}`, "version: 9"), field: "version" },
+    { fault: "mismatched version", bytes: validRecord.replace(`version: ${current}`, "version: v0.8"), field: "version", scopedField: true },
+    { fault: "duplicate version", bytes: validRecord + "version: v0.8\n", field: "version", scopedField: true, duplicate: true },
+    { fault: "duplicate phase", bytes: validRecord + "phase: empty\n", field: "phase", scopedField: true, duplicate: true },
+    { fault: "duplicate merged_at", bytes: validRecord + "merged_at: null\n", field: "merged_at", scopedField: true, duplicate: true },
+    { fault: "duplicate based_on", bytes: validRecord + "  based_on: v0.8\n", field: "dependencies.based_on", scopedField: true, duplicate: true },
+    { fault: "invalid phase", bytes: validRecord.replace("prd-creating", "invalid-phase"), field: "phase" },
+    { fault: "invalid merged_at", bytes: validRecord.replace("merged_at: null", "merged_at: 42"), field: "merged_at" },
+    { fault: "invalid dependencies", bytes: validRecord.replace("dependencies:\n  based_on: null", "dependencies: []"), field: "dependencies" },
+    { fault: "invalid based_on", bytes: validRecord.replace("based_on: null", "based_on: 42"), field: "dependencies.based_on" },
+    { fault: "invalid UTF-8 outside the identity fields", bytes: Buffer.concat([Buffer.from(validRecord + "# "), Buffer.from([0xff, 0x80])]) },
+  ])("preserves the $fault diagnostic on real metadata", async ({ bytes, field, scopedField, duplicate }) => {
+    const { project, base } = e1ProjectFixture();
+    expect(bytes).not.toEqual(validRecord);
+    writeRecord(project, current, bytes);
+    const before = e1TreeDigests(base);
+    const identityLocation = field === undefined ? { file: currentPath }
+      : scopedField ? { file: currentPath, field } : { field: `${currentPath}.${field}` };
+    const results = [await readVersionIdentity({ project, version: current }), await readActiveVersionIdentity({ project }),
+      await readSpecSnapshot({ project, version }), await readMutationSnapshot({ project, version })];
+    for (const [index, result] of results.entries()) {
+      const location = duplicate && index >= 2 ? { file: currentPath } : identityLocation;
+      expect(result).toMatchObject({ ok: false, code: "SOURCE_INVALID", details: { effect: "none",
+        issues: [expect.objectContaining({ code: "SOURCE_INVALID", severity: "block", ...location })] } });
+    }
+    expect(e1TreeDigests(base)).toEqual(before);
+  });
+
+  it("retains strict complete metadata validation after a necessary identity read succeeds", async () => {
+    const { project, base } = e1ProjectFixture();
+    writeRecord(project, current, validRecord + "changes:\n  - 42\n");
+    const before = e1TreeDigests(base);
+    expect(await readVersionIdentity({ project, version: current })).toEqual({ ok: true,
+      data: { version: current, phase: "prd-creating", merged: false, basedOn: null } });
+    expect(e1Data(await readActiveVersionIdentity({ project }), "select using necessary fields").version).toBe(current);
+    for (const result of [await readSpecSnapshot({ project, version }), await readMutationSnapshot({ project, version })]) {
+      expect(result).toMatchObject({ ok: false, code: "SOURCE_INVALID", details: { effect: "none",
+        issues: [expect.objectContaining({ field: `${currentPath}.changes.0` })] } });
+    }
+    expect(e1TreeDigests(base)).toEqual(before);
   });
 });
 

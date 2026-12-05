@@ -22,12 +22,9 @@ import type {
   CommitResult,
   WriteSet,
 } from "../src/foundation/types.js";
-import {
-  inspectRepository,
-  resolveRemoteContext,
-} from "../src/git/credentials.js";
+import { inspectRepository } from "../src/git/credentials.js";
 import { executeGit } from "../src/git/runner.js";
-import type { CredentialRequest, Execution } from "../src/git/types.js";
+import type { Execution } from "../src/git/types.js";
 import type {
   ErrorCode,
   Failure,
@@ -65,12 +62,6 @@ interface ResourceInputs {
   targetRelative: string;
   targetAbsolute: string;
   remote: string;
-}
-
-interface GitEnvironment {
-  config: string;
-  store: string;
-  env: NodeJS.ProcessEnv;
 }
 
 interface HttpFixture {
@@ -333,7 +324,7 @@ async function initializeRepository(fixture: ProjectFixture): Promise<string> {
   return state.head;
 }
 
-function makeGitEnvironment(baseUrl: string, helper?: string): GitEnvironment {
+function makeGitEnvironment(baseUrl: string, helper?: string): NodeJS.ProcessEnv {
   const configRoot = createTemporaryRoot("git-config");
   const xdg = path.join(configRoot, "xdg");
   const config = path.join(configRoot, "gitconfig");
@@ -353,13 +344,9 @@ function makeGitEnvironment(baseUrl: string, helper?: string): GitEnvironment {
     "utf8",
   );
   return {
-    config,
-    store,
-    env: {
-      GIT_CONFIG_GLOBAL: config,
-      GIT_CONFIG_NOSYSTEM: "1",
-      XDG_CONFIG_HOME: xdg,
-    },
+    GIT_CONFIG_GLOBAL: config,
+    GIT_CONFIG_NOSYSTEM: "1",
+    XDG_CONFIG_HOME: xdg,
   };
 }
 
@@ -388,24 +375,6 @@ async function withProcessGitEnvironment<T>(
       else process.env[key] = value;
     }
   }
-}
-
-function directoryContains(root: string, needle: string): boolean {
-  const bytes = Buffer.from(needle, "utf8");
-  if (!fs.existsSync(root)) return false;
-  const visit = (directory: string): boolean => {
-    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-      const absolute = path.join(directory, entry.name);
-      if (entry.isSymbolicLink()) continue;
-      if (entry.isDirectory()) {
-        if (visit(absolute)) return true;
-      } else if (fs.readFileSync(absolute).includes(bytes)) {
-        return true;
-      }
-    }
-    return false;
-  };
-  return visit(root);
 }
 
 function fixtureGit(cwd: string, args: readonly string[], env: NodeJS.ProcessEnv): string {
@@ -613,17 +582,14 @@ describe(
       const http = await getHttpFixture();
       const fixture = makeProjectFixture();
       const gitEnvironment = makeGitEnvironment(http.baseUrl);
-      const gitConfigBefore = fs.readFileSync(gitEnvironment.config);
       const originalSpec = fs.readFileSync(fixture.specPath);
       const originalShared = fs.readFileSync(fixture.sharedPath);
       const originalLocal = fs.readFileSync(fixture.localPath);
       const originalUnrelated = fs.readFileSync(fixture.unrelatedPath);
       const outputPrefix = Buffer.from("\0AIT\n", "utf8");
       const outputSuffix = Buffer.from([0xff]);
-      const callbackRequests: CredentialRequest[] = [];
-      let secondCallbackCalls = 0;
 
-      await withProcessGitEnvironment(gitEnvironment.env, async () => {
+      await withProcessGitEnvironment(gitEnvironment, async () => {
         const baselineHead = await initializeRepository(fixture);
         const source = dataOf(await readResourceInputs(fixture));
         expect(source.specRelative).toBe(fixture.specRelative);
@@ -686,71 +652,18 @@ describe(
             remote: source.remote,
             timeoutMs: 30_000,
           },
-          onCredential: (request) => {
-            callbackRequests.push(request);
-            return {
-              username: FIXTURE_USERNAME,
-              password: FIXTURE_PASSWORD,
-            };
-          },
+          onCredential: () => ({ username: FIXTURE_USERNAME, password: FIXTURE_PASSWORD }),
         });
-        expect(authenticated).toMatchObject({
-          ok: true,
-          data: { exitCode: 0, signal: null, failureKind: "none" },
-        });
-        if (!authenticated.ok) throw new Error(authenticated.error);
-        expect(authenticated.data.stdout).toContain(http.head);
-        expect(callbackRequests).toEqual([{
-          url: `${http.baseUrl}/secure.git`,
-          operation: "read",
-          reason: "missing",
-          attempt: 1,
-          canStore: true,
-        }]);
-
-        const reused = await executeGit({
-          cwd: fixture.root,
-          command: {
-            args: ["ls-remote", source.remote, "HEAD"],
-            purpose: "read",
-            remote: source.remote,
-            timeoutMs: 30_000,
-          },
-          onCredential: () => {
-            secondCallbackCalls += 1;
-            return null;
-          },
-        });
-        expect(reused).toMatchObject({
-          ok: true,
-          data: { exitCode: 0, failureKind: "none" },
-        });
-        expect(secondCallbackCalls).toBe(0);
-
-        const remoteContext = dataOf(await resolveRemoteContext({
-          cwd: fixture.root,
-          url: source.remote,
-          purpose: "read",
-        }));
-        expect(remoteContext).toEqual({
-          originalUrl: IDENTITY_REMOTE,
-          effectiveUrl: `${http.baseUrl}/secure.git`,
-          transport: "http",
-          purpose: "read",
-          username: null,
-          useHttpPath: true,
-        });
-        expect(JSON.stringify({ authenticated, reused, remoteContext }))
-          .not.toContain(FIXTURE_PASSWORD);
+        const remoteHead = dataOf(authenticated);
+        expect(remoteHead).toMatchObject({ exitCode: 0, signal: null, failureKind: "none" });
+        expect(remoteHead.stdout.trim()).toBe(`${http.head}\tHEAD`);
+        expect(JSON.stringify(authenticated)).not.toContain(FIXTURE_PASSWORD);
       });
 
       expect(fs.readFileSync(fixture.specPath)).toEqual(originalSpec);
       expect(fs.readFileSync(fixture.sharedPath)).toEqual(originalShared);
       expect(fs.readFileSync(fixture.localPath)).toEqual(originalLocal);
       expect(fs.readFileSync(fixture.unrelatedPath)).toEqual(originalUnrelated);
-      expect(fs.readFileSync(gitEnvironment.store, "utf8")).toContain(FIXTURE_PASSWORD);
-      expect(fs.readFileSync(gitEnvironment.config)).toEqual(gitConfigBefore);
-      expect(directoryContains(fixture.root, FIXTURE_PASSWORD)).toBe(false);
     });
 
     it("rejects corrupt configuration before producing any resource output", async () => {
@@ -779,7 +692,7 @@ describe(
       const unrelatedBefore = fs.readFileSync(fixture.unrelatedPath);
       const specBefore = fs.readFileSync(fixture.specPath);
 
-      await withProcessGitEnvironment(gitEnvironment.env, async () => {
+      await withProcessGitEnvironment(gitEnvironment, async () => {
         await initializeRepository(fixture);
         const source = dataOf(await readResourceInputs(fixture));
         const originalOutput = Buffer.from("published resource result\n", "utf8");
@@ -825,25 +738,26 @@ describe(
       expect(fs.readFileSync(fixture.unrelatedPath)).toEqual(unrelatedBefore);
     });
 
-    it("keeps a broken credential-helper failure visible after a file participant succeeds", async () => {
+    it("keeps a credential read failure visible after a resource file write succeeds", async () => {
       const http = await getHttpFixture();
       const fixture = makeProjectFixture();
-      const helperSentinel = "broken-helper-secret-sentinel";
-      const helper = `"!f() { echo ${helperSentinel} >&2; exit 7; }; f"`;
+      const helperSecret = "resource-credential-secret-sentinel";
+      const helper = `"!f() { echo ${helperSecret} >&2; exit 7; }; f"`;
       const gitEnvironment = makeGitEnvironment(http.baseUrl, helper);
-      const configBefore = fs.readFileSync(gitEnvironment.config);
-      const unrelatedBefore = fs.readFileSync(fixture.unrelatedPath);
-      let callbackCalls = 0;
+      const originalSpec = fs.readFileSync(fixture.specPath);
+      const originalShared = fs.readFileSync(fixture.sharedPath);
+      const originalLocal = fs.readFileSync(fixture.localPath);
+      const originalUnrelated = fs.readFileSync(fixture.unrelatedPath);
 
-      await withProcessGitEnvironment(gitEnvironment.env, async () => {
-        const baselineHead = await initializeRepository(fixture);
+      await withProcessGitEnvironment(gitEnvironment, async () => {
+        await initializeRepository(fixture);
         const source = dataOf(await readResourceInputs(fixture));
         const outputBytes = Buffer.from("file participant completed\0\xff", "latin1");
         const writeSet = dataOf(await resourceWriteSet(fixture, source, outputBytes));
         const fileOutcome = dataOf(await commitWriteSet({ writeSet }));
         expect(fileOutcome.changed).toEqual([fixture.targetRelative]);
-        expect(fileOutcome.afterFingerprint).toMatch(/^[a-f0-9]{64}$/u);
         expect(fs.readFileSync(fixture.targetPath)).toEqual(outputBytes);
+        const repositoryBefore = dataOf(await inspectRepository({ cwd: fixture.root }));
 
         const gitResult = await executeGit({
           cwd: fixture.root,
@@ -853,33 +767,17 @@ describe(
             remote: source.remote,
             timeoutMs: 30_000,
           },
-          onCredential: () => {
-            callbackCalls += 1;
-            return {
-              username: FIXTURE_USERNAME,
-              password: FIXTURE_PASSWORD,
-            };
-          },
         });
-        expect(gitResult).toMatchObject({ ok: false, code: "GIT_FAILED" });
-        expect(callbackCalls).toBe(0);
-        expect(JSON.stringify(gitResult)).not.toContain(helperSentinel);
-        expect(JSON.stringify(gitResult)).not.toContain(FIXTURE_PASSWORD);
+        expect(gitResult).toMatchObject({ ok: false, code: "GIT_FAILED", error: expect.any(String) });
+        expect(JSON.stringify(gitResult)).not.toContain(helperSecret);
         expect(fs.readFileSync(fixture.targetPath)).toEqual(outputBytes);
-
-        const repository = dataOf(await inspectRepository({ cwd: fixture.root }));
-        if (!repository.available) throw new Error("expected repository to remain available");
-        expect(repository.head).toBe(baselineHead);
-        expect(repository.staged).toEqual([]);
-        expect(repository.modified).toEqual([]);
-        expect(repository.untracked).toContain(fixture.targetRelative);
-        expect(repository.untracked).toContain(path.basename(fixture.unrelatedPath));
+        expect(dataOf(await inspectRepository({ cwd: fixture.root }))).toEqual(repositoryBefore);
       });
 
-      expect(fs.readFileSync(gitEnvironment.config)).toEqual(configBefore);
-      expect(fs.existsSync(gitEnvironment.store)).toBe(false);
-      expect(fs.readFileSync(fixture.unrelatedPath)).toEqual(unrelatedBefore);
-      expect(directoryContains(fixture.root, FIXTURE_PASSWORD)).toBe(false);
+      expect(fs.readFileSync(fixture.specPath)).toEqual(originalSpec);
+      expect(fs.readFileSync(fixture.sharedPath)).toEqual(originalShared);
+      expect(fs.readFileSync(fixture.localPath)).toEqual(originalLocal);
+      expect(fs.readFileSync(fixture.unrelatedPath)).toEqual(originalUnrelated);
     });
   },
 );

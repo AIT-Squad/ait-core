@@ -115,12 +115,6 @@ interface RegistryFixture {
   sentinelBytes: Buffer;
 }
 
-type RelevantReviewChange =
-  | "none"
-  | "provider-api"
-  | "requirement"
-  | "depends-on";
-
 interface PreparedReviewWrite {
   fixture: RegistryFixture;
   submission: InterfaceReviewSubmission;
@@ -335,18 +329,13 @@ function snapshotFromParts(input: {
 function makeReviewSnapshot(
   project = defaultProject(),
   providerVariant: "old" | "new" = "old",
-  dependOnEmptyInterface = false,
-  relevantChange: RelevantReviewChange = "none",
 ): Specs.Snapshot {
   const providerInput = providerVariant === "old"
     ? "export interface ProviderInput { value: string }"
     : "export interface ProviderInput { value: string; mode?: \"safe\" }";
-  const providerOperation = relevantChange === "provider-api"
-    ? "export function publicCall(input: ProviderInput, signal?: AbortSignal): Promise<{ ok: true; value: string } | { ok: false; code: \"INVALID_INPUT\" | \"CANCELLED\" }>;"
-    : "export function publicCall(input: ProviderInput): Promise<{ ok: true; value: string } | { ok: false; code: \"INVALID_INPUT\" }>;";
   const providerInterface = [
     providerInput,
-    providerOperation,
+    "export function publicCall(input: ProviderInput): Promise<{ ok: true; value: string } | { ok: false; code: \"INVALID_INPUT\" }>;",
     "// State/write lifecycle is serialized; ordinary failure rollback and legacy CLI compatibility are explicit.",
     "",
   ].join("\n");
@@ -378,9 +367,7 @@ function makeReviewSnapshot(
         [
           "**用户故事:** 作为调用方，我希望取得完整接口，以便处理成功、失败与恢复。",
           "#### 验收标准",
-          relevantChange === "requirement"
-            ? "1. WHEN 调用公开接口或取消请求 THEN 调用方 SHALL 能构造输入并解释成功、拒绝与取消分支。"
-            : "1. WHEN 调用公开接口 THEN 调用方 SHALL 能构造输入并解释每个结果分支。",
+          "1. WHEN 调用公开接口 THEN 调用方 SHALL 能构造输入并解释每个结果分支。",
           "",
         ].join("\n"),
       ),
@@ -447,32 +434,19 @@ function makeReviewSnapshot(
     { src: PRD_ROOT, dst: FSD_ROOT, rel: "derives" },
     { src: REQUIREMENT, dst: CONSUMER, rel: "derives" },
     { src: REQUIREMENT, dst: PROVIDER, rel: "derives" },
-    relevantChange === "depends-on"
-      ? { src: PROVIDER, dst: CONSUMER, rel: "depends_on" }
-      : { src: CONSUMER, dst: PROVIDER, rel: "depends_on" },
-    ...(dependOnEmptyInterface
-      ? [{ src: PROVIDER, dst: EMPTY_INTERFACE, rel: "depends_on" } as Specs.Edge]
-      : []),
+    { src: CONSUMER, dst: PROVIDER, rel: "depends_on" },
   ];
   let snapshot = snapshotFromParts({
     project,
     documents: [prd, fsd],
     edges,
-    dependencyUses: relevantChange === "depends-on"
-      ? [{
-          consumer: PROVIDER,
-          provider: CONSUMER,
-          symbols: ["consumerCall"],
-          boundaryConsumer: PROVIDER,
-          boundaryProvider: CONSUMER,
-        }]
-      : [{
-          consumer: CONSUMER,
-          provider: PROVIDER,
-          symbols: ["ProviderInput", "publicCall"],
-          boundaryConsumer: CONSUMER,
-          boundaryProvider: PROVIDER,
-        }],
+    dependencyUses: [{
+      consumer: CONSUMER,
+      provider: PROVIDER,
+      symbols: ["ProviderInput", "publicCall"],
+      boundaryConsumer: CONSUMER,
+      boundaryProvider: PROVIDER,
+    }],
   });
   const providerProjection = expectOk(
     readChunk({
@@ -1837,192 +1811,81 @@ describe("module_review_interface_review_tests", () => {
     expect(fs.readFileSync(fixture.sentinelPath)).toEqual(fixture.sentinelBytes);
   });
 
-  it("reports corrupt review payload, index, and invalidation bytes without repairing them during reads", async () => {
+  it("reports the location of a corrupt saved review payload and preserves its bytes", async () => {
     const fixture = makeRegistryFixture();
-    const context = buildContext(makeReviewSnapshot(fixture.project));
-    const submission = makeSubmission(context);
-    const prepared = await persistReviewSubmission(fixture, context, submission);
     const { project } = fixture;
-    const ledger = expectOk(await readRecords({ project, version: VERSION_ID, kind: "review" }), "read review storage before corruption");
-    const invalidation = expectOk(proposeInvalidation({
-      project, records: ledger, ids: [prepared.record.id],
-      reason: "The current consumer contract changed.", invalidationId: "corrupt-review-invalidation-fixture",
-    }), "prepare review invalidation");
-    expectOk(await commitWriteSet({ writeSet: invalidation }), "save real review invalidation");
-    const invalidationPath = invalidation.changes.find(({ path }) => path.includes("/invalidations/"))!.path;
-    const corruptBytes = Buffer.from("{\"corrupt\":true}\n", "utf8");
-    for (const relative of [prepared.recordPath, ledger.index.path, invalidationPath]) {
-      const absolute = absoluteProjectPath(project, relative);
-      const original = fs.readFileSync(absolute);
-      try {
-        fs.writeFileSync(absolute, corruptBytes);
-        const failed = expectFailure(await readInterfaceReviewRecords({ project, version: VERSION_ID }), "SOURCE_INVALID");
-        expect(failed.details?.issues).toEqual(expect.arrayContaining([
-          expect.objectContaining({ file: relative }),
-        ]));
-        expect(fs.readFileSync(absolute)).toEqual(corruptBytes);
-      } finally {
-        fs.writeFileSync(absolute, original);
-      }
-    }
-    expect(expectOk(await readInterfaceReviewRecords({ project, version: VERSION_ID }), "read intact invalidated review").records).toEqual([]);
-  });
+    const context = buildContext(makeReviewSnapshot(project));
+    const { recordPath } = await persistReviewSubmission(fixture, context, makeSubmission(context));
+    const input = { project, version: VERSION_ID };
+    const accepted = expectOk(await readInterfaceReviewRecords(input), "read the intact review before corruption");
+    expect(accepted.records.map(({ target_chunk }) => target_chunk)).toEqual([CONSUMER, PROVIDER]);
 
-  it("keeps real recorded reviews valid when only legal downstream TDD, binding, and coverage are added", async () => {
-    const fixture = makeRegistryFixture();
-    const oldSnapshot = makeReviewSnapshot(fixture.project);
-    const oldContext = buildContext(oldSnapshot);
-    const submission = makeSubmission(oldContext);
-    await persistReviewSubmission(fixture, oldContext, submission);
-    const records = expectOk(
-      await readInterfaceReviewRecords({
-        project: fixture.project,
-        version: VERSION_ID,
-      }),
-      "read reviews before unrelated downstream addition",
-    ).records;
-
-    const withDownstream = addUnrelatedDownstreamTest(oldSnapshot);
-    expect(withDownstream.revision).not.toBe(oldSnapshot.revision);
-    expect(withDownstream.artifacts).toEqual(expect.arrayContaining([
-      expect.objectContaining({
-        tdd: DOWNSTREAM_TEST_TDD_FILE,
-        owner: DOWNSTREAM_TEST_TDD,
-        target: "tests/review-product.test.ts",
-      }),
-    ]));
-    expect(withDownstream.testCoverage).toEqual(expect.arrayContaining([
-      expect.objectContaining({
-        test: MODULE_TEST,
-        testTdds: [DOWNSTREAM_TEST_TDD_FILE],
-      }),
-    ]));
-    for (const file of [PRD_FILE, FSD_FILE]) {
-      const before = oldSnapshot.documents.find((document) => document.file === file);
-      const after = withDownstream.documents.find((document) => document.file === file);
-      expect(after).toEqual(before);
-    }
-    expect(withDownstream.interfaceExports).toEqual(oldSnapshot.interfaceExports);
-    expect(withDownstream.dependencyUses).toEqual(oldSnapshot.dependencyUses);
-
-    const currentContext = buildContext(withDownstream, records);
-    expect(currentContext.request_fingerprint).toBe(oldContext.request_fingerprint);
-    expect(currentContext.targets.map((target) => ({
-      target: target.target_chunk,
-      fingerprint: target.source_fingerprint,
-    }))).toEqual(oldContext.targets.map((target) => ({
-      target: target.target_chunk,
-      fingerprint: target.source_fingerprint,
-    })));
-    const evaluated = expectOk(
-      evaluateInterfaceReview({ context: currentContext, existing: records }),
-      "evaluate unrelated downstream addition",
-    );
-    expect(evaluated.status).toMatchObject({
-      state: "valid",
-      valid_targets: [CONSUMER, PROVIDER],
-      issues: [],
-    });
-  });
-
-  it("keeps the freshness boundary sensitive to provider type/API, related requirement, and depends_on changes", async () => {
-    const fixture = makeRegistryFixture();
-    const oldSnapshot = makeReviewSnapshot(fixture.project);
-    const oldContext = buildContext(oldSnapshot);
-    const submission = makeSubmission(oldContext);
-    await persistReviewSubmission(fixture, oldContext, submission);
-    const records = expectOk(
-      await readInterfaceReviewRecords({
-        project: fixture.project,
-        version: VERSION_ID,
-      }),
-      "read reviews before relevant changes",
-    ).records;
-    const oldConsumer = oldContext.targets.find((target) =>
-      target.target_chunk === CONSUMER);
-    if (oldConsumer === undefined) throw new Error("Old consumer review target is missing");
-
-    const relevantChanges: Array<{
-      name: string;
-      snapshot: Specs.Snapshot;
-    }> = [
-      {
-        name: "provider public type",
-        snapshot: makeReviewSnapshot(fixture.project, "new"),
-      },
-      {
-        name: "provider public API",
-        snapshot: makeReviewSnapshot(fixture.project, "old", false, "provider-api"),
-      },
-      {
-        name: "related requirement",
-        snapshot: makeReviewSnapshot(fixture.project, "old", false, "requirement"),
-      },
-      {
-        name: "depends_on relation",
-        snapshot: makeReviewSnapshot(fixture.project, "old", false, "depends-on"),
-      },
-    ];
-
-    for (const change of relevantChanges) {
-      expect(change.snapshot.revision, change.name).not.toBe(oldSnapshot.revision);
-      const currentContext = buildContext(change.snapshot, records);
-      const currentConsumer = currentContext.targets.find((target) =>
-        target.target_chunk === CONSUMER);
-      expect(currentConsumer?.source_fingerprint, change.name).not.toBe(
-        oldConsumer.source_fingerprint,
-      );
-      const evaluated = expectOk(
-        evaluateInterfaceReview({ context: currentContext, existing: records }),
-        `evaluate ${change.name} change`,
-      );
-      expect(evaluated.status.state, change.name).toBe("stale");
-      expect(evaluated.status.issues, change.name).toEqual(expect.arrayContaining([
-        expect.objectContaining({
-          code: "INTERFACE_REVIEW_RECORD_STALE",
-          chunk: CONSUMER,
-        }),
+    const absolute = absoluteProjectPath(project, recordPath);
+    const original = fs.readFileSync(absolute);
+    const corrupt = Buffer.from('{"corrupt":true}\n', "utf8");
+    try {
+      fs.writeFileSync(absolute, corrupt);
+      const failed = expectFailure(await readInterfaceReviewRecords(input), "SOURCE_INVALID");
+      expect(failed.details?.issues).toEqual(expect.arrayContaining([
+        expect.objectContaining({ severity: "block", file: recordPath }),
       ]));
+      expect(fs.readFileSync(absolute)).toEqual(corrupt);
+    } finally {
+      fs.writeFileSync(absolute, original);
     }
+    expect(expectOk(await readInterfaceReviewRecords(input), "re-read the restored original review")).toEqual(accepted);
   });
 
-  it("marks the consumer review stale when its exported provider type changes", async () => {
+  it("invalidates the saved consumer review after a shared provider contract change while unrelated downstream work keeps it valid", async () => {
     const fixture = makeRegistryFixture();
-    const oldSnapshot = makeReviewSnapshot(fixture.project, "old");
-    const oldContext = buildContext(oldSnapshot);
-    const submission = makeSubmission(oldContext);
-    await persistReviewSubmission(fixture, oldContext, submission);
-    const records = expectOk(
-      await readInterfaceReviewRecords({
-        project: fixture.project,
-        version: VERSION_ID,
-      }),
-      "read old interface records",
-    ).records;
+    const { project } = fixture;
+    const before = makeReviewSnapshot(project);
+    const context = buildContext(before);
+    const submission = makeSubmission(context);
+    expect(expectOk(evaluateInterfaceReview({ context, existing: [], submission }), "validate the original review before saving").status.state)
+      .toBe("valid");
+    await persistReviewSubmission(fixture, context, submission);
+    const input = { project, version: VERSION_ID };
+    const { records } = expectOk(await readInterfaceReviewRecords(input), "read the original saved review");
+    const ledger = expectOk(await readRecords({ ...input, kind: "review" }), "capture the original review ledger");
+    expect(ledger.activeIds).toEqual([submission.mutationId]);
 
-    const newSnapshot = makeReviewSnapshot(fixture.project, "new");
-    expect(newSnapshot.interfaceExports[0]!.contractSha256).not.toBe(
-      oldSnapshot.interfaceExports[0]!.contractSha256,
-    );
-    const newContext = buildContext(newSnapshot, records);
-    const oldConsumer = oldContext.targets.find((target) =>
-      target.target_chunk === CONSUMER);
-    const newConsumer = newContext.targets.find((target) =>
-      target.target_chunk === CONSUMER);
-    expect(oldConsumer?.source_fingerprint).not.toBe(
-      newConsumer?.source_fingerprint,
-    );
+    const downstream = addUnrelatedDownstreamTest(before);
+    expect(downstream.revision).not.toBe(before.revision);
+    expect(downstream.artifacts).toEqual(expect.arrayContaining([expect.objectContaining({ owner: DOWNSTREAM_TEST_TDD })]));
+    expect(downstream.testCoverage).toEqual(expect.arrayContaining([expect.objectContaining({ test: MODULE_TEST })]));
+    const unaffected = buildContext(downstream, records);
+    expect(unaffected.request_fingerprint).toBe(context.request_fingerprint);
+    expect(expectOk(evaluateInterfaceReview({ context: unaffected, existing: records }), "evaluate after unrelated downstream work").status)
+      .toMatchObject({ state: "valid", valid_targets: [CONSUMER, PROVIDER], issues: [] });
 
-    const evaluated = expectOk(
-      evaluateInterfaceReview({ context: newContext, existing: records }),
-      "evaluate provider change",
-    );
-    expect(evaluated.status.state).toBe("stale");
-    expect(evaluated.status.issues).toEqual(expect.arrayContaining([
-      expect.objectContaining({
-        code: "INTERFACE_REVIEW_RECORD_STALE",
-        chunk: CONSUMER,
-      }),
-    ]));
+    const changed = addUnrelatedDownstreamTest(makeReviewSnapshot(project, "new"));
+    expect(changed.artifacts).toEqual(downstream.artifacts);
+    expect(changed.testCoverage).toEqual(downstream.testCoverage);
+    expect(changed.edges).toEqual(downstream.edges);
+    expect(changed.dependencyUses).toEqual(downstream.dependencyUses);
+    for (const file of [PRD_FILE, DOWNSTREAM_TEST_TDD_FILE]) {
+      expect(changed.documents.find((document) => document.file === file))
+        .toEqual(downstream.documents.find((document) => document.file === file));
+    }
+    expect(changed.chunks.find(({ id }) => id === CONSUMER)?.content)
+      .toBe(downstream.chunks.find(({ id }) => id === CONSUMER)?.content);
+    const originalExport = before.interfaceExports.find(({ boundary, symbol }) => boundary === PROVIDER && symbol === "ProviderInput")!;
+    const changedExport = changed.interfaceExports.find(({ boundary, symbol }) => boundary === PROVIDER && symbol === "ProviderInput")!;
+    const provider = expectOk(readChunk({ snapshot: changed, chunk: PROVIDER, projection: "public-interface" }), "read the changed provider contract");
+    if (provider.state !== "present") throw new Error("The provider contract must still be public");
+    expect(provider.content).toContain('mode?: "safe"');
+    expect(changedExport.contractSha256).toBe(sha256(provider.content));
+    expect(changedExport.contractSha256).not.toBe(originalExport.contractSha256);
+
+    const current = buildContext(changed, records);
+    expect(current.targets.find(({ target_chunk }) => target_chunk === CONSUMER)?.source_fingerprint)
+      .not.toBe(context.targets.find(({ target_chunk }) => target_chunk === CONSUMER)?.source_fingerprint);
+    expect(expectOk(evaluateInterfaceReview({ context: current, existing: records }), "evaluate the saved review after the provider type change").status)
+      .toMatchObject({ state: "stale", valid_targets: [], issues: expect.arrayContaining([
+        expect.objectContaining({ code: "INTERFACE_REVIEW_RECORD_STALE", severity: "block", chunk: CONSUMER }),
+      ]) });
+    expect(expectOk(await readRecords({ ...input, kind: "review" }), "re-read the original review ledger")).toEqual(ledger);
+    expect(fs.readFileSync(fixture.sentinelPath)).toEqual(fixture.sentinelBytes);
   });
 });

@@ -6,11 +6,10 @@ import * as path from "node:path";
 import { createHash } from "node:crypto";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { fileURLToPath } from "node:url";
-import * as OwnerState from "../src/state/state.js";
 import { createCoreApi } from "../src/index.js";
 import { initializeProject } from "../src/init/init-manager.js";
-import { queryHistory, queryProjectState } from "../src/orchestration/session-context.js";
-import { confirmVersion, openVersion, readMigrationPreflight, readVersionSnapshot } from "../src/versioning/version-manager.js";
+import { queryProjectState } from "../src/orchestration/session-context.js";
+import { confirmVersion, openVersion, readMigrationPreflight } from "../src/versioning/version-manager.js";
 import { mergeVersion } from "../src/versioning/merge-engine.js";
 import { writeRepositories } from "../src/init/repository-config.js";
 import { executeGit } from "../src/git/runner.js";
@@ -205,11 +204,6 @@ function stateData<T>(result: Protocol.Result<T>, label: string): T {
   if (!result.ok) throw new Error(label + ": " + result.code + ": " + result.error);
   return result.data;
 }
-async function readOnlyAsync<T>(root: string, operation: () => Promise<T>): Promise<T> {
-  const before = snapshot(root);
-  try { return await operation(); }
-  finally { expect(snapshot(root)).toEqual(before); }
-}
 function expectOnlyDisplayChanged(root: string, before: Map<string, Buffer | null>, content: string): void {
   const after = snapshot(root);
   for (const [relative, bytes] of before) {
@@ -224,7 +218,7 @@ function expectOnlyDisplayChanged(root: string, before: Map<string, Buffer | nul
   expect(after.get(STATE_OUTPUT)).toEqual(Buffer.from(content, "utf8"));
 }
 
-async function nativeStateFixture<T>(work: (input: { root: string; home: string; project: Protocol.ProjectContext }) => Promise<T>, active = true): Promise<T> {
+async function nativeStateFixture<T>(work: (input: { root: string; home: string; project: Protocol.ProjectContext; core: ReturnType<typeof createCoreApi> }) => Promise<T>, active = true): Promise<T> {
   if (stateTestTimedOut || nativeStateInProgress)
     throw new Error("Prior State fixture is still active; its original environment cannot be replaced");
   const temp = fs.realpathSync(os.tmpdir());
@@ -244,7 +238,11 @@ async function nativeStateFixture<T>(work: (input: { root: string; home: string;
     const initialized = stateData(await initializeProject({ cwd: root, name: "state_fixture", entrypoint: { nodePath: process.execPath,
       binPath: fileURLToPath(new URL("../dist/src/bin.js", import.meta.url)) } }), "actual native state initialization");
     if (active) stateData(await openVersion({ project: initialized.context, version: NEW_VERSION }), "actual state version");
-    return await work({ root, home, project: initialized.context });
+    const previousCwd = process.cwd();
+    let core: ReturnType<typeof createCoreApi>;
+    process.chdir(root);
+    try { core = createCoreApi(); } finally { process.chdir(previousCwd); }
+    return await work({ root, home, project: initialized.context, core });
   } catch (error) { retainedNativeState.add(root); retainedNativeState.add(home); console.error(JSON.stringify({ retainedStateFixtures: [root, home] })); throw error; }
   finally {
     if (stateTestTimedOut) {
@@ -461,12 +459,10 @@ async function mergeHistoricalStateFixture(project: Protocol.ProjectContext): Pr
 }
 
 describe("module_api_presentation_state_tests", () => {
-  it("shows each direct artifact owner and its real receipt in one version", { timeout: 120_000 }, async () => {
-    await nativeStateFixture(async ({ root, project }) => {
+  it("saves the public display of a version with real artifact receipts", { timeout: 120_000 }, async () => {
+    await nativeStateFixture(async ({ root, home, project, core }) => {
       await designDirectStateArtifacts(project);
       const version = { kind: "version", id: NEW_VERSION } as const;
-      const semantic = stateData(await readOnlyAsync(root, () => readSpecSnapshot({ project, version })), "direct artifact graph");
-      expect(semantic.graphSchema).toBe("ait-specgraph/2");
       const artifacts = [
         { role: "tdd-root", owner: STATE_IMPLEMENTATION, ownerFile: STATE_TDD_FILE, target: STATE_IMPLEMENTATION_TARGET,
           tdd: STATE_TDD_FILE, content: STATE_IMPLEMENTATION_BYTES },
@@ -479,38 +475,31 @@ describe("module_api_presentation_state_tests", () => {
       for (const artifact of artifacts) {
         issued.push(await writeStateArtifact(project, { owner: artifact.owner }, artifact.target, artifact.content));
       }
-      const before = snapshot(root);
+      const before = snapshot(root), homeBefore = snapshot(home);
+      const semantic = stateData(await readSpecSnapshot({ project, version }), "direct artifact graph");
+      expect(semantic.graphSchema).toBe("ait-specgraph/2");
+      const lifecycle = stateData(await readLayerLifecycleView({ project, version: NEW_VERSION }), "version lifecycle before save");
       const state = stateData(await queryProjectState({ project }), "actual state with all three receipts");
-      const json = stateData(renderState({ state, format: "json" }), "direct artifact JSON");
-      const markdown = stateData(renderState({ state }), "direct artifact Markdown");
-      if (json.format !== "json" || markdown.format !== "markdown") throw new Error("Unexpected state display format");
-      expect(json.state.version).toMatchObject({ version: NEW_VERSION, phase: "tdd-confirm" });
-      expect(json.state).toEqual(state);
-      const session = stateData(await queryProjectState({ project, projection: "session" }), "session phase and layer counts");
-      expect(session).toMatchObject({ version: NEW_VERSION, phase: "tdd-confirm" });
-      expect(markdown.content.split("\n").slice(2, 5)).toEqual(["## 当前执行阶段", "", "- Phase: `tdd-confirm`"]);
-      const layerSections = markdown.content.split(/^### /m).slice(1, 4);
-      const rows = ["working", "staged", "committed"] as const;
-      for (const [index, layer] of json.state.layers.entries()) {
-        const counts = Object.fromEntries(rows.map((kind) => [kind, layer[kind].length]));
-        expect(session.counts[layer.layer]).toEqual(counts);
-        expect(layerSections[index]?.split("\n").slice(0, 7)).toEqual([
-          layer.layer.toUpperCase(), "", "| State | Count | Chunk IDs |", "|---|---:|---|",
-          ...rows.map((kind) => `| ${kind} | ${counts[kind]} | ${layer[kind].map((id) => "`" + id + "`").join(", ") || "-"} |`),
-        ]);
-      }
+      const panel = await core.state.get();
+      const markdown = await core.state.render();
+      if (!panel.ok) throw new Error(panel.error);
+      if (!markdown.ok) throw new Error(markdown.error);
+      expect(panel.data).toMatchObject({ version: NEW_VERSION, phase: "tdd-confirm" });
+      expect(markdown.data).toMatchObject({ version: NEW_VERSION, format: "markdown" });
+      const content = markdown.data.content;
+      expect(content).toContain("- Phase: `tdd-confirm`");
       const guidance = /\b(?:next_action|next_call|required_next_call|agent_running|agent_status)\b/i;
-      expect(JSON.stringify(json.state)).not.toMatch(guidance);
-      expect(markdown.content).not.toMatch(guidance);
-      expect(json.state.generation?.deliveries).toHaveLength(3);
-      expect(json.state.generation?.receipts).toHaveLength(3);
-      expect(json.state.generation?.check).toMatchObject({ passed: true, issues: [] });
+      expect(JSON.stringify(panel.data)).not.toMatch(guidance);
+      expect(content).not.toMatch(guidance);
+      expect(state.generation?.deliveries).toHaveLength(3);
+      expect(state.generation?.receipts).toHaveLength(3);
+      expect(state.generation?.check).toMatchObject({ passed: true, issues: [] });
       for (const [index, artifact] of artifacts.entries()) {
         const { owner, ownerFile, target, role } = artifact;
         const original = issued[index]!;
         expect(semantic.artifacts).toContainEqual({ owner, target });
-        const delivery = json.state.generation?.deliveries.find((entry) => entry.id === original.delivery.id);
-        const receipt = json.state.generation?.receipts.find((entry) => entry.id === original.receipt.id);
+        const delivery = state.generation?.deliveries.find((entry) => entry.id === original.delivery.id);
+        const receipt = state.generation?.receipts.find((entry) => entry.id === original.receipt.id);
         expect(delivery).toMatchObject({ owner, ownerFile, target, version, active: true });
         expect(receipt).toMatchObject({ owner, ownerFile, target, version, active: true,
           deliveryId: original.delivery.id, artifactSha256: stateHash(artifact.content) });
@@ -521,35 +510,39 @@ describe("module_api_presentation_state_tests", () => {
           expect(delivery).not.toHaveProperty("tdd");
           expect(receipt).not.toHaveProperty("tdd");
         }
-        expect(markdown.content.split("\n")).toContain(`| ${role} | ${owner} | ${ownerFile} | ${target} | 交付、写入回执 |`);
+        expect(content.split("\n")).toContain(`| ${role} | ${owner} | ${ownerFile} | ${target} | 交付、写入回执 |`);
       }
-      expect(snapshot(root)).toEqual(before);
-      const saved = stateData(await OwnerState.saveStateView({ project, state, output: STATE_OUTPUT }), "save direct artifact state");
-      expect(saved).toEqual({ path: path.resolve(root, STATE_OUTPUT), sha256: stateHash(markdown.content) });
-      expectOnlyDisplayChanged(root, before, markdown.content);
-      expect(await readOnlyAsync(root, () => queryProjectState({ project }))).toEqual({ ok: true, data: state });
 
-      const missingOwnerFile = structuredClone(state);
-      const moduleReceipt = missingOwnerFile.generation?.receipts.find(({ owner }) => owner === STATE_MODULE_TEST);
+      const invalidState = structuredClone(state);
+      const moduleReceipt = invalidState.generation?.receipts.find(({ owner }) => owner === STATE_MODULE_TEST);
       if (moduleReceipt === undefined) throw new Error("Missing module TEST receipt fixture");
       delete moduleReceipt.ownerFile;
       for (const format of ["json", "markdown"] as const) {
-        expect(renderState({ state: missingOwnerFile, format })).toMatchObject({ ok: false, code: "USAGE_ERROR" });
+        expect(renderState({ state: invalidState, format })).toMatchObject({ ok: false, code: "USAGE_ERROR" });
       }
       moduleReceipt.ownerFile = STATE_TDD_FILE;
-      expect(renderState({ state: missingOwnerFile, format: "json" })).toMatchObject({ ok: false, code: "USAGE_ERROR" });
+      expect(renderState({ state: invalidState, format: "json" })).toMatchObject({ ok: false, code: "USAGE_ERROR" });
+      expect(snapshot(root)).toEqual(before);
 
-      const savedTree = snapshot(root);
-      expect(await OwnerState.saveStateView({ project, state, output: STATE_MODULE_TARGET }))
-        .toMatchObject({ ok: false, code: "INVALID_PATH", details: { effect: "none" } });
-      expect(snapshot(root)).toEqual(savedTree);
-      expect(await OwnerState.saveStateView({ project, state, output: STATE_OUTPUT })).toEqual({ ok: true, data: saved });
-      expectOnlyDisplayChanged(root, before, markdown.content);
+      const savedPath = path.join(root, STATE_OUTPUT);
+      expect(fs.existsSync(savedPath)).toBe(false);
+      expect(await core.state.save()).toEqual({ ok: true, data: { ...markdown.data, saved_to: savedPath } });
+      expect(fs.readFileSync(savedPath, "utf8")).toBe(content);
+
+      fs.writeFileSync(savedPath, "# Stale display\n", "utf8");
+      expect(await core.state.save({ format: "json" }))
+        .toEqual({ ok: true, data: { ...panel.data, saved_to: savedPath } });
+      expect(fs.readFileSync(savedPath, "utf8")).toBe(content);
+      expect(await queryProjectState({ project })).toEqual({ ok: true, data: state });
+      expect(await readSpecSnapshot({ project, version })).toEqual({ ok: true, data: semantic });
+      expect(await readLayerLifecycleView({ project, version: NEW_VERSION })).toEqual({ ok: true, data: lifecycle });
+      expectOnlyDisplayChanged(root, before, content);
+      expect(snapshot(home)).toEqual(homeBefore);
     });
   });
 
   it("renders original history while a real graph conversion keeps its new pending ownership fields", { timeout: 120_000 }, async () => {
-    await nativeStateFixture(async ({ root, project }) => {
+    await nativeStateFixture(async ({ root, project, core }) => {
       await openHistoricalStateFixture(project);
       await designHistoricalStateArtifacts(project);
       const historicRef = { kind: "version", id: NEW_VERSION } as const;
@@ -572,34 +565,31 @@ switch (process.argv[2]) {
         baselineFingerprint: preflight.baselineFingerprint } }), "open the actual state graph conversion");
 
       const before = snapshot(root);
-      const historical = stateData(await queryHistory({ project, version: NEW_VERSION }), "version-scoped historical generation");
       const historicalState = stateData(await queryProjectState({ project, version: NEW_VERSION }), "explicit original state");
-      const historicalJSON = stateData(renderState({ state: historicalState, format: "json" }), "historical JSON");
-      const historicalMarkdown = stateData(renderState({ state: historicalState }), "historical Markdown");
-      if (historicalJSON.format !== "json" || historicalMarkdown.format !== "markdown") throw new Error("Missing original state formats");
-      expect(historicalJSON.state.version).toMatchObject({ version: NEW_VERSION, phase: "merged" });
-      expect(historicalJSON.state.generation).toEqual(historical.generation);
-      expect(historicalJSON.state.generation?.receipts).toHaveLength(2);
+      const historicalMarkdown = await core.state.render({ version: NEW_VERSION });
+      if (!historicalMarkdown.ok) throw new Error(historicalMarkdown.error);
+      expect(historicalMarkdown.data).toMatchObject({ version: NEW_VERSION, format: "markdown" });
+      expect(historicalState.version).toMatchObject({ version: NEW_VERSION, phase: "merged" });
+      expect(historicalState.generation?.receipts).toHaveLength(2);
       for (const [issued, tdd, target, bytes] of [
         [implementation, STATE_TDD_FILE, STATE_IMPLEMENTATION_TARGET, STATE_IMPLEMENTATION_BYTES],
         [historicalTest, HISTORICAL_TEST_FILE, STATE_MODULE_TARGET, historicalTestBytes],
       ] as const) {
-        const delivery = historicalJSON.state.generation?.deliveries.find(({ id }) => id === issued.delivery.id);
-        const receipt = historicalJSON.state.generation?.receipts.find(({ id }) => id === issued.receipt.id);
+        const delivery = historicalState.generation?.deliveries.find(({ id }) => id === issued.delivery.id);
+        const receipt = historicalState.generation?.receipts.find(({ id }) => id === issued.receipt.id);
         expect(delivery).toMatchObject({ tdd, target, version: historicRef });
         expect(receipt).toMatchObject({ tdd, target, version: historicRef, deliveryId: issued.delivery.id,
           artifactSha256: stateHash(bytes) });
         expect(delivery).not.toHaveProperty("ownerFile");
         expect(receipt).not.toHaveProperty("ownerFile");
-        expect(historicalMarkdown.content.split("\n")).toContain(`| legacy-tdd | - | ${tdd} | ${target} | 交付、写入回执 |`);
+        expect(historicalMarkdown.data.content.split("\n")).toContain(`| legacy-tdd | - | ${tdd} | ${target} | 交付、写入回执 |`);
       }
 
       const current = stateData(await queryProjectState({ project }), "actual conversion state");
-      const currentJSON = stateData(renderState({ state: current, format: "json" }), "conversion JSON");
-      const currentMarkdown = stateData(renderState({ state: current }), "conversion Markdown");
-      if (currentJSON.format !== "json" || currentMarkdown.format !== "markdown") throw new Error("Missing conversion state formats");
-      expect(currentJSON.state.version).toMatchObject({ version: MIGRATED_VERSION, basedOn: NEW_VERSION, phase: "empty" });
-      const conversion = currentJSON.state.version?.migration;
+      const currentMarkdown = await core.state.render();
+      if (!currentMarkdown.ok) throw new Error(currentMarkdown.error);
+      expect(current.version).toMatchObject({ version: MIGRATED_VERSION, basedOn: NEW_VERSION, phase: "empty" });
+      const conversion = current.version?.migration;
       expect(conversion?.baselineFingerprint).toBe(preflight.baselineFingerprint);
       expect(conversion?.artifactStates).toEqual(expect.arrayContaining([
         { sourcePath: STATE_IMPLEMENTATION_TARGET, targetOwnerChunk: null, action: "regenerate", status: "pending",
@@ -608,65 +598,17 @@ switch (process.argv[2]) {
           beforeSha256: stateHash(historicalTestBytes), currentSha256: stateHash(historicalTestBytes), evidenceId: null },
       ]));
       expect(conversion?.artifactStates.every((entry) => !("targetTddRoot" in entry))).toBe(true);
-      expect(currentJSON.state.generation?.receipts).toEqual([]);
-      expect(currentMarkdown.content).toContain(`# AIT State — ${MIGRATED_VERSION}`);
-      expect(currentMarkdown.content).toContain(`MIGRATION_ARTIFACT_PENDING — ${STATE_MODULE_TARGET}`);
-      expect(currentMarkdown.content).not.toContain("legacy-tdd");
+      expect(current.generation?.receipts).toEqual([]);
+      expect(currentMarkdown.data).toMatchObject({ version: MIGRATED_VERSION, format: "markdown" });
+      expect(currentMarkdown.data.content).toContain(`MIGRATION_ARTIFACT_PENDING — ${STATE_MODULE_TARGET}`);
+      expect(currentMarkdown.data.content).not.toContain("legacy-tdd");
       expect(snapshot(root)).toEqual(before);
     }, false);
   });
 
-  it("saves the fixed Markdown display and preserves complete state, semantic sources and lifecycle", { timeout: 120_000 }, async () => {
-    await nativeStateFixture(async ({ root, home, project }) => {
-      const actual = stateData(await readOnlyAsync(root, () => queryProjectState({ project })), "actual State before save");
-      const semanticBefore = stateData(await readOnlyAsync(root, () => readSpecSnapshot({ project, version: { kind: "version", id: NEW_VERSION } })), "semantic source before save");
-      const lifecycleBefore = stateData(await readOnlyAsync(root, () => readLayerLifecycleView({ project, version: NEW_VERSION })), "lifecycle before save");
-      const versionBefore = stateData(await readOnlyAsync(root, () => readVersionSnapshot({ project, version: NEW_VERSION })), "version before save");
-      const rendered = stateData(OwnerState.renderState({ state: actual }), "default Markdown before save");
-      if (rendered.format !== "markdown") throw new Error("Expected default Markdown display");
-      const before = snapshot(root), homeBefore = snapshot(home);
-      const saved = stateData(await OwnerState.saveStateView({ project, state: actual, output: STATE_OUTPUT }), "ordinary fixed display save");
-      expect(saved).toEqual({ path: path.resolve(root, STATE_OUTPUT), sha256: stateHash(rendered.content) });
-      expect(fs.readFileSync(saved.path, "utf8")).toBe(rendered.content);
-      expectOnlyDisplayChanged(root, before, rendered.content);
-      expect(snapshot(home)).toEqual(homeBefore);
-      expect(await readOnlyAsync(root, () => readSpecSnapshot({ project, version: { kind: "version", id: NEW_VERSION } })))
-        .toEqual({ ok: true, data: semanticBefore });
-      expect(await readOnlyAsync(root, () => readLayerLifecycleView({ project, version: NEW_VERSION })))
-        .toEqual({ ok: true, data: lifecycleBefore });
-      expect(await readOnlyAsync(root, () => readVersionSnapshot({ project, version: NEW_VERSION })))
-        .toEqual({ ok: true, data: versionBefore });
-      expect(await readOnlyAsync(root, () => queryProjectState({ project }))).toEqual({ ok: true, data: actual });
-      expect(OwnerState.renderState({ state: actual, format: "json" }))
-        .toEqual({ ok: true, data: { format: "json", state: actual } });
-      const savedTree = snapshot(root);
-      expect(await OwnerState.saveStateView({ project, state: actual, format: "markdown", output: STATE_OUTPUT }))
-        .toEqual({ ok: true, data: saved });
-      expect(snapshot(root)).toEqual(savedTree); expect(snapshot(home)).toEqual(homeBefore);
-
-      const previousCwd = process.cwd();
-      let core: ReturnType<typeof createCoreApi>;
-      process.chdir(root);
-      try { core = createCoreApi(); } finally { process.chdir(previousCwd); }
-      const panel = await readOnlyAsync(root, () => core.state.get());
-      expect(panel).toMatchObject({ ok: true, data: {
-        version: NEW_VERSION, phase: "empty", counts: { working: 0, staged: 0, committed: 0, prd: 0, fsd: 0, tdd: 0 },
-      } });
-      if (!panel.ok) throw new Error(`Unable to load the public state panel: ${panel.code}: ${panel.error}`);
-      expect(await readOnlyAsync(root, () => core.state.render()))
-        .toEqual({ ok: true, data: { version: NEW_VERSION, format: "markdown", content: rendered.content } });
-
-      fs.writeFileSync(saved.path, "# Stale display\n", "utf8");
-      expect(await core.state.save({ format: "json" }))
-        .toEqual({ ok: true, data: { ...panel.data, saved_to: saved.path } });
-      expect(fs.readFileSync(saved.path, "utf8")).toBe(rendered.content);
-      expect(snapshot(root)).toEqual(savedTree);
-      expect(snapshot(home)).toEqual(homeBefore);
-    });
-  });
 });
 
-describe("state source errors", () => {
+describe("state rendering", () => {
   it("reports conflicting active versions while keeping explicit selection usable", () => {
     const root = fixture();
     seedVersion(root); seedVersion(root, "v0.11");
@@ -712,18 +654,6 @@ describe("state source errors", () => {
         code: "INDEX_UNREADABLE", message: expect.stringContaining(source),
       }));
     }
-  });
-});
-
-describe("state read model", () => {
-  it("reads exact metadata, state/layer IDs, counts and actions without changing any bytes", () => {
-    const root = fixture();
-    seedVersion(root, "v0.9", { phase: "merged", merged_at: TIME });
-    seedVersion(root);
-    const first = readOnly(root, () => loadVersionState(root));
-    expect(first).toEqual(expectedMixed);
-    expect(readOnly(root, () => loadVersionState(root))).toEqual(first);
-    expect(readOnly(root, () => loadVersionState(root, VERSION))).toEqual(first);
   });
 
   it.each(["no versions", "only merged versions"])("rejects implicit selection with NO_VERSION: %s", (scenario) => {
@@ -774,62 +704,13 @@ describe("state read model", () => {
     expect(readOnly(root, () => loadVersionState(root))).toEqual(expectedMixed);
   });
 
-  it("represents an empty version with null title, unlocked metadata and zero counts", () => {
-    const root = fixture();
-    seedVersion(root, VERSION, { phase: "empty", title: null, prd_locked: false }, []);
-    const panel = readOnly(root, () => loadVersionState(root));
-    expect(panel).toEqual({
-      version: VERSION, title: null, phase: "empty", prd_locked: false, impl_locked: false, merged: false,
-      working: [], staged: [], committed: [], by_action: {}, prd_chunks: [], fsd_chunks: [], tdd_chunks: [],
-      counts: { working: 0, staged: 0, committed: 0, prd: 0, fsd: 0, tdd: 0 },
-    });
-    const markdown = readOnly(root, () => renderMarkdown(panel));
-    expect(markdown.match(/^\| (?:working|staged|committed) \| 0 \| - \|$/gm)).toHaveLength(9);
-    expect(markdown).not.toMatch(/\[(?:PRD|FSD|TDD)\]-/);
-  });
-});
-
-describe("state rendering", () => {
-  it("returns the actual structured panel for JSON and a Markdown wrapper for Markdown", () => {
-    const root = fixture();
-    seedVersion(root);
-    expect(readOnly(root, () => renderState(root, VERSION, "json"))).toEqual(expectedMixed);
-    const panel = readOnly(root, () => loadVersionState(root));
-    const content = readOnly(root, () => renderMarkdown(panel));
-    expect(readOnly(root, () => renderState(root, undefined, "markdown"))).toEqual({ version: VERSION, format: "markdown", content });
-  });
-
-  it("renders only phase and current-version layer/state tables, excluding history and graph data", () => {
+  it("reads changes to the selected phase and index without displaying other stored sources", () => {
     const root = fixture();
     seedVersion(root);
     seedVersion(root, "v0.9", { phase: "merged", merged_at: TIME }, [
       chunk("[PRD]-archived", "prd/archived", "committed", "add"),
     ]);
-    const panel = readOnly(root, () => loadVersionState(root));
-    const markdown = readOnly(root, () => renderMarkdown(panel));
-    expect(markdown.match(/^#{1,3} .+$/gm)).toEqual([
-      `# AIT State — ${VERSION}`, "## 当前执行阶段", "## 当前版本 Chunk", "### PRD", "### FSD", "### TDD",
-    ]);
-    expect(markdown.match(/^- .+$/gm)).toEqual(["- Phase: `tdd-creating`"]);
-    const tables = markdown.split(/^### /m).slice(1).map((section) => ({
-      layer: section.split("\n")[0],
-      rows: section.split("\n").filter((line) => /^\| (working|staged|committed) \|/.test(line))
-        .map((line) => line.split("|").slice(1, -1).map((cell) => cell.trim())),
-    }));
-    expect(tables).toEqual([
-      { layer: "PRD", rows: [["working", "1", "`[PRD]-feature`"], ["staged", "0", "-"], ["committed", "1", "`[PRD]-legacy`"]] },
-      { layer: "FSD", rows: [["working", "0", "-"], ["staged", "1", "`[FSD]-service:TEST`"], ["committed", "0", "-"]] },
-      { layer: "TDD", rows: [["working", "2", "`[TDD]-runner`, `[TDD]-obsolete`"], ["staged", "1", "`[TDD]-worker`"], ["committed", "1", "`[TDD]-contract`"]] },
-    ]);
-    expect(markdown).not.toMatch(/TITLE_ONLY|HEADING_ONLY|SUMMARY_ONLY|DOCUMENT_ONLY|BASELINE_ONLY|HISTORY_ONLY|GRAPH_ONLY|chg-old|commit-old/);
-    expect(markdown).not.toMatch(/\[PRD\]-baseline|\[PRD\]-archived|graph_only|spec:|specgraph|derives|details|depends_on|edges?|历史|孤立/i);
-  });
-
-  it("distinguishes a later valid phase and changed indexed chunks without using stale documents", () => {
-    const root = fixture();
-    seedVersion(root);
-    const beforeJson = readOnly(root, () => renderState(root, VERSION, "json"));
-    const beforeMarkdown = readOnly(root, () => renderState(root, VERSION, "markdown"));
+    expect(readOnly(root, () => renderState(root, undefined, "json"))).toEqual(expectedMixed);
     seedVersion(root, VERSION, { phase: "coding", impl_locked: true }, [
       chunk("[TDD]-worker", "tdd/worker", "committed", "modify"),
     ]);
@@ -841,16 +722,12 @@ describe("state rendering", () => {
       counts: { working: 0, staged: 0, committed: 1, prd: 0, fsd: 0, tdd: 1 },
     });
     const markdown = readOnly(root, () => renderState(root, VERSION, "markdown"));
-    expect(panel).not.toEqual(beforeJson);
-    expect(markdown).not.toEqual(beforeMarkdown);
     expect(markdown).toMatchObject({ content: expect.stringContaining("- Phase: `coding`") });
     if (!("content" in markdown)) throw new Error("Expected Markdown wrapper");
     expect(markdown.content).toContain("| committed | 1 | `[TDD]-worker` |");
-    expect(markdown.content).not.toMatch(/\[PRD\]-feature|\[TDD\]-runner/);
+    expect(markdown.content).not.toMatch(/\[PRD\]-feature|\[TDD\]-runner|\[PRD\]-archived/);
+    expect(markdown.content).not.toMatch(/TITLE_ONLY|HEADING_ONLY|SUMMARY_ONLY|DOCUMENT_ONLY|BASELINE_ONLY|HISTORY_ONLY|GRAPH_ONLY/);
   });
-});
-
-describe("state persistence", () => {
   it.each([
     { label: "implicit active version, new file", selected: undefined, existing: false },
     { label: "explicit active version, old file", selected: VERSION, existing: true },

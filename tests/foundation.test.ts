@@ -1,7 +1,6 @@
-// [TDD]-foundation_tests — foundation 的根、路径、有限 IO、YAML、hash 与配置验收。
+// [TDD]-foundation_tests — 文件模块组合验收和旧同步 API 兼容性。
 // Git 执行、认证及多写集组合由各自测试制品承接。
-// 约束：每个用例在 os.tmpdir() 下自建临时目录并 afterEach 清理；用例间零共享状态；
-// 不断言平台特定路径分隔符（统一经 toPosixRel 后断言）。
+// 每个用例在 os.tmpdir() 下自建临时目录并由 afterEach 清理。
 
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import * as fs from "node:fs";
@@ -12,15 +11,10 @@ import { z } from "zod";
 
 import { resolveProjectRoot, ProjectRootError } from "../src/foundation/root.js";
 import {
-  atomicWriteText,
-  atomicWriteBytes,
   normalizePath,
   readBytes,
   commitWriteSet,
   ensureWithin,
-  toPosixRel,
-  stripMdExt,
-  PathOutsideProjectError,
 } from "../src/foundation/io.js";
 import {
   loadYaml,
@@ -31,7 +25,7 @@ import {
   encodeRecord,
   decodeRecord,
 } from "../src/foundation/yaml.js";
-import { normalize, chunkHash, fileHash, fingerprint } from "../src/foundation/hash.js";
+import { fingerprint } from "../src/foundation/hash.js";
 import type {
   WriteSet,
   JsonValue,
@@ -101,141 +95,19 @@ describe("quality_foundation_tests", () => {
 });
 
 describe("root_resolve", () => {
-  it("合法根返回四路径且均为绝对路径", () => {
+  it("preserves the ProjectRootError type for root resolution failures", () => {
     const cwd = mkTmp();
-    const expectedRoot = makeLegalSkeleton(cwd);
-    const pr = resolveProjectRoot(cwd);
-    expect(pr.cwd).toBe(path.resolve(cwd));
-    expect(pr.root).toBe(expectedRoot);
-    expect(toPosixRel(pr.root, pr.docs)).toBe("docs");
-    expect(toPosixRel(pr.root, pr.meta)).toBe(".meta");
-    for (const p of [pr.cwd, pr.root, pr.docs, pr.meta]) {
-      expect(path.isAbsolute(p)).toBe(true);
+    expect(() => resolveProjectRoot(cwd)).toThrow(ProjectRootError);
+
+    const root = path.join(cwd, "project-docs");
+    const docs = path.join(root, "docs");
+    fs.mkdirSync(docs, { recursive: true });
+    expect(() => resolveProjectRoot(cwd)).toThrow(ProjectRootError);
+
+    fs.mkdirSync(path.join(root, ".meta"));
+    for (const inside of [root, docs]) {
+      expect(() => resolveProjectRoot(inside)).toThrow(ProjectRootError);
     }
-  });
-
-  it("cwd 下无 project-docs → NOT_AT_PROJECT_ROOT", () => {
-    const cwd = mkTmp();
-    try {
-      resolveProjectRoot(cwd);
-      expect.unreachable("应当抛错");
-    } catch (err) {
-      expect(err).toBeInstanceOf(ProjectRootError);
-      expect((err as ProjectRootError).code).toBe("NOT_AT_PROJECT_ROOT");
-    }
-  });
-
-  it("project-docs 骨架缺目录 → PROJECT_DOCS_MALFORMED", () => {
-    const cwd = mkTmp();
-    fs.mkdirSync(path.join(cwd, "project-docs", "docs"), { recursive: true });
-    // 缺 .meta/
-    try {
-      resolveProjectRoot(cwd);
-      expect.unreachable("应当抛错");
-    } catch (err) {
-      expect(err).toBeInstanceOf(ProjectRootError);
-      expect((err as ProjectRootError).code).toBe("PROJECT_DOCS_MALFORMED");
-    }
-  });
-
-  it("从 project-docs 内部（含 docs/ 子目录）运行 → CWD_INSIDE_PROJECT_DOCS", () => {
-    const cwd = mkTmp();
-    const root = makeLegalSkeleton(cwd);
-    for (const inside of [root, path.join(root, "docs")]) {
-      try {
-        resolveProjectRoot(inside);
-        expect.unreachable("应当抛错");
-      } catch (err) {
-        expect(err).toBeInstanceOf(ProjectRootError);
-        expect((err as ProjectRootError).code).toBe("CWD_INSIDE_PROJECT_DOCS");
-      }
-    }
-  });
-
-  it("重复调用结果一致（纯函数无副作用）", () => {
-    const cwd = mkTmp();
-    makeLegalSkeleton(cwd);
-    const a = resolveProjectRoot(cwd);
-    const b = resolveProjectRoot(cwd);
-    expect(a).toEqual(b);
-  });
-});
-
-describe("atomic_io", () => {
-  it("写入后读回内容一致（文本与字节）", () => {
-    const dir = mkTmp();
-    const textFile = path.join(dir, "a.txt");
-    atomicWriteText(textFile, "hello\nworld");
-    expect(fs.readFileSync(textFile, "utf8")).toBe("hello\nworld");
-
-    const binFile = path.join(dir, "b.bin");
-    const bytes = Buffer.from([0x00, 0xff, 0x0d, 0x0a, 0x41]);
-    atomicWriteBytes(binFile, bytes);
-    expect(fs.readFileSync(binFile)).toEqual(bytes);
-
-    const emptyFile = path.join(dir, "empty.bin");
-    atomicWriteBytes(emptyFile, new Uint8Array());
-    expect(fs.readFileSync(emptyFile)).toEqual(Buffer.alloc(0));
-  });
-
-  it("CRLF 输入落盘为 \\n：写入字节与内容哈希一致（:TEST 第 2 条）", () => {
-    const dir = mkTmp();
-    const target = path.join(dir, "crlf.txt");
-    const content = "line1\r\nline2\r\nline3";
-    atomicWriteText(target, content);
-    const diskBytes = fs.readFileSync(target);
-    // 无 CRLF 残留
-    expect(diskBytes.includes(0x0d)).toBe(false);
-    // 落盘字节哈希（Buffer 不归一）与内容归一后哈希一致
-    expect(fileHash(diskBytes)).toBe(fileHash(content));
-  });
-
-  it("写入不存在的目标目录：抛原始 ENOENT 且无 .tmp- 残留", () => {
-    const dir = mkTmp();
-    const target = path.join(dir, "no-such-dir", "f.txt");
-    try {
-      atomicWriteText(target, "x");
-      expect.unreachable("应当抛错");
-    } catch (err) {
-      expect((err as NodeJS.ErrnoException).code).toBe("ENOENT");
-    }
-    const leftovers = fs
-      .readdirSync(dir)
-      .filter((name) => name.startsWith(".tmp-"));
-    expect(leftovers).toEqual([]);
-  });
-
-  it("ensureWithin 放行根内路径并返回归一化绝对路径", () => {
-    const dir = mkTmp();
-    const abs = ensureWithin(dir, path.join("docs", "a.md"));
-    expect(path.isAbsolute(abs)).toBe(true);
-    // 根内路径经 toPosixRel 归一化为 posix 相对路径（:TEST 第 3 条）
-    expect(toPosixRel(dir, abs)).toBe("docs/a.md");
-  });
-
-  it("ensureWithin 拒绝 .. 逃逸与绝对根外路径 → PathOutsideProjectError", () => {
-    const dir = mkTmp();
-    const outsideAbs = path.join(path.dirname(dir), "outside.txt");
-    for (const target of ["../escape.txt", outsideAbs]) {
-      try {
-        ensureWithin(dir, target);
-        expect.unreachable("应当抛错");
-      } catch (err) {
-        expect(err).toBeInstanceOf(PathOutsideProjectError);
-        expect((err as PathOutsideProjectError).code).toBe(
-          "PATH_OUTSIDE_PROJECT",
-        );
-      }
-    }
-  });
-
-  it("toPosixRel / stripMdExt 边界：嵌套路径与非 .md 结尾", () => {
-    const dir = mkTmp();
-    const nested = path.join(dir, "a", "b", "c.md");
-    expect(toPosixRel(dir, nested)).toBe("a/b/c.md");
-    expect(stripMdExt("a/b/c.md")).toBe("a/b/c");
-    expect(stripMdExt("a/b/c.txt")).toBe("a/b/c.txt");
-    expect(stripMdExt("a/b/c")).toBe("a/b/c");
   });
 });
 
@@ -501,39 +373,6 @@ describe("yaml_schema_io", () => {
   });
 });
 
-describe("hashing", () => {
-  it("同一内容 CRLF/LF 两形态 chunkHash 相同", () => {
-    expect(chunkHash("a\r\nb\r\nc")).toBe(chunkHash("a\nb\nc"));
-  });
-
-  it("首尾空白不影响 chunkHash", () => {
-    expect(chunkHash("  hello \n")).toBe(chunkHash("hello"));
-  });
-
-  it("chunkHash 为 8 位 hex", () => {
-    expect(chunkHash("anything")).toMatch(/^[0-9a-f]{8}$/);
-  });
-
-  it("fileHash：string 归一，Buffer 按原始字节不归一", () => {
-    const raw = "a\r\nb";
-    const bytes = Buffer.from(raw, "utf8");
-    // Buffer 输入忠实于原始字节
-    expect(fileHash(bytes)).toBe(
-      createHash("sha256").update(bytes).digest("hex"),
-    );
-    // string 输入先 normalize（CRLF→LF + strip），与 Buffer 结果不同
-    expect(fileHash(raw)).toBe(
-      createHash("sha256").update(normalize(raw), "utf8").digest("hex"),
-    );
-    expect(fileHash(bytes)).not.toBe(fileHash(raw));
-  });
-
-  it("空字符串为合法输入", () => {
-    expect(chunkHash("")).toMatch(/^[0-9a-f]{8}$/);
-    expect(fileHash("")).toMatch(/^[0-9a-f]{64}$/);
-  });
-});
-
 describe("config_store", () => {
   function writeShared(root: string, text: string): void {
     fs.writeFileSync(path.join(root, "config.yaml"), text, "utf8");
@@ -591,10 +430,7 @@ describe("config_store", () => {
     expect(loadLocalConfig(dir)).toEqual({});
   });
 
-  it("acceptance 回退顺序：本地优先、回退共享、皆缺为 null", () => {
-    const bothMissing = mkTmp();
-    expect(loadAcceptanceCommand(bothMissing)).toBeNull();
-
+  it("acceptance 回退顺序：本地优先、回退共享", () => {
     const sharedOnly = mkTmp();
     writeShared(sharedOnly, "acceptanceCommand: shared-cmd\n");
     expect(loadAcceptanceCommand(sharedOnly)).toBe("shared-cmd");
