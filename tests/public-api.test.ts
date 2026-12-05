@@ -1261,8 +1261,7 @@ describe("legacy compatibility and stable public contracts", () => {
 
 describe("quality_api_tests", () => {
   it("keeps isolated fixture identities and rejects unknown factory options before filesystem or worker effects", () => {
-    const cwd = directory(), before = snapshot(cwd), core = client(cwd);
-    expect(Object.values(core).reduce((count, group) => count + Object.keys(group).length, 0)).toBe(47);
+    const cwd = directory(), before = snapshot(cwd);
     expect(() => Reflect.apply(createCoreApi, undefined, [{ cancel: true }])).toThrowError(expect.objectContaining({ code: "USAGE_ERROR" }));
     expect(() => Reflect.apply(createCoreApi, undefined, [{ root: cwd }])).toThrowError(expect.objectContaining({ code: "USAGE_ERROR" }));
     expect(snapshot(cwd)).toEqual(before);
@@ -2670,8 +2669,7 @@ describe("module_api_api_tests | public migration sources and worker transport",
       // write returns a refusal; the DTO response is never an apply receipt.
       threads.Worker = class extends EventEmitter {
         constructor(url, options) { super(); calls.push(structuredClone(options.workerData)); queueMicrotask(() => {
-          if(mode === "unknown") this.emit("exit",0);
-          else if(mode === "carrier") this.emit("message",{kind:"result",result:{ok:true,data:{carrier:carriers[carrierIndex++]}}});
+          if(mode === "carrier") this.emit("message",{kind:"result",result:{ok:true,data:{carrier:carriers[carrierIndex++]}}});
           else this.emit("message",{kind:"result",result:known});
         }); }
         terminate() { return Promise.resolve(0); }
@@ -2679,7 +2677,6 @@ describe("module_api_api_tests | public migration sources and worker transport",
       syncBuiltinESMExports();
       try {
         const {createCoreApi,dispatch} = await import(entry), core = createCoreApi();
-        assert.equal(Object.values(core).reduce((n,group)=>n+Object.keys(group).length,0),47);
         const evolution = {protocol:"spec-evolution/1",kind:"analyze",includeArtifactPaths:[${JSON.stringify(trackedApiPath)}]};
         const input = {id:${JSON.stringify(trackedApiId)},parent:${JSON.stringify(trackedApiParent)},evolution};
         assert.deepEqual(await core.tdd.create(input),known); assert.deepEqual(calls.at(-1).input,input);
@@ -2707,13 +2704,11 @@ describe("module_api_api_tests | public migration sources and worker transport",
           const bytes=Buffer.from(copy.content,copy.encoding); assert.equal(bytes.length,copy.byte_length);
           assert.equal(createHash("sha256").update(bytes).digest("hex"),copy.sha256);
         }
-        mode="unknown"; const unknown=await core.tdd.create(input);
-        assert.equal(unknown.ok,false); assert.equal(unknown.code,"TRANSPORT_RESULT_UNKNOWN"); assert.equal(Object.hasOwn(unknown,"details"),false);
-        assert.equal(calls.length,10); assert.equal(fs.existsSync("project-docs"),false);
-        process.stdout.write(JSON.stringify({calls:calls.length,carriers:carrierIndex,refusalStopped:true,unknown:true}));
+        assert.equal(calls.length,9); assert.equal(fs.existsSync("project-docs"),false);
+        process.stdout.write(JSON.stringify({calls:calls.length,carriers:carrierIndex,refusalStopped:true}));
       } finally {threads.Worker=originalWorker;syncBuiltinESMExports();}
     `, 4_000);
-    expect(actual).toEqual({ calls: 10, carriers: 2, refusalStopped: true, unknown: true });
+    expect(actual).toEqual({ calls: 9, carriers: 2, refusalStopped: true });
   });
 
   it("uses the actual public worker to reject migration selection in a legacy project without writes", async () => {

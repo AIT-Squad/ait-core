@@ -565,11 +565,25 @@ async function planInput(fixture: Fixture, behaviors: Record<string, Behavior> =
 }
 
 async function configure(fixture: Fixture, behaviors: Record<string, Behavior> = {}, label = "fixture acceptance", version = VERSION): Promise<Acceptance.Plan> {
-  const input = await planInput(fixture, behaviors, version); const plan = data(Acceptance.planAcceptance(input), "pure real-input plan");
-  const saved = data(await Acceptance.configureAcceptance({ project: fixture.project, command: label, plan }), "save canonical real plan");
+  const input = await planInput(fixture, behaviors, version);
+  return savePlan(fixture, input, label);
+}
+
+async function savePlan(fixture: Fixture, input: Awaited<ReturnType<typeof planInput>>, label: string,
+  publicPlan?: Acceptance.NormalizedPublicAcceptancePlan): Promise<Acceptance.Plan> {
+  const plan = data(Acceptance.planAcceptance(input), "pure real-input plan");
+  const saved = data(await Acceptance.configureAcceptance({ project: fixture.project, command: label, plan,
+    ...(publicPlan === undefined ? {} : { publicPlan }) }), "save canonical real plan");
   expect(saved.check.passed, JSON.stringify(saved.check.issues)).toBe(true);
   if (saved.plan === null) throw new Error("Configuration did not save its run plan");
   return saved.plan;
+}
+
+async function replaceCommands(fixture: Fixture, input: Awaited<ReturnType<typeof planInput>>,
+  commandFor: (run: Acceptance.TestRun) => Acceptance.Command): Promise<void> {
+  input.configuredRuns = input.configuredRuns.map((run) => ({ ...run, command: commandFor(run) }));
+  input.sources = data(await Acceptance.readAcceptanceSources({ project: fixture.project, version: input.version,
+    configuredRuns: input.configuredRuns }), "actual execution sources for custom commands");
 }
 
 async function configureSchedule(fixture: Fixture, settings: Record<string, { after?: string[]; delayMs?: number; timeoutMs?: number }>): Promise<Acceptance.Plan> {
@@ -944,6 +958,114 @@ describe("unit_acceptance_engine", () => {
     });
   });
 
+  it("takes the first actual nonzero root exit in the stable plan order", { timeout: 120_000 }, async () => {
+    await withSandbox(async (sandbox) => {
+      const fixture = await makeFixture(sandbox, 1);
+      const plan = await configure(fixture, {
+        root_dogfood: { mode: "exit", exitCode: 17 },
+        root_system_contract: { mode: "exit", exitCode: 29 },
+      });
+      const outcome = await run(fixture, plan);
+      expect(outcome).toMatchObject({ ran: true, passed: false, exitCode: 17 });
+      expect(outcome.evidence.filter(({ runId }) => runId.startsWith("root_")).map(({ runId, exitCode }) => [runId, exitCode])).toEqual([
+        ["root_dogfood", 17], ["root_system_contract", 29],
+      ]);
+      assertRunEvents(fixture, plan, []);
+      await assertRecordedRuns(fixture, plan, outcome, "acceptance.run");
+    });
+  });
+
+  it.each(["wait", "signal"] as const)("records an actual %s failure without passing dependants", { timeout: 120_000 }, async (mode) => {
+    await withSandbox(async (sandbox) => {
+      const fixture = await makeFixture(sandbox, 1);
+      const plan = await configure(fixture, { unit_engine: { mode, waitMs: 2_000, timeoutMs: mode === "wait" ? 150 : 10_000 } });
+      const outcome = await run(fixture, plan);
+      const actual = outcome.evidence.find(({ runId }) => runId === "unit_engine")!;
+      expect(outcome).toMatchObject({ ran: true, passed: false });
+      expect(actual).toMatchObject({ status: "failed", startedAt: expect.any(String), finishedAt: expect.any(String), logRef: null });
+      if (mode === "wait") {
+        expect(actual.reason).toMatch(/timeout|exceeded/i);
+        expect(fs.existsSync(path.join(fixture.project.cwd, "completed-unit_engine"))).toBe(false);
+      } else if (process.platform === "win32" && actual.signal === null) {
+        expect(actual.exitCode).not.toBeNull();
+        expect(actual.exitCode).not.toBe(0);
+      } else {
+        expect(actual).toMatchObject({ signal: "SIGTERM", exitCode: null });
+        expect(actual.reason).toContain("SIGTERM");
+      }
+      for (const item of outcome.evidence.filter(({ runId }) => runId.startsWith("root_"))) {
+        expect(item).toMatchObject({ status: "not-run", startedAt: null, finishedAt: null, exitCode: null,
+          signal: null, logRef: null, reason: expect.stringMatching(/prerequisite/i) });
+      }
+      expect(events(fixture).some(({ runId }) => runId.startsWith("root_"))).toBe(false);
+      if (mode === "signal") assertRunEvents(fixture, plan, [], ["quality_root", "unit_engine"]);
+      await assertRecordedRuns(fixture, plan, outcome, "acceptance.run");
+    });
+  });
+
+  it("distinguishes OS startup rejection from a started process and an actual exit code", { timeout: 120_000 }, async () => {
+    await withSandbox(async (sandbox) => {
+      const fixture = await makeFixture(sandbox, 1);
+      const executable = path.join(fixture.project.cwd, "not-an-executable.exe");
+      fs.writeFileSync(executable, "An ordinary file with no executable format.\n", { mode: 0o600 });
+      const input = await planInput(fixture);
+      await replaceCommands(fixture, input, ({ id, command }) => id === "quality_root" ? { ...command, executable, args: [] } : command);
+      const plan = await savePlan(fixture, input, "OS startup rejection");
+      const outcome = await run(fixture, plan);
+      expect(outcome).toMatchObject({ ran: false, passed: false, exitCode: null });
+      const actual = outcome.evidence.find(({ runId }) => runId === "quality_root");
+      expect(actual).toMatchObject({ status: "not-run", startedAt: null, finishedAt: null, exitCode: null, signal: null,
+        logRef: null, reason: expect.stringMatching(/start|spawn|executable/i) });
+      expect(events(fixture)).toEqual([]);
+      await assertRecordedRuns(fixture, plan, outcome, "acceptance.run");
+    });
+  });
+
+  it("keeps direct executable argv, Unicode output and observer failures tied to real results", { timeout: 120_000 }, async () => {
+    await withSandbox(async (sandbox) => {
+      const fixture = await makeFixture(sandbox, 1);
+      const input = await planInput(fixture, {
+        root_dogfood: { stdoutCount: 8192, stderrCount: 4096, env: { AIT_TEST_MARKER: "private child value" } },
+      });
+      const literalArgv = ["--assert-literal-argv", "two words", "a&b"];
+      await replaceCommands(fixture, input, ({ command }) => ({ ...command, args: [...command.args, ...literalArgv] }));
+      const plan = await savePlan(fixture, input, "direct executable literal argv and Unicode output");
+      const originalPlan = canonicalTestData(plan);
+      const planPath = path.join(fixture.project.metaRoot, "acceptance", VERSION, "plan.local.json");
+      const planBytes = fs.readFileSync(planPath);
+      const observed: Protocol.Progress[] = [];
+      const outcome = data(await Acceptance.runAcceptance({ project: fixture.project, plan, onProgress: (event) => {
+        observed.push(event);
+        throw new Error("observer-only failure");
+      } }), "ordinary run survives a throwing observer");
+      assertRealEvidence(outcome, plan);
+      expect(observed.map(({ status }) => status)).toEqual(["started", "completed"]);
+      assertRunEvents(fixture, plan, []);
+      expect(events(fixture).find(({ runId }) => runId === "root_dogfood")).toMatchObject({
+        cwd: fixture.project.cwd, marker: "private child value",
+      });
+      const { ledger } = await assertRecordedRuns(fixture, plan, outcome, "acceptance.run");
+      const unicodeResult = outcome.evidence.find(({ runId }) => runId === "root_dogfood")!;
+      const saved = Buffer.from(ledger.records.find(({ id }) => id === unicodeResult.id)!.payload).toString("utf8");
+      expect(saved).not.toContain("stdout α 中文");
+      expect(saved).not.toContain("stderr β 单独");
+      expect(data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION }), "ordinary saved callback result").check.passed).toBe(true);
+      expect(canonicalTestData(plan)).toBe(originalPlan);
+      expect(fs.readFileSync(planPath)).toEqual(planBytes);
+      expect(data(await Acceptance.readAcceptanceSources({ project: fixture.project, version: VERSION, configuredRuns: plan.runs }),
+        "unchanged actual direct execution sources")).toEqual(plan.sources);
+      for (const { command } of plan.runs) {
+        expect(command.executable).toBe(process.execPath);
+        expect(command.args.slice(-literalArgv.length)).toEqual(literalArgv);
+      }
+      const [first, ...remaining] = plan.runs;
+      const configuredRuns = [{ ...first!, command: { ...first!.command, env: { AIT_TEST_SECRET: "fixture-only-not-a-secret" } } }, ...remaining];
+      const rejected = await Acceptance.readAcceptanceSources({ project: fixture.project, version: VERSION, configuredRuns });
+      expect(rejected).toMatchObject({ ok: false, code: "ACCEPTANCE_PLAN_INVALID", details: { effect: "none" } });
+      expect(JSON.stringify(rejected)).not.toContain("fixture-only-not-a-secret");
+    });
+  });
+
   it("distinguishes valid, skipped, empty and malformed runner reports with one file-level fixture", { timeout: 120_000 }, async () => {
     const passedReport = {
       numTotalTestSuites: 1, numPassedTestSuites: 1, numFailedTestSuites: 0, numPendingTestSuites: 0,
@@ -975,6 +1097,9 @@ describe("unit_acceptance_engine", () => {
       { id: "json_string_count", behavior: { mode: "json", reporter: "joined", report: { ...passedReport, numTotalTests: "1" } }, status: "failed", reason: /numTotalTests/ },
       { id: "json_negative_count", behavior: { mode: "json", reporter: "joined", report: { ...passedReport, numTotalTests: -1 } }, status: "failed", reason: /numTotalTests/ },
       { id: "json_explicit_failure", behavior: { mode: "json", reporter: "split", report: failedReport }, status: "failed", reason: /explicitly reports failed/i },
+      { id: "json_over_budget", behavior: { mode: "json", reporter: "joined", reportPadding: 17 * 1024 * 1024,
+        report: { numTotalTests: 1, numPendingTests: 0, numFailedTests: 0, testResults: [], success: true } },
+        status: "failed", reason: /budget|verify|unverif/i },
     ];
     await withSandbox(async (sandbox) => {
       // All report cases use the same two managed files and one configured plan.
@@ -994,6 +1119,62 @@ describe("unit_acceptance_engine", () => {
         expect(facts.records.evidence.find((entry) => entry.id === evidence.id), id).toEqual(evidence);
       }
       await assertRecordedRuns(fixture, plan, outcome, "acceptance.run");
+    });
+  });
+
+  it.skipIf(process.platform !== "win32")("honors quoted Windows shell paths, literal arguments, builtins and real exits", { timeout: 180_000 }, async () => {
+    await withSandbox(async (sandbox) => {
+      const fixture = await makeFixture(sandbox, 1);
+      const toolDirectory = path.join(fixture.base, "node runtime 空格 space");
+      fs.mkdirSync(toolDirectory);
+      const executable = path.join(toolDirectory, "node.exe");
+      fs.copyFileSync(process.execPath, executable);
+      const toolHash = digest(fs.readFileSync(executable));
+      expect(executable).toContain(" ");
+      expect(toolHash).toBe(digest(fs.readFileSync(process.execPath)));
+      const shell = path.resolve(process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe");
+      for (const exitCode of [0, 23]) {
+        const input = await planInput(fixture);
+        const markers = new Map<string, string>();
+        const runs = input.configuredRuns.map((run) => {
+          const script = run.command.args[0]!;
+          expect(script).toContain(" ");
+          const shellMarker = path.join(fixture.project.cwd, "shell-" + exitCode + "-" + run.id + ".txt");
+          markers.set(run.id, shellMarker);
+          const command = '"' + executable + '" "' + script + '" "' + run.id + '" "{}" "--assert-literal-argv" "two words" "a&b"' +
+            ' && echo native-shell-' + run.id + ' > "' + shellMarker + '"' +
+            (exitCode !== 0 && run.id === "root_dogfood" ? " && exit /b " + exitCode : "");
+          return { id: run.id, testChunkId: run.target, command, after: [...run.after], timeoutMs: 20_000 };
+        });
+        const publicPlan: Acceptance.NormalizedPublicAcceptancePlan = { protocol: "spec-evolution/1", version: VERSION, runs };
+        const shellArgs = new Map(runs.map(({ id, command }) => [id, ["/d", "/s", "/c", command]]));
+        await replaceCommands(fixture, input, ({ id }) => ({ executable: shell, args: shellArgs.get(id)!, cwd: fixture.project.cwd, timeoutMs: 20_000 }));
+        const plan = await savePlan(fixture, input, "real quoted Windows shell commands", publicPlan);
+        const originalPlan = canonicalTestData(plan);
+        const planPath = path.join(fixture.project.metaRoot, "acceptance", VERSION, "plan.local.json");
+        const planBytes = fs.readFileSync(planPath);
+        const before = events(fixture);
+        const outcome = await run(fixture, plan);
+        expect(outcome).toMatchObject({ ran: true, passed: exitCode === 0, exitCode });
+        for (const evidence of outcome.evidence) {
+          const requestedFailure = exitCode !== 0 && evidence.runId === "root_dogfood";
+          expect(evidence).toMatchObject({ status: requestedFailure ? "failed" : "passed", exitCode: requestedFailure ? exitCode : 0,
+            startedAt: expect.any(String), finishedAt: expect.any(String), signal: null, logRef: null,
+            sourceFingerprint: plan.runFingerprints.find(({ runId }) => runId === evidence.runId)!.fingerprint });
+          expect(fs.readFileSync(markers.get(evidence.runId)!, "utf8").trim()).toBe("native-shell-" + evidence.runId);
+        }
+        assertRunEvents(fixture, plan, before);
+        await assertRecordedRuns(fixture, plan, outcome, "acceptance.run");
+        expect(canonicalTestData(plan)).toBe(originalPlan);
+        expect(fs.readFileSync(planPath)).toEqual(planBytes);
+        const shown = data(await Acceptance.readAcceptanceView({ project: fixture.project, version: VERSION }), "exact public shell plan after execution");
+        expect(shown.publicPlan).toEqual(publicPlan);
+        expect(shown.plan?.fingerprint).toBe(plan.fingerprint);
+        for (const actual of shown.plan!.runs) expect(actual.command.args).toEqual(shellArgs.get(actual.id));
+        expect(data(await Acceptance.readAcceptanceSources({ project: fixture.project, version: VERSION, configuredRuns: plan.runs }),
+          "unchanged actual Windows execution sources")).toEqual(plan.sources);
+        expect(digest(fs.readFileSync(executable))).toBe(toolHash);
+      }
     });
   });
 });

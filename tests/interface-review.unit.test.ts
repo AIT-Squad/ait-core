@@ -689,6 +689,113 @@ describe("unit_interface_review", () => {
     expect(records).toEqual(before);
   });
 
+  it.each([
+    {
+      name: "an old request fingerprint",
+      code: "INTERFACE_REVIEW_STALE" as const,
+      issue: { code: "INTERFACE_REVIEW_STALE", field: "input.submission.requestFingerprint" },
+      mutate: (submission: InterfaceReviewSubmission) => {
+        submission.requestFingerprint = "0".repeat(64);
+      },
+    },
+    {
+      name: "an old target fingerprint",
+      code: "INTERFACE_REVIEW_STALE" as const,
+      issue: {
+        code: "INTERFACE_REVIEW_STALE",
+        field: "input.submission.items[0].sourceFingerprint",
+        chunk: CONSUMER,
+      },
+      mutate: (submission: InterfaceReviewSubmission) => {
+        findItem(submission, CONSUMER).sourceFingerprint = "0".repeat(64);
+      },
+    },
+    {
+      name: "an unknown anchor source",
+      code: "INTERFACE_REVIEW_INVALID" as const,
+      issue: {
+        code: "INTERFACE_REVIEW_SOURCE_UNKNOWN",
+        field: "input.submission.items[0].checks[0].anchors[0].sourceId",
+        chunk: CONSUMER,
+      },
+      mutate: (submission: InterfaceReviewSubmission) => {
+        findItem(submission, CONSUMER).checks[0]!.anchors[0]!.sourceId = "unknown-duplicate-anchor";
+      },
+    },
+    {
+      name: "an out-of-range scenario anchor",
+      code: "INTERFACE_REVIEW_INVALID" as const,
+      issue: {
+        code: "INTERFACE_REVIEW_ANCHOR_OUT_OF_RANGE",
+        field: "input.submission.items[0].scenarios[0].basis[0]",
+        chunk: CONSUMER,
+      },
+      mutate: (submission: InterfaceReviewSubmission) => {
+        findItem(submission, CONSUMER).scenarios[0]!.basis[0]!.endLine = 1_000_000;
+      },
+    },
+    {
+      name: "a missing D19 criterion",
+      code: "INTERFACE_REVIEW_INVALID" as const,
+      issue: { code: "INTERFACE_REVIEW_CRITERIA_INCOMPLETE", field: "input.submission.items[0].checks" },
+      mutate: (submission: InterfaceReviewSubmission) => {
+        findItem(submission, CONSUMER).checks.pop();
+      },
+    },
+    {
+      name: "invalid scenario JSON",
+      code: "INTERFACE_REVIEW_INVALID" as const,
+      issue: {
+        code: "INTERFACE_REVIEW_SCENARIO_INPUT_INVALID",
+        field: "input.submission.items[0].scenarios[0].inputJson",
+        chunk: CONSUMER,
+      },
+      mutate: (submission: InterfaceReviewSubmission) => {
+        findItem(submission, CONSUMER).scenarios[0]!.inputJson = "{invalid";
+      },
+    },
+    {
+      name: "a blocked conclusion",
+      code: "INTERFACE_REVIEW_BLOCKED" as const,
+      issue: {
+        code: "INTERFACE_REVIEW_CONCLUSION_BLOCKED",
+        field: "input.submission.items[0].checks[0].verdict",
+        chunk: CONSUMER,
+      },
+      mutate: (submission: InterfaceReviewSubmission) => {
+        const check = findItem(submission, CONSUMER).checks[0]!;
+        check.verdict = "blocked";
+        check.rationale = "The consumer entry still omits the initialization order needed by its caller.";
+      },
+    },
+  ])("rejects an invalid resubmission with $name when review records are already valid", ({ code, issue, mutate }) => {
+    const context = buildContext();
+    const original = makeSubmission(context);
+    const initial = expectOk(
+      evaluateInterfaceReview({ context, existing: [], submission: original }),
+      "accept the initial review",
+    );
+    const existing = initial.accepted.map(recordFromItem);
+    const current = expectOk(
+      evaluateInterfaceReview({ context, existing }),
+      "verify the existing review before resubmission",
+    );
+    expect(current.status).toMatchObject({
+      state: "valid", valid_targets: [CONSUMER, PROVIDER], issues: [],
+    });
+    const before = clone(existing);
+
+    const submission = clone(original);
+    submission.mutationId = "review-invalid-duplicate";
+    mutate(submission);
+    const failure = expectFailure(evaluateInterfaceReview({ context, existing, submission }), code);
+
+    expect(failure.details?.issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ ...issue, severity: "block" }),
+    ]));
+    expect(existing).toStrictEqual(before);
+  });
+
   it("accepts the complete changed review item while leaving identical current items out of the next payload", () => {
     const context = buildContext();
     const submission = makeSubmission(context);

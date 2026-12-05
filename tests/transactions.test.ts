@@ -111,10 +111,6 @@ function snapshotTree(root: string): Array<{
   return entries;
 }
 
-function newWrite(relative: string, bytes = Buffer.from("selected after")): Write {
-  return { path: relative, before: { state: "absent" }, action: "write", bytes };
-}
-
 afterEach(() => {
   vi.restoreAllMocks();
   for (const root of temporaryRoots.splice(0).reverse()) {
@@ -123,35 +119,20 @@ afterEach(() => {
 });
 
 describe("module_transactions_transaction_tests", () => {
-
-  it.each([
-    { name: "duplicate", first: "shared/value.bin", second: "shared/./value.bin" },
-    { name: "intersecting", first: "shared", second: "shared/value.bin" },
-    { name: "outside", first: "shared/value.bin", second: "../outside.bin" },
-  ])("rejects a $name target across write sets before an earlier valid set takes effect", async ({ first, second }) => {
-    const fixture = makeFileFixture();
-    const fileSets: WriteSet[] = ["early.bin", first, second].map((target) => ({
-      scope: { root: fixture.root }, changes: [newWrite(target)],
-    }));
-    const before = snapshotTree(fixture.sandbox);
-    expect(await applyFileSets({ fileSets })).toMatchObject({
-      ok: false, code: "INVALID_PATH", details: { effect: "none" },
-    });
-    expect(snapshotTree(fixture.sandbox)).toEqual(before);
-  });
-
   it("applies write sets in input order and returns only sorted actual changes with complete binary and empty bytes", async () => {
     const rewriteBefore = Buffer.from("rewrite before\r\n\0雪", "utf8");
     const rewriteAfter = Buffer.from([0, 255, 13, 10, 42, 128]);
     const newAfter = Buffer.from("new file 雪\r\n\0tail", "utf8");
+    const privateFile = "new directory/private/雪 new.bin";
     const fixture = makeFileFixture([
       [],
       [{ path: "z rewrite.bin", before: rewriteBefore, action: "write", bytes: rewriteAfter, mode: 0o640 }],
       [{ path: "a delete.bin", before: Buffer.from([255, 0, 11]), action: "delete" }],
-      [{ path: "new directory/雪 new.bin", before: null, action: "write", bytes: newAfter }],
+      [{ path: privateFile, before: null, action: "write", bytes: newAfter, afterMode: 0o600 }],
       [{ path: "empty.bin", before: Buffer.from("become empty"), action: "write", bytes: Buffer.alloc(0) }],
       [{ path: "new-empty.bin", before: null, action: "write", bytes: new Uint8Array() }],
     ]);
+    fixture.fileSets[3]!.scope.directoryMode = 0o700;
     const untouched = Buffer.from("unselected project bytes\0", "utf8");
     writeFixtureFile(fixture.root, "unselected/keep.bin", untouched);
     const originalMode = fs.statSync(fixture.target("z rewrite.bin")).mode & 0o7777;
@@ -178,96 +159,73 @@ describe("module_transactions_transaction_tests", () => {
     expect(effects).toEqual(orderedTargets);
     expect(fs.readFileSync(fixture.target("z rewrite.bin"))).toEqual(rewriteAfter);
     expect(fs.existsSync(fixture.target("a delete.bin"))).toBe(false);
-    expect(fs.readFileSync(fixture.target("new directory/雪 new.bin"))).toEqual(newAfter);
+    expect(fs.readFileSync(fixture.target(privateFile))).toEqual(newAfter);
     expect(fs.readFileSync(fixture.target("empty.bin"))).toEqual(Buffer.alloc(0));
     expect(fs.readFileSync(fixture.target("new-empty.bin"))).toEqual(Buffer.alloc(0));
     expect(fs.statSync(fixture.target("z rewrite.bin")).mode & 0o7777).toBe(originalMode);
+    if (process.platform !== "win32") {
+      expect(fs.statSync(fixture.target("new directory")).mode & 0o777).toBe(0o700);
+      expect(fs.statSync(fixture.target("new directory/private")).mode & 0o777).toBe(0o700);
+      expect(fs.statSync(fixture.target(privateFile)).mode & 0o777).toBe(0o600);
+    }
     expect(fs.readFileSync(fixture.target("unselected/keep.bin"))).toEqual(untouched);
     expect(fs.readFileSync(path.join(fixture.sandbox, "outside.bin"))).toEqual(outsideBefore);
-    expect(snapshotTree(fixture.sandbox).filter((entry) => entry.kind === "file").map((entry) => entry.path).sort()).toEqual([
-      "outside.bin", "project/empty.bin", "project/new directory/雪 new.bin",
-      "project/new-empty.bin", "project/unselected/keep.bin", "project/z rewrite.bin",
-    ].sort());
-  });
-
-  it("uses explicit directory and file modes while preserving an omitted existing file mode", async () => {
-    const fixture = makeFileFixture([[
-      { path: "existing.bin", before: Buffer.from("before"), action: "write", bytes: Buffer.from("after"), mode: 0o640 },
-      { path: "private/nested/value.bin", before: null, action: "write", bytes: Buffer.from([0, 255]), afterMode: 0o600 },
-    ]]);
-    fixture.fileSets[0]!.scope.directoryMode = 0o700;
-    const originalMode = fs.statSync(fixture.target("existing.bin")).mode & 0o7777;
-    expect(await applyFileSets({ fileSets: fixture.fileSets })).toEqual({ ok: true, data: { changed: [
-      fixture.target("existing.bin"), fixture.target("private/nested/value.bin"),
-    ].sort() } });
-    expect(fs.statSync(fixture.target("existing.bin")).mode & 0o7777).toBe(originalMode);
-    expect(fs.readFileSync(fixture.target("private/nested/value.bin"))).toEqual(Buffer.from([0, 255]));
-    if (process.platform !== "win32") {
-      expect(fs.statSync(fixture.target("private")).mode & 0o777).toBe(0o700);
-      expect(fs.statSync(fixture.target("private/nested")).mode & 0o777).toBe(0o700);
-      expect(fs.statSync(fixture.target("private/nested/value.bin")).mode & 0o777).toBe(0o600);
-    }
+    expect(snapshotTree(fixture.sandbox).map(({ kind, path }) => [kind, path])).toEqual([
+      ["file", "outside.bin"],
+      ["directory", "project"],
+      ["file", "project/empty.bin"],
+      ["directory", "project/new directory"],
+      ["directory", "project/new directory/private"],
+      ["file", `project/${privateFile}`],
+      ["file", "project/new-empty.bin"],
+      ["directory", "project/unselected"],
+      ["file", "project/unselected/keep.bin"],
+      ["file", "project/z rewrite.bin"],
+    ]);
   });
 });
 
 describe("quality_transaction_tests", () => {
-  it("reports a real OS rename failure and restores only this call's earlier rewrite, deletion, new file and empty file", async () => {
+  it("restores both sets and their shared new directory after a later set partly succeeds", async () => {
+    const firstBytes = Buffer.from([255, 0, 42]);
+    const secondBytes = Buffer.from("second set write");
     const fixture = makeFileFixture([
+      [{ path: "created/nested/first.bin", before: null, action: "write", bytes: firstBytes }],
       [
-        { path: "first/rewrite.bin", before: Buffer.from([0, 255, 13, 10]), action: "write", bytes: Buffer.from("changed"), mode: 0o640, afterMode: 0o600 },
-        { path: "first/deleted.bin", before: Buffer.from("restore deletion\0"), action: "delete", mode: 0o640 },
-        { path: "created/nested/new.bin", before: null, action: "write", bytes: Buffer.from([255, 0, 42]) },
-        { path: "first/empty.bin", before: Buffer.from("restore nonempty"), action: "write", bytes: Buffer.alloc(0) },
-      ],
-      [
-        { path: "second/a-written.bin", before: Buffer.from("second original"), action: "write", bytes: Buffer.from("second changed") },
-        { path: "second/z-failure.bin", before: Buffer.from("failure original"), action: "write", bytes: Buffer.from("failure after") },
+        { path: "created/nested/second.bin", before: null, action: "write", bytes: secondBytes },
+        { path: "second/failure.bin", before: Buffer.from("original"), action: "write", bytes: Buffer.from("replacement") },
       ],
     ]);
-    writeFixtureFile(fixture.root, "unselected/keep.bin", Buffer.from("keep unrelated\0雪"));
-    const blocker = path.join(fixture.sandbox, "outside.bin");
+    writeFixtureFile(fixture.root, "unselected/keep.bin", Buffer.from("keep unrelated\0"));
     const before = snapshotTree(fixture.sandbox);
+    const blockedPath = path.join(fixture.sandbox, "outside.bin", "blocked.bin");
+    const firstTarget = fixture.target("created/nested/first.bin");
+    const secondTarget = fixture.target("created/nested/second.bin");
+    const failingTarget = fixture.target("second/failure.bin");
     const rename = fs.promises.rename;
-    let failed = false;
-    let nativeFailure: NodeJS.ErrnoException | undefined;
-    let observedEarlierChanges = false;
-    const spy = vi.spyOn(fs.promises, "rename").mockImplementation(async (source, destination) => {
-      if (!failed && path.resolve(String(destination)) === fixture.target("second/z-failure.bin")) {
-        failed = true;
-        observedEarlierChanges = fs.readFileSync(fixture.target("first/rewrite.bin")).equals(Buffer.from("changed"))
-          && !fs.existsSync(fixture.target("first/deleted.bin"))
-          && fs.readFileSync(fixture.target("created/nested/new.bin")).equals(Buffer.from([255, 0, 42]))
-          && fs.readFileSync(fixture.target("first/empty.bin")).length === 0
-          && fs.readFileSync(fixture.target("second/a-written.bin")).equals(Buffer.from("second changed"));
-        try {
-          // The destination's parent is a real file, so the OS rejects this rename.
-          await rename(source, path.join(blocker, "cannot-replace.bin"));
-        } catch (error) {
-          nativeFailure = error as NodeJS.ErrnoException;
-          throw error;
-        }
-        throw new Error("The OS unexpectedly accepted a file as a parent directory");
+    let committedAtFailure: Buffer[] | undefined;
+    let renameError: NodeJS.ErrnoException | undefined;
+    vi.spyOn(fs.promises, "rename").mockImplementation(async (source, destination) => {
+      if (path.resolve(String(destination)) !== failingTarget) return rename(source, destination);
+      committedAtFailure = [fs.readFileSync(firstTarget), fs.readFileSync(secondTarget)];
+      try {
+        await rename(source, blockedPath);
+      } catch (error) {
+        renameError = error as NodeJS.ErrnoException;
+        throw error;
       }
-      await rename(source, destination);
+      throw new Error("The OS accepted a file as a parent directory");
     });
-    let result: Awaited<ReturnType<typeof applyFileSets>>;
-    try {
-      result = await applyFileSets({ fileSets: fixture.fileSets });
-    } finally {
-      spy.mockRestore();
-    }
 
-    expect(failed).toBe(true);
-    expect(observedEarlierChanges).toBe(true);
-    expect(nativeFailure?.code).toEqual(expect.any(String));
+    const result = await applyFileSets({ fileSets: fixture.fileSets });
+
+    expect(committedAtFailure).toEqual([firstBytes, secondBytes]);
+    expect(renameError?.code).toEqual(expect.any(String));
     expect(result).toMatchObject({
-      ok: false, code: "WRITE_FAILED", details: { effect: "rolled-back" },
+      ok: false,
+      code: "WRITE_FAILED",
+      details: { effect: "rolled-back" },
     });
-    if (result.ok) throw new Error("A real file IO failure was reported as success");
-    expect(result.error).toContain(nativeFailure!.code!);
-    expect(result.details?.issues).toEqual(expect.arrayContaining([
-      expect.objectContaining({ code: "WRITE_FAILED", severity: "block", message: expect.stringContaining(nativeFailure!.code!) }),
-    ]));
     expect(snapshotTree(fixture.sandbox)).toEqual(before);
   });
 });

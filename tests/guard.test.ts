@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const forbiddenEffects = vi.hoisted(() => ({
@@ -63,14 +64,10 @@ vi.mock("node:child_process", async (importOriginal) => {
 });
 
 import { createCoreApi } from "../src/index.js";
-import {
-  evaluateWriteGuard,
-  type GuardDecision,
-} from "../src/orchestration/guard-decisions.js";
 
 const PROTECTED_REASON = "该路径只许经 AIT 命令写入；请通过 AIT create/revert/merge 等正式流程修改。";
-const ALLOW = Object.freeze<GuardDecision>({ decision: "allow", reason: null });
-const BLOCK = Object.freeze<GuardDecision>({ decision: "block", reason: PROTECTED_REASON });
+const allow = { ok: true, data: { decision: "allow", reason: null } };
+const block = { ok: true, data: { decision: "block", reason: PROTECTED_REASON } };
 
 function expectNoEffects(cwd: string, exitCode: number | string | null | undefined): void {
   expect(forbiddenEffects.fileWrites).toEqual([]);
@@ -84,39 +81,49 @@ beforeEach(() => {
   forbiddenEffects.processStarts.length = 0;
 });
 
-const moduleCases = Object.freeze([
-  { name: "public write path", toolName: "write", input: Object.freeze({ path: "project-docs/docs/不存在.md" }), expected: BLOCK },
-  { name: "public edit alias", toolName: "edit", input: Object.freeze({ file_path: "project-docs/.meta/状态.yaml" }), expected: BLOCK },
-  { name: "public Unicode version target", toolName: "write", input: Object.freeze({ target_file: "project-docs/versions/v0.21/空 格 Ω.md" }), expected: BLOCK },
-  { name: "public quoted shell redirect", toolName: "shell", input: Object.freeze({ cmd: "echo x > 'project-docs/docs/空 格.md'" }), expected: BLOCK },
-  { name: "public dynamic shell target", toolName: "shell", input: Object.freeze({ command: "echo x > $ROOT/project-docs/docs/file.md" }), expected: ALLOW },
-  { name: "public write outside the protected directory", toolName: "write", input: Object.freeze({ path: "project-docs/docs-copy/file.md" }), expected: ALLOW },
-  { name: "public unknown shape", toolName: "write", input: Object.freeze({ destination: "project-docs/docs/file.md" }), expected: ALLOW },
-] as const);
+const boundProjectName = "guard-project";
+const unmanagedWrite = Object.freeze({
+  toolName: "write",
+  input: Object.freeze({ path: "project-docs/docs-copy/file.md" }),
+});
+const protectedRedirect = Object.freeze({
+  toolName: "shell",
+  input: Object.freeze({ command: `echo x > '../${boundProjectName}/project-docs/docs/guard fixture.md'` }),
+});
 
 describe("quality_guard_tests", () => {
-  it("uses explicit in-memory fixtures with stable aliases and no cleanup scope", () => {
-    expect(new Set(moduleCases.map(({ name }) => name)).size).toBe(moduleCases.length);
-    expect(new Set(moduleCases.map(({ expected }) => expected.decision))).toEqual(new Set(["allow", "block"]));
-    expect(moduleCases.some(({ toolName, input }) => toolName === "write" && Object.hasOwn(input, "path"))).toBe(true);
-    expect(moduleCases.some(({ toolName, input }) => toolName === "edit" && Object.hasOwn(input, "file_path"))).toBe(true);
-    expect(moduleCases.some(({ toolName, input }) => toolName === "write" && Object.hasOwn(input, "target_file"))).toBe(true);
-    expect(moduleCases.some(({ toolName, input }) => toolName === "shell" && Object.hasOwn(input, "command"))).toBe(true);
-    expect(moduleCases.some(({ toolName, input }) => toolName === "shell" && Object.hasOwn(input, "cmd"))).toBe(true);
-    expect(Object.isFrozen(moduleCases)).toBe(true);
-    expect(moduleCases.every(({ input }) => Object.isFrozen(input))).toBe(true);
-    expectNoEffects(process.cwd(), process.exitCode);
+  it("uses frozen in-memory requests with own tool fields", () => {
+    expect(Object.isFrozen(unmanagedWrite)).toBe(true);
+    expect(Object.isFrozen(unmanagedWrite.input)).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(unmanagedWrite.input, "path")?.value).toEqual(expect.any(String));
+    expect(Object.isFrozen(protectedRedirect)).toBe(true);
+    expect(Object.isFrozen(protectedRedirect.input)).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(protectedRedirect.input, "command")?.value).toEqual(expect.any(String));
   });
 });
 
 describe("module_api_guard_guard_tests", () => {
-  it.each(moduleCases)("$name matches the internal pure decision without effects", ({ toolName, input, expected }) => {
+  it("returns the allow envelope synchronously for an unmanaged write without effects", () => {
     const cwd = process.cwd();
     const exitCode = process.exitCode;
-    const internal = evaluateWriteGuard({ projectRoot: cwd, cwd, toolName, input });
-    const actual = createCoreApi().guard.evaluate({ toolName, input });
-    expect(internal).toEqual(expected);
-    expect(actual).toEqual({ ok: true, data: expected });
+    expect(createCoreApi().guard.evaluate(unmanagedWrite)).toStrictEqual(allow);
+    expectNoEffects(cwd, exitCode);
+  });
+
+  it("resolves a protected redirect against the cwd captured when the client was created", () => {
+    const cwd = process.cwd();
+    const exitCode = process.exitCode;
+    const boundCwd = join(cwd, boundProjectName);
+    const otherCwd = join(boundCwd, "subdirectory");
+    const cwdSpy = vi.spyOn(process, "cwd").mockReturnValue(boundCwd);
+    try {
+      const client = createCoreApi();
+      cwdSpy.mockReturnValue(otherCwd);
+      expect(client.guard.evaluate(protectedRedirect)).toStrictEqual(block);
+      expect(createCoreApi().guard.evaluate(protectedRedirect)).toStrictEqual(allow);
+    } finally {
+      cwdSpy.mockRestore();
+    }
     expectNoEffects(cwd, exitCode);
   });
 });

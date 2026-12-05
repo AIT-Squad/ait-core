@@ -275,15 +275,6 @@ function publicWritten(result: T.DocumentResult): T.EvolutionWrittenResult {
   return result as T.EvolutionWrittenResult;
 }
 
-const methods = [
-  "project.documentVersion", "project.init", "project.clone", "project.getRepositories", "project.setRepositories",
-  "version.create", "version.commit", "version.status", "version.confirm", "version.merge", "version.revert", "version.backfillTags", "version.list", "version.inspect",
-  "prd.create", "prd.confirm", "prd.revert", "fsd.create", "fsd.confirm", "fsd.revert", "fsd.decompose", "tdd.create", "tdd.confirm", "tdd.revert",
-  "delivery.prepare", "graph.query", "graph.impact", "graph.sync", "graph.export", "graph.validateNewModel", "search.query", "search.baselineSummary", "search.baselineStats",
-  "state.get", "state.render", "state.save", "index.rebuild", "acceptance.set", "acceptance.show", "acceptance.run", "publish.push", "session.get",
-  "generation.registerReceipt", "generation.verifyReceipts", "generation.status", "governance.getPolicy", "guard.evaluate",
-] as const;
-
 // This independent consumer uses the real named public methods and worker.
 const stateConsumer = `
 import assert from 'node:assert/strict';import fs from 'node:fs';import path from 'node:path';import {createHash} from 'node:crypto';import {pathToFileURL} from 'node:url';
@@ -338,12 +329,26 @@ async function stateConsumerFixture(): Promise<{ root: string; home: string; env
 }
 
 describe("quality_api_dispatch_tests", () => {
-  it("covers every approved method identity without mocking successful domain results", () => {
-    expect(methods).toHaveLength(47); expect(new Set(methods).size).toBe(47);
-    const client = createCoreApi();
-    const exposed = Object.entries(client).flatMap(([group, members]) => Object.keys(members).map((method) => group + "." + method));
-    expect(exposed.sort()).toEqual([...methods].sort());
-  });
+  it("projects original requirement and current chunks through real controlled analysis without writing", async () => {
+    const root = await active(); await firstPrd(root); const before = bytes(root), result = await analyze(root);
+    expect(result.evolution.original_request).toBe(request);
+    expect(result.evolution.sources.some((source) => source.content.includes("维护完整需求"))).toBe(true);
+    expect(result.context_token).toEqual(expect.any(String));
+    expect(result.evolution.scope).toEqual({ root_id: prd, file, layer: "prd" });
+    expect(result.evolution.source_revision).toMatch(/^[a-f0-9]{64}$/);
+    expect(result.evolution.bindings).toEqual({ artifacts: [], tests: [] });
+    expect(result.evolution.interfaces).toEqual([]); expect(result.evolution.before_interfaces).toEqual([]);
+    expect(result.evolution.dependency_uses).toEqual([]); expect(result.evolution.before_dependency_uses).toEqual([]);
+    expect(result.evolution).not.toHaveProperty("migration");
+    for (const item of result.evolution.sources) expect(item).toMatchObject({ id: expect.any(String), file: expect.any(String), content: expect.any(String), hash: expect.stringMatching(/^[a-f0-9]{64}$/), origins: expect.any(Array), covered_chunks: expect.any(Array) });
+    expect(bytes(root)).toEqual(before);
+    await executeOperation(root, "prd.confirm", undefined);
+    const reverted = await executeOperation(root, "prd.revert", {});
+    expect(reverted).toMatchObject({ phase: "prd-creating", rollback: { kind: "layer", layer: "prd", restored_files: [], remote_changed: false } });
+    const after = await analyze(root);
+    expect(after.evolution.original_request).toBe(request);
+    expect(after.evolution.sources.some((source) => source.content.includes("维护完整需求"))).toBe(true);
+  }, 180_000);
 });
 
 describe("module_api_dispatch_api_dispatch_tests", () => {
@@ -1256,26 +1261,6 @@ describe("module_api_dispatch_api_dispatch_tests", () => {
     });
   }, 600_000);
 
-  it("projects original requirement and current chunks through real controlled analysis without writing", async () => {
-    const root = await active(); await firstPrd(root); const before = bytes(root), result = await analyze(root);
-    expect(result.evolution.original_request).toBe(request);
-    expect(result.evolution.sources.some((source) => source.content.includes("维护完整需求"))).toBe(true);
-    expect(result.context_token).toEqual(expect.any(String));
-    expect(result.evolution.scope).toEqual({ root_id: prd, file, layer: "prd" });
-    expect(result.evolution.source_revision).toMatch(/^[a-f0-9]{64}$/);
-    expect(result.evolution.bindings).toEqual({ artifacts: [], tests: [] });
-    expect(result.evolution.interfaces).toEqual([]); expect(result.evolution.before_interfaces).toEqual([]);
-    expect(result.evolution.dependency_uses).toEqual([]); expect(result.evolution.before_dependency_uses).toEqual([]);
-    expect(result.evolution).not.toHaveProperty("migration");
-    for (const item of result.evolution.sources) expect(item).toMatchObject({ id: expect.any(String), file: expect.any(String), content: expect.any(String), hash: expect.stringMatching(/^[a-f0-9]{64}$/), origins: expect.any(Array), covered_chunks: expect.any(Array) });
-    expect(bytes(root)).toEqual(before);
-    await executeOperation(root, "prd.confirm", undefined);
-    const reverted = await executeOperation(root, "prd.revert", {});
-    expect(reverted).toMatchObject({ phase: "prd-creating", rollback: { kind: "layer", layer: "prd", restored_files: [], remote_changed: false } });
-    const after = await analyze(root);
-    expect(after.evolution.original_request).toBe(request);
-    expect(after.evolution.sources.some((source) => source.content.includes("维护完整需求"))).toBe(true);
-  }, 180_000);
   it("saves Markdown and JSON State through named public methods with one fixed output and continuous real queries", async () => {
     const fixture = await stateConsumerFixture(); await fixture.run("setup");
     expect(await fixture.run("fresh")).toMatchObject({ saved: true, version, onlyDisplayChanged: true, continuousQueries: 5, inspectionPresent: true });

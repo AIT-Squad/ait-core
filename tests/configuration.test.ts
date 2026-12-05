@@ -7,9 +7,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createRequire, syncBuiltinESMExports } from "node:module";
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import {
   proposeLocalConfiguration,
@@ -26,9 +25,8 @@ import type {
   Sha256,
 } from "../src/protocol/types.js";
 import { applyFileSets } from "../src/transactions/mutations.js";
-import { readRepositories, writeRepositories, type SetRepositoriesInput } from "../src/init/repository-config.js";
+import { writeRepositories } from "../src/init/repository-config.js";
 
-const SHARED_RELATIVE = "project-docs/.meta/config.yaml";
 const LOCAL_RELATIVE = "project-docs/.meta/config.local.yaml";
 
 const temporaryRoots = new Set<string>();
@@ -204,18 +202,6 @@ async function executeProposal(
   return applyFileSets({ fileSets: [proposal.writes] });
 }
 
-async function withRepositoryFixture<T>(work: (input: { project: ProjectContext; home: string; target: string }) => Promise<T>): Promise<T> {
-  const fixture = makeFixture();
-  return work({
-    project: fixture.project,
-    home: fixture.root,
-    target: path.join(fixture.project.metaRoot, "repositories.yaml"),
-  });
-}
-function replaceRepositoryFixture(project: ProjectContext, value: SetRepositoriesInput) {
-  return writeRepositories({ project, value });
-}
-
 describe("quality_configuration_tests", () => {
   it("collects every planned run group and contains no disabled test modifiers", () => {
     const source = fs.readFileSync(fileURLToPath(import.meta.url), "utf8");
@@ -245,91 +231,9 @@ describe("quality_configuration_tests", () => {
     expect(fs.existsSync(first)).toBe(false);
     expect(fs.readFileSync(path.join(second, "owned.txt"), "utf8")).toBe("second");
   });
-
-  it("observes a real malformed source without writes or secret disclosure", async () => {
-    const fixture = makeFixture();
-    writeBytes(
-      fixture.sharedPath,
-      "private_token: CONFIGURATION_SECRET_SENTINEL\nbroken: [unterminated\n",
-    );
-    const before = treeSnapshot(fixture.root);
-
-    const failure = failureOf(
-      await readConfiguration({ project: fixture.project, profile: "spec-evolution/1" }),
-      "CONFIG_UNREADABLE",
-    );
-
-    expect(treeSnapshot(fixture.root)).toEqual(before);
-    expect(JSON.stringify(failure)).toContain("config.yaml");
-    expect(JSON.stringify(failure)).not.toContain("CONFIGURATION_SECRET_SENTINEL");
-  });
 });
 
 describe("module_configuration_configuration_tests", () => {
-  it("replaces complete repository configuration across A to B to A within one file", async () => {
-    await withRepositoryFixture(async ({ project, home, target }) => {
-      const a: SetRepositoriesInput = { hostUrl: path.join(home, "host A.git"), docsUrl: path.join(home, "docs A.git"), hostBranch: "host-A", docsBranch: "docs-A" };
-      const b: SetRepositoriesInput = { hostUrl: path.join(home, "host B.git"), docsUrl: path.join(home, "docs B.git") };
-      const initial = treeSnapshot(project.cwd);
-      expect(fs.existsSync(target)).toBe(false);
-
-      const first = dataOf(await replaceRepositoryFixture(project, a));
-      const firstBytes = fs.readFileSync(target);
-      const unchanged = treeSnapshot(project.cwd);
-      expect(await replaceRepositoryFixture(project, a)).toEqual({ ok: true, data: first });
-      expect(treeSnapshot(project.cwd)).toEqual(unchanged);
-      expect(fs.readFileSync(target)).toEqual(firstBytes);
-
-      const second = dataOf(await replaceRepositoryFixture(project, b));
-      expect(fs.readFileSync(target)).not.toEqual(firstBytes);
-      expect(second.repositories.host).not.toHaveProperty("branch");
-      expect(second.repositories.docs).not.toHaveProperty("branch");
-
-      const result = dataOf(await replaceRepositoryFixture(project, a));
-      expect(result.repositories).toEqual(first.repositories);
-      expect(fs.readFileSync(target)).toEqual(firstBytes);
-      expect(treeSnapshot(project.cwd).filter((entry) => entry.path !== "project-docs/.meta/repositories.yaml")).toEqual(initial);
-      expect(dataOf(await readRepositories({ project }))).toEqual(result);
-    });
-  });
-
-  it("reports a repository configuration write failure and preserves the previous bytes", async () => {
-    await withRepositoryFixture(async ({ project, home, target }) => {
-      const a = { hostUrl: path.join(home, "host A.git"), docsUrl: path.join(home, "docs A.git") };
-      const b = { hostUrl: path.join(home, "host B.git"), docsUrl: path.join(home, "docs B.git") };
-      dataOf(await replaceRepositoryFixture(project, a));
-      const beforeBytes = fs.readFileSync(target);
-      const before = treeSnapshot(project.cwd);
-      const mutableFs = createRequire(import.meta.url)("node:fs") as typeof fs;
-      const rename = mutableFs.renameSync.bind(mutableFs);
-      let failures = 0;
-      const fault = vi.spyOn(mutableFs, "renameSync").mockImplementation((from, to) => {
-        if (failures === 0 && pathIdentity(String(to)) === pathIdentity(target)) {
-          failures += 1;
-          throw Object.assign(new Error("controlled repository configuration write failure"), { code: "EIO" });
-        }
-        return rename(from, to);
-      });
-      try {
-        // io.ts imports native ESM fs exports; synchronize the installed CJS spy.
-        syncBuiltinESMExports();
-        const failure = failureOf(await replaceRepositoryFixture(project, b), "WRITE_FAILED");
-        expect(failure.details?.effect).toBe("none");
-        expect(failure.error).toContain("controlled repository configuration write failure");
-      } finally {
-        fault.mockRestore();
-        syncBuiltinESMExports();
-      }
-      expect(failures).toBe(1);
-      expect(fs.readFileSync(target)).toEqual(beforeBytes);
-      expect(treeSnapshot(project.cwd)).toEqual(before);
-
-      const result = dataOf(await replaceRepositoryFixture(project, b));
-      expect(result.repositories.host.url).toBe(b.hostUrl);
-      expect(dataOf(await readRepositories({ project }))).toEqual(result);
-    });
-  });
-
   it("v035_configuration_continuity reads, proposes, commits a finite file set, and rereads one coherent snapshot", async () => {
     const fixture = makeFixture();
     const sharedBytes = Buffer.from(
@@ -342,9 +246,12 @@ describe("module_configuration_configuration_tests", () => {
     );
     writeBytes(fixture.sharedPath, sharedBytes);
     writeBytes(fixture.localPath, localBytes);
-    dataOf(await replaceRepositoryFixture(fixture.project, {
-      hostUrl: path.join(fixture.root, "host.git"),
-      docsUrl: path.join(fixture.root, "docs.git"),
+    dataOf(await writeRepositories({
+      project: fixture.project,
+      value: {
+        hostUrl: path.join(fixture.root, "host.git"),
+        docsUrl: path.join(fixture.root, "docs.git"),
+      },
     }));
     const repositoriesPath = path.join(fixture.project.metaRoot, "repositories.yaml");
     const repositoriesBytes = fs.readFileSync(repositoriesPath);
@@ -407,12 +314,14 @@ describe("module_configuration_configuration_tests", () => {
         snapshot,
         patch: {
           acceptance_command: "npm run acceptance",
-          acceptanceCommand: "npm run acceptance",
           wrapperPath: "C:/ait/wrapper.cmd",
         },
         expectedFingerprint: snapshot.fingerprint,
       }),
     );
+    expect(validProposal.beforeFingerprint).toBe(snapshot.fingerprint);
+    expect(validProposal.changedKeys).toEqual(["acceptanceCommand", "acceptance_command", "wrapperPath"]);
+    expect(validProposal.writes.scope.root).toBe(fixture.project.cwd);
     const localWrite = onlyWrite(validProposal);
     expect(localWrite).toMatchObject({
       path: LOCAL_RELATIVE,
@@ -421,6 +330,7 @@ describe("module_configuration_configuration_tests", () => {
     const encodedLocal = decodedYaml(localWrite.bytes);
     expect(encodedLocal.acceptance_command).toBe("npm run acceptance");
     expect(encodedLocal).not.toHaveProperty("acceptanceCommand");
+    expect(encodedLocal).not.toHaveProperty("cliPath");
     expect(treeSnapshot(fixture.root)).toEqual(originalRoot);
     const result = dataOf(
       await executeProposal(fixture, "spec-evolution/1", validProposal),
@@ -433,11 +343,13 @@ describe("module_configuration_configuration_tests", () => {
     const reread = dataOf(
       await readConfiguration({ project: fixture.project, profile: "spec-evolution/1" }),
     );
-    expect(reread.fingerprint).toBe(validProposal.after.fingerprint);
+    expect(reread).toEqual(validProposal.after);
+    expect(reread.fingerprint).not.toBe(originalFingerprint);
     expect(reread.acceptanceCommand).toBe("npm run acceptance");
     expect(reread.acceptanceSource).toBe("local");
     expect(reread.effective).toMatchObject({
       teamValue: "shared",
+      machineValue: "old",
       unknown: { preserve: true },
       ordinary: { detail: { value: "local" }, items: ["three", "four"] },
       wrapperPath: "C:/ait/wrapper.cmd",
@@ -462,7 +374,7 @@ describe("module_configuration_configuration_tests", () => {
     expect(dataOf(await executeProposal(fixture, "spec-evolution/1", fallback)).changed)
       .toEqual([path.resolve(fixture.localPath)]);
     const fromShared = dataOf(await readConfiguration({ project: fixture.project, profile: "spec-evolution/1" }));
-    expect(fromShared.fingerprint).toBe(fallback.after.fingerprint);
+    expect(fromShared).toEqual(fallback.after);
     expect(fromShared.fingerprint).not.toBe(reread.fingerprint);
     expect(fromShared.acceptanceCommand).toBe("shared-run");
     expect(fromShared.acceptanceSource).toBe("shared");
@@ -475,34 +387,6 @@ describe("module_configuration_configuration_tests", () => {
     );
   });
 
-  it("resolves both command spellings per layer before applying local precedence and fallback", async () => {
-    const fixture = makeFixture();
-    const input = { project: fixture.project, profile: "spec-evolution/1" } as const;
-    const aliases = ["acceptance_command", "acceptanceCommand"];
-    for (const sharedAlias of aliases) {
-      for (const localAlias of aliases) {
-        writeBytes(fixture.sharedPath, `${sharedAlias}: '  shared-run  '\n`);
-        writeBytes(fixture.localPath, `${localAlias}: '  local-run  '\n`);
-        const before = treeSnapshot(fixture.root);
-        expect(dataOf(await readConfiguration(input))).toMatchObject({
-          acceptanceCommand: "local-run",
-          acceptanceSource: "local",
-        });
-        expect(treeSnapshot(fixture.root)).toEqual(before);
-      }
-    }
-
-    writeBytes(fixture.sharedPath, "acceptance_command: '  shared-run  '\nacceptanceCommand: shared-run\n");
-    for (const emptyCommand of ["null", "'   '"]) {
-      writeBytes(fixture.localPath, `acceptanceCommand: ${emptyCommand}\n`);
-      const before = treeSnapshot(fixture.root);
-      const snapshot = dataOf(await readConfiguration(input));
-      expect(snapshot.acceptanceCommand).toBe("shared-run");
-      expect(snapshot.acceptanceSource).toBe("shared");
-      expect(treeSnapshot(fixture.root)).toEqual(before);
-    }
-  });
-
   it("reports the damaged layer and rereads the original configuration after its bytes are restored", async () => {
     const fixture = makeFixture();
     const input = { project: fixture.project, profile: "spec-evolution/1" } as const;
@@ -513,20 +397,20 @@ describe("module_configuration_configuration_tests", () => {
     const original = treeSnapshot(fixture.root);
     const snapshot = dataOf(await readConfiguration(input));
 
-    for (const [target, relative, damage, restoredBytes] of [
-      [fixture.sharedPath, SHARED_RELATIVE, "acceptance_command: one\nacceptanceCommand: two\n", sharedBytes],
-      [fixture.localPath, LOCAL_RELATIVE, "broken: [unterminated\n", localBytes],
-    ] as const) {
-      writeBytes(target, damage);
-      const damaged = treeSnapshot(fixture.root);
-      const failure = failureOf(await readConfiguration(input), "CONFIG_UNREADABLE");
-      expect(failure.details).toMatchObject({ effect: "none", issues: [{ file: relative }] });
-      expect(treeSnapshot(fixture.root)).toEqual(damaged);
+    const secret = "CONFIGURATION_SECRET_SENTINEL";
+    const damagedBytes = Buffer.from(`private_token: ${secret}\nbroken: [unterminated\n`, "utf8");
+    writeBytes(fixture.localPath, damagedBytes);
+    const damaged = treeSnapshot(fixture.root);
+    const failure = failureOf(await readConfiguration(input), "CONFIG_UNREADABLE");
+    expect(failure.details).toMatchObject({ effect: "none", issues: [{ file: LOCAL_RELATIVE }] });
+    expect(JSON.stringify(failure)).not.toContain(secret);
+    expect(treeSnapshot(fixture.root)).toEqual(damaged);
 
-      writeBytes(target, restoredBytes);
-      expect(dataOf(await readConfiguration(input))).toEqual(snapshot);
-      expect(treeSnapshot(fixture.root)).toEqual(original);
-    }
+    writeBytes(fixture.localPath, localBytes);
+    expect(dataOf(await readConfiguration(input))).toEqual(snapshot);
+    expect(fs.readFileSync(fixture.sharedPath)).toEqual(sharedBytes);
+    expect(fs.readFileSync(fixture.localPath)).toEqual(localBytes);
+    expect(treeSnapshot(fixture.root)).toEqual(original);
   });
 
   it("rejects an independently changed shared source before local writes", async () => {

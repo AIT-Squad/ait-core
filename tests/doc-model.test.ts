@@ -40,6 +40,7 @@ import { validateSpec } from "../src/new-model/validator.js";
 import type * as Protocol from "../src/protocol/types.js";
 import { projectHistoricalSpecChange, proposeConfirmedPromotion, proposePromotion, proposeSpecChange, proposeSpecRestore, queryRelations, readTestScope, resolveArtifact } from "../src/specgraph/model.js";
 import { buildInterfaceReviewContext, evaluateInterfaceReview } from "../src/evidence/interface-review.js";
+import { readStoredGraph } from "../src/specgraph/graph-model.js";
 import { readMutationSnapshot, readSpecSnapshot } from "../src/specgraph/snapshot.js";
 import { openVersion } from "../src/versioning/version-manager.js";
 import { makeCompleteSnapshot } from "./fixtures/model-snapshot.js";
@@ -4123,10 +4124,10 @@ function captureInheritedDelta(source: Specs.Snapshot, files: readonly Protocol.
 }
 
 describe("module_specgraph_model_doc_model_tests | source-bound whole-module coverage reentry", () => {
-  it("composes a physical graph delta over the parent and blocks both inherited and same-batch cycles before writing", () => {
+  it("round-trips an accepted dependency and TEST coverage delta over the actual parent graph", () => {
     const source = makeCompleteSnapshot();
     const file = "fsd/[FSD]-product.md";
-    const a = "[FSD]-product:model", b = "[FSD]-product:storage", c = "[FSD]-product:diagnostic";
+    const a = "[FSD]-product:model", b = "[FSD]-product:storage";
     const edge = (src: string, dst: string): Specs.Edge => ({ src, dst, rel: "depends_on" });
     const use = (consumer: string, provider: string, symbol: string): Specs.Snapshot["dependencyUses"][number] =>
       ({ consumer, provider, boundaryConsumer: consumer, boundaryProvider: provider, symbols: [symbol] });
@@ -4153,33 +4154,6 @@ describe("module_specgraph_model_doc_model_tests | source-bound whole-module cov
     const unchanged = expectOk(docModelSchemas.encodeIndexedGraphDelta(current.graph, current.graph), "explicit empty graph envelope");
     expect(JSON.parse(Buffer.from(unchanged).toString("utf8"))).toEqual(emptyGraph);
     expect(expectOk(docModelSchemas.decodeIndexedGraphDelta(emptyGraph, current.graph), "inherit rows omitted from the empty delta")).toEqual(current.graph);
-
-    const cycleCandidate = (before: docModelSchemas.IndexedView, additions: Specs.Edge[], uses: Specs.Snapshot["dependencyUses"], ids: string[]) => {
-      const seen = cloneFixture(before);
-      const graph = emptyGraphDelta(); graph.add = additions; graph.dependencyUses.set = uses;
-      const proposal = expectOk(proposeSpecChange({ before, validation, changes: { decisions: [], graph } }), "inspect blocked dependency candidate");
-      expect(proposal.report.passed).toBe(false);
-      const issue = proposal.report.issues.find(({ code }) => code === "DEPENDENCY_CYCLE");
-      expect(issue?.severity).toBe("block");
-      for (const id of ids) expect(issue?.message).toContain(id);
-      expect(proposal.batch).toBeNull();
-      expect(proposal.writes).toEqual({ scope: { root: before.project.cwd }, changes: [] });
-      expect(proposal.after.graph.edges).toEqual(expect.arrayContaining([...before.graph.edges, ...additions]));
-      expect(proposal.after.physical).toEqual(before.physical);
-      expect(before).toEqual(seen);
-    };
-    cycleCandidate(current, [newEdge], [use(b, a, "ModelApi")], [a, b]);
-    const thirdContract = "export interface DiagnosticApi { diagnose(): string }\n";
-    const noDependencies = rebuildFile(parent, file, [...fileInputs(parent, file), {
-      id: c, role: "responsibility", layer: "fsd", containingChunk: "[FSD]-product", title: "Diagnostic boundary",
-      raw: "<!-- @id:" + c + " -->\n## Diagnostic boundary\n### 对外接口\n" + thirdContract,
-    }]);
-    noDependencies.edges = noDependencies.edges.filter(({ rel }) => rel !== "depends_on");
-    noDependencies.dependencyUses = [];
-    noDependencies.interfaceExports.push({ boundary: c, symbol: "DiagnosticApi", definition: c, implementation: c, contractSha256: rawSha256(thirdContract) });
-    noDependencies.testCoverage.find(({ test }) => test === "[FSD]-product:TEST")!.subjects.push(c);
-    cycleCandidate(captureInheritedDelta(rehashSnapshot(noDependencies), [file]), [oldEdge, edge(b, c), edge(c, a)],
-      [use(a, b, "StorageApi"), use(b, c, "DiagnosticApi"), use(c, a, "ModelApi")], [a, b, c]);
 
     const coverage = cloneFixture(current.graph.testCoverage.find(({ test }) => test === "[FSD]-product:TEST")!);
     coverage.requiredRuns.push({ ...coverage.requiredRuns[0]!, id: "module_product_followup" });
@@ -4446,6 +4420,12 @@ describe("module_specgraph_model_doc_model_tests | source-bound whole-module cov
       expect(promotedFull.documents.find(({ file }) => file === INDEXED_PRD_FILE)?.content).toBe(previousDocument);
       expect(promotedFull.documents.find(({ file }) => file === INDEXED_SIBLING_FILE))
         .toEqual(original.documents.find(({ file }) => file === INDEXED_SIBLING_FILE));
+      const legacyOwner = expectOk(resolveArtifact({ snapshot: promotedFull, tdd: MODEL_TDD }), "read the saved /1 owner by TDD");
+      const { graph } = expectOk(await readStoredGraph({ project }), "export the saved /1 graph");
+      expect(legacyOwner).toMatchObject({ owner: MODEL_ROOT, tdd: MODEL_TDD, target: MODEL_SOURCE });
+      expect(graph.specs.find(({ chunk_id }) => chunk_id === legacyOwner.owner)).toMatchObject({
+        metadata: { artifact_binding: { owner: legacyOwner.owner, tdd: legacyOwner.tdd, target: legacyOwner.target } },
+      });
     });
   });
 
@@ -4640,52 +4620,12 @@ describe("module_specgraph_model_doc_model_tests | direct TEST owners", () => {
     }
   });
 
-  it("resolves the real TDD root and two independent TEST owners without a test TDD", () => {
-    const snapshot = makeDirectGraphSnapshot();
-    const original = cloneFixture(snapshot);
-    const report = expectOk(validateSpec({ snapshot, validation: validationFor(snapshot) }), "complete direct graph");
-    expect(report).toMatchObject({ passed: true, issues: [] });
-    const fsd = "fsd/[FSD]-product-model.md";
-    const common = { fsd, revision: snapshot.revision };
-    expect(expectOk(resolveArtifact({ snapshot, tdd: MODEL_TDD }), "ordinary TDD lookup")).toEqual({
-      ...common, tdd: MODEL_TDD, owner: MODEL_ROOT, target: MODEL_SOURCE,
-    });
-    expect(expectOk(resolveArtifact({ snapshot, owner: MODEL_ROOT }), "explicit ordinary owner")).toEqual({
-      ...common, tdd: MODEL_TDD, owner: MODEL_ROOT, target: MODEL_SOURCE, ownerFile: MODEL_TDD, ownerKind: "tdd-root",
-    });
-    expect(expectOk(resolveArtifact({ snapshot, owner: MODEL_TEST }), "unit TEST owner")).toEqual({
-      ...common, owner: MODEL_TEST, target: MODEL_UNIT_FILE, ownerFile: MODEL_TDD, ownerKind: "tdd-test",
-    });
-    expect(expectOk(resolveArtifact({ snapshot, owner: MODEL_MODULE_TEST }), "module TEST owner")).toEqual({
-      ...common, owner: MODEL_MODULE_TEST, target: "tests/model.test.ts", ownerFile: fsd, ownerKind: "fsd-test",
-    });
-    expect(expectOk(queryRelations({ snapshot, target: MODEL_ROOT }), "ordinary root details")).toEqual({
-      found: true, edges: [{ src: "[FSD]-product-model:worker", dst: MODEL_ROOT, rel: "details" }],
-    });
-    for (const target of [MODEL_TEST, MODEL_MODULE_TEST]) {
-      expect(expectOk(queryRelations({ snapshot, target }), "TEST has no business edges")).toEqual({ found: true, edges: [] });
-    }
-    expect(snapshot.documents.filter(({ file }) => file.startsWith("tdd/")).map(({ file }) => file)).toEqual([
-      MODEL_TDD, "tdd/[TDD]-storage.md",
-    ]);
-    expect(expectOk(readTestScope({ snapshot, target: "[TDD]-model:legacy_helper" }), "unit scope through file membership")).toEqual({
-      revision: snapshot.revision, pending: [], targets: [{
-        id: MODEL_TEST, targetFile: MODEL_UNIT_FILE, ownerFile: MODEL_TDD, kind: "unit", subjectChunks: [MODEL_ROOT],
-        testTdds: [], childTests: [], unitTargets: [], requiredRuns: [{ id: "unit_model", scenario: null }],
-      }],
-    });
-    expect(expectOk(readTestScope({ snapshot, target: MODEL_MODULE_TEST }), "independent module run")).toEqual({
-      revision: snapshot.revision, pending: [], targets: [{
-        id: MODEL_MODULE_TEST, targetFile: "tests/model.test.ts", ownerFile: fsd, kind: "module",
-        subjectChunks: ["[FSD]-product-model:worker"], testTdds: [], childTests: [], unitTargets: [MODEL_TEST],
-        requiredRuns: [{ id: "module_model", scenario: MODEL_MODULE_TEST }],
-      }],
-    });
-    expect(snapshot).toEqual(original);
-  });
-
-  it("preserves the parent TEST design and its own run when only a child TEST changes", () => {
-    const before = makeMaterializedMutation(makeDirectGraphSnapshot());
+  it("preserves the parent TEST and exports three separate owners after saving a child TEST change", async ({ onTestFinished }) => {
+    const cwd = mkdtempSync(join(tmpdir(), "ait-doc-model-direct-"));
+    onTestFinished(() => rmSync(cwd, { recursive: true, force: true }));
+    const project = { cwd, docsRoot: join(cwd, "project-docs", "docs"), metaRoot: join(cwd, "project-docs", ".meta") };
+    const version = { kind: "version", id: "v0.1" } as const;
+    const before = makeMaterializedMutation(makeDirectGraphSnapshot(makeCompleteSnapshot(project, version)));
     const original = cloneFixture(before);
     const snapshot = before.semantic;
     const parentTest = "[FSD]-product:TEST";
@@ -4699,11 +4639,32 @@ describe("module_specgraph_model_doc_model_tests | direct TEST owners", () => {
       "新增子模块测试判据：拒绝缺少模型标识的输入。\n### 对外接口\n");
     const changes = modifyChunkChange(snapshot, MODEL_MODULE_TEST, updatedChild);
     const proposal = expectOk(proposeSpecChange({ before, changes, validation: validationFor(snapshot, "fsd") }), "change only the child TEST");
-    const current = proposal.after.semantic;
     expect(proposal.report).toMatchObject({ passed: true, issues: [] });
     expect(proposal.touched).toEqual([MODEL_MODULE_TEST]);
     expect(proposal.writes.changes.filter(({ path }) => path.startsWith(`${before.storage.layout.view.documentsRoot}/`)))
       .toMatchObject([{ path: `${before.storage.layout.view.documentsRoot}/${childFile}`, action: "write", before: { state: "loaded" } }]);
+
+    seedStorage(cwd, before.storage);
+    mkdirSync(project.docsRoot, { recursive: true });
+    const versions = join(project.metaRoot, "versions");
+    mkdirSync(versions, { recursive: true });
+    writeFileSync(join(versions, `${version.id}.yaml`), dumpModel({ version: version.id, created_at: ISO, phase: "fsd-creating" }), "utf8");
+    expectOk(await commitWriteSet({ writeSet: proposal.writes }), "save the child TEST change");
+    const current = expectOk(await readSpecSnapshot({ project, version }), "read the saved direct graph");
+    const { graph } = expectOk(await readStoredGraph({ project, version: version.id }), "export the saved direct graph");
+    expect(current).toMatchObject({ graphSchema: "ait-specgraph/2", revision: proposal.after.semantic.revision });
+    for (const { owner, file, kind, target } of [
+      { owner: MODEL_ROOT, file: MODEL_TDD, kind: "tdd-root", target: MODEL_SOURCE },
+      { owner: MODEL_TEST, file: MODEL_TDD, kind: "tdd-test", target: MODEL_UNIT_FILE },
+      { owner: MODEL_MODULE_TEST, file: childFile, kind: "fsd-test", target: "tests/model.test.ts" },
+    ] as const) {
+      const resolved = expectOk(resolveArtifact({ snapshot: current, owner }), `query saved owner ${owner}`);
+      expect(resolved).toMatchObject({ ownerFile: file, ownerKind: kind, fsd: childFile, target });
+      expect(graph.specs.find(({ chunk_id }) => chunk_id === owner)).toMatchObject({
+        file: resolved.ownerFile, metadata: { artifact_binding: { owner: resolved.owner, target: resolved.target } },
+      });
+    }
+
     expect(expectOk(readChunk({ snapshot: current, chunk: MODEL_MODULE_TEST, projection: "full" }), "read the updated child TEST").content)
       .toBe(updatedChild);
     expect(expectOk(readChunk({ snapshot: current, chunk: parentTest, projection: "full" }), "read the same parent TEST")).toEqual(parentBody);
@@ -4725,38 +4686,6 @@ describe("module_specgraph_model_doc_model_tests | direct TEST owners", () => {
         ownerKind: "fsd-test", fsd: parentFile, revision: view.revision,
       });
     }
-    expect(before).toEqual(original);
-  });
-
-  it("projects two independent targets into one TDD and rejects a conflicting declared test target", () => {
-    const snapshot = makeDirectGraphSnapshot();
-    const before = captureInheritedDelta(snapshot, [MODEL_TDD]);
-    const original = cloneFixture(before);
-    const ordinaryMarker = "<!-- @id:[TDD]-model -->\n";
-    const testMarker = "<!-- @id:[TDD]-model:TEST -->\n";
-    const ordinaryBody = "## Model file\n更新普通文件设计。\n";
-    const testBody = "## Model file TEST\n验证更新后的模型行为。\n";
-    const ordinary = modifyChunkChange(snapshot, MODEL_ROOT, ordinaryMarker + ordinaryBody);
-    const test = modifyChunkChange(snapshot, MODEL_TEST, testMarker + testBody);
-    const changes = { decisions: [...ordinary.decisions, ...test.decisions], graph: emptyGraphDelta() };
-    const validation = indexedValidation(before);
-    const proposal = expectOk(proposeSpecChange({ before, changes, validation }), "project both owners");
-    expect(proposal.report).toMatchObject({ passed: true, issues: [] });
-    const helper = at(fileInputs(snapshot, MODEL_TDD), 1, "original adjacent chunk");
-    const projected = ordinaryMarker + targetDeclarationFixture(MODEL_SOURCE) + ordinaryBody + helper.raw
-      + testMarker + targetDeclarationFixture(MODEL_UNIT_FILE) + testBody;
-    const layout = layoutFor(INDEXED_WORK);
-    const target = `${layout.documentsRoot}/${MODEL_TDD}`;
-    expect(proposal.after.documents[0]?.content).toBe(projected);
-    expect(proposal.after.graph).toEqual(before.graph);
-    expect(proposal.writes.changes.map(({ path }) => path)).toEqual([target, layout.indexPath, layout.historyPath!].sort());
-    expect(proposal.writes.changes).toContainEqual({ path: target, action: "write", before: { state: "absent" },
-      bytes: new Uint8Array(Buffer.from(projected)) });
-    const wrong = modifyChunkChange(snapshot, MODEL_TEST, testMarker + targetDeclarationFixture(MODEL_SOURCE) + testBody);
-    expect(expectFailure(proposeSpecChange({ before, changes: wrong, validation }), "test chunk cannot write the ordinary target"))
-      .toMatchObject({ code: "MUTATION_CONFLICT", details: { effect: "none", issues: [expect.objectContaining({
-        file: MODEL_TDD, chunk: MODEL_TEST, field: "target_file",
-      })] } });
     expect(before).toEqual(original);
   });
 

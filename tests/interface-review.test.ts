@@ -1253,140 +1253,42 @@ describe("quality_interface_review_tests", () => {
 });
 
 describe("module_review_interface_review_tests", () => {
-  it.each([
-    {
-      name: "an old request fingerprint", code: "INTERFACE_REVIEW_STALE" as const,
-      issueCode: "INTERFACE_REVIEW_STALE",
-      mutate: (submission: InterfaceReviewSubmission) => { submission.requestFingerprint = "0".repeat(64); },
-    },
-    {
-      name: "an old target fingerprint", code: "INTERFACE_REVIEW_STALE" as const,
-      issueCode: "INTERFACE_REVIEW_STALE",
-      mutate: (submission: InterfaceReviewSubmission) => { findItem(submission, CONSUMER).sourceFingerprint = "0".repeat(64); },
-    },
-    {
-      name: "an unknown anchor", code: "INTERFACE_REVIEW_INVALID" as const,
-      issueCode: "INTERFACE_REVIEW_SOURCE_UNKNOWN",
-      mutate: (submission: InterfaceReviewSubmission) => { findItem(submission, CONSUMER).checks[0]!.anchors[0]!.sourceId = "unknown-duplicate-anchor"; },
-    },
-    {
-      name: "an out-of-range anchor", code: "INTERFACE_REVIEW_INVALID" as const,
-      issueCode: "INTERFACE_REVIEW_ANCHOR_OUT_OF_RANGE",
-      mutate: (submission: InterfaceReviewSubmission) => { findItem(submission, CONSUMER).scenarios[0]!.basis[0]!.endLine = 1_000_000; },
-    },
-    {
-      name: "a missing D19 criterion", code: "INTERFACE_REVIEW_INVALID" as const,
-      issueCode: "INTERFACE_REVIEW_CRITERIA_INCOMPLETE",
-      mutate: (submission: InterfaceReviewSubmission) => { findItem(submission, CONSUMER).checks.pop(); },
-    },
-    {
-      name: "invalid scenario JSON", code: "INTERFACE_REVIEW_INVALID" as const,
-      issueCode: "INTERFACE_REVIEW_SCENARIO_INPUT_INVALID",
-      mutate: (submission: InterfaceReviewSubmission) => { findItem(submission, CONSUMER).scenarios[0]!.inputJson = "{invalid"; },
-    },
-    {
-      name: "an unresolved decision", code: "INTERFACE_REVIEW_BLOCKED" as const,
-      issueCode: "INTERFACE_REVIEW_CONCLUSION_BLOCKED",
-      mutate: (submission: InterfaceReviewSubmission) => {
-        const check = findItem(submission, CONSUMER).checks[0]!;
-        check.verdict = "blocked";
-        check.rationale = "The consumer entry still omits the initialization order needed by its caller.";
-      },
-    },
-  ])("still checks $name before treating an existing valid review as a duplicate", async ({ mutate, code, issueCode }) => {
-    const fixture = makeRegistryFixture();
-    const reviewContext = buildContext(makeReviewSnapshot(fixture.project));
-    const original = makeSubmission(reviewContext);
-    await persistReviewSubmission(fixture, reviewContext, original);
-    const originalRecords = expectOk(await readInterfaceReviewRecords({
-      project: fixture.project, version: VERSION_ID,
-    }), "read persisted review before retry").records;
-    const submission = clone(original);
-    submission.mutationId = "review-invalid-duplicate";
-    mutate(submission);
-    const failed = expectFailure(evaluateInterfaceReview({
-      context: reviewContext, existing: originalRecords, submission,
-    }), code);
-    expect(failed.details?.issues).toEqual(expect.arrayContaining([
-      expect.objectContaining({ code: issueCode, severity: "block" }),
-    ]));
-  });
+  it("reports a duplicate unselected chunk at its parsed line in the real review source", async () => {
+    await withReviewLifecycle(async ({ project }) => {
+      const snapshot = await reviewSemantic(project);
+      const targetChunks = [CONSUMER];
+      const selection = expectOk(buildInterfaceReviewContext({ snapshot, existing: [], targetChunks }), "read the selected review from intact FSD");
+      expect(selection.targets.map(({ target_chunk }) => target_chunk)).toEqual(targetChunks);
 
-  it.each([
-    {
-      name: "missing shared source document",
-      code: "SOURCE_MISSING" as const,
-      field: "snapshot.documents",
-      message: `snapshot chunk ${SHARED_TYPES_ROOT} has no complete document snapshot`,
-      mutate: (snapshot: Specs.Snapshot) => {
-        snapshot.documents = snapshot.documents.filter((document) => document.file !== SHARED_TYPES_FILE);
-      },
-    },
-    {
-      name: "mismatched document hash",
-      code: "SOURCE_INVALID" as const,
-      field: "snapshot.documents",
-      message: `snapshot document ${SHARED_TYPES_FILE} SHA-256 does not match its bytes`,
-      mutate: (snapshot: Specs.Snapshot) => {
-        snapshot.documents.find((document) => document.file === SHARED_TYPES_FILE)!.sha256 = "0".repeat(64);
-      },
-    },
-    {
-      name: "mismatched captured document range",
-      code: "SOURCE_INVALID" as const,
-      field: `snapshot.documents.${SHARED_TYPES_FILE}.chunks[0]`,
-      message: `snapshot range ${SHARED_TYPES_ROOT} SHA-256 does not match its bytes`,
-      mutate: (snapshot: Specs.Snapshot) => {
-        snapshot.documents.find((document) => document.file === SHARED_TYPES_FILE)!.chunks[0]!.endByte -= 1;
-      },
-    },
-    {
-      name: "mismatched shared chunk hash",
-      code: "SOURCE_INVALID" as const,
-      field: `snapshot.documents.${SHARED_TYPES_FILE}.chunks[1]`,
-      message: `snapshot range ${SHARED_TYPE} does not match its chunk source`,
-      mutate: (snapshot: Specs.Snapshot) => {
-        snapshot.chunks.find((chunk) => chunk.id === SHARED_TYPE)!.source.sha256 = "0".repeat(64);
-      },
-    },
-  ])("rejects $name without delivering a reduced review context", ({ mutate, code, field, message }) => {
-    const snapshot = clone(makeSharedTypeReviewSnapshot());
-    const originalRevision = snapshot.revision;
-    // Corruption must reach the reviewer with the revision of its real source,
-    // rather than fail while trying to hash a new valid fixture beforehand.
-    mutate(snapshot);
-    const failed = expectFailure(buildInterfaceReviewContext({ snapshot, existing: [] }), code);
-    expect(snapshot.revision).toBe(originalRevision);
-    expect(failed.details?.issues).toEqual([{ code, severity: "block", field, message }]);
-  });
+      const corrupt = clone(snapshot);
+      const document = corrupt.documents.find(({ file }) => file === FSD_FILE)!;
+      const original = corrupt.chunks.find(({ id }) => id === EMPTY_INTERFACE)!;
+      const range = document.chunks.at(-1)!;
+      const lastChunk = corrupt.chunks.find(({ id }) => id === range.id)!;
+      expect(range.endByte).toBe(Buffer.byteLength(document.content, "utf8"));
+      const duplicateLine = document.content.split("\n").length;
+      const duplicate = chunkRaw(EMPTY_INTERFACE, "Duplicate internal responsibility", "### 对外接口\n");
 
-
-  it("scopes review targets without weakening their public contract evidence", () => {
-    const snapshot = makeSharedTypeReviewSnapshot();
-    const full = buildContext(snapshot);
-    const selected = expectOk(buildInterfaceReviewContext({
-      snapshot, existing: [], targetChunks: [CHILD_CONSUMER],
-    }), "build a selected child interface review");
-    expect(selected).toMatchObject({ protocol: "interface-review/1", version: VERSION_ID, rule_version: "D19/1" });
-    expect(selected.targets.map(({ target_chunk }) => target_chunk)).toEqual([CHILD_CONSUMER]);
-    expect(selected.targets).toEqual(full.targets.filter(({ target_chunk }) => target_chunk === CHILD_CONSUMER));
-    expect(selected.targets[0]!.criteria).toEqual(CRITERIA);
-    expect(selected.sources).toEqual(expect.arrayContaining([
-      expect.objectContaining({ chunk_id: CHILD_CONSUMER, file: CHILD_CONSUMER_FILE, content: expect.stringContaining("childCall") }),
-      expect.objectContaining({ chunk_id: SHARED_TYPE, file: SHARED_TYPES_FILE, content: expect.stringContaining("metadata: { labels: string[]; retry: false | { maximum: number } };") }),
-    ]));
-    expect(new Set(selected.sources.map(({ source_id }) => source_id)).size).toBe(selected.sources.length);
-
-    const skipped = expectOk(buildInterfaceReviewContext({ snapshot, existing: [], targetChunks: [] }), "select no review targets");
-    expect(skipped).toMatchObject({ targets: [], sources: [] });
-    const empty = expectOk(buildInterfaceReviewContext({
-      snapshot, existing: [], targetChunks: [EMPTY_INTERFACE],
-    }), "select a legal empty interface");
-    expect(empty.targets).toEqual([]);
-
-    for (const targetChunks of [[CHILD_CONSUMER, CHILD_CONSUMER], [PRD_ROOT], ["[FSD]-unknown_module"]]) {
-      expectFailure(buildInterfaceReviewContext({ snapshot, existing: [], targetChunks }), "USAGE_ERROR");
-    }
+      // Keep captured bytes and ranges consistent so the Markdown parser sees the duplicate ID.
+      document.content += duplicate;
+      document.sha256 = sha256(document.content);
+      lastChunk.content += duplicate;
+      lastChunk.source.sha256 = sha256(lastChunk.content);
+      range.endByte = Buffer.byteLength(document.content, "utf8");
+      range.sha256 = lastChunk.source.sha256;
+      const failure = expectFailure(buildInterfaceReviewContext({
+        snapshot: rehashSnapshot(corrupt), existing: [], targetChunks,
+      }), "SPEC_INVALID");
+      expect(failure.details?.issues).toEqual([{
+        code: "CHUNK_ID_DUPLICATE",
+        severity: "block",
+        file: FSD_FILE,
+        chunk: EMPTY_INTERFACE,
+        field: "id",
+        line: duplicateLine,
+        message: `Duplicate chunk id ${EMPTY_INTERFACE}; first declared on line ${original.startLine}.`,
+      }]);
+    });
   });
 
   it("requires located review evidence before confirming and re-reads the actual accepted version and targets", async () => {
@@ -1423,6 +1325,24 @@ describe("module_review_interface_review_tests", () => {
         }
       }
       expect(new Set(records.map(({ record_fingerprint }) => record_fingerprint)).size).toBe(records.length);
+
+      const existing = expectOk(evaluateInterfaceReview({ context, existing: records }), "verify accepted reviews before resubmission");
+      expect(existing.status).toMatchObject({ state: "valid", valid_targets: [CONSUMER, PROVIDER], issues: [] });
+      const invalid = clone(submission);
+      invalid.mutationId = "review-invalid-duplicate";
+      const itemIndex = invalid.items.findIndex(({ targetChunk }) => targetChunk === CONSUMER);
+      const basis = findItem(invalid, CONSUMER).scenarios[0]!.basis[0]!;
+      const source = context.sources.find(({ source_id }) => source_id === basis.sourceId)!;
+      basis.endLine = source.content.split("\n").length + 1;
+      const rejected = expectFailure(evaluateInterfaceReview({ context, existing: records, submission: invalid }), "INTERFACE_REVIEW_INVALID");
+      expect(rejected.details?.issues).toEqual(expect.arrayContaining([expect.objectContaining({
+        code: "INTERFACE_REVIEW_ANCHOR_OUT_OF_RANGE",
+        severity: "block",
+        chunk: CONSUMER,
+        field: `input.submission.items[${itemIndex}].scenarios[0].basis[0]`,
+      })]));
+      expect(expectOk(await readInterfaceReviewRecords({ project, version: VERSION_ID }), "re-read accepted records after the invalid resubmission").records).toEqual(records);
+      expect(expectOk(await readRecords({ project, version: VERSION_ID, kind: "review" }), "re-read the original review ledger after rejection")).toEqual(ledger);
     }, false, async ({ project }, context) => {
       const identity = expectOk(await readVersionIdentity({ project, version: VERSION_ID }), "capture version before review");
       const missing = expectFailure(await confirmLayer({ project, layer: "fsd" }), "INTERFACE_REVIEW_REQUIRED");

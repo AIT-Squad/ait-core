@@ -160,6 +160,13 @@ describe("unit_atomic_io", () => {
     expect(await readBytes({ scope: { root }, path: "../outside.bin" }))
       .toMatchObject({ ok: false, code: "INVALID_PATH" });
 
+    const emptyRange = { startByte: 0, endByte: 0 };
+    const emptyBytes = new Uint8Array(0);
+    expect(await readBytes({ scope: { root }, path: "empty.bin", range: emptyRange })).toEqual({
+      ok: true,
+      data: { state: "loaded", bytes: emptyBytes, sha256: rawSha256(emptyBytes) },
+    });
+
     const range = { startByte: 0, endByte: 2 };
     expect(await readBytes({ scope: { root }, path: "missing.bin", range }))
       .toEqual({ ok: true, data: { state: "absent" } });
@@ -181,6 +188,10 @@ describe("unit_atomic_io", () => {
     const suffix = Buffer.from("后\r\n## Neighbor\r\n", "utf8");
     const contents = Buffer.concat([prefix, selected, suffix]);
     fs.writeFileSync(target, contents);
+    expect(await readBytes({ scope: { root }, path: file })).toEqual({
+      ok: true,
+      data: { state: "loaded", bytes: new Uint8Array(contents), sha256: rawSha256(contents) },
+    });
 
     // Both boundaries are inside UTF-8 characters.
     const range = { startByte: prefix.length - 1, endByte: prefix.length + selected.length + 1 };
@@ -226,6 +237,14 @@ describe("unit_atomic_io", () => {
       expect(await readBytes({ scope: { root }, path: file, range: { startByte: eof, endByte: eof } }))
         .toEqual({ ok: true, data: { state: "loaded", bytes: empty, sha256: rawSha256(empty) } });
       expect(reads).toHaveLength(callsForSelectedBytes);
+
+      const lastByte = contents.subarray(eof - 1);
+      expect(await readBytes({ scope: { root }, path: file, range: { startByte: eof - 1, endByte: eof } }))
+        .toEqual({
+          ok: true,
+          data: { state: "loaded", bytes: new Uint8Array(lastByte), sha256: rawSha256(lastByte) },
+        });
+      expect(reads.slice(callsForSelectedBytes)).toEqual([{ position: eof - 1, length: 1, bytesRead: 1 }]);
       expect(wholeFileRead).not.toHaveBeenCalled();
       expect(handleReadFiles).toEqual([]);
     } finally {
@@ -257,7 +276,7 @@ describe("unit_atomic_io", () => {
     type ByteRange = NonNullable<Parameters<typeof readBytes>[0]["range"]>;
     for (const range of malformed) {
       expect(await readBytes({ scope: { root }, path: file, range: range as ByteRange }))
-        .toMatchObject({ ok: false, code: "USAGE_ERROR" });
+        .toMatchObject({ ok: false, code: "USAGE_ERROR", details: { issues: [{ field: "range" }] } });
     }
 
     const beyondEof = contents.length + 1;
@@ -482,29 +501,58 @@ describe("unit_atomic_io", () => {
 
   it("reports a selected rename failure and restores only this call's changed files", async () => {
     const firstBefore = Buffer.from("first-before\r\n\0雪", "utf8");
+    const firstAfter = Buffer.from("first-after\r\n雪", "utf8");
     const deletedBefore = Buffer.from([0, 255, 65]);
+    const newAfter = Buffer.alloc(0);
     const lastBefore = Buffer.from("last-before");
     const fixture = makeWriteSetFixture([
-      { path: "a-rewrite.bin", before: firstBefore, action: "write", bytes: Buffer.from("first-after"), mode: 0o640 },
-      { path: "b-delete.bin", before: deletedBefore, action: "delete" },
-      { path: "c-new-empty.bin", before: null, action: "write", bytes: Buffer.alloc(0) },
+      {
+        path: "a-rewrite.bin", before: firstBefore, action: "write", bytes: firstAfter,
+        mode: 0o640, afterMode: 0o600,
+      },
+      { path: "b-delete.bin", before: deletedBefore, action: "delete", mode: 0o664 },
+      { path: "c-new-empty.bin", before: null, action: "write", bytes: newAfter, afterMode: 0o640 },
       { path: "d-fail.bin", before: lastBefore, action: "write", bytes: Buffer.from("last-after") },
     ]);
     const unrelated = Buffer.from("unselected bytes\r\n\0", "utf8");
     fs.writeFileSync(fixture.target("unselected.bin"), unrelated);
-    const originalMode = fs.statSync(fixture.target("a-rewrite.bin")).mode & 0o7777;
+    const originalFiles = ["a-rewrite.bin", "b-delete.bin", "d-fail.bin", "unselected.bin"];
+    const modeOf = (file: string) => fs.statSync(fixture.target(file)).mode & 0o7777;
+    const originalModes = originalFiles.map(modeOf);
+    const scope = fixture.writeSet.scope;
+    const firstFile = { scope, path: "./a-rewrite.bin" };
+    const original = await readBytes(firstFile);
+    expect(original).toEqual({
+      ok: true,
+      data: { state: "loaded", bytes: new Uint8Array(firstBefore), sha256: rawSha256(firstBefore) },
+    });
+
+    const observeChanges = async () => ({
+      rewritten: await readBytes(firstFile),
+      deleted: await readBytes({ scope, path: "b-delete.bin" }),
+      created: await readBytes({ scope, path: "c-new-empty.bin" }),
+      rewrittenMode: modeOf("a-rewrite.bin"),
+      createdMode: modeOf("c-new-empty.bin"),
+    });
     const originalRename = mutableFs.promises.rename;
-    let injected = false;
+    let atFailure: Awaited<ReturnType<typeof observeChanges>> | undefined;
     const replacement = async (source: fs.PathLike, destination: fs.PathLike): Promise<void> => {
-      if (!injected && path.resolve(String(destination)) === path.resolve(fixture.target("d-fail.bin"))) {
-        injected = true;
+      if (atFailure === undefined && path.resolve(String(destination)) === path.resolve(fixture.target("d-fail.bin"))) {
+        atFailure = await observeChanges();
         throw injectedIoError("EIO", "rename-selected-target");
       }
       await Reflect.apply(originalRename, mutableFs.promises, [source, destination]);
     };
     const result = await withPatchedPromiseFs("rename", replacement,
       () => commitWriteSet({ writeSet: fixture.writeSet }));
-    expect(injected).toBe(true);
+    expect(atFailure).toMatchObject({
+      rewritten: { ok: true, data: { state: "loaded", bytes: new Uint8Array(firstAfter), sha256: rawSha256(firstAfter) } },
+      deleted: { ok: true, data: { state: "absent" } },
+      created: { ok: true, data: { state: "loaded", bytes: new Uint8Array(newAfter), sha256: rawSha256(newAfter) } },
+    });
+    if (process.platform !== "win32") {
+      expect(atFailure).toMatchObject({ rewrittenMode: 0o600, createdMode: 0o640 });
+    }
     expect(mutableFs.promises.rename).toBe(originalRename);
     expect(result).toMatchObject({
       ok: false,
@@ -516,15 +564,15 @@ describe("unit_atomic_io", () => {
         })]),
       },
     });
+    expect(await readBytes(firstFile)).toEqual(original);
     expect(fs.readFileSync(fixture.target("a-rewrite.bin"))).toEqual(firstBefore);
     expect(fs.readFileSync(fixture.target("b-delete.bin"))).toEqual(deletedBefore);
     expect(fs.existsSync(fixture.target("c-new-empty.bin"))).toBe(false);
     expect(fs.readFileSync(fixture.target("d-fail.bin"))).toEqual(lastBefore);
     expect(fs.readFileSync(fixture.target("unselected.bin"))).toEqual(unrelated);
-    expect(fs.readdirSync(fixture.root).sort())
-      .toEqual(["a-rewrite.bin", "b-delete.bin", "d-fail.bin", "unselected.bin"]);
+    expect(fs.readdirSync(fixture.root).sort()).toEqual(originalFiles);
     if (process.platform !== "win32") {
-      expect(fs.statSync(fixture.target("a-rewrite.bin")).mode & 0o7777).toBe(originalMode);
+      expect(originalFiles.map(modeOf)).toEqual(originalModes);
     }
   });
 });

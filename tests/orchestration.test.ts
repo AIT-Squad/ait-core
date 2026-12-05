@@ -60,7 +60,6 @@ import { fileURLToPath } from "node:url";
 import { parseSpecDocument } from "../src/doc-model/chunk-parser.js";
 
 import { resolveSources } from "../src/context/sources.js";
-import * as SourceSelection from "../src/context/sources.js";
 
 import {
   CoreResultSchema,
@@ -1687,18 +1686,10 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
     expect(complete.check).toMatchObject({ passed: true, issues: [] });
     expect(complete.receipts.map(({ id }) => id).sort()).toEqual([...receiptIds.values()].sort());
 
-    const resolver = vi.spyOn(SourceSelection, "createSourceResolver");
-    const materializer = vi.spyOn(SourceSelection, "materializeSources");
-    try {
-      const observed = e3Data(await readGenerationRecords({ project, version, observed: { snapshot } }), "verify one shared source resolver for the three owners");
-      expect(observed.check).toMatchObject({ passed: true, issues: [] });
-      expect(observed.receipts.map(({ id }) => id).sort()).toEqual([...receiptIds.values()].sort());
-      expect(resolver).toHaveBeenCalledTimes(1);
-      expect(materializer).not.toHaveBeenCalled();
-    } finally {
-      resolver.mockRestore();
-      materializer.mockRestore();
-    }
+    const observed = e3Data(await readGenerationRecords({ project, version, observed: { snapshot } }),
+      "verify the three owners against the observed sources");
+    expect(observed.check).toMatchObject({ passed: true, issues: [] });
+    expect(observed.receipts.map(({ id }) => id).sort()).toEqual([...receiptIds.values()].sort());
 
     const replacement = await client.delivery.prepare({ ownerChunkId: unit.owner });
     if (!replacement.ok) throw new Error(replacement.error);

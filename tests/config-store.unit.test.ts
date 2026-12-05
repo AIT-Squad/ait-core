@@ -187,6 +187,8 @@ describe("unit_config_store", () => {
     expect(current.effective).toEqual({});
     expect(current.acceptanceCommand).toBeNull();
     expect(current.acceptanceSource).toBeNull();
+    expect(legacy.acceptanceCommand).toBeNull();
+    expect(legacy.acceptanceSource).toBeNull();
     expect(current.configuredPolicy).toEqual(defaultPolicy());
     expect(current.strictCore).toBe(true);
     expect(legacy.strictCore).toBe(false);
@@ -317,76 +319,122 @@ describe("unit_config_store", () => {
     expect(legacy.fingerprint).not.toBe(reread.fingerprint);
   });
 
-  it.each([
-    ["acceptance_command", "acceptance_command"],
-    ["acceptance_command", "acceptanceCommand"],
-    ["acceptanceCommand", "acceptance_command"],
-    ["acceptanceCommand", "acceptanceCommand"],
-  ] as const)(
-    "resolves cross-layer aliases before applying local precedence (%s over %s)",
-    async (localKey, sharedKey) => {
-      const fixture = makeFixture();
-      writeBytes(fixture.sharedPath, `${sharedKey}: '  shared-run  '\n`);
-      writeBytes(fixture.localPath, `${localKey}: '  local-run  '\n`);
-      const snapshot = dataOf(
-        await readConfiguration({ project: fixture.project, profile: "legacy-v019" }),
-      );
-      expect(snapshot.acceptanceCommand).toBe("local-run");
-      expect(snapshot.acceptanceSource).toBe("local");
-    },
-  );
+  describe.each(["legacy-v019", "spec-evolution/1"] as const)(
+    "acceptance command resolution (%s)",
+    (profile) => {
+      const originalShared = "# shared comment\r\nacceptance_command: shared-run\r\n";
+      const originalLocal = "acceptanceCommand: local-run\nwrapperPath: C:/ait/wrapper.cmd\n";
 
-  it.each([
-    "''",
-    "'   '",
-    "null",
-  ])("treats a local %s command as fallback to the shared command", async (localValue) => {
-    const fixture = makeFixture();
-    writeBytes(fixture.sharedPath, "acceptance_command: shared-run\n");
-    writeBytes(fixture.localPath, `acceptanceCommand: ${localValue}\n`);
-    const snapshot = dataOf(
-      await readConfiguration({ project: fixture.project, profile: "legacy-v019" }),
-    );
-    expect(snapshot.acceptanceCommand).toBe("shared-run");
-    expect(snapshot.acceptanceSource).toBe("shared");
-  });
+      it.each([
+        ["acceptance_command", "acceptance_command"],
+        ["acceptance_command", "acceptanceCommand"],
+        ["acceptanceCommand", "acceptance_command"],
+        ["acceptanceCommand", "acceptanceCommand"],
+      ] as const)(
+        "resolves cross-layer aliases before applying local precedence (%s over %s)",
+        async (localKey, sharedKey) => {
+          const fixture = makeFixture();
+          writeBytes(fixture.sharedPath, `${sharedKey}: '  shared-run  '\n`);
+          writeBytes(fixture.localPath, `${localKey}: '  local-run  '\n`);
+          const before = treeSnapshot(fixture.root);
+          const snapshot = dataOf(await readConfiguration({ project: fixture.project, profile }));
+          expect(snapshot.acceptanceCommand).toBe("local-run");
+          expect(snapshot.acceptanceSource).toBe("local");
+          expect(treeSnapshot(fixture.root)).toEqual(before);
+        },
+      );
 
-  it.each(["config.yaml", "config.local.yaml"])(
-    "accepts equal trimmed aliases in %s without changing source bytes",
-    async (fileName) => {
-      const fixture = makeFixture();
-      const target = path.join(fixture.project.metaRoot, fileName);
-      const bytes = Buffer.from(
-        "acceptance_command: '  npm test  '\nacceptanceCommand: npm test\n",
-        "utf8",
+      it.each(["''", "'   '", "null"])(
+        "treats a local %s command as fallback to the shared command",
+        async (localValue) => {
+          const fixture = makeFixture();
+          writeBytes(fixture.localPath, `acceptanceCommand: ${localValue}\n`);
+          for (const sharedYaml of [
+            "acceptance_command: shared-run\n",
+            "acceptance_command: '  shared-run  '\nacceptanceCommand: shared-run\n",
+          ]) {
+            writeBytes(fixture.sharedPath, sharedYaml);
+            const before = treeSnapshot(fixture.root);
+            const snapshot = dataOf(await readConfiguration({ project: fixture.project, profile }));
+            expect(snapshot.acceptanceCommand).toBe("shared-run");
+            expect(snapshot.acceptanceSource).toBe("shared");
+            expect(treeSnapshot(fixture.root)).toEqual(before);
+          }
+        },
       );
-      writeBytes(target, bytes);
-      const before = treeSnapshot(fixture.root);
-      const snapshot = dataOf(
-        await readConfiguration({ project: fixture.project, profile: "legacy-v019" }),
-      );
-      expect(snapshot.acceptanceCommand).toBe("npm test");
-      expect(treeSnapshot(fixture.root)).toEqual(before);
-      expect(fs.readFileSync(target)).toEqual(bytes);
-    },
-  );
 
-  it.each(["config.yaml", "config.local.yaml"])(
-    "rejects conflicting aliases in %s even when the other layer is healthy",
-    async (fileName) => {
-      const fixture = makeFixture();
-      writeBytes(fixture.sharedPath, "acceptance_command: shared-run\n");
-      writeBytes(fixture.localPath, "acceptanceCommand: local-run\n");
-      writeBytes(
-        path.join(fixture.project.metaRoot, fileName),
-        "acceptance_command: python-run\nacceptanceCommand: node-run\n",
+      it.each([
+        [SHARED_RELATIVE, "shared"],
+        [LOCAL_RELATIVE, "local"],
+      ] as const)(
+        "accepts equal trimmed aliases in %s without changing source bytes",
+        async (file, source) => {
+          const fixture = makeFixture();
+          const target = path.join(fixture.root, file);
+          const bytes = Buffer.from(
+            "acceptance_command: '  npm test  '\nacceptanceCommand: npm test\n",
+            "utf8",
+          );
+          writeBytes(target, bytes);
+          const before = treeSnapshot(fixture.root);
+          const snapshot = dataOf(await readConfiguration({ project: fixture.project, profile }));
+          expect(snapshot.acceptanceCommand).toBe("npm test");
+          expect(snapshot.acceptanceSource).toBe(source);
+          expect(treeSnapshot(fixture.root)).toEqual(before);
+          expect(fs.readFileSync(target)).toEqual(bytes);
+        },
       );
-      const before = treeSnapshot(fixture.root);
-      failureOf(
-        await readConfiguration({ project: fixture.project, profile: "legacy-v019" }),
-        "CONFIG_UNREADABLE",
+
+      const aliasConflict = "acceptance_command: one\nacceptanceCommand: two\n";
+      const malformedYaml = "broken: [unterminated\n";
+      const secret = "fixture-secret-config-value";
+      const malformedWithSecret = `token: ${secret}\n${malformedYaml}`;
+
+      it.each([
+        { caseName: "conflicting aliases", file: SHARED_RELATIVE, damage: aliasConflict },
+        { caseName: "conflicting aliases", file: LOCAL_RELATIVE, damage: aliasConflict },
+        { caseName: "corrupt YAML with a secret", file: SHARED_RELATIVE, damage: malformedWithSecret },
+        { caseName: "corrupt YAML with a secret", file: LOCAL_RELATIVE, damage: malformedWithSecret },
+        { caseName: "corrupt YAML", file: LOCAL_RELATIVE, damage: malformedYaml },
+      ])(
+        "reports $caseName in $file even when the other layer is healthy",
+        async ({ file, damage }) => {
+          const fixture = makeFixture();
+          const input = { project: fixture.project, profile };
+          writeBytes(fixture.sharedPath, originalShared);
+          writeBytes(fixture.localPath, originalLocal);
+          const original = treeSnapshot(fixture.root);
+          const snapshot = dataOf(await readConfiguration(input));
+
+          const target = path.join(fixture.root, file);
+          const originalBytes = fs.readFileSync(target);
+          writeBytes(target, damage);
+          const damaged = treeSnapshot(fixture.root);
+          const failure = failureOf(await readConfiguration(input), "CONFIG_UNREADABLE");
+          expect(failure.details).toMatchObject({ effect: "none", issues: [{ file }] });
+          expect(JSON.stringify(failure)).not.toContain(secret);
+          expect(treeSnapshot(fixture.root)).toEqual(damaged);
+
+          writeBytes(target, originalBytes);
+          expect(dataOf(await readConfiguration(input))).toEqual(snapshot);
+          expect(treeSnapshot(fixture.root)).toEqual(original);
+        },
       );
-      expect(treeSnapshot(fixture.root)).toEqual(before);
+
+      it("observes a real malformed source without writes or secret disclosure", async () => {
+        const fixture = makeFixture();
+        const secret = "CONFIGURATION_SECRET_SENTINEL";
+        writeBytes(fixture.sharedPath, `private_token: ${secret}\nbroken: [unterminated\n`);
+        const before = treeSnapshot(fixture.root);
+        const failure = failureOf(
+          await readConfiguration({ project: fixture.project, profile }),
+          "CONFIG_UNREADABLE",
+        );
+        expect(failure.details).toMatchObject({ effect: "none", issues: [{ file: SHARED_RELATIVE }] });
+        expect(JSON.stringify(failure)).toContain("config.yaml");
+        expect(JSON.stringify(failure)).not.toContain(secret);
+        expect(treeSnapshot(fixture.root)).toEqual(before);
+      });
     },
   );
 
@@ -408,29 +456,6 @@ describe("unit_config_store", () => {
       );
       const file = fileName === "config.yaml" ? SHARED_RELATIVE : LOCAL_RELATIVE;
       expect(failure.details?.issues).toContainEqual(expect.objectContaining({ file, field: key }));
-    },
-  );
-
-  it.each(["config.yaml", "config.local.yaml"])(
-    "does not let a healthy layer hide corrupt YAML in %s",
-    async (fileName) => {
-      const fixture = makeFixture();
-      writeBytes(fixture.sharedPath, "acceptance_command: shared-run\n");
-      writeBytes(fixture.localPath, "acceptanceCommand: local-run\n");
-      const secret = "fixture-secret-config-value";
-      writeBytes(
-        path.join(fixture.project.metaRoot, fileName),
-        `token: ${secret}\nbroken: [unterminated\n`,
-      );
-      const before = treeSnapshot(fixture.root);
-      const failure = failureOf(
-        await readConfiguration({ project: fixture.project, profile: "spec-evolution/1" }),
-        "CONFIG_UNREADABLE",
-      );
-      const file = fileName === "config.yaml" ? SHARED_RELATIVE : LOCAL_RELATIVE;
-      expect(failure.details?.issues).toContainEqual(expect.objectContaining({ file }));
-      expect(JSON.stringify(failure)).not.toContain(secret);
-      expect(treeSnapshot(fixture.root)).toEqual(before);
     },
   );
 

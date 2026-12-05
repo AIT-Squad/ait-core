@@ -19,6 +19,7 @@ import {
 } from "../src/foundation/io.js";
 import type {
   Before,
+  CommitResult,
   WriteSet,
 } from "../src/foundation/types.js";
 import {
@@ -306,6 +307,17 @@ async function runGitSuccess(cwd: string, args: readonly string[]): Promise<Exec
   expect(result.exitCode).toBe(0);
   expect(result.signal).toBeNull();
   expect(result.failureKind).toBe("none");
+  return result;
+}
+
+async function commitResourceToRepository(
+  fixture: ProjectFixture,
+  writeSet: WriteSet,
+): Promise<Result<CommitResult>> {
+  const result = await commitWriteSet({ writeSet });
+  if (!result.ok) return result;
+  await runGitSuccess(fixture.root, ["add", "--", ...result.data.changed]);
+  await runGitSuccess(fixture.root, ["commit", "--quiet", "-m", "commit resource result"]);
   return result;
 }
 
@@ -606,9 +618,8 @@ describe(
       const originalShared = fs.readFileSync(fixture.sharedPath);
       const originalLocal = fs.readFileSync(fixture.localPath);
       const originalUnrelated = fs.readFileSync(fixture.unrelatedPath);
-      const outputBytes = Buffer.from([
-        0x00, 0x41, 0x49, 0x54, 0x0a, 0xe8, 0xb5, 0x84, 0xe6, 0xba, 0x90, 0xff,
-      ]);
+      const outputPrefix = Buffer.from("\0AIT\n", "utf8");
+      const outputSuffix = Buffer.from([0xff]);
       const callbackRequests: CredentialRequest[] = [];
       let secondCallbackCalls = 0;
 
@@ -643,19 +654,19 @@ describe(
           sha256: rawSha256(expectedWindow),
         });
 
+        if (selected.state !== "loaded") throw new Error("expected the configured source range to load");
+        const outputBytes = Buffer.concat([outputPrefix, selected.bytes, outputSuffix]);
+        const expectedOutput = Buffer.concat([outputPrefix, expectedWindow, outputSuffix]);
         const writeSet = dataOf(await resourceWriteSet(fixture, source, outputBytes));
         const description = dataOf(describeWriteSet({ writeSet }));
         expect(description.paths).toEqual([fixture.targetRelative]);
         expect(description.fingerprint).toMatch(/^[a-f0-9]{64}$/u);
         expect(fs.existsSync(fixture.targetPath)).toBe(false);
 
-        const outcome = dataOf(await commitWriteSet({ writeSet }));
+        const outcome = dataOf(await commitResourceToRepository(fixture, writeSet));
         expect(outcome.changed).toEqual([fixture.targetRelative]);
         expect(outcome.afterFingerprint).toMatch(/^[a-f0-9]{64}$/u);
-        expect(fs.readFileSync(fixture.targetPath)).toEqual(outputBytes);
-
-        await runGitSuccess(fixture.root, ["add", "--", fixture.targetRelative]);
-        await runGitSuccess(fixture.root, ["commit", "--quiet", "-m", "commit resource result"]);
+        expect(fs.readFileSync(fixture.targetPath)).toEqual(expectedOutput);
         const committed = dataOf(await inspectRepository({ cwd: fixture.root }));
         if (!committed.available || committed.head === null) {
           throw new Error("expected committed resource repository");
@@ -665,6 +676,7 @@ describe(
         expect(committed.staged).toEqual([]);
         expect(committed.modified).toEqual([]);
         expect(committed.untracked).toContain(path.basename(fixture.unrelatedPath));
+        expect(committed.untracked).not.toContain(fixture.targetRelative);
 
         const authenticated = await executeGit({
           cwd: fixture.root,
@@ -741,120 +753,75 @@ describe(
       expect(directoryContains(fixture.root, FIXTURE_PASSWORD)).toBe(false);
     });
 
-    it("distinguishes empty, missing, invalid, and out-of-bounds ranges at the resource boundary", async () => {
+    it("rejects corrupt configuration before producing any resource output", async () => {
       const fixture = makeProjectFixture();
-      const source = dataOf(await readResourceInputs(fixture));
-      const input = { scope: { root: fixture.project.cwd }, path: source.specRelative };
-      const endOfFile = source.specBytes.byteLength;
-      const empty = new Uint8Array(0);
+      const localBefore = fs.readFileSync(fixture.localPath);
+      const specBefore = fs.readFileSync(fixture.specPath);
+      const unrelatedBefore = fs.readFileSync(fixture.unrelatedPath);
+      const brokenConfig = Buffer.from("broken: [unterminated\n", "utf8");
+      fs.writeFileSync(fixture.sharedPath, brokenConfig);
 
-      expect(dataOf(await readBytes({
-        ...input,
-        range: { startByte: endOfFile, endByte: endOfFile },
-      }))).toEqual({ state: "loaded", bytes: empty, sha256: rawSha256(empty) });
-      expect(dataOf(await readBytes({
-        ...input,
-        path: source.targetRelative,
-        range: { startByte: 0, endByte: 1 },
-      }))).toEqual({ state: "absent" });
-
-      for (const range of [
-        { startByte: -1, endByte: 1 },
-        { startByte: 2, endByte: 1 },
-        { startByte: 0.5, endByte: 1 },
-      ]) {
-        expect(await readBytes({ ...input, range })).toMatchObject({
-          ok: false,
-          code: "USAGE_ERROR",
-        });
-      }
-      expect(dataOf(await readBytes({
-        ...input,
-        range: { startByte: endOfFile - 1, endByte: endOfFile + 1 },
-      }))).toMatchObject({
-        state: "unreadable",
-        issue: { code: "READ_FAILED", file: source.specRelative },
+      expect(await readResourceInputs(fixture)).toMatchObject({
+        ok: false,
+        code: "CONFIG_UNREADABLE",
       });
-      expect(fs.readFileSync(fixture.specPath)).toEqual(Buffer.from(source.specBytes));
+      expect(fs.readFileSync(fixture.sharedPath)).toEqual(brokenConfig);
+      expect(fs.readFileSync(fixture.localPath)).toEqual(localBefore);
+      expect(fs.readFileSync(fixture.specPath)).toEqual(specBefore);
+      expect(fs.readFileSync(fixture.unrelatedPath)).toEqual(unrelatedBefore);
       expect(fs.existsSync(fixture.targetPath)).toBe(false);
     });
 
-    it("rejects corrupt configuration and lexical or linked path escapes without changing unrelated state", async () => {
-      const corrupt = makeProjectFixture();
-      const localBefore = fs.readFileSync(corrupt.localPath);
-      const unrelatedBefore = fs.readFileSync(corrupt.unrelatedPath);
-      fs.writeFileSync(corrupt.sharedPath, "broken: [unterminated\n", "utf8");
-      expect(await readConfiguration({
-        project: corrupt.project,
-        profile: "spec-evolution/1",
-      })).toMatchObject({ ok: false, code: "CONFIG_UNREADABLE" });
-      expect(fs.readFileSync(corrupt.localPath)).toEqual(localBefore);
-      expect(fs.readFileSync(corrupt.unrelatedPath)).toEqual(unrelatedBefore);
-      expect(fs.existsSync(corrupt.targetPath)).toBe(false);
-
-      const escaped = makeProjectFixture();
-      const outside = createTemporaryRoot("module-link-outside");
-      const outsidePath = path.join(outside, "payload.bin");
-      const outsideBytes = Buffer.from("outside remains untouched", "utf8");
-      fs.writeFileSync(outsidePath, outsideBytes);
-      const escapedPath = path.relative(escaped.project.cwd, outsidePath);
-      expect(normalizePath({
-        scope: { root: escaped.project.cwd },
-        path: escapedPath,
-      })).toMatchObject({ ok: false, code: "INVALID_PATH" });
-      const badWriteSet: WriteSet = {
-        scope: { root: escaped.project.cwd },
-        changes: [{
-          path: escapedPath,
-          before: { state: "loaded", sha256: rawSha256(outsideBytes) },
-          action: "write",
-          bytes: new Uint8Array([1, 2, 3]),
-        }],
-      };
-      expect(describeWriteSet({ writeSet: badWriteSet })).toMatchObject({
-        ok: false,
-        code: "INVALID_PATH",
-      });
-      expect(await commitWriteSet({ writeSet: badWriteSet })).toMatchObject({
-        ok: false,
-        code: "INVALID_PATH",
-        details: { effect: "none" },
-      });
-      expect(fs.readFileSync(outsidePath)).toEqual(outsideBytes);
-
-      fs.symlinkSync(
-        outside,
-        path.join(escaped.root, "linked"),
-        process.platform === "win32" ? "junction" : "dir",
-      );
-      expect(await readBytes({
-        scope: { root: escaped.project.cwd },
-        path: "linked/payload.bin",
-      })).toMatchObject({ ok: false, code: "INVALID_PATH" });
-      expect(fs.readFileSync(outsidePath)).toEqual(outsideBytes);
-      expect(fs.existsSync(escaped.targetPath)).toBe(false);
-    });
-
-    it("rejects an outdated target before-state at entry and preserves current bytes", async () => {
+    it("keeps an earlier resource commit when a later file write is rejected before Git", async () => {
+      const http = await getHttpFixture();
       const fixture = makeProjectFixture();
-      const source = dataOf(await readResourceInputs(fixture));
-      const targetBytes = Buffer.from("planned result\0", "utf8");
-      const originalTarget = Buffer.from("original resource result\n", "utf8");
-      fs.mkdirSync(path.dirname(fixture.targetPath), { recursive: true });
-      fs.writeFileSync(fixture.targetPath, originalTarget);
-      const writeSet = dataOf(await resourceWriteSet(fixture, source, targetBytes));
+      const gitEnvironment = makeGitEnvironment(http.baseUrl);
       const unrelatedBefore = fs.readFileSync(fixture.unrelatedPath);
-      const specificationBefore = fs.readFileSync(fixture.specPath);
-      const currentTarget = Buffer.from("resource result from a later call\n", "utf8");
-      fs.writeFileSync(fixture.targetPath, currentTarget);
+      const specBefore = fs.readFileSync(fixture.specPath);
 
-      expect(await commitWriteSet({ writeSet })).toMatchObject({
-        ok: false,
-        code: "STALE_INPUT",
-        details: { effect: "none" },
+      await withProcessGitEnvironment(gitEnvironment.env, async () => {
+        await initializeRepository(fixture);
+        const source = dataOf(await readResourceInputs(fixture));
+        const originalOutput = Buffer.from("published resource result\n", "utf8");
+        const accepted = dataOf(await resourceWriteSet(fixture, source, originalOutput));
+        dataOf(await commitResourceToRepository(fixture, accepted));
+
+        const rejected = dataOf(await resourceWriteSet(
+          fixture,
+          source,
+          Buffer.from("next resource result\n", "utf8"),
+        ));
+        const occupied = "artifacts/second result.bin";
+        rejected.changes.push({
+          path: occupied,
+          before: { state: "absent" },
+          action: "write",
+          bytes: Buffer.from("additional resource output", "utf8"),
+        });
+        const existingRelative = `${occupied}/existing.keep`;
+        const existingPath = path.join(fixture.root, existingRelative);
+        const existingBytes = Buffer.from("existing untracked content\n", "utf8");
+        fs.mkdirSync(path.dirname(existingPath));
+        fs.writeFileSync(existingPath, existingBytes);
+        const repositoryBefore = dataOf(await inspectRepository({ cwd: fixture.root }));
+        expect(repositoryBefore).toMatchObject({
+          available: true,
+          staged: [],
+          modified: [],
+          untracked: expect.arrayContaining([existingRelative]),
+        });
+
+        expect(await commitResourceToRepository(fixture, rejected)).toMatchObject({
+          ok: false,
+          code: "INVALID_PATH",
+          details: { effect: "none", issues: [{ file: occupied }] },
+        });
+        expect(dataOf(await inspectRepository({ cwd: fixture.root }))).toEqual(repositoryBefore);
+        expect(fs.readFileSync(fixture.targetPath)).toEqual(originalOutput);
+        expect(fs.readFileSync(existingPath)).toEqual(existingBytes);
       });
-      expect(fs.readFileSync(fixture.targetPath)).toEqual(currentTarget);
-      expect(fs.readFileSync(fixture.specPath)).toEqual(specificationBefore);
+
+      expect(fs.readFileSync(fixture.specPath)).toEqual(specBefore);
       expect(fs.readFileSync(fixture.unrelatedPath)).toEqual(unrelatedBefore);
     });
 

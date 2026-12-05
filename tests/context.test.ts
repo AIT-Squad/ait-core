@@ -12,6 +12,7 @@ import { join, resolve, sep } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  createSourceResolver,
   materializeSources,
   resolveSources,
   selectDiscussionTargets,
@@ -792,6 +793,7 @@ function layoutFor(
 function emptyMutation(
   project: Protocol.ProjectContext,
   version: Protocol.VersionRef,
+  graphSchema?: Specs.Snapshot["graphSchema"],
 ): Specs.MutationSnapshot {
   const profileBytes = new Uint8Array(Buffer.from(
     '{"basedOnVersion":null,"profile":"spec-evolution/1","schema":"ait-project-profile/1"}\n',
@@ -800,6 +802,7 @@ function emptyMutation(
   const profileSha = sha256(profileBytes);
   const layout = layoutFor(version);
   const emptySemantic = rehashSnapshot({
+    ...(graphSchema === undefined ? {} : { graphSchema }),
     profile: "spec-evolution/1",
     project: clone(project),
     version: canonicalVersion(version),
@@ -1302,128 +1305,69 @@ function directContextFixture(options: { childCriteria?: string; parentResult?: 
 
 type ContextItem = Extract<ReturnType<typeof buildGenerationContext>, { ok: true }>["data"]["items"][number];
 
-function expectDirectPrdChanges(items: ContextItem[], fixture: ReturnType<typeof directContextFixture>): void {
-  const selected = items.filter((item) => item.source.file === PRD_FILE);
-  expect(selected).toHaveLength(3);
-  for (const [view, chunk] of [["before", fixture.prdChanges[0]!.before!], ["current", fixture.prdChanges[0]!.after],
-    ["current", fixture.prdChanges[1]!.after]] as const) {
-    expect(selected).toContainEqual(expect.objectContaining({ view, source: chunk.source, content: chunk.content,
-      projection: "full", coveredChunks: [], roles: expect.arrayContaining(["requirement"]) }));
-  }
-}
-
-function expectNoDirectNavigationBody(items: ContextItem[], navigation: readonly string[]): void {
-  for (const id of navigation) {
-    expect(items.some((item) => item.source.chunk === id || item.coveredChunks.some((source) => source.chunk === id)), id)
-      .toBe(false);
-  }
-}
-
 describe("module_context_context_tests | direct TEST graph generation and discussion", () => {
-  it("keeps the three owners, tested implementation, test target observations and source projections distinct", () => {
+  it("reconstructs a module TEST delivery from persisted sources and the committed target", async () => {
+    const workspace = createWorkspace();
+    const { project } = workspace;
     const fixture = directContextFixture();
-    const { current: snapshot, prdChanges } = fixture;
-    const source = "export const original = '当前实现 Ω💡';\r\n// 完整实现收尾  ";
-    const tests = "// 当前测试\r\nexpect(read()).toBe('原断言');";
-    const testedArtifact = { state: "loaded" as const, target: fixture.testedPath, content: source, sha256: sha256(source) };
-    const existingTest = { state: "loaded" as const, target: fixture.unitPath, content: tests, sha256: sha256(tests) };
-    const unitInput = { snapshot, prdChanges, owner: DIRECT_UNIT_TEST, testedArtifact };
-    const implementations = expectOk(buildGenerationContext({ snapshot, prdChanges, owner: CONSUMER_TDD, artifact: testedArtifact }),
-      "ordinary TDD root generation");
-    const module = expectOk(buildGenerationContext({ snapshot, prdChanges, owner: DIRECT_MODULE_TEST,
-      artifact: { state: "absent", target: fixture.modulePath } }), "module TEST generation");
-    expect(implementations).toMatchObject({ owner: CONSUMER_TDD, ownerFile: CONSUMER_TDD_FILE, target: fixture.testedPath });
-    expect(module).toMatchObject({ owner: DIRECT_MODULE_TEST, ownerFile: fixture.leaf.document.file, target: fixture.modulePath,
-      artifact: { state: "absent", target: fixture.modulePath } });
-    expect(module.testedArtifact).toBeUndefined();
-    expect(module.items.some((item) => item.source.file === CONSUMER_TDD_FILE)).toBe(false);
-    const moduleRoot = fixture.leaf.chunks.find(({ id }) => id === DIRECT_LEAF)!;
-    const moduleCriteria = fixture.leaf.chunks.find(({ id }) => id === DIRECT_MODULE_TEST)!;
-    expect(module.items.filter(({ source }) => source.file === fixture.leaf.document.file)).toEqual(expect.arrayContaining([
-      expect.objectContaining({ projection: "full", source: moduleRoot.source, content: moduleRoot.content,
-        roles: expect.arrayContaining(["test"]) }),
-      expect.objectContaining({ projection: "full", source: moduleCriteria.source, content: moduleCriteria.content,
-        roles: expect.arrayContaining(["target", "test"]) }),
-    ]));
-    expect(module.items.filter(({ source }) => source.file === fixture.leaf.document.file)).toHaveLength(2);
-    expect(module.items).toContainEqual(expect.objectContaining({
-      view: "current", projection: "public-interface", source: fixture.middle.chunks.find(({ id }) => id === DIRECT_MIDDLE_PARENT)!.source,
-      content: fixture.childContract,
-    }));
-    expectNoDirectNavigationBody(module.items, [FSD_ROOT, DIRECT_MIDDLE, DIRECT_TOP_PARENT, DIRECT_WORK, DIRECT_PROVIDER]);
-    expect(module.content).not.toContain(fixture.parentContract);
-    expect(module.content).not.toContain(DIRECT_PROVIDER_DECLARATION);
-    expect(implementations.items).toContainEqual(expect.objectContaining({
-      projection: "document", content: fixture.implementation.document.content,
-      coveredChunks: fixture.implementation.chunks.map(({ source }) => source),
-    }));
-    expectNoDirectNavigationBody(implementations.items, [FSD_ROOT, DIRECT_MIDDLE, DIRECT_LEAF]);
-    for (const root of [fixture.top.chunks[0]!, fixture.middle.chunks[0]!]) {
-      expect(module.content).not.toContain(root.content);
-      expect(implementations.content).not.toContain(root.content);
-    }
-    expect(module.content.split(fixture.leaf.chunks[0]!.content)).toHaveLength(2);
-    expect(implementations.content).not.toContain(fixture.leaf.chunks[0]!.content);
-    const discussion = expectOk(buildDiscussionInput({ before: fixture.before, current: snapshot, prdChanges,
-      scope: { kind: "tdd", file: CONSUMER_TDD_FILE, parent: DIRECT_WORK }, testArtifact: existingTest,
-      request: "Review the implementation design with its existing unit assertions." }), "TDD discussion with owned unit test");
-    expect(discussion.testArtifact).toEqual(existingTest);
-    expect(discussion.relations).toEqual(expect.arrayContaining([fixture.details, fixture.uses]));
-    expectNoDirectNavigationBody(discussion.items, [FSD_ROOT, DIRECT_MIDDLE, DIRECT_LEAF]);
-    const provider = fixture.leaf.chunks.find((chunk) => chunk.id === DIRECT_PROVIDER)!;
-    expectDirectPrdChanges(module.items, fixture);
-    for (const context of [implementations, discussion]) {
-      expectDirectPrdChanges(context.items, fixture);
-      expect(context.items).toContainEqual(expect.objectContaining({ view: "current", projection: "public-interface",
-        source: provider.source, content: DIRECT_PROVIDER_DECLARATION }));
-    }
-    for (const artifact of [existingTest, { state: "absent", target: fixture.unitPath } as const]) {
-      const input = { ...unitInput, artifact };
-      const unit = expectOk(buildGenerationContext(input), `unit TEST generation for ${artifact.state} target`);
-      expect(unit).toMatchObject({ owner: DIRECT_UNIT_TEST, ownerFile: CONSUMER_TDD_FILE, target: fixture.unitPath,
-        artifact, testedArtifact });
-      expectNoDirectNavigationBody(unit.items, [FSD_ROOT, DIRECT_MIDDLE, DIRECT_LEAF]);
-      expect(unit.items.filter((item) => item.source.file === CONSUMER_TDD_FILE)).toEqual([
-        expect.objectContaining({ projection: "document", content: fixture.implementation.document.content,
-          coveredChunks: fixture.implementation.chunks.map((chunk) => chunk.source), roles: expect.arrayContaining(["target", "test"]) }),
-      ]);
-      expectDirectPrdChanges(unit.items, fixture);
-      expect(unit.content).toContain(source);
-      for (const fsd of [fixture.top, fixture.middle, fixture.leaf]) {
-        expect(unit.content).not.toContain(fsd.chunks[0]!.content);
-      }
-      expect(unit.content.includes(tests)).toBe(artifact.state === "loaded");
-      expect(unit.content.split("File implementation design root body.")).toHaveLength(2);
-      expect(unit.sha256).toBe(sha256(unit.content));
-      expect(unit.bytes).toBe(Buffer.byteLength(unit.content, "utf8"));
-      const referenced = expectOk(buildGenerationContentReferences(input), "unit TEST generation with content references");
-      const { texts, content_refs } = referenced.content;
-      const reconstructed = Buffer.concat(content_refs.map(({ text_index, start_byte, end_byte }) =>
-        Buffer.from(texts[text_index]!, "utf8").subarray(start_byte, end_byte)));
-      expect(reconstructed).toEqual(Buffer.from(unit.content, "utf8"));
-    }
-    expect(expectFailure(buildGenerationContext({ snapshot, prdChanges, owner: DIRECT_UNIT_TEST, artifact: existingTest }),
-      "unit TEST requires its own tested artifact observation").code).toBe("SOURCE_MISSING");
-    expect(expectFailure(buildGenerationContext({ ...unitInput, artifact: existingTest, testedArtifact: existingTest }),
-      "the test path cannot stand in for the implementation").code).toBe("TARGET_NOT_UNIQUE");
-    expect(expectFailure(buildGenerationContext({ ...unitInput, artifact: existingTest,
-      testedArtifact: { ...testedArtifact, content: source.slice(0, -1) } }),
-      "the complete tested implementation must match the recorded hash").code).toBe("STALE_INPUT");
-    const wrongRoot = clone(snapshot);
-    wrongRoot.chunks.find((chunk) => chunk.id === DIRECT_UNIT_TEST)!.containingChunk = `${CONSUMER_TDD}:internal`;
-    const artifactIndex = snapshot.artifacts.findIndex((binding) => binding.owner === DIRECT_UNIT_TEST);
-    const reason = "artifact owner must be a TDD root or a TEST belonging to its actual file root";
-    const { revision: _revision, ...invalidFacts } = wrongRoot;
-    const invalidHash = expectFailure(hashSnapshot(invalidFacts), "hashing rejects a TEST attached to a responsibility");
-    expect(invalidHash.code).toBe("USAGE_ERROR");
-    expect(invalidHash.error).toContain(reason);
-    expect(invalidHash.details?.issues[0]?.field).toBe(`artifacts.${artifactIndex}.owner`);
+    const snapshot = reversionSnapshot({ ...fixture.current, project }, BASELINE);
+    const { version } = snapshot;
+    await persistSnapshot(workspace, emptyMutation(project, version, snapshot.graphSchema), snapshot, "direct module TEST");
 
-    const invalidContext = expectFailure(buildGenerationContext({ ...unitInput, snapshot: wrongRoot, artifact: existingTest }),
-      "generation rejects the malformed TEST owner in the supplied snapshot");
-    expect(invalidContext.code).toBe("SOURCE_INVALID");
-    expect(invalidContext.error).toContain(reason);
-    expect(invalidContext.details?.issues[0]?.field).toBe(`input.snapshot.artifacts.${artifactIndex}.owner`);
+    const scope = { root: project.cwd };
+    const owner = DIRECT_MODULE_TEST;
+    const target = fixture.modulePath;
+    const targetBytes = Buffer.from('expect(readLeafValue()).toEqual({ text: "leaf" });\n');
+    expectOk(await commitWriteSet({ writeSet: { scope, changes: [
+      { path: target, before: { state: "absent" }, action: "write", bytes: targetBytes },
+    ] } }), "commit the existing module TEST target");
+    const targetFile = expectOk(await readBytes({ scope, path: target }), "read the committed module TEST target");
+    if (targetFile.state !== "loaded") throw new Error("The module TEST target is missing");
+    const artifact = { state: "loaded" as const, target, content: Buffer.from(targetFile.bytes).toString("utf8"),
+      sha256: targetFile.sha256 };
+
+    const view = expectOk(await readMutationSnapshot({ project, version, scope: { ids: [], files: [] } }),
+      "read the persisted generation index");
+    expect(view.documents).toEqual([]);
+    const request = { owner, target: fixture.leaf.document.file, prdChanges: [] };
+    const selection = expectOk(resolveSources({ mode: "generation-selection", view, ...request }),
+      "choose sources for the persisted module TEST");
+    const selected = expectOk(await readMutationSnapshot({ project, version, selection,
+      expectedMutationRevision: view.mutationRevision }), "read the selected sections from storage");
+    const resolver = expectOk(createSourceResolver({ selected }), "create a resolver from the stored sections");
+    const selectedSources = expectOk(resolver.resolve({ profile: "generation", ...request }), "resolve stored source text");
+    const input = { selected, selectedSources, owner, prdChanges: request.prdChanges, artifact };
+    const delivery = expectOk(buildGenerationContext(input), "assemble the persisted module TEST delivery");
+    expect(delivery).toMatchObject({ version, owner, ownerFile: request.target, target, artifact, complete: true });
+
+    for (const [id, roles] of [[DIRECT_LEAF, ["test"]], [owner, ["target", "test"]]] as const) {
+      const section = selected.sections.find(({ source }) => source.chunk === id);
+      if (section === undefined) throw new Error(`Missing stored section for ${id}`);
+      const file = expectOk(await readBytes({ scope, path: section.originPath }), `read the original bytes for ${id}`);
+      if (file.state !== "loaded") throw new Error(`Missing original source for ${id}`);
+      const { startByte, endByte } = section.range;
+      const bytes = Buffer.from(file.bytes).subarray(startByte, endByte);
+      const content = bytes.toString("utf8");
+      expect(section.originVersion).toEqual(version);
+      expect(delivery.items.filter(({ source }) => source.chunk === id)).toEqual([expect.objectContaining({
+        view: "current", source: { file: request.target, chunk: id, version, sha256: sha256(bytes) },
+        projection: "full", content, roles: expect.arrayContaining([...roles]),
+      })]);
+      expect(delivery.content.split(content)).toHaveLength(2);
+    }
+    expect(delivery.items).toContainEqual(expect.objectContaining({ view: "current", projection: "public-interface",
+      source: expect.objectContaining({ chunk: DIRECT_MIDDLE_PARENT, version }), content: fixture.childContract }));
+    expect(delivery.items.some(({ source }) => source.chunk === DIRECT_MIDDLE)).toBe(false);
+    const deliveredBytes = Buffer.from(delivery.content, "utf8");
+    expect(delivery.bytes).toBe(deliveredBytes.length);
+    expect(delivery.sha256).toBe(sha256(deliveredBytes));
+    expect(deliveredBytes.subarray(-targetBytes.length)).toEqual(targetBytes);
+
+    const referenced = expectOk(buildGenerationContentReferences(input), "reference the same module TEST delivery");
+    const { texts, content_refs } = referenced.content;
+    const reconstructed = Buffer.concat(content_refs.map(({ text_index, start_byte, end_byte }) =>
+      Buffer.from(texts[text_index]!, "utf8").subarray(start_byte, end_byte)));
+    expect(reconstructed).toEqual(deliveredBytes);
   });
 
   it("delivers each module's caller contract and existing TEST artifact through its own binding", () => {

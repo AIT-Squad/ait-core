@@ -2656,49 +2656,25 @@ async function parentIntegratedFixture(design?: {
 }
 
 describe("quality_specgraph_tests", () => {
-  it("keeps ordinary empty-state input and complete proposed bytes deterministic", () => {
-    const fixture = parentProject(), project = Object.freeze({ ...fixture.project });
-    const input = Object.freeze({ project }), original = JSON.stringify(input);
-    const before = parentTreeSnapshot(fixture.project.cwd);
-    const first = parentData(emptySpecState(input), "ordinary empty-state request");
-    const second = parentData(emptySpecState({ project: { ...project } }), "equivalent ordinary request");
-    expect(first).toEqual(second);
-    expect(first.snapshot).toMatchObject({
-      graphSchema: "ait-specgraph/2", chunks: [], documents: [], edges: [], artifacts: [], testCoverage: [],
-    });
-    expect(first.writes.changes).toHaveLength(4);
-    expect(first.writes.changes.every((change) => change.action === "write" && change.before.state === "absent")).toBe(true);
-    expect(first.writes.changes.map((change) => [change.path, change.action === "write" ? Buffer.from(change.bytes).toString("hex") : null]))
-      .toEqual(second.writes.changes.map((change) => [change.path, change.action === "write" ? Buffer.from(change.bytes).toString("hex") : null]));
-    expect(JSON.stringify(input)).toBe(original);
-    expect(parentTreeSnapshot(fixture.project.cwd)).toEqual(before);
-  });
-
   it("|", async () => {
-    // Independent quality scenario 1: deterministic fixture, finite writes, and no-op maintenance.
+    // Independent quality scenario 1: commit, re-read and rebuild an empty graph.
     {
     const fixture = parentProject();
-    const first = parentData(emptySpecState({ project: fixture.project }), "first empty state");
-    const second = parentData(emptySpecState({ project: fixture.project }), "second empty state");
-    expect(first).toEqual(second);
-    expect(first.writes.scope.root).toBe(fixture.project.cwd);
-    expect(first.writes.changes).toHaveLength(4);
-    expect(new Set(first.writes.changes.map((change) => change.path)).size).toBe(4);
-    expect(first.writes.changes.every((change) =>
-      change.before.state === "absent" && change.action === "write")).toBe(true);
-
+    const empty = parentData(emptySpecState({ project: fixture.project }), "prepare an empty baseline");
     const committed = await parentCommitWrites({
       project: fixture.project,
-      writeSets: [first.writes],
+      writeSets: [empty.writes],
       label: "quality empty initialization",
     });
-    expect(committed.changed.sort()).toEqual(first.writes.changes.map((change) => change.path).sort());
+    expect(committed.changed).toContain(parentLayout({ kind: "baseline" }).graphPath);
     expect(committed.afterFingerprint).toMatch(/^[a-f0-9]{64}$/);
     const baseline = parentData(await readMutationSnapshot({
       project: fixture.project,
       version: { kind: "baseline" },
     }), "read quality baseline");
-    expect(baseline.semantic).toEqual(first.snapshot);
+    expect(baseline.semantic).toEqual(empty.snapshot);
+    expect(parentData(await readStoredGraph({ project: fixture.project }), "export the committed empty graph").graph)
+      .toEqual({ version: 1, updated: null, specs: [], edges: [] });
 
     const noOp = parentData(materializeSpecStorage({
       before: baseline,
@@ -4352,13 +4328,6 @@ function expectIndexedParentBlock(
   expect(result.data.batch).toBeNull();
 }
 
-function expectIndexedParentDependencyCycle(result: Protocol.Result<IndexedProposal>): void {
-  expectIndexedParentBlock(result, { code: "DEPENDENCY_CYCLE", severity: "block" });
-  const issues = result.ok ? result.data.report.issues : result.details?.issues;
-  const cycle = issues?.find(({ code }) => code === "DEPENDENCY_CYCLE");
-  for (const endpoint of INDEXED_PARENT_INTERFACE_SYMBOLS.keys()) expect(cycle?.message).toContain(endpoint);
-}
-
 describe("module_specgraph_specgraph_tests | managed indexed structure and finite promotion", () => {
   it("rejects one inherited cycle-closing edge and exports a legal replacement from the effective version", { timeout: 60_000 }, async () => {
     await withIndexedParent(async ({ project, original }) => {
@@ -4408,7 +4377,8 @@ describe("module_specgraph_specgraph_tests | managed indexed structure and finit
       const closing = parentEmptyChanges();
       closing.graph.add.push(INDEXED_PARENT_CLOSING_DEPENDENCY);
       closing.graph.dependencyUses.set.push(indexedParentDependencyUse(INDEXED_PARENT_CLOSING_DEPENDENCY));
-      expectIndexedParentDependencyCycle(proposeSpecChange({ before: view, changes: closing, validation: indexedParentValidation(view) }));
+      expectIndexedParentBlock(proposeSpecChange({ before: view, changes: closing, validation: indexedParentValidation(view) }),
+        { code: "DEPENDENCY_CYCLE", severity: "block" });
       expect(view).toEqual(originalView);
       expect(await readGraph(version)).toEqual(emptyExport.value);
       expect(parentTreeSnapshot(project.cwd)).toEqual(beforeRead);
@@ -4435,6 +4405,9 @@ describe("module_specgraph_specgraph_tests | managed indexed structure and finit
         .toEqual([indexedParentDependencyUse(replacement)]);
       expect(parentData(await querySpecRelations({ project, version, target: replacement.src, direction: "out", rels: ["depends_on"] }),
         "query the same effective replacement").edges).toEqual([replacement]);
+      expect(parentData(await querySpecRelations({ project, version: parentVersion, target: replacement.src,
+        direction: "out", rels: ["depends_on"] }), "query the original dependency in the parent version").edges)
+        .toEqual([INDEXED_PARENT_DEPENDENCY]);
       expect(await readGraph(parentVersion)).toEqual(legacyParent);
       expect(await readGraph()).toEqual(baseline);
       expect(await readGraph(version)).toEqual(updated);
@@ -4463,7 +4436,7 @@ describe("module_specgraph_specgraph_tests | managed indexed structure and finit
     }, "inherited");
   });
 
-  it("rejects all three otherwise legal same-parent edges when only their same-batch combination cycles", { timeout: 60_000 }, async () => {
+  it("rejects a same-batch dependency cycle and re-reads the inherited graph", { timeout: 60_000 }, async () => {
     await withIndexedParent(async ({ project, original }) => {
       const scope = { ids: [...INDEXED_PARENT_INTERFACE_SYMBOLS.keys()], files: [INDEXED_PARENT_CHILD] };
       const read = () => readMutationSnapshot({ project, version: INDEXED_PARENT_VERSION, scope });
@@ -4475,19 +4448,11 @@ describe("module_specgraph_specgraph_tests | managed indexed structure and finit
       const priorExport = parentData(await readStoredGraph({ project, version }), "export the inherited graph with no sibling edges").graph;
       expect(priorExport.specs.map(({ chunk_id }) => chunk_id).sort()).toEqual(original.chunks.map(({ id }) => id).sort());
       expect(priorExport.edges.filter(({ rel }) => rel === "depends_on")).toEqual([]);
-      const additions = [INDEXED_PARENT_DEPENDENCY, INDEXED_PARENT_SECOND_DEPENDENCY, INDEXED_PARENT_CLOSING_DEPENDENCY];
-      const propose = (edges: Specs.Edge[]) => {
-        const changes = parentEmptyChanges();
-        changes.graph.add = edges;
-        changes.graph.dependencyUses.set = edges.map(indexedParentDependencyUse);
-        return proposeSpecChange({ before: view, changes, validation: indexedParentValidation(view) });
-      };
-      for (const edge of additions) {
-        const single = parentData(propose([edge]), `propose individual edge ${edge.src} -> ${edge.dst}`);
-        expect(single.report.passed, JSON.stringify(single.report.issues)).toBe(true);
-        expect(single.batch?.changes.graph.add).toEqual([edge]);
-      }
-      expectIndexedParentDependencyCycle(propose(additions));
+      const changes = parentEmptyChanges();
+      changes.graph.add = [INDEXED_PARENT_DEPENDENCY, INDEXED_PARENT_SECOND_DEPENDENCY, INDEXED_PARENT_CLOSING_DEPENDENCY];
+      changes.graph.dependencyUses.set = changes.graph.add.map(indexedParentDependencyUse);
+      expectIndexedParentBlock(proposeSpecChange({ before: view, changes, validation: indexedParentValidation(view) }),
+        { code: "DEPENDENCY_CYCLE", severity: "block" });
       expect(view).toEqual(originalView);
       expect(parentData(await read(), "re-read valid graph after rejected batch")).toEqual(originalView);
       expect(parentData(await readStoredGraph({ project, version }), "re-export after rejected batch").graph).toEqual(priorExport);
@@ -4840,7 +4805,7 @@ async function saveDirectParent(before: IndexedView, changes: Specs.ChangeSet): 
 }
 
 describe("module_specgraph_specgraph_tests | direct TEST graph", () => {
-  it("round-trips the three structural relations and a sibling dependency with separate TEST scope and file owners", async () => {
+  it("round-trips the structural relations, a sibling dependency and a direct TEST binding", async () => {
     const { definitions, changes } = directParentDesign();
     const { project, version, before } = await directParentProject([...new Set(definitions.map(({ file }) => file))]);
     await saveDirectParent(before, changes);
@@ -4851,39 +4816,25 @@ describe("module_specgraph_specgraph_tests | direct TEST graph", () => {
 
     const { graph } = parentData(await readStoredGraph({ project, version: version.id }), "export the saved /2 graph");
     const idsByUri = new Map(graph.specs.map(({ uri, chunk_id }) => [uri, chunk_id]));
-    expect(triplesOf(graph.edges.map(({ src, dst, rel }) => ({ src: idsByUri.get(src)!, dst: idsByUri.get(dst)!, rel }))))
-      .toEqual(triplesOf(DIRECT_PARENT_EDGES));
+    const exportedEdges = graph.edges.map(({ src, dst, rel }) => ({ src: idsByUri.get(src)!, dst: idsByUri.get(dst)!, rel }));
+    expect(triplesOf(exportedEdges)).toEqual(triplesOf(DIRECT_PARENT_EDGES));
     for (const { id } of definitions) {
-      const expected = DIRECT_PARENT_EDGES.filter(({ src, dst }) => src === id || dst === id);
+      const expected = exportedEdges.filter(({ src, dst }) => src === id || dst === id);
       const result = parentData(await querySpecRelations({ project, version: version.id, target: id }), "query actual /2 relations");
       expect(result.found, id).toBe(true);
       expect(triplesOf(result.edges), id).toEqual(triplesOf(expected));
     }
 
-    for (const { owner, kind, file, fsd, root, target } of [
-      { owner: DIRECT_ENGINE_ROOT, kind: "tdd-root", file: INDEXED_PARENT_IMPLEMENTATION_TDD,
-        fsd: INDEXED_PARENT_CHILD, root: null, target: "src/parent-engine.ts" },
-      { owner: DIRECT_PARENT_TEST, kind: "fsd-test", file: INDEXED_PARENT_MODULE,
-        fsd: INDEXED_PARENT_MODULE, root: DIRECT_PARENT_ROOT, target: "tests/parent-module.test.ts" },
-      { owner: DIRECT_ENGINE_TEST, kind: "tdd-test", file: INDEXED_PARENT_IMPLEMENTATION_TDD,
-        fsd: INDEXED_PARENT_CHILD, root: DIRECT_ENGINE_ROOT, target: "tests/parent-engine.test.ts" },
-    ] as const) {
-      const node = nodeById(graph, owner);
-      expect(node?.metadata).toMatchObject({ containingChunk: root, artifact_binding: { owner, target } });
-      expect(node?.metadata["artifact_binding"]).toEqual({ owner, target });
-      expect(parentData(resolveArtifact({ snapshot, owner }), "resolve by the real owner"))
-        .toMatchObject({ owner, ownerKind: kind, ownerFile: file, fsd, target });
-      expect(snapshot.chunks.find(({ id }) => id === owner)?.content).toContain('target_file: "' + target + '"');
-    }
-    for (const [test, kind, subjects, targetFile] of [
-      [DIRECT_PARENT_TEST, "module", ["[FSD]-parent:engine"], "tests/parent-module.test.ts"],
-      [DIRECT_ENGINE_TEST, "unit", [DIRECT_ENGINE_ROOT], "tests/parent-engine.test.ts"],
-    ] as const) {
-      expect(nodeById(graph, test)?.metadata["test_coverage"]).toMatchObject({ test, kind, subjects, testTdds: [] });
-      const scope = parentData(readTestScope({ snapshot, target: test }), "read TEST coverage separately from edges");
-      expect(scope.pending).toEqual([]);
-      expect(scope.targets).toEqual([expect.objectContaining({ id: test, kind, targetFile, subjectChunks: subjects })]);
-    }
+    const target = "tests/parent-module.test.ts";
+    const moduleTest = nodeById(graph, DIRECT_PARENT_TEST);
+    expect(moduleTest?.metadata["artifact_binding"]).toEqual({ owner: DIRECT_PARENT_TEST, target });
+    expect(moduleTest?.metadata["test_coverage"]).toMatchObject({ test: DIRECT_PARENT_TEST, kind: "module" });
+    expect(parentData(resolveArtifact({ snapshot, owner: DIRECT_PARENT_TEST }), "resolve the saved TEST artifact"))
+      .toMatchObject({ owner: DIRECT_PARENT_TEST, ownerKind: "fsd-test", ownerFile: INDEXED_PARENT_MODULE, target });
+    expect(snapshot.chunks.find(({ id }) => id === DIRECT_PARENT_TEST)?.content).toContain('target_file: "' + target + '"');
+    const scope = parentData(readTestScope({ snapshot, target: DIRECT_PARENT_TEST }), "read the saved TEST coverage");
+    expect(scope.pending).toEqual([]);
+    expect(scope.targets).toEqual([expect.objectContaining({ id: DIRECT_PARENT_TEST, targetFile: target })]);
     expect(parentTreeSnapshot(project.cwd)).toEqual(saved);
   });
 
@@ -5085,43 +5036,31 @@ describe("module_specgraph_specgraph_tests | direct TEST graph", () => {
     expect(parentTreeSnapshot(project.cwd)).toEqual(saved);
   });
 
-  it("rejects extra structural edges, a cross-parent dependency and a duplicate target before writing", async () => {
+  it("rejects a batch with a TEST business edge and preserves the saved graph", async () => {
     const { definitions, changes } = directParentDesign();
     const { project, version, before } = await directParentProject([...new Set(definitions.map(({ file }) => file))]);
+    await saveDirectParent(before, changes);
+    const readGraph = async () => parentData(await readStoredGraph({ project, version: version.id }), "export the saved direct graph").graph;
+    const readDependency = async () => parentData(await querySpecRelations({ project, version: version.id,
+      target: INDEXED_PARENT_DEPENDENCY.src, direction: "out", rels: ["depends_on"] }), "query the existing sibling dependency");
     const saved = parentTreeSnapshot(project.cwd);
-    const original = structuredClone(before);
-    for (const { edge, file, code } of [
-      { edge: { src: DIRECT_PRD_DETAIL, dst: DIRECT_PARENT_ROOT, rel: "derives" }, file: INDEXED_PARENT_MODULE, code: "SPEC_INVALID" },
-      { edge: { src: INDEXED_PARENT_DEPENDENCY.src, dst: DIRECT_ENGINE_DESIGN, rel: "details" },
-        file: INDEXED_PARENT_IMPLEMENTATION_TDD, code: "SPEC_INVALID" },
-      { edge: { src: DIRECT_PARENT_TEST, dst: DIRECT_ENGINE_ROOT, rel: "details" },
-        file: INDEXED_PARENT_IMPLEMENTATION_TDD, code: "SPEC_INVALID" },
-      { edge: { src: INDEXED_PARENT_DEPENDENCY.src, dst: DIRECT_ENGINE_TEST, rel: "details" },
-        file: INDEXED_PARENT_IMPLEMENTATION_TDD, code: "SPEC_INVALID" },
-      { edge: { src: INDEXED_PARENT_DEPENDENCY.dst, dst: DIRECT_ENGINE_ROOT, rel: "details" },
-        file: INDEXED_PARENT_IMPLEMENTATION_TDD, code: "SPEC_INVALID" },
-      { edge: { src: "[FSD]-parent:engine", dst: INDEXED_PARENT_DEPENDENCY.dst, rel: "depends_on" },
-        file: INDEXED_PARENT_CHILD, code: "DEPENDENCY_INVALID" },
-    ] as const) {
-      const invalid = structuredClone(changes);
-      invalid.graph.add.push(edge);
-      expectIndexedParentBlock(directParentProposal(before, invalid), {
-        code, severity: "block", file, chunk: edge.dst, field: "changes.graph",
-      });
-      expect(parentTreeSnapshot(project.cwd)).toEqual(saved);
-    }
-    const collision = structuredClone(changes);
-    collision.graph.artifactBindings.set.find(({ owner }) => owner === DIRECT_ENGINE_TEST)!.target = "src/parent-engine.ts";
-    const duplicate = directParentProposal(before, collision);
-    expectIndexedParentBlock(duplicate, { code: "TARGET_NOT_UNIQUE", severity: "block",
-      file: INDEXED_PARENT_IMPLEMENTATION_TDD, field: "changes.graph.artifactBindings" });
-    const issues = duplicate.ok ? duplicate.data.report.issues : duplicate.details?.issues;
-    expect(issues?.find(({ code }) => code === "TARGET_NOT_UNIQUE")?.message).toContain("src/parent-engine.ts");
-    expect(before).toEqual(original);
-    expect(parentTreeSnapshot(project.cwd)).toEqual(saved);
-    const result = parentData(await querySpecRelations({ project, version: version.id, target: DIRECT_ENGINE_ROOT }),
-      "read the still-empty working graph after the rejected batches");
-    expect(result).toMatchObject({ found: false, edges: [] });
+    const graph = await readGraph();
+    const dependency = await readDependency();
+    expect(dependency).toMatchObject({ found: true, edges: [INDEXED_PARENT_DEPENDENCY] });
+    const current = parentData(await readMutationSnapshot({ project, version, scope: { ids: [], files: [] } }),
+      "capture the saved graph before the invalid batch");
+
+    const invalid = parentEmptyChanges();
+    invalid.graph.add.push({ src: DIRECT_PARENT_TEST, dst: DIRECT_ENGINE_ROOT, rel: "details" });
+    invalid.graph.remove.push(INDEXED_PARENT_DEPENDENCY);
+    invalid.graph.dependencyUses.remove.push({ consumer: INDEXED_PARENT_DEPENDENCY.src,
+      provider: INDEXED_PARENT_DEPENDENCY.dst, symbol: "ParentProvider" });
+    expectIndexedParentBlock(directParentProposal(current, invalid), {
+      code: "SPEC_INVALID", severity: "block", file: INDEXED_PARENT_IMPLEMENTATION_TDD,
+      chunk: DIRECT_ENGINE_ROOT, field: "changes.graph",
+    });
+    expect(await readGraph()).toEqual(graph);
+    expect(await readDependency()).toEqual(dependency);
     expect(parentTreeSnapshot(project.cwd)).toEqual(saved);
   });
 

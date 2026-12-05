@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -63,26 +64,83 @@ describe("unit_repository_config", () => {
   it("writes only a complete replacement and drops omitted branch values", async () => {
     await withProject(async (project) => {
       const file = path.join(project.metaRoot, CONFIG_FILE);
-      const first = await writeRepositories({ project, value: {
+      const original = {
         hostUrl: "git@example.com:team/host.git", docsUrl: "ssh://git@example.com/team/docs.git",
         hostBranch: "release/one", docsBranch: "specs/one",
-      } });
+      };
+      expect(fs.existsSync(file)).toBe(false);
+      const first = await writeRepositories({ project, value: original });
       expect(first).toEqual({ ok: true, data: { path: file, repositories: { schema_version: 1,
         host: { url: "git@example.com:team/host.git", branch: "release/one" },
         docs: { url: "ssh://git@example.com/team/docs.git", branch: "specs/one", path: "project-docs" },
       } } });
+      const originalBytes = fs.readFileSync(file);
       expect(await readRepositories({ project })).toEqual(first);
+      expect(await writeRepositories({ project, value: original })).toEqual(first);
+      expect(fs.readFileSync(file)).toEqual(originalBytes);
+
       const hostUrl = path.join(project.cwd, "host.git");
       const docsUrl = path.join(project.cwd, "docs.git");
       const replaced = writeRepositories(project.cwd, { hostUrl, docsUrl });
       expect(replaced).toEqual({ path: file, repositories: { schema_version: 1,
         host: { url: hostUrl }, docs: { url: docsUrl, path: "project-docs" },
       } });
-      const bytes = fs.readFileSync(file);
+      const replacementBytes = fs.readFileSync(file);
+      expect(replacementBytes).not.toEqual(originalBytes);
       expect(readRepositories(project.cwd)).toEqual(replaced);
       expect(await readRepositories({ project })).toEqual({ ok: true, data: replaced });
-      expect(fs.readFileSync(file)).toEqual(bytes);
+      expect(fs.readFileSync(file)).toEqual(replacementBytes);
+
+      expect(await writeRepositories({ project, value: original })).toEqual(first);
+      expect(fs.readFileSync(file)).toEqual(originalBytes);
+      expect(await readRepositories({ project })).toEqual(first);
       expect(fs.readdirSync(project.metaRoot)).toEqual([CONFIG_FILE]);
+      expectNoGit();
+    });
+  });
+
+  it("reports a final rename failure and leaves the previous configuration readable", async () => {
+    await withProject(async (project, directory) => {
+      const file = path.join(project.metaRoot, CONFIG_FILE);
+      const original = { hostUrl: "https://example.invalid/host-a.git", docsUrl: "https://example.invalid/docs-a.git" };
+      const replacement = { hostUrl: "https://example.invalid/host-b.git", docsUrl: "https://example.invalid/docs-b.git" };
+      const first = await writeRepositories({ project, value: original });
+      expect(first).toMatchObject({ ok: true, data: { path: file } });
+      const originalBytes = fs.readFileSync(file);
+
+      const mutableFs = createRequire(import.meta.url)("node:fs") as typeof fs;
+      const rename = mutableFs.renameSync.bind(mutableFs);
+      const missingSource = path.join(directory, "missing-rename-source");
+      let targetRenames = 0;
+      const fault = vi.spyOn(mutableFs, "renameSync").mockImplementation((from, to) => {
+        if (to === file) {
+          targetRenames += 1;
+          // Exercise native rename with an absent source and the original destination.
+          return rename(missingSource, to);
+        }
+        return rename(from, to);
+      });
+      try {
+        syncBuiltinESMExports();
+        const failed = await writeRepositories({ project, value: replacement });
+        expect(failed).toMatchObject({
+          ok: false, code: "WRITE_FAILED", error: expect.stringContaining(file), details: { effect: "none" },
+        });
+        expect(failed).toHaveProperty("error", expect.stringContaining("ENOENT"));
+      } finally {
+        fault.mockRestore();
+        syncBuiltinESMExports();
+      }
+
+      expect(targetRenames).toBe(1);
+      expect(fs.readFileSync(file)).toEqual(originalBytes);
+      expect(fs.readdirSync(project.metaRoot)).toEqual([CONFIG_FILE]);
+      expect(await readRepositories({ project })).toEqual(first);
+      const retried = await writeRepositories({ project, value: replacement });
+      expect(retried).toEqual({ ok: true, data: { path: file, repositories: { schema_version: 1,
+        host: { url: replacement.hostUrl }, docs: { url: replacement.docsUrl, path: "project-docs" },
+      } } });
+      expect(await readRepositories({ project })).toEqual(retried);
       expectNoGit();
     });
   });

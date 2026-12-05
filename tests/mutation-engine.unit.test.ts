@@ -225,6 +225,8 @@ describe("unit_mutation_engine", () => {
       { path: "missing.bin", before: { state: "loaded", sha256: sha256(bytes) }, action: "write", bytes },
     ];
     const before = snapshotTree(fixture.sandbox);
+    const rename = vi.spyOn(fs.promises, "rename");
+    const unlink = vi.spyOn(fs.promises, "unlink");
     for (const change of invalidChanges) {
       expect(await applyFileSets({ fileSets: [
         { scope: { root: fixture.root }, changes: [newWrite("earlier.bin")] },
@@ -232,6 +234,8 @@ describe("unit_mutation_engine", () => {
       ] })).toMatchObject({ ok: false, code: "STALE_INPUT", details: { effect: "none" } });
       expect(snapshotTree(fixture.sandbox)).toEqual(before);
     }
+    expect(rename).not.toHaveBeenCalled();
+    expect(unlink).not.toHaveBeenCalled();
   });
 
   it("treats an empty combination, empty sets and byte-identical changes as no-ops", async () => {
@@ -253,51 +257,92 @@ describe("unit_mutation_engine", () => {
     const original = Buffer.from([0, 255, 13, 10]);
     const rewritten = Buffer.from("changed");
     const newBytes = Buffer.from([255, 0, 42]);
+    const emptyBytes = Buffer.alloc(0);
+    const secondRewrite = Buffer.from("second set changed");
+    const failingBytes = Buffer.from("does not land");
     const fixture = makeFileFixture([
       [
         { path: "rewritten.bin", before: original, action: "write", bytes: rewritten, mode: 0o640, afterMode: 0o600 },
-        { path: "created.bin", before: null, action: "write", bytes: newBytes },
+        { path: "deleted.bin", before: Buffer.from("restore deletion\0"), action: "delete", mode: 0o640 },
+        { path: "created.bin", before: null, action: "write", bytes: newBytes, afterMode: 0o600 },
+        { path: "empty.bin", before: Buffer.from("restore nonempty"), action: "write", bytes: emptyBytes, mode: 0o640, afterMode: 0o600 },
       ],
-      [{ path: "failing.bin", before: null, action: "write", bytes: Buffer.from("does not land") }],
+      [
+        { path: "earlier.bin", before: Buffer.from("second set original"), action: "write", bytes: secondRewrite },
+        { path: "failing.bin", before: null, action: "write", bytes: failingBytes },
+      ],
     ]);
+    writeFixtureFile(fixture.root, "unselected/keep.bin", Buffer.from("keep unrelated\0雪"));
     const before = snapshotTree(fixture.sandbox);
     const blockedPath = path.join(fixture.sandbox, "outside.bin", "blocked.bin");
     const rename = fs.promises.rename;
     const unlink = fs.promises.unlink;
-    let renameErrno: string | undefined;
+    let failedRename: { temp: string; entries: ReturnType<typeof snapshotTree>; error: NodeJS.ErrnoException } | undefined;
+    let restoreError: NodeJS.ErrnoException | undefined;
     vi.spyOn(fs.promises, "rename").mockImplementation(async (source, destination) => {
       if (path.resolve(String(destination)) !== fixture.target("failing.bin")) {
         return rename(source, destination);
       }
+      const temp = path.resolve(String(source));
+      const entries = snapshotTree(fixture.sandbox);
       try {
         await rename(source, blockedPath);
       } catch (error) {
-        renameErrno = (error as NodeJS.ErrnoException).code;
+        failedRename = { temp, entries, error: error as NodeJS.ErrnoException };
         throw error;
       }
       throw new Error("The OS accepted a file as a parent directory");
     });
     if (blockRestoration) {
-      vi.spyOn(fs.promises, "unlink").mockImplementation((target) => {
-        return unlink(path.resolve(String(target)) === fixture.target("created.bin") ? fixture.root : target);
+      vi.spyOn(fs.promises, "unlink").mockImplementation(async (target) => {
+        if (path.resolve(String(target)) !== fixture.target("created.bin")) return unlink(target);
+        try {
+          await unlink(fixture.root);
+        } catch (error) {
+          restoreError = error as NodeJS.ErrnoException;
+          throw error;
+        }
+        throw new Error("The OS accepted unlink on a directory");
       });
     }
 
     const result = await applyFileSets({ fileSets: fixture.fileSets });
 
-    expect(renameErrno).toEqual(expect.any(String));
+    if (!failedRename?.error.code) throw new Error("Expected a native rename failure");
+    const { temp, entries, error: renameError } = failedRename;
+    const tempRelative = path.relative(fixture.sandbox, temp).split(path.sep).join("/");
+    const mode = process.platform !== "win32" ? { mode: 0o600 } : {};
+    expect(entries).toEqual(expect.arrayContaining([
+      expect.objectContaining({ path: "project/rewritten.bin", bytes: rewritten.toString("base64"), ...mode }),
+      expect.objectContaining({ path: "project/created.bin", bytes: newBytes.toString("base64"), ...mode }),
+      expect.objectContaining({ path: "project/empty.bin", bytes: emptyBytes.toString("base64"), ...mode }),
+      expect.objectContaining({ path: "project/earlier.bin", bytes: secondRewrite.toString("base64") }),
+      expect.objectContaining({ path: tempRelative, bytes: failingBytes.toString("base64") }),
+    ]));
+    expect(entries).not.toContainEqual(expect.objectContaining({ path: "project/deleted.bin" }));
+    expect(entries).not.toContainEqual(expect.objectContaining({ path: "project/failing.bin" }));
     expect(result).toMatchObject({
       ok: false,
       code: "WRITE_FAILED",
       details: { effect: blockRestoration ? "partial" : "rolled-back" },
     });
     if (result.ok) throw new Error("A rename failure was reported as success");
-    expect(result.error).toContain(renameErrno!);
+    expect(result.error).toContain(renameError.message);
+    expect(result.details?.issues).toContainEqual(expect.objectContaining({
+      code: "WRITE_FAILED",
+      severity: "block",
+      file: "failing.bin",
+      message: expect.stringContaining(renameError.message),
+    }));
+    expect(fs.existsSync(temp)).toBe(false);
+
     if (blockRestoration) {
+      if (!restoreError?.code) throw new Error("Expected a native unlink failure during restoration");
       expect(result.details?.issues).toContainEqual(expect.objectContaining({
         code: "WRITE_FAILED",
         severity: "block",
         file: fixture.target("created.bin"),
+        message: expect.stringContaining(restoreError.message),
       }));
       expect(fs.readFileSync(fixture.target("created.bin"))).toEqual(newBytes);
     }

@@ -632,12 +632,33 @@ function e1TreeDigests(root: string): Map<string, string> {
 }
 
 describe("unit_graph_model | 空状态、权威边与真实 graph store", () => {
-  it("emptySpecState 产生有限 create-only 写集并实际包含 profile.json", () => {
+  it("emptySpecState 的完整 create-only 提案可重复，含 profile.json，且输入与磁盘保持原样", () => {
     const fixture = e1ProjectFixture();
-    const first = e1Data(emptySpecState({ project: fixture.project }), "first empty state");
-    const second = e1Data(emptySpecState({ project: fixture.project }), "second empty state");
-    expect(first.snapshot).toEqual(second.snapshot);
-    expect(first.snapshot.graphSchema).toBe("ait-specgraph/2");
+    const existingFile = path.join(fixture.base, "existing.txt");
+    fs.writeFileSync(existingFile, Buffer.from([0x00, 0x0d, 0x0a, 0xff]));
+    const diskBefore = e1TreeDigests(fixture.base);
+    const existingMtime = fs.statSync(existingFile).mtimeMs;
+    const input = Object.freeze({ project: Object.freeze({ ...fixture.project }) });
+    const equivalentInput = { project: { ...fixture.project } };
+    const inputBefore = e1Clone(equivalentInput);
+
+    const first = e1Data(emptySpecState(input), "frozen empty-state request");
+    expect(e1TreeDigests(fixture.base)).toEqual(diskBefore);
+    expect(fs.statSync(existingFile).mtimeMs).toBe(existingMtime);
+
+    const second = e1Data(emptySpecState(equivalentInput), "equivalent independent empty-state request");
+    expect(second).toStrictEqual(first);
+    expect(first.snapshot).toMatchObject({
+      graphSchema: "ait-specgraph/2",
+      chunks: [],
+      documents: [],
+      edges: [],
+      artifacts: [],
+      testCoverage: [],
+      interfaceExports: [],
+      dependencyUses: [],
+      retiring: [],
+    });
     expect(first.writes.scope.root).toBe(fixture.project.cwd);
     expect(first.writes.changes.map((change) => change.path).sort()).toEqual([
       "project-docs/.meta/chunks-index.yaml",
@@ -645,8 +666,10 @@ describe("unit_graph_model | 空状态、权威边与真实 graph store", () => 
       "project-docs/.meta/spec-retiring/baseline.json",
       "project-docs/.meta/specgraph.yaml",
     ].sort());
-    expect(first.writes.changes.every((change) =>
-      change.before.state === "absent" && change.action === "write")).toBe(true);
+    for (const change of first.writes.changes) {
+      expect(change.action).toBe("write");
+      expect(change.before).toStrictEqual({ state: "absent" });
+    }
     const profile = first.writes.changes.find((change) => change.path === E1_PROFILE_PATH);
     expect(profile?.action).toBe("write");
     if (profile?.action !== "write") throw new Error("profile write missing");
@@ -655,6 +678,10 @@ describe("unit_graph_model | 空状态、权威边与真实 graph store", () => 
       profile: "spec-evolution/1",
       schema: "ait-project-profile/1",
     });
+    expect(input).toStrictEqual(inputBefore);
+    expect(equivalentInput).toStrictEqual(inputBefore);
+    expect(e1TreeDigests(fixture.base)).toEqual(diskBefore);
+    expect(fs.statSync(existingFile).mtimeMs).toBe(existingMtime);
   });
 
   it("legacy sync 执行实际非 no-op 写入、保留显式边并幂等；ghost 权威端点拒绝且原字节不变", async () => {

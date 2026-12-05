@@ -698,42 +698,16 @@ console.log("DISTRIBUTION_DOC=" + JSON.stringify({ session, policy, graph, statu
   }, distributionTestTimeout);
 });
 
-type DependencyMap = Record<string, string>;
-
 interface PackageManifest {
   name: string;
   version: string;
-  type?: string;
   main?: string;
   types?: string;
-  exports?: Record<string, { types: string; import: string; default: string }>;
   bin?: Record<string, string>;
-  files?: string[];
-  engines?: { node?: string };
-  dependencies?: DependencyMap;
-  devDependencies?: DependencyMap;
-}
-
-interface LockPackage {
-  name?: string;
-  version?: string;
-  resolved?: string;
-  integrity?: string;
-  link?: boolean;
-  bin?: Record<string, string>;
-  engines?: { node?: string };
-  dependencies?: DependencyMap;
-  devDependencies?: DependencyMap;
-  optionalDependencies?: DependencyMap;
-  peerDependencies?: DependencyMap;
-  peerDependenciesMeta?: Record<string, { optional?: boolean }>;
 }
 
 interface PackageLock {
-  name?: string;
-  version?: string;
-  lockfileVersion?: number;
-  packages: Record<string, LockPackage>;
+  packages: Record<string, { name?: string; version?: string; bin?: Record<string, string> }>;
 }
 
 function readJson<T>(file: string): T {
@@ -742,44 +716,57 @@ function readJson<T>(file: string): T {
 
 const manifest = readJson<PackageManifest>("package.json");
 
-const lock = readJson<PackageLock>("package-lock.json");
-
 describe("module_delivery_dependency_lock_tests", () => {
-  it("binds the actual package and lock to one ESM, Node and published-entry contract", () => {
-    const root = lock.packages[""];
-    expect(manifest.name).toBe("ait-core");
-    expect(manifest.version).toBe("0.4.3");
-    expect(lock.name).toBe(manifest.name);
-    expect(lock.version).toBe(manifest.version);
-    expect(root?.name).toBe(manifest.name);
-    expect(root?.version).toBe(manifest.version);
-    expect(root?.dependencies).toEqual(manifest.dependencies);
-    expect(root?.devDependencies).toEqual(manifest.devDependencies);
+  it("binds the actual package and lock to one ESM, Node and published-entry contract", async () => {
+    const deadline = performance.now() + 25_000;
+    const locked = readJson<PackageLock>("package-lock.json").packages[""];
+    if (!locked?.name || !locked.version || !locked.bin?.ait) throw new Error("The lock root has no package or CLI binding");
 
-    expect(manifest.type).toBe("module");
-    expect(manifest.engines).toEqual({ node: ">=22" });
-    expect(root?.engines).toEqual(manifest.engines);
-    expect(manifest.main).toBe("./dist/src/index.js");
-    expect(manifest.types).toBe("./dist/src/index.d.ts");
-    expect(manifest.exports).toEqual({
-      ".": { types: manifest.types, import: manifest.main, default: manifest.main },
-    });
-    expect(manifest.bin).toEqual({ ait: "./dist/src/bin.js" });
-    expect(root?.bin).toEqual({ ait: "dist/src/bin.js" });
-    expect(root?.bin?.ait).toBe(manifest.bin?.ait?.replace(/^\.\//, ""));
-    expect(manifest.files).toEqual(["dist/src", "README.md", "docs/node-api.md", "docs/cli.md"]);
-
-    for (const entry of [manifest.main, manifest.types, manifest.bin?.ait]) {
-      if (entry === undefined) throw new Error("The published package is missing an entrypoint");
-      const packagePath = entry.replace(/^\.\//, "");
-      expect(path.posix.isAbsolute(packagePath), entry).toBe(false);
-      expect(packagePath.split("/"), entry).not.toContain("..");
-      expect(
-        manifest.files?.some((file) => packagePath === file || packagePath.startsWith(`${file}/`)),
-        `${entry} must be covered by package.json files`,
-      ).toBe(true);
+    const release = availableRoundPackage()?.record;
+    const packageRoot = fs.realpathSync(release?.packageRoot ?? ROOT);
+    const published = readJson<PackageManifest>(path.join(packageRoot, "package.json"));
+    if (!published.main || !published.types || !published.bin?.ait) throw new Error("The package is missing a published entry");
+    const nodeEntry = fs.realpathSync(path.join(packageRoot, published.main));
+    const typesEntry = fs.realpathSync(path.join(packageRoot, published.types));
+    const lockedCli = fs.realpathSync(path.join(packageRoot, locked.bin.ait));
+    expect(lockedCli).toBe(fs.realpathSync(path.join(packageRoot, published.bin.ait)));
+    const packed = release === undefined ? undefined : new Set(release.pack.files.map((file) => file.path));
+    for (const entry of [nodeEntry, typesEntry, lockedCli]) {
+      expect(fs.statSync(entry).isFile(), entry).toBe(true);
+      const relative = path.relative(packageRoot, entry);
+      expect(relative.split(path.sep)[0], entry).not.toBe("..");
+      expect(path.isAbsolute(relative), entry).toBe(false);
+      if (packed !== undefined) expect(packed.has(relative.split(path.sep).join("/")), entry).toBe(true);
     }
-  });
+
+    const fixture = sandbox();
+    const modules = path.join(fixture.base, "node_modules");
+    fs.mkdirSync(modules);
+    fs.symlinkSync(packageRoot, path.join(modules, published.name), process.platform === "win32" ? "junction" : "dir");
+    const declaration = ts.resolveModuleName(locked.name, path.join(fixture.base, "consumer.mts"),
+      { module: ts.ModuleKind.NodeNext, moduleResolution: ts.ModuleResolutionKind.NodeNext },
+      ts.sys, undefined, undefined, ts.ModuleKind.ESNext).resolvedModule;
+    expect(declaration?.packageId).toMatchObject({ name: locked.name, version: locked.version });
+    expect(declaration && fs.realpathSync(declaration.resolvedFileName)).toBe(typesEntry);
+
+    const node = await execute("Published ESM package root", fixture.base, fixture.env, process.execPath,
+      ["--input-type=module", "-e", `
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
+const name = process.argv[1];
+const api = await import(name);
+const entry = fs.realpathSync(fileURLToPath(import.meta.resolve(name)));
+const version = await api.createCoreApi().project.documentVersion();
+console.log(JSON.stringify({ entry, exports: Object.keys(api).sort(), version }));
+`, locked.name], deadline);
+    expect(node.exit, node.diagnostic).toBe(0);
+    const cli = await execute("Published CLI from the lock root", fixture.base, fixture.env, process.execPath,
+      [lockedCli, "--version"], deadline);
+    expect(cli.exit, cli.diagnostic).toBe(0);
+    const version = { ok: true, data: { version: "unversioned" } };
+    expect(JSON.parse(cli.stdout), cli.diagnostic).toEqual(version);
+    expect(JSON.parse(node.stdout), node.diagnostic).toEqual({ entry: nodeEntry, exports: expectedRuntime, version });
+  }, 30_000);
 });
 
 interface RoundPackage {
@@ -800,7 +787,7 @@ function builtArtifacts(directory: string, relative = ""): string[] {
   });
 }
 
-function roundPackage(): RoundPackage | undefined {
+function availableRoundPackage(): { directory: string; record: RoundPackage } | undefined {
   const requestedRound = process.env.AIT_ACCEPTANCE_ROUND_ID;
   const requestedDirectory = process.env.AIT_ACCEPTANCE_PACKAGE_DIR;
   const explicit = requestedRound !== undefined || requestedDirectory !== undefined;
@@ -815,6 +802,13 @@ function roundPackage(): RoundPackage | undefined {
   expect(record.roundId).toBeTypeOf("string");
   expect(record.roundId).not.toBe("");
   if (requestedRound !== undefined) expect(record.roundId).toBe(requestedRound);
+  return { directory, record };
+}
+
+function roundPackage(): RoundPackage | undefined {
+  const release = availableRoundPackage();
+  if (release === undefined) return undefined;
+  const { directory, record } = release;
   expect(record.version).toBe(manifest.version);
   expect(record.pack.version).toBe(record.version);
   expect(record.pack.filename).toBe(manifest.name + "-" + manifest.version + ".tgz");

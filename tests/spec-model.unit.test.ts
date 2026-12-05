@@ -3338,6 +3338,100 @@ describe("unit_spec_model | 同版测试输入纠正", () => {
   );
 });
 
+describe("unit_spec_model | indexed sibling dependency proposals", () => {
+  const file = "fsd/[FSD]-product.md";
+  const model = "[FSD]-product:model";
+  const storage = "[FSD]-product:storage";
+  const diagnostic = "[FSD]-product:diagnostic";
+  const modelToStorage = { src: model, dst: storage, rel: "depends_on" } as const;
+  const storageToModel = { src: storage, dst: model, rel: "depends_on" } as const;
+
+  function proposeDependencies(
+    before: docModelSchemas.IndexedView,
+    dependencies: ReadonlyArray<readonly [Specs.Edge, string]>,
+  ) {
+    const graph = emptyGraphDelta();
+    for (const [edge, symbol] of dependencies) {
+      graph.add.push(edge);
+      graph.dependencyUses.set.push({
+        consumer: edge.src, provider: edge.dst, boundaryConsumer: edge.src, boundaryProvider: edge.dst, symbols: [symbol],
+      });
+    }
+    const validation: Specs.ValidationInput = { stage: "fsd", required: [], pendingAllowed: true, policy: before.policy };
+    const input = { before, validation, changes: { decisions: [], graph } };
+    const captured = cloneFixture(input);
+    const proposal = expectOk(proposeSpecChange(input), "inspect the sibling dependency proposal");
+    expect(input).toEqual(captured);
+    return proposal;
+  }
+
+  function expectCycle(
+    proposal: ReturnType<typeof proposeDependencies>,
+    before: docModelSchemas.IndexedView,
+    expectedEdges: Specs.Edge[],
+    cyclicIds: Protocol.ChunkId[],
+  ) {
+    expect(proposal.report.passed).toBe(false);
+    const blockers = proposal.report.issues.filter(({ severity }) => severity === "block");
+    expect(blockers).toEqual([expect.objectContaining({ code: "DEPENDENCY_CYCLE" })]);
+    const cycle = at(blockers, 0, "the dependency cycle diagnostic");
+    for (const id of cyclicIds) expect(cycle.message).toContain(id);
+    const dependencies = proposal.after.graph.edges.filter(({ rel }) => rel === "depends_on");
+    expect(dependencies).toHaveLength(expectedEdges.length);
+    expect(dependencies).toEqual(expect.arrayContaining(expectedEdges));
+    expect(proposal.batch).toBeNull();
+    expect(proposal.writes).toEqual({ scope: { root: before.project.cwd }, changes: [] });
+    expect(proposal.after.physical).toEqual(before.physical);
+    expect(proposal.after.history).toEqual(before.history);
+  }
+
+  it("rejects the edge that closes an inherited sibling dependency cycle before writing", () => {
+    const before = captureInheritedDelta(makeCompleteSnapshot(), [file]);
+    expect(before.deltaBase?.graph.edges.filter(({ rel }) => rel === "depends_on")).toEqual([modelToStorage]);
+    expect(before.graph.edges.filter(({ rel }) => rel === "depends_on")).toEqual([modelToStorage]);
+    const unchanged = proposeDependencies(before, []);
+    expect(unchanged.report.passed, JSON.stringify(unchanged.report.issues)).toBe(true);
+
+    const proposal = proposeDependencies(before, [[storageToModel, "ModelApi"]]);
+    expectCycle(proposal, before, [modelToStorage, storageToModel], [model, storage]);
+  });
+
+  it("rejects three individually valid sibling dependencies that cycle in one batch", () => {
+    const source = makeCompleteSnapshot();
+    const snapshot = rebuildFile(source, file, [...fileInputs(source, file), {
+      id: diagnostic, role: "responsibility", layer: "fsd", containingChunk: "[FSD]-product", title: "Diagnostic boundary",
+      raw: [
+        "<!-- @id:[FSD]-product:diagnostic -->",
+        "## Diagnostic boundary",
+        "### 对外接口",
+        "export interface DiagnosticApi { diagnose(): string }",
+        "",
+      ].join("\n"),
+    }]);
+    snapshot.edges = snapshot.edges.filter(({ rel }) => rel !== "depends_on");
+    snapshot.dependencyUses = [];
+    const coverage = snapshot.testCoverage.find(({ test }) => test === "[FSD]-product:TEST");
+    if (coverage === undefined) throw new Error("Missing product TEST coverage for the dependency fixture");
+    coverage.subjects.push(diagnostic);
+    const before = captureInheritedDelta(rehashSnapshot(snapshot), [file]);
+    expect(before.graph.edges.filter(({ rel }) => rel === "depends_on")).toEqual([]);
+
+    const additions = [
+      [modelToStorage, "StorageApi"],
+      [{ src: storage, dst: diagnostic, rel: "depends_on" }, "DiagnosticApi"],
+      [{ src: diagnostic, dst: model, rel: "depends_on" }, "ModelApi"],
+    ] satisfies ReadonlyArray<readonly [Specs.Edge, string]>;
+    for (const dependency of additions) {
+      const single = proposeDependencies(before, [dependency]);
+      expect(single.report.passed, JSON.stringify(single.report.issues)).toBe(true);
+      expect(single.batch?.changes.graph.add).toEqual([dependency[0]]);
+    }
+
+    const proposal = proposeDependencies(before, additions);
+    expectCycle(proposal, before, additions.map(([edge]) => edge), [model, storage, diagnostic]);
+  });
+});
+
 describe("direct graph proposal", () => {
   it("changes a TDD and its TEST in one file without changing either graph binding", () => {
     const snapshot = makeDirectGraphSnapshot();

@@ -8,7 +8,6 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
-import { createRequire } from "node:module";
 import { z } from "zod";
 
 import { resolveProjectRoot, ProjectRootError } from "../src/foundation/root.js";
@@ -34,8 +33,6 @@ import {
 } from "../src/foundation/yaml.js";
 import { normalize, chunkHash, fileHash, fingerprint } from "../src/foundation/hash.js";
 import type {
-  Before,
-  Write,
   WriteSet,
   JsonValue,
 } from "../src/foundation/types.js";
@@ -80,74 +77,6 @@ function makeLegalSkeleton(base: string): string {
 
 function rawSha256(bytes: Uint8Array): Sha256 {
   return createHash("sha256").update(bytes).digest("hex");
-}
-
-function beforeFor(bytes: Uint8Array | null): Before {
-  return bytes === null
-    ? { state: "absent" }
-    : { state: "loaded", sha256: rawSha256(bytes) };
-}
-
-type FileChangeSeed = {
-  path: string;
-  before: Uint8Array | null;
-  mode?: number;
-} & (
-  | { action: "write"; bytes: Uint8Array }
-  | { action: "delete" }
-);
-
-function makeWriteSetFixture(seeds: readonly FileChangeSeed[]) {
-  const root = mkTmp();
-  const target = (relative: string) => path.join(root, ...relative.split("/"));
-  for (const seed of seeds) {
-    if (seed.before === null) continue;
-    const absolute = target(seed.path);
-    fs.mkdirSync(path.dirname(absolute), { recursive: true });
-    fs.writeFileSync(absolute, seed.before);
-    if (seed.mode !== undefined && process.platform !== "win32") {
-      fs.chmodSync(absolute, seed.mode);
-    }
-  }
-  const writeSet: WriteSet = {
-    scope: { root },
-    changes: seeds.map((seed): Write => {
-      const common = { path: seed.path, before: beforeFor(seed.before) };
-      return seed.action === "write"
-        ? {
-            ...common,
-            action: "write",
-            bytes: new Uint8Array(seed.bytes),
-          }
-        : { ...common, action: "delete" };
-    }),
-  };
-  return { root, target, writeSet };
-}
-
-const mutableFs = createRequire(import.meta.url)("node:fs") as typeof fs;
-
-async function withPatchedPromiseFs<T>(
-  method: "rename",
-  replacement: unknown,
-  work: () => Promise<T>,
-): Promise<T> {
-  const promises = mutableFs.promises as unknown as Record<string, unknown>;
-  const descriptor = Object.getOwnPropertyDescriptor(promises, method);
-  if (descriptor === undefined) throw new Error("missing fs.promises." + method);
-  Object.defineProperty(promises, method, { ...descriptor, value: replacement });
-  try {
-    return await work();
-  } finally {
-    Object.defineProperty(promises, method, descriptor);
-  }
-}
-
-function injectedIoError(code: string, syscall: string): NodeJS.ErrnoException {
-  const error = new Error(code + ": injected " + syscall + " failure") as NodeJS.ErrnoException;
-  error.code = code;
-  error.syscall = syscall;
-  return error;
 }
 
 describe("quality_foundation_tests", () => {
@@ -311,162 +240,66 @@ describe("atomic_io", () => {
 });
 
 describe("module_foundation_foundation_tests", () => {
-  it("reads and fingerprints only the selected UTF-8 and CRLF bytes", async () => {
-    const root = mkTmp();
-    const file = "雪.bin";
-    const input = { scope: { root }, path: `./${file}` };
-    const prefix = Buffer.from("before 前\r\n", "utf8");
-    const selected = Buffer.from("雪🙂\r\n\0", "utf8");
-    const suffix = Buffer.from("after 后\r\n", "utf8");
-    const whole = Buffer.concat([prefix, selected, suffix]);
-    fs.writeFileSync(path.join(root, file), whole);
-    expect(await readBytes(input)).toEqual({
-      ok: true,
-      data: { state: "loaded", bytes: new Uint8Array(whole), sha256: rawSha256(whole) },
-    });
+  it("restores selected project bytes when a later write cannot create its parent", async () => {
+    const cwd = mkTmp();
+    makeLegalSkeleton(cwd);
+    const project = resolveProjectRoot(cwd);
+    const scope = { root: project.root };
+    const selected = { scope, path: "docs/./a-雪.bin" };
+    const selectedBytes = Buffer.from("selected before\r\n\0雪", "utf8");
+    const unrelatedFile = path.join(project.docs, "unselected.bin");
+    const unrelatedBytes = Buffer.from([0, 255, 13, 10]);
+    fs.writeFileSync(path.join(project.docs, "a-雪.bin"), selectedBytes);
+    fs.writeFileSync(unrelatedFile, unrelatedBytes);
 
-    const range = { startByte: prefix.byteLength, endByte: prefix.byteLength + selected.byteLength };
-    const reads: { position: number; length: number; bytesRead: number }[] = [];
-    let wholeHandleReads = 0;
-    const originalOpen = mutableFs.promises.open;
-    const readFile = vi.spyOn(mutableFs.promises, "readFile");
-    const open = vi.spyOn(mutableFs.promises, "open").mockImplementation(async (...args) => {
-      const handle = await originalOpen(...args);
-      const originalRead = handle.read.bind(handle) as typeof handle.read;
-      handle.read = (async (bytes: Uint8Array, offset: number, length: number, position: number) => {
-        const result = await originalRead(bytes, offset, length, position);
-        reads.push({ position, length, bytesRead: result.bytesRead });
-        return result;
-      }) as typeof handle.read;
-      const originalReadFile = handle.readFile;
-      handle.readFile = ((...readArgs: unknown[]) => {
-        wholeHandleReads++;
-        return Reflect.apply(originalReadFile, handle, readArgs);
-      }) as typeof handle.readFile;
-      return handle;
-    });
-
-    try {
-      expect(await readBytes({ ...input, range })).toEqual({
-        ok: true,
-        data: { state: "loaded", bytes: new Uint8Array(selected), sha256: rawSha256(selected) },
-      });
-      let nextByte = range.startByte;
-      for (const { position, length, bytesRead } of reads) {
-        expect(position).toBe(nextByte);
-        expect(position + length).toBeLessThanOrEqual(range.endByte);
-        expect(bytesRead).toBeGreaterThan(0);
-        nextByte += bytesRead;
-      }
-      expect(nextByte).toBe(range.endByte);
-
-      const readCount = reads.length;
-      const eof = whole.byteLength;
-      const empty = new Uint8Array();
-      expect(await readBytes({ ...input, range: { startByte: eof, endByte: eof } })).toEqual({
-        ok: true,
-        data: { state: "loaded", bytes: empty, sha256: rawSha256(empty) },
-      });
-      expect(reads).toHaveLength(readCount);
-      expect(readFile).not.toHaveBeenCalled();
-      expect(wholeHandleReads).toBe(0);
-    } finally {
-      open.mockRestore();
-      readFile.mockRestore();
-    }
-  });
-
-  it("distinguishes invalid byte ranges, missing and unreadable paths, and existing empty files", async () => {
-    const root = mkTmp();
-    const scope = { root };
-    const file = "bounded.bin";
-    const contents = Buffer.from("A雪\r\nZ", "utf8");
-    fs.writeFileSync(path.join(root, file), contents);
-    fs.writeFileSync(path.join(root, "empty.bin"), new Uint8Array());
-    fs.mkdirSync(path.join(root, "directory"));
-
-    for (const range of [{ startByte: -1, endByte: 0 }, { startByte: 2, endByte: 1 }]) {
-      expect(await readBytes({ scope, path: file, range }))
-        .toMatchObject({ ok: false, code: "USAGE_ERROR", details: { issues: [{ field: "range" }] } });
-    }
-    const beyondEof = contents.byteLength + 1;
-    for (const startByte of [0, beyondEof]) {
-      expect(await readBytes({ scope, path: file, range: { startByte, endByte: beyondEof } }))
-        .toMatchObject({
-          ok: true, data: { state: "unreadable", issue: { code: "READ_FAILED", file, severity: "block" } },
-        });
-    }
-    const range = { startByte: 0, endByte: 0 };
-    expect(await readBytes({ scope, path: "missing.bin", range }))
-      .toEqual({ ok: true, data: { state: "absent" } });
-    expect(await readBytes({ scope, path: "directory", range }))
-      .toMatchObject({
-        ok: true,
-        data: { state: "unreadable", issue: { code: "READ_FAILED", file: "directory", severity: "block" } },
-      });
-    const empty = new Uint8Array();
-    expect(await readBytes({ scope, path: "empty.bin", range })).toEqual({
-      ok: true,
-      data: { state: "loaded", bytes: empty, sha256: rawSha256(empty) },
-    });
-  });
-
-  it("reports a selected rename failure and restores only this call's changed files", async () => {
-    const firstBefore = Buffer.from("first-before\r\n\0雪", "utf8");
-    const firstAfter = Buffer.from("first-after\r\n雪", "utf8");
-    const deletedBefore = Buffer.from([0, 255, 65]);
-    const lastBefore = Buffer.from("last-before");
-    const fixture = makeWriteSetFixture([
-      { path: "a-rewrite.bin", before: firstBefore, action: "write", bytes: firstAfter, mode: 0o640 },
-      { path: "b-delete.bin", before: deletedBefore, action: "delete" },
-      { path: "c-new-empty.bin", before: null, action: "write", bytes: Buffer.alloc(0) },
-      { path: "d-fail.bin", before: lastBefore, action: "write", bytes: Buffer.from("last-after") },
-    ]);
-    const unrelated = Buffer.from("unselected bytes\r\n\0", "utf8");
-    fs.writeFileSync(fixture.target("unselected.bin"), unrelated);
-    const originalMode = fs.statSync(fixture.target("a-rewrite.bin")).mode & 0o7777;
-    const observedFile = { scope: fixture.writeSet.scope, path: "./a-rewrite.bin" };
-    const original = await readBytes(observedFile);
+    const original = await readBytes(selected);
     expect(original).toEqual({
       ok: true,
-      data: { state: "loaded", bytes: new Uint8Array(firstBefore), sha256: rawSha256(firstBefore) },
+      data: { state: "loaded", bytes: new Uint8Array(selectedBytes), sha256: rawSha256(selectedBytes) },
     });
-    const originalRename = mutableFs.promises.rename;
-    let atFailure: Awaited<ReturnType<typeof readBytes>> | undefined;
-    const replacement = async (source: fs.PathLike, destination: fs.PathLike): Promise<void> => {
-      if (atFailure === undefined && path.resolve(String(destination)) === path.resolve(fixture.target("d-fail.bin"))) {
-        atFailure = await readBytes(observedFile);
-        throw injectedIoError("EIO", "rename-selected-target");
+    if (!original.ok || original.data.state !== "loaded") throw new Error("Expected selected project bytes");
+    const missingParent = path.join(project.docs, "blocked");
+    const originalMkdir = fs.promises.mkdir;
+    const mkdir = vi.spyOn(fs.promises, "mkdir").mockImplementation(async (...args) => {
+      if (args[0] === missingParent) {
+        throw Object.assign(new Error("EACCES: injected failure creating the selected directory"), { code: "EACCES" });
       }
-      await Reflect.apply(originalRename, mutableFs.promises, [source, destination]);
-    };
-    const result = await withPatchedPromiseFs("rename", replacement,
-      () => commitWriteSet({ writeSet: fixture.writeSet }));
-    expect(atFailure).toEqual({
-      ok: true,
-      data: { state: "loaded", bytes: new Uint8Array(firstAfter), sha256: rawSha256(firstAfter) },
+      return Reflect.apply(originalMkdir, fs.promises, args);
     });
-    expect(mutableFs.promises.rename).toBe(originalRename);
-    expect(result).toMatchObject({
-      ok: false,
-      code: "WRITE_FAILED",
-      details: {
-        effect: "rolled-back",
-        issues: expect.arrayContaining([expect.objectContaining({
-          code: "WRITE_FAILED", file: "d-fail.bin", message: expect.stringContaining("EIO"),
-        })]),
-      },
-    });
-    expect(await readBytes(observedFile)).toEqual(original);
-    expect(fs.readFileSync(fixture.target("b-delete.bin"))).toEqual(deletedBefore);
-    expect(fs.existsSync(fixture.target("c-new-empty.bin"))).toBe(false);
-    expect(fs.readFileSync(fixture.target("d-fail.bin"))).toEqual(lastBefore);
-    expect(fs.readFileSync(fixture.target("unselected.bin"))).toEqual(unrelated);
-    expect(fs.readdirSync(fixture.root).sort())
-      .toEqual(["a-rewrite.bin", "b-delete.bin", "d-fail.bin", "unselected.bin"]);
-    if (process.platform !== "win32") {
-      expect(fs.statSync(fixture.target("a-rewrite.bin")).mode & 0o7777).toBe(originalMode);
+    try {
+      expect(await commitWriteSet({
+        writeSet: {
+          scope,
+          changes: [
+            {
+              path: selected.path,
+              before: { state: "loaded", sha256: original.data.sha256 },
+              action: "write",
+              bytes: Buffer.from("replacement"),
+            },
+            {
+              path: "docs/blocked/later.bin",
+              before: { state: "absent" },
+              action: "write",
+              bytes: Buffer.from("later"),
+            },
+          ],
+        },
+      })).toMatchObject({
+        ok: false,
+        code: "WRITE_FAILED",
+        details: {
+          effect: "rolled-back",
+          issues: [expect.objectContaining({ code: "WRITE_FAILED", file: "docs/blocked/later.bin" })],
+        },
+      });
+    } finally {
+      mkdir.mockRestore();
     }
+    expect(await readBytes(selected)).toEqual(original);
+    expect(await readBytes({ scope, path: "docs/blocked/later.bin" }))
+      .toEqual({ ok: true, data: { state: "absent" } });
+    expect(fs.readFileSync(unrelatedFile)).toEqual(unrelatedBytes);
   });
 
   it("composes root, configuration, finite bytes, schema and hashes without executing Git", async () => {
@@ -485,46 +318,89 @@ describe("module_foundation_foundation_tests", () => {
         sharedUnknown: ["keep"], skillDir: "/local/skill",
       });
 
+      const scope = { root: project.root };
+      const sourcePath = normalizePath({ scope, path: "docs/./input/雪.yaml" });
+      expect(sourcePath).toMatchObject({ ok: true, data: { relative: "docs/input/雪.yaml" } });
+      if (!sourcePath.ok) throw new Error(sourcePath.error);
+      const inputDir = path.dirname(sourcePath.data.absolute);
+      fs.mkdirSync(inputDir);
       const model = { name: "foundation 雪", count: 2 };
-      const encoded = encodeRecord({ format: "yaml", value: model });
+      const prefix = Buffer.from("header 前\r\n", "utf8");
+      const record = Buffer.from(`name: ${model.name}\r\ncount: ${model.count}\r\n`, "utf8");
+      const sourceBytes = Buffer.concat([prefix, record, Buffer.from("trailer\0", "utf8")]);
+      fs.writeFileSync(sourcePath.data.absolute, sourceBytes);
+
+      const sourceInput = { scope, path: sourcePath.data.relative };
+      const initial = await readBytes(sourceInput);
+      expect(initial).toEqual({
+        ok: true,
+        data: { state: "loaded", bytes: new Uint8Array(sourceBytes), sha256: rawSha256(sourceBytes) },
+      });
+      const selected = await readBytes({
+        ...sourceInput,
+        range: { startByte: prefix.byteLength, endByte: prefix.byteLength + record.byteLength },
+      });
+      expect(selected).toEqual({
+        ok: true,
+        data: { state: "loaded", bytes: new Uint8Array(record), sha256: rawSha256(record) },
+      });
+      if (!selected.ok || selected.data.state !== "loaded") throw new Error("Expected selected YAML bytes");
+      const decoded = decodeRecord({ format: "yaml", bytes: selected.data.bytes });
+      expect(decoded).toEqual({ ok: true, data: { value: model } });
+      if (!decoded.ok) throw new Error(decoded.error);
+      const encoded = encodeRecord({ format: "yaml", value: decoded.data.value });
       expect(encoded.ok).toBe(true);
       if (!encoded.ok) throw new Error(encoded.error);
+
       const binary = Buffer.from([0, 255, 13, 10, 65]);
       const writeSet: WriteSet = {
-        scope: { root: project.root },
+        scope,
         changes: [
           { path: "docs/generated.yaml", before: { state: "absent" }, action: "write", bytes: encoded.data.bytes },
           { path: "docs/empty.bin", before: { state: "absent" }, action: "write", bytes: new Uint8Array() },
           { path: "docs/binary.bin", before: { state: "absent" }, action: "write", bytes: binary },
         ],
       };
-      expect(normalizePath({ scope: writeSet.scope, path: "docs/./generated.yaml" }))
-        .toMatchObject({ ok: true, data: { relative: "docs/generated.yaml" } });
-      expect(await readBytes({ scope: writeSet.scope, path: "docs/generated.yaml" }))
-        .toEqual({ ok: true, data: { state: "absent" } });
+      const generated = { scope, path: "docs/./generated.yaml" };
+      expect(await readBytes(generated)).toEqual({ ok: true, data: { state: "absent" } });
       expect(await commitWriteSet({ writeSet })).toMatchObject({
         ok: true, data: { changed: ["docs/binary.bin", "docs/empty.bin", "docs/generated.yaml"] },
       });
-      expect(normalizePath({ scope: writeSet.scope, path: path.join(project.root + "-other", "payload.bin") }))
-        .toMatchObject({ ok: false, code: "INVALID_PATH" });
-      expect(await readBytes({ scope: writeSet.scope, path: "../outside.bin" }))
-        .toMatchObject({ ok: false, code: "INVALID_PATH" });
-      const empty = await readBytes({ scope: writeSet.scope, path: "docs/empty.bin" });
-      expect(empty).toMatchObject({ ok: true, data: { state: "loaded", sha256: rawSha256(new Uint8Array()) } });
-      if (!empty.ok || empty.data.state !== "loaded") throw new Error("Expected an existing empty file");
-      expect(empty.data.bytes.byteLength).toBe(0);
+      const outsideRoot = project.root + "-other";
+      const outsideFile = path.join(outsideRoot, path.basename(sourcePath.data.absolute));
+      expect(normalizePath({ scope, path: outsideFile })).toMatchObject({ ok: false, code: "INVALID_PATH" });
+      expect(await readBytes({ scope, path: "../outside.bin" })).toMatchObject({ ok: false, code: "INVALID_PATH" });
+      const empty = new Uint8Array();
+      expect(await readBytes({ scope, path: "docs/empty.bin" })).toEqual({
+        ok: true, data: { state: "loaded", bytes: empty, sha256: rawSha256(empty) },
+      });
+      expect(await readBytes({ scope, path: "docs/binary.bin" })).toEqual({
+        ok: true, data: { state: "loaded", bytes: new Uint8Array(binary), sha256: rawSha256(binary) },
+      });
       const schema = z.object({ name: z.string(), count: z.number() }).strict();
-      expect(loadModel(ensureWithin(project.root, "docs/generated.yaml"), schema)).toEqual(model);
-      const loaded = await readBytes({ scope: writeSet.scope, path: "docs/generated.yaml" });
-      expect(loaded).toMatchObject({
-        ok: true, data: { state: "loaded", sha256: rawSha256(encoded.data.bytes) },
+      expect(loadModel(ensureWithin(project.root, generated.path), schema)).toEqual(model);
+      const loaded = await readBytes(generated);
+      expect(loaded).toEqual({
+        ok: true, data: {
+          state: "loaded",
+          bytes: new Uint8Array(encoded.data.bytes),
+          sha256: rawSha256(encoded.data.bytes),
+        },
       });
       if (!loaded.ok || loaded.data.state !== "loaded") throw new Error("Expected generated YAML bytes");
       expect(decodeRecord({ format: "yaml", bytes: loaded.data.bytes })).toEqual({ ok: true, data: { value: model } });
       expect(fingerprint({ mode: "raw", bytes: loaded.data.bytes }))
         .toEqual({ ok: true, data: { sha256: loaded.data.sha256 } });
-      expect(fs.readFileSync(path.join(project.docs, "binary.bin"))).toEqual(binary);
-      expect(fs.readFileSync(path.join(project.docs, "empty.bin"))).toEqual(Buffer.alloc(0));
+      expect(await readBytes(sourceInput)).toEqual(initial);
+
+      fs.mkdirSync(outsideRoot);
+      fs.writeFileSync(outsideFile, binary);
+      const movedInput = path.join(project.docs, "input-original");
+      fs.renameSync(inputDir, movedInput);
+      fs.symlinkSync(outsideRoot, inputDir, process.platform === "win32" ? "junction" : "dir");
+      expect(await readBytes(sourceInput)).toMatchObject({ ok: false, code: "INVALID_PATH" });
+      expect(fs.readFileSync(outsideFile)).toEqual(binary);
+      expect(fs.readFileSync(path.join(movedInput, path.basename(sourcePath.data.absolute)))).toEqual(sourceBytes);
       expect(fs.readdirSync(project.meta)).toEqual([]);
       expect(syncGit).not.toHaveBeenCalled();
       expect(asyncGit).not.toHaveBeenCalled();

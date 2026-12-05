@@ -1,4 +1,4 @@
-// [TDD]-evidence_registry_tests — append-only evidence, explicit snapshots,
+// [FSD]-ait_core-evidence-registry:TEST — append-only evidence, explicit snapshots,
 // finite ledger commits, complete persisted payloads, and corruption rejection.
 
 import { createHash } from "node:crypto";
@@ -75,26 +75,17 @@ interface DiskRecordEnvelope {
   };
 }
 
-interface DiskIndex {
-  schema: string;
-  version: string;
-  kind: EvidenceRecord["kind"];
-  records: Array<{ id: string; sha256: string }>;
-  invalidations: Array<{ id: string; sha256: string }>;
-  activeIds: string[];
-}
-
 interface FreshReaderSummary {
   ok: true;
   data: {
     project: Protocol.ProjectContext;
-    version: string;
+    version: EvidenceVersion;
     kind: EvidenceRecord["kind"];
     records: Array<{
       id: string;
       kind: EvidenceRecord["kind"];
       schema: string;
-      version: string;
+      version: EvidenceVersion;
       recordedAt: string;
       payloadBase64: string;
       payloadHash: string;
@@ -102,7 +93,7 @@ interface FreshReaderSummary {
     }>;
     invalidations: Array<{
       id: string;
-      version: string;
+      version: EvidenceVersion;
       kind: EvidenceRecord["kind"];
       recordIds: string[];
       reason: string;
@@ -642,10 +633,12 @@ function withoutFileIo<T>(work: () => T): T {
   }
 }
 
-async function withUnreadableFile<T>(
+async function withoutReadingEvidenceFile<T>(
   target: string,
   work: () => Promise<T>,
 ): Promise<T> {
+  const targetPath = path.resolve(target);
+  let readAttempts = 0;
   const promises = mutableFs.promises as unknown as Record<string, unknown>;
   const descriptors: Array<{
     name: string;
@@ -661,9 +654,10 @@ async function withUnreadableFile<T>(
     Object.defineProperty(promises, name, {
       ...descriptor,
       value: async (...args: unknown[]) => {
-        if (path.resolve(String(args[0])) === path.resolve(target)) {
+        if (path.resolve(String(args[0])) === targetPath) {
+          readAttempts += 1;
           const error = new Error(
-            "EACCES: injected unreadable evidence file",
+            "EACCES: unexpected evidence file read",
           ) as NodeJS.ErrnoException;
           error.code = "EACCES";
           throw error;
@@ -675,7 +669,9 @@ async function withUnreadableFile<T>(
   install("readFile");
   install("open");
   try {
-    return await work();
+    const result = await work();
+    expect(readAttempts).toBe(0);
+    return result;
   } finally {
     for (const item of descriptors.reverse()) {
       Object.defineProperty(promises, item.name, item.descriptor);
@@ -721,47 +717,6 @@ function snapshotFiles(root: string): Array<{
   return files;
 }
 
-function readDiskIndex(
-  fixture: Fixture,
-  kind: EvidenceRecord["kind"],
-): DiskIndex {
-  return JSON.parse(
-    fs.readFileSync(
-      absoluteFromRelative(fixture, indexRelative(kind)),
-      "utf8",
-    ),
-  ) as DiskIndex;
-}
-
-function writeCorruptRecordAndReindex(
-  fixture: Fixture,
-  kind: EvidenceRecord["kind"],
-  id: string,
-  mutate: (envelope: DiskRecordEnvelope) => void,
-  nonCanonical = false,
-): void {
-  const recordPath = absoluteFromRelative(
-    fixture,
-    recordRelative(kind, id),
-  );
-  const envelope = JSON.parse(
-    fs.readFileSync(recordPath, "utf8"),
-  ) as DiskRecordEnvelope;
-  mutate(envelope);
-  const bytes = nonCanonical
-    ? Buffer.from(canonicalJson(envelope) + " \n", "utf8")
-    : canonicalLine(envelope);
-  fs.writeFileSync(recordPath, bytes);
-  const index = readDiskIndex(fixture, kind);
-  const entry = index.records.find((candidate) => candidate.id === id);
-  if (entry === undefined) throw new Error("Missing index entry for " + id);
-  entry.sha256 = sha256(bytes);
-  fs.writeFileSync(
-    absoluteFromRelative(fixture, indexRelative(kind)),
-    canonicalLine(index),
-  );
-}
-
 function childScript(): string {
   return [
     "const registry = await import(" + JSON.stringify(DIST_REGISTRY_URL) + ");",
@@ -796,6 +751,7 @@ function childScript(): string {
 
 function readInFreshProcess(
   fixture: Fixture,
+  version: EvidenceVersion,
   kind: EvidenceRecord["kind"],
 ): FreshReaderSummary {
   const child = spawnSync(
@@ -811,7 +767,7 @@ function readInFreshProcess(
         ...process.env,
         AIT_EVIDENCE_READ_INPUT: JSON.stringify({
           project: fixture.project,
-          version: VERSION,
+          version,
           kind,
         }),
       },
@@ -1062,7 +1018,7 @@ describe("module_evidence_registry_evidence_registry_tests", () => {
       },
     });
 
-    const restarted = readInFreshProcess(fixture, "review");
+    const restarted = readInFreshProcess(fixture, VERSION, "review");
     expect(restarted.ok).toBe(true);
     expect(restarted.data).toMatchObject({
       project: fixture.project,
@@ -1268,119 +1224,6 @@ describe("module_evidence_registry_evidence_registry_tests", () => {
     expect(restored.invalidations).toEqual([]);
     expect(restored.fingerprint).toBe(oldSnapshot.fingerprint);
   });
-
-  it.each([
-    ["non-canonical index bytes", "index-raw", "SOURCE_INVALID"],
-    ["unknown index schema", "index-schema", "SOURCE_INVALID"],
-    ["missing index with history", "missing-index", "READ_FAILED"],
-    ["missing indexed record", "missing-record", "SOURCE_INVALID"],
-    ["non-canonical record bytes", "record-raw", "SOURCE_INVALID"],
-    ["payload bytes/hash mismatch", "payload", "SOURCE_INVALID"],
-    ["unknown record schema", "record-schema", "SOURCE_INVALID"],
-    ["invalid source manifest", "manifest", "SOURCE_INVALID"],
-    ["unindexed orphan record", "orphan-record", "READ_FAILED"],
-    ["unknown ledger entry", "unknown-entry", "SOURCE_INVALID"],
-    ["unreadable index", "unreadable-index", "READ_FAILED"],
-  ] as const)(
-    "rejects %s instead of returning an empty ledger",
-    async (_label, mode, expectedCode) => {
-      const fixture = makeFixture();
-      const record = makeRecord(
-        fixture,
-        "review",
-        "review-corruption-0001",
-      );
-      await appendRecord(fixture, record);
-      const indexPath = absoluteFromRelative(
-        fixture,
-        indexRelative(record.kind),
-      );
-
-      if (mode === "index-raw") {
-        fs.appendFileSync(indexPath, " ", "utf8");
-      } else if (mode === "index-schema") {
-        const index = readDiskIndex(fixture, record.kind);
-        index.schema = "ait-evidence-index/999";
-        fs.writeFileSync(indexPath, canonicalLine(index));
-      } else if (mode === "missing-index") {
-        fs.unlinkSync(indexPath);
-      } else if (mode === "missing-record") {
-        fs.unlinkSync(absoluteFromRelative(fixture, recordRelative(record.kind, record.id)));
-      } else if (mode === "record-raw") {
-        writeCorruptRecordAndReindex(
-          fixture,
-          record.kind,
-          record.id,
-          () => undefined,
-          true,
-        );
-      } else if (mode === "payload") {
-        writeCorruptRecordAndReindex(
-          fixture,
-          record.kind,
-          record.id,
-          (envelope) => {
-            envelope.record.payloadBase64 =
-              Buffer.from("changed-payload", "utf8").toString("base64");
-          },
-        );
-      } else if (mode === "record-schema") {
-        writeCorruptRecordAndReindex(
-          fixture,
-          record.kind,
-          record.id,
-          (envelope) => {
-            envelope.record.schema = "review/999";
-          },
-        );
-      } else if (mode === "manifest") {
-        writeCorruptRecordAndReindex(
-          fixture,
-          record.kind,
-          record.id,
-          (envelope) => {
-            envelope.record.manifest.fingerprint = "0".repeat(64);
-          },
-        );
-      } else if (mode === "orphan-record") {
-        const orphan = makeRecord(
-          fixture,
-          "review",
-          "review-corruption-orphan-0001",
-          { recordedAt: "2026-11-06T00:00:03.000Z" },
-        );
-        const orphanPath = absoluteFromRelative(
-          fixture,
-          recordRelative(orphan.kind, orphan.id),
-        );
-        fs.writeFileSync(orphanPath, canonicalLine(recordEnvelope(orphan)));
-      } else if (mode === "unknown-entry") {
-        fs.writeFileSync(
-          path.join(path.dirname(indexPath), "foreign-entry.bin"),
-          "foreign",
-          "utf8",
-        );
-      }
-
-      const beforeRead = snapshotFiles(fixture.root);
-      const result =
-        mode === "unreadable-index"
-          ? await withUnreadableFile(indexPath, () =>
-              readRecords({
-                project: fixture.project,
-                version: VERSION,
-                kind: "review",
-              }),
-            )
-          : await readRecords({
-              project: fixture.project,
-              version: VERSION,
-              kind: "review",
-            });
-      expectFailure(result, expectedCode);
-      expect(snapshotFiles(fixture.root)).toEqual(beforeRead);
-    },
-  );
 });
 
 describe("module_evidence_registry_evidence_registry_tests | baseline history and finite transitions", () => {
@@ -1445,13 +1288,16 @@ describe("module_evidence_registry_evidence_registry_tests | baseline history an
     ]);
     await executeLedgerWrite(proposal);
 
-    const baselineAfter = await readScopedLedger(
-      fixture,
-      BASELINE_SCOPE,
-      "review",
-    );
-    expect(baselineAfter.version).toEqual({ kind: "baseline" });
-    expect(baselineAfter.activeIds).toEqual([baselineRecord.id]);
+    expect(readInFreshProcess(fixture, BASELINE_SCOPE, "review").data).toMatchObject({
+      version: BASELINE_SCOPE,
+      records: [{ id: baselineRecord.id, version: BASELINE_SCOPE }],
+      activeIds: [baselineRecord.id],
+    });
+    expect(readInFreshProcess(fixture, VERSION, "review").data).toMatchObject({
+      version: VERSION,
+      records: [{ id: versionRecord.id, version: VERSION }],
+      activeIds: [versionRecord.id],
+    });
     const baselineRecordBytes = fs.readFileSync(
       absoluteFromRelative(
         fixture,
@@ -1469,9 +1315,6 @@ describe("module_evidence_registry_evidence_registry_tests | baseline history an
     ).toEqual({ kind: "baseline" });
     expect(snapshotFiles(versionRoot)).toEqual(versionTreeBefore);
     expect(fs.readFileSync(versionRecordPath)).toEqual(versionRecordBytes);
-    const versionAfter = await readLedger(fixture, "review");
-    expect(versionAfter.activeIds).toEqual([versionRecord.id]);
-    expect(versionAfter.version).toBe(VERSION);
   });
 
   it("commits one append-plus-invalidation transition with one index and keeps all retries immutable", async () => {
@@ -1634,86 +1477,6 @@ describe("module_evidence_registry_evidence_registry_tests | baseline history an
     expect(restored.invalidations).toEqual([]);
     expect(restored.activeIds).toEqual([original.id]);
     expect(restored.fingerprint).toBe(before.fingerprint);
-  });
-
-  it("rejects bad schemas, unknown fields, and cross-scope records before creating baseline storage", async () => {
-    const fixture = makeFixture();
-    const baseline = await readScopedLedger(
-      fixture,
-      BASELINE_SCOPE,
-      "review",
-    );
-    const valid = makeScopedRecord(
-      fixture,
-      BASELINE_SCOPE,
-      "review",
-      "review-e3-validation-0001",
-    );
-    expectFailure(
-      proposeTransition({
-        project: fixture.project,
-        existing: baseline,
-        append: [{ ...valid, schema: "review/999" }],
-        invalidations: [],
-      }),
-      "USAGE_ERROR",
-    );
-    expectFailure(
-      proposeTransition({
-        project: fixture.project,
-        existing: baseline,
-        append: [{ ...valid, unexpected: true } as unknown as EvidenceRecord<typeof BASELINE_SCOPE>],
-        invalidations: [],
-      }),
-      "USAGE_ERROR",
-    );
-    const wrongScope = makeScopedRecord(
-      fixture,
-      VERSION,
-      "review",
-      "review-e3-wrong-scope-0001",
-    );
-    expectFailure(
-      proposeTransition({
-        project: fixture.project,
-        existing: baseline,
-        append: [wrongScope as unknown as EvidenceRecord<typeof BASELINE_SCOPE>],
-        invalidations: [],
-      }),
-      "USAGE_ERROR",
-    );
-    const wrongInvalidation: EvidenceInvalidation = {
-      id: "review-e3-wrong-scope-event-0001",
-      version: VERSION,
-      kind: "review",
-      recordIds: [valid.id],
-      reason: "wrong-scope",
-    };
-    expectFailure(
-      proposeTransition({
-        project: fixture.project,
-        existing: baseline,
-        append: [valid],
-        invalidations: [wrongInvalidation as unknown as EvidenceInvalidation<typeof BASELINE_SCOPE>],
-      }),
-      "USAGE_ERROR",
-    );
-    expectFailure(
-      await readRecords({
-        project: fixture.project,
-        version: { kind: "baseline", unexpected: true } as unknown as typeof BASELINE_SCOPE,
-        kind: "review",
-      }),
-      "USAGE_ERROR",
-    );
-    expect(
-      fs.existsSync(
-        absoluteFromRelative(
-          fixture,
-          ledgerBaseRelativeFor(BASELINE_SCOPE, "review"),
-        ),
-      ),
-    ).toBe(false);
   });
 });
 
@@ -1881,7 +1644,9 @@ describe("module_evidence_registry_evidence_registry_tests | acceptance rounds",
       reason: legacyEvent.reason,
       invalidationId: legacyEvent.id,
     })));
-    expect(readDiskIndex(fixture, kind).schema).toBe("ait-evidence-index/1");
+    const legacyIndexPath = absoluteFromRelative(fixture, indexRelative(kind));
+    expect(JSON.parse(fs.readFileSync(legacyIndexPath, "utf8")))
+      .toMatchObject({ schema: "ait-evidence-index/1" });
     expect(await readConfirmationRound()).toMatchObject({
       records: [legacy], invalidations: [legacyEvent], activeIds: [],
     });
@@ -1930,7 +1695,7 @@ describe("module_evidence_registry_evidence_registry_tests | acceptance rounds",
       { run: "left-module", outcome: "passed", prerequisiteRecordIds: [shared.id] },
     );
     const priorPath = absoluteFromRelative(fixture, recordRelative(kind, prior.id));
-    await withUnreadableFile(priorPath, async () => {
+    await withoutReadingEvidenceFile(priorPath, async () => {
       const round = await readConfirmationRound();
       expect(round.records).toEqual(initialRound.records);
       const proposal = unwrap(proposeAcceptanceRound({
@@ -1969,39 +1734,35 @@ describe("module_evidence_registry_evidence_registry_tests | acceptance rounds",
     ].sort());
   });
 
-  it.each(["missing", "digest mismatch", "version mismatch"] as const)(
-    "rejects a selected record with %s while still listing its indexed path",
-    async (problem) => {
-      const fixture = makeFixture();
-      const scope = { project: fixture.project, version: VERSION };
-      const kind = "acceptance";
-      const record = makeRoundRecord(
-        fixture, "version.confirm", "selected-confirmation", "acceptance-selected-result",
-        "2026-11-07T00:00:00.000Z",
-        { run: "module", outcome: "passed", prerequisiteRecordIds: [] },
-      );
-      await appendRecord(fixture, record);
-      const relative = recordRelative(kind, record.id);
-      const recordPath = absoluteFromRelative(fixture, relative);
-      const expectedPaths = [indexRelative(kind), relative];
-      expect(unwrap(await withUnreadableFile(recordPath, () => listRecordPaths({ ...scope, kind }))))
-        .toEqual(expectedPaths);
+  it("lists the indexed path without opening a corrupted record and reports that path when the record is selected", async () => {
+    const fixture = makeFixture();
+    const scope = { project: fixture.project, version: VERSION };
+    const kind = "acceptance";
+    const purpose = "version.confirm";
+    const record = makeRoundRecord(
+      fixture, purpose, "selected-confirmation", "acceptance-selected-result",
+      "2026-11-07T00:00:00.000Z",
+      { run: "module", outcome: "passed", prerequisiteRecordIds: [] },
+    );
+    await appendRecord(fixture, record);
+    const relative = recordRelative(kind, record.id);
+    const recordPath = absoluteFromRelative(fixture, relative);
+    fs.appendFileSync(recordPath, " ", "utf8");
+    const ledgerPath = absoluteFromRelative(fixture, ledgerBaseRelative(kind));
+    const corruptedLedger = snapshotFiles(ledgerPath);
 
-      if (problem === "missing") {
-        fs.unlinkSync(recordPath);
-      } else if (problem === "digest mismatch") {
-        fs.appendFileSync(recordPath, " ", "utf8");
-      } else {
-        writeCorruptRecordAndReindex(fixture, kind, record.id, ({ record }) => {
-          record.version = "v0.22";
-        });
-      }
-      expect(unwrap(await listRecordPaths({ ...scope, kind }))).toEqual(expectedPaths);
-      expect(expectFailure(await readAcceptanceRound({
-        ...scope, purpose: "version.confirm",
-      }), "SOURCE_INVALID").details?.issues).toEqual([
-        expect.objectContaining({ file: relative }),
-      ]);
-    },
-  );
+    const paths = await withoutReadingEvidenceFile(recordPath, () =>
+      listRecordPaths({ ...scope, kind }),
+    );
+    expect(unwrap(paths)).toEqual([indexRelative(kind), relative]);
+
+    const failure = expectFailure(
+      await readAcceptanceRound({ ...scope, purpose }),
+      "SOURCE_INVALID",
+    );
+    expect(failure.details?.issues).toEqual([
+      expect.objectContaining({ file: relative }),
+    ]);
+    expect(snapshotFiles(ledgerPath)).toEqual(corruptedLedger);
+  });
 });

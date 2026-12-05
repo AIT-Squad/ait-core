@@ -1245,18 +1245,21 @@ describe("unit_interface_review | v028_context_selection", () => {
   it.each([
     {
       name: "a missing complete PRD", code: "SOURCE_MISSING" as const, field: "snapshot.documents",
+      message: `snapshot chunk ${PRD_ROOT} has no complete document snapshot`,
       mutate: (snapshot: Specs.Snapshot) => {
         snapshot.documents = snapshot.documents.filter((document) => document.file !== PRD_FILE);
       },
     },
     {
       name: "a missing shared document", code: "SOURCE_MISSING" as const, field: "snapshot.documents",
+      message: `snapshot chunk ${SHARED_TYPES_ROOT} has no complete document snapshot`,
       mutate: (snapshot: Specs.Snapshot) => {
         snapshot.documents = snapshot.documents.filter((document) => document.file !== SHARED_TYPES_FILE);
       },
     },
     {
-      name: "corrupt document bytes", code: "SOURCE_INVALID" as const, field: "snapshot.documents",
+      name: "a mismatched document hash", code: "SOURCE_INVALID" as const, field: "snapshot.documents",
+      message: `snapshot document ${SHARED_TYPES_FILE} SHA-256 does not match its bytes`,
       mutate: (snapshot: Specs.Snapshot) => {
         snapshot.documents.find((document) => document.file === SHARED_TYPES_FILE)!.sha256 = "0".repeat(64);
       },
@@ -1264,6 +1267,7 @@ describe("unit_interface_review | v028_context_selection", () => {
     {
       name: "a corrupt captured chunk range", code: "SOURCE_INVALID" as const,
       field: `snapshot.documents.${SHARED_TYPES_FILE}.chunks[0]`,
+      message: `snapshot range ${SHARED_TYPES_ROOT} SHA-256 does not match its bytes`,
       mutate: (snapshot: Specs.Snapshot) => {
         snapshot.documents.find((document) => document.file === SHARED_TYPES_FILE)!.chunks[0]!.endByte -= 1;
       },
@@ -1271,20 +1275,25 @@ describe("unit_interface_review | v028_context_selection", () => {
     {
       name: "a corrupt shared chunk source", code: "SOURCE_INVALID" as const,
       field: `snapshot.documents.${SHARED_TYPES_FILE}.chunks[1]`,
+      message: `snapshot range ${SHARED_TYPE} does not match its chunk source`,
       mutate: (snapshot: Specs.Snapshot) => {
         snapshot.chunks.find((chunk) => chunk.id === SHARED_TYPE)!.source.sha256 = "0".repeat(64);
       },
     },
-  ])("preserves full-mode diagnostics for $name even with an empty selection", ({ mutate, code, field }) => {
+  ])("preserves the original diagnostic for $name across full, partial, and empty selections", ({ mutate, code, field, message }) => {
     const snapshot = clone(makeSharedTypeReviewSnapshot());
+    const originalRevision = snapshot.revision;
+    // Retain the captured revision so the corrupt source reaches the reviewer.
     mutate(snapshot);
     const completeFailure = expectFailure(buildInterfaceReviewContext({ snapshot, existing: [] }), code);
+    expect(completeFailure.error).toBe(message);
+    expect(completeFailure.details?.issues).toEqual([{ code, severity: "block", field, message }]);
+    expect(snapshot.revision).toBe(originalRevision);
+
     for (const targetChunks of [[CHILD_CONSUMER], []]) {
       const failed = expectFailure(buildInterfaceReviewContext({ snapshot, existing: [], targetChunks }), code);
       expect(failed).toEqual(completeFailure);
-      expect(failed.details?.issues).toEqual(expect.arrayContaining([
-        expect.objectContaining({ severity: "block", field }),
-      ]));
+      expect(snapshot.revision).toBe(originalRevision);
     }
   });
 

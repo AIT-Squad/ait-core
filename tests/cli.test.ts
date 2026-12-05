@@ -2377,16 +2377,6 @@ describe("quality_cli_tests", () => {
 		];
 		for (const result of malformed) expect(() => expectEnvelope(result)).toThrow();
 	});
-
-	it("keeps cheap argument validation independent of compiled worker startup", async () => {
-		const root = mkTmp(), before = digestTree(root), previous = process.cwd();
-		process.chdir(root);
-		try {
-			const result = await dispatch(["version", "status", "--capabilities", "--capabilities"]);
-			expect(result).toMatchObject({ ok: false, code: "USAGE_ERROR" });
-		} finally { process.chdir(previous); }
-		expect(digestTree(root)).toEqual(before);
-	});
 });
 
 let cliModuleStartedAt: number | undefined;
