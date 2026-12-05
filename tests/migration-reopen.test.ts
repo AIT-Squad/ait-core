@@ -1478,6 +1478,20 @@ describe("unit_version_recovery | actual merged A B C target", () => {
     await withVersionWorkspace(async (base) => {
       const { root, project, bindings } = await e3LegacyMergedHistory(base), target = bindings.get("v0.1")!;
       const docs = e3TrackedTree(root.root, target.docsCommit), host = e3TrackedTree(root.cwd, target.hostCommit!);
+      const repositories = [root.root, root.cwd];
+      const protectedRefs = ["for-each-ref", "--format=%(objectname) %(refname)", "refs/tags", "refs/remotes"];
+      const refsBefore = repositories.map((cwd) => git(cwd, protectedRefs));
+      for (const future of ["v0.2", "v0.3"]) {
+        expect(refsBefore[0]!.split("\n")).toContain(bindings.get(future)!.docsCommit + " refs/tags/" + future);
+      }
+      const stagedFile = "user-staged.txt";
+      const stagedBytes = Buffer.from("user staged bytes\n");
+      const worktreeBytes = Buffer.from("user unstaged bytes\n");
+      for (const cwd of repositories) {
+        writeFile(cwd, stagedFile, stagedBytes);
+        git(cwd, ["add", "--", stagedFile]);
+        writeFile(cwd, stagedFile, worktreeBytes);
+      }
       fs.writeFileSync(path.join(root.cwd, "user-untracked.bin"), Buffer.from([0, 255, 8]));
       fs.writeFileSync(path.join(root.root, "user-untracked.txt"), "keep docs\n");
       const before = e4RepositoryState(root), selection = { kind: "merged" as const, version: "v0.1" };
@@ -1485,12 +1499,20 @@ describe("unit_version_recovery | actual merged A B C target", () => {
       expect(preview.binding).toEqual(target);
       expect(preview.repositories.map((entry) => [entry.name, entry.targetCommit])).toEqual([["docs", target.docsCommit], ["host", target.hostCommit]]);
       expect(preview.invalidatedVersions).toEqual(["v0.2", "v0.3"]);
+      expect(preview.files).not.toContain(stagedFile);
+      expect(preview.files).not.toContain("project-docs/" + stagedFile);
       e4ExpectRepositoryState(root, before);
       const restored = e3Data(await executeRevert({ project, target: selection,
         expectedFingerprint: preview.fingerprint, confirm: true }), "restore A");
       expect(restored).toMatchObject({ kind: "merged", restoredVersion: "v0.1", phase: "merged", remoteChanged: false });
       expect(git(root.root, ["rev-parse", "HEAD"])).toBe(target.docsCommit);
       expect(git(root.cwd, ["rev-parse", "HEAD"])).toBe(target.hostCommit);
+      expect(repositories.map((cwd) => git(cwd, protectedRefs))).toEqual(refsBefore);
+      for (const cwd of repositories) {
+        expect(e3GitBytes(cwd, ["show", ":" + stagedFile])).toEqual(stagedBytes);
+        expect(fs.readFileSync(path.join(cwd, stagedFile))).toEqual(worktreeBytes);
+        git(cwd, ["reset", "--", stagedFile]);
+      }
       e3ExpectTrackedTree(root.root, docs); e3ExpectTrackedTree(root.cwd, host);
       expect(fs.readFileSync(path.join(root.cwd, "user-untracked.bin"))).toEqual(Buffer.from([0, 255, 8]));
       expect(fs.readFileSync(path.join(root.root, "user-untracked.txt"), "utf8")).toBe("keep docs\n");
@@ -1498,8 +1520,8 @@ describe("unit_version_recovery | actual merged A B C target", () => {
       expect(fs.existsSync(metaPathOf(root, "v0.3"))).toBe(false);
       // The preserved user files remain in this temporary fixture. Exclude
       // them locally before exercising migration's separate clean-source gate.
-      fs.appendFileSync(path.join(root.cwd, ".git", "info", "exclude"), "\n/user-untracked.bin\n");
-      fs.appendFileSync(path.join(root.root, ".git", "info", "exclude"), "\n/user-untracked.txt\n");
+      fs.appendFileSync(path.join(root.cwd, ".git", "info", "exclude"), "\n/user-untracked.bin\n/" + stagedFile + "\n");
+      fs.appendFileSync(path.join(root.root, ".git", "info", "exclude"), "\n/user-untracked.txt\n/" + stagedFile + "\n");
       expect(git(root.cwd, ["status", "--porcelain"])).toBe("");
       expect(git(root.root, ["status", "--porcelain"])).toBe("");
       const preflight = e3Data(await readMigrationPreflight({ project }), "restored baseline preflight");

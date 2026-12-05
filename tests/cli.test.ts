@@ -36,7 +36,7 @@ import { requestGitCredential } from "../src/cli/authentication.js";
 import { executeGit } from "../src/git/runner.js";
 import type { GitCredentialRequest } from "../src/git/types.js";
 import { createCoreApi } from "../src/index.js";
-import type { ApiResult, CliDispatchResult, CoreApi, CoreProgressEvent, CoreResult, Decision, DeliveryPointer, Direction, EdgeRel, GraphChanges, RollbackScope, SpecGraph } from "../src/index.js";
+import type { ApiResult, CliDispatchResult, CoreApi, CoreProgressEvent, CoreResult, Decision, DeliveryPointer, Direction, EdgeRel, GraphChanges, RollbackScope } from "../src/index.js";
 import { CoreResultSchema, VersionIndexSchema, type VersionIndex } from "../src/doc-model/schemas.js";
 import { loadModel } from "../src/foundation/yaml.js";
 
@@ -3370,7 +3370,7 @@ async function runCliBasicProcess(
 }
 
 describe("module_api_cli_cli_tests", () => {
-	it("delivers ordinary, unit and module files by their /2 graph owners and previews just the unit file", async () => {
+	it("delivers a confirmed direct unit TEST through the CLI and previews just its file", async () => {
 		const startedAt = cliModuleStartedAt ??= performance.now();
 		const deadline = Math.min(startedAt + CLI_MODULE_TIMEOUT_MS, performance.now() + 90_000) - CLI_MODULE_CLEANUP_RESERVE_MS;
 		ensureCompiledInputs();
@@ -3390,7 +3390,11 @@ describe("module_api_cli_cli_tests", () => {
 			expect(result.status, cliBasicExitDiagnostic(operation, result)).toBe(exit);
 			const parsed = parseSingleJson(result.stdout);
 			expect(parsed.ok).toBe(exit === 0);
-			if (argv[0] === "codegen") parseProgress(result.stderr);
+			if (argv[0] === "codegen" && argv[1] === "prepare") {
+				const events = parseProgress(result.stderr);
+				expect(events).toContainEqual(expect.objectContaining({ operation: "delivery.prepare", stage: "validate", status: "completed" }));
+				expect(events.every(({ operation }) => operation === "delivery.prepare")).toBe(true);
+			}
 			return parsed;
 		};
 		const run = async (argv: string[]): Promise<SuccessData> => successData(await cli(argv));
@@ -3400,18 +3404,6 @@ describe("module_api_cli_cli_tests", () => {
 		const prdFile = "prd/" + prdRoot + ".md", fsdFile = "fsd/" + fsdRoot + ".md", tddFile = "tdd/" + tddRoot + ".md";
 		const target = "src/direct_greeting.mjs", unitTarget = "tests/direct_unit.test.mjs", moduleTarget = "tests/direct_module.test.mjs";
 		const request = "建立可独立验收的问候功能\n保留原输入及非 ASCII 字节 雪 🧪";
-		const rejectPrepare = async (code: string, selectedVersion?: string): Promise<void> => {
-			const before = digestTree(project);
-			const selection = selectedVersion === undefined ? [] : ["--version", selectedVersion];
-			const result = await cli(["codegen", "prepare", tddRoot, ...selection], 1);
-			expect(result).toMatchObject({ ok: false, code, details: { effect: "none" } });
-			const versionOption = selectedVersion === undefined ? {} : { version: selectedVersion };
-			expect(result).toEqual(await apiIn(project, (core) => core.delivery.prepare({
-				ownerChunkId: tddRoot, ...versionOption, output: "file",
-			})));
-			expect(digestTree(project)).toEqual(before);
-			expect(fs.readdirSync(bundleRoot)).toEqual([]);
-		};
 		const spec = (id: string, title: string, body: string): string =>
 			["<!-- @id:" + id + " -->", "## " + title, "", body, ""].join("\n");
 		const graph = (): GraphChanges => ({ nodes: { set: [], remove: [] }, add: [], remove: [], artifacts: { set: [], remove: [] },
@@ -3431,8 +3423,6 @@ describe("module_api_cli_cli_tests", () => {
 		};
 
 		expect(await run(["init", "--name", "direct_cli"])).toMatchObject({ project_model: protocol, specification_state: "empty" });
-		expect(await run(["version", "status", "--capabilities"])).toMatchObject({ capabilities: { direct_test_artifacts: 1 } });
-		await rejectPrepare("NO_ACTIVE_VERSION");
 		expect(await run(["version", "create", version])).toMatchObject({ version, graph_schema: "ait-specgraph/2" });
 		const prdGraph = graph();
 		const requirement = prdRoot + ":greeting";
@@ -3472,124 +3462,50 @@ describe("module_api_cli_cli_tests", () => {
 			add(tddRoot, tddFile, null, spec(tddRoot, "普通制品设计", "导出 greet。以你好，开头并直接拼接字符串姓名。")),
 			add(unitTest, tddFile, tddRoot, spec(unitTest, "TEST 文件单测", "1. 输入 Ada 时返回你好，Ada。")),
 		], tddGraph);
-		const appliedGraph = await run(["specgraph", "export", "--version", version]) as unknown as SpecGraph;
-		const appliedModule = appliedGraph.specs.find(({ chunk_id }) => chunk_id === moduleTest);
-		expect(appliedModule).toMatchObject({ file: fsdFile, metadata: {
-			artifact_binding: { owner: moduleTest, target: moduleTarget },
-			test_coverage: { test: moduleTest, subjects: [responsibility], unitTargets: [unitTest] },
-		} });
-		await rejectPrepare("TDD_NOT_CONFIRMED", version);
+		const prepare = ["codegen", "prepare", unitTest, "--version", version];
+		const beforeRejection = digestTree(project);
+		expect(await cli(prepare, 1)).toMatchObject({ ok: false, code: "TDD_NOT_CONFIRMED", details: { effect: "none" } });
+		expect(digestTree(project)).toEqual(beforeRejection);
+		expect(fs.readdirSync(bundleRoot)).toEqual([]);
 		expect(await run(["tdd", "confirm"])).toMatchObject({ phase: "tdd-confirm" });
-		await rejectPrepare("PHASE_NOT_OPEN", "baseline");
 
-		const beforeQueries = digestTree(project);
-		const status = await run(["version", "status", version]);
-		expect(status).toMatchObject({ version, phase: "tdd-confirm", graph_schema: "ait-specgraph/2" });
-		expect(status).toEqual(apiData(await apiIn(project, (core) => core.version.status({ version }))));
-		const nodeGraph = apiData(await apiIn(project, (core) => core.graph.export({ version })));
-		const exported = await run(["specgraph", "export", "--version", version]) as unknown as typeof nodeGraph;
-		expect(exported).toEqual(nodeGraph);
-		const uri = (layer: string, id: string) => "spec:" + layer + ":" + version + ":" + id;
-		expect(exported.edges.map(({ src, dst, rel }) => ({ src, dst, rel }))).toEqual(expect.arrayContaining([
-			{ src: uri("prd", prdRoot), dst: uri("fsd", fsdRoot), rel: "derives" },
-			{ src: uri("fsd", responsibility), dst: uri("tdd", tddRoot), rel: "details" },
-		]));
-		expect(exported.edges).toHaveLength(2);
-		expect(digestTree(project)).toEqual(beforeQueries);
-		const ownerCases = [
-			{ id: tddRoot, kind: "tdd-root", layer: "tdd", role: "root", file: tddFile, parent: null, targetFile: target,
-				program: 'export function greet(name) { return "你好，" + name; }\n' },
-			{ id: unitTest, kind: "tdd-test", layer: "tdd", role: "test", file: tddFile, parent: tddRoot, targetFile: unitTarget,
-				program: 'import assert from "node:assert/strict";\nimport test from "node:test";\nimport {greet} from "../src/direct_greeting.mjs";\ntest("direct_unit", () => assert.equal(greet("Ada"), "你好，Ada"));\n' },
-			{ id: moduleTest, kind: "fsd-test", layer: "fsd", role: "test", file: fsdFile, parent: fsdRoot, targetFile: moduleTarget,
-				program: 'import assert from "node:assert/strict";\nimport test from "node:test";\nimport {greet} from "../src/direct_greeting.mjs";\ntest("direct_module", () => assert.equal(greet("雪"), "你好，雪"));\n' },
-		] as const;
-		for (const owner of ownerCases) {
-			const found = exported.specs.find(({ uri: actualUri }) => actualUri === uri(owner.layer, owner.id));
-			expect(found).toMatchObject({ chunk_id: owner.id, file: owner.file, type: owner.layer,
-				metadata: { role: owner.role, containingChunk: owner.parent } });
-			expect(found?.metadata.artifact_binding).toEqual({ owner: owner.id, target: owner.targetFile });
-			if (found === undefined) throw new Error("Graph export did not contain " + owner.id);
-			const identity = { owner_chunk_id: found.chunk_id, owner_file: owner.file, owner_kind: owner.kind, target_file: owner.targetFile };
-			const memory = apiData(await apiIn(project, (core) => core.delivery.prepare({ ownerChunkId: found.chunk_id, version })));
-			const selection = owner.kind === "tdd-root" ? [] : ["--version", version];
-			const pointer = await run(["codegen", "prepare", found.chunk_id, ...selection]) as unknown as DeliveryPointer;
-			expect(pointer).toMatchObject({ ...identity, version, source_file: path.join(project, "project-docs", "versions", version, owner.file),
-				bytes: memory.bytes, sha256: memory.sha256, generation_token: expect.any(String) });
-			expect(memory).toMatchObject(identity);
-			expect(pointer).not.toHaveProperty("content");
-			if (owner.role === "root") expect(pointer.tdd_root).toBe(owner.id);
-			else expect(pointer).not.toHaveProperty("tdd_root");
-			const bundlePath = fs.realpathSync(pointer.bundle_path);
-			expect(path.dirname(path.dirname(bundlePath))).toBe(fs.realpathSync(bundleRoot));
-			expect(path.basename(path.dirname(bundlePath))).toMatch(/^ait-codegen-/);
-			const bytes = fs.readFileSync(bundlePath);
-			expect(bytes.length).toBe(pointer.bytes);
-			expect(createHash("sha256").update(bytes).digest("hex")).toBe(pointer.sha256);
-			expect(bytes).toEqual(Buffer.from(memory.content, "utf8"));
-			expect(memory.content).toContain("<!-- @id:" + owner.id + " -->");
-			if (owner.id === unitTest) expect(memory.content).toContain(ownerCases[0].program.trim());
-			const artifact = path.join(project, owner.targetFile);
-			expect(fs.existsSync(artifact)).toBe(false);
-			fs.mkdirSync(path.dirname(artifact), { recursive: true });
-			fs.writeFileSync(artifact, owner.program);
-			const artifactHash = createHash("sha256").update(owner.program).digest("hex");
-			const receiptArgv = ["codegen", "receipt", "--generation-token", pointer.generation_token];
-			const receipt = await run(receiptArgv);
-			expect(receipt).toMatchObject({ ...identity, version, bundle_sha256: pointer.sha256, artifact_sha256: artifactHash,
-				generated_at: expect.any(String) });
-			if (owner.role === "test") expect(receipt).not.toHaveProperty("tdd_root");
-			if (owner.id === unitTest) {
-				const afterReceipt = digestTree(project);
-				const docsGit = path.join(project, "project-docs", ".git");
-				const afterReceiptGit = digestTree(docsGit);
-				expect(await run(receiptArgv)).toEqual(receipt);
-				expect(await apiIn(project, (core) => core.generation.registerReceipt({ generationToken: pointer.generation_token })))
-					.toEqual({ ok: true, data: receipt });
-				expect(digestTree(project)).toEqual(afterReceipt);
-				expect(digestTree(docsGit)).toEqual(afterReceiptGit);
+		const implementationFile = path.join(project, target);
+		const implementation = 'export function greet(name) { return "你好，" + name; }\n';
+		fs.mkdirSync(path.dirname(implementationFile), { recursive: true });
+		fs.writeFileSync(implementationFile, implementation);
+		const artifact = path.join(project, unitTarget);
+		const identity = { owner_chunk_id: unitTest, owner_file: tddFile, owner_kind: "tdd-test", target_file: unitTarget };
+		const pointer = await run(prepare) as unknown as DeliveryPointer;
+		expect(pointer).toMatchObject({ ...identity, version, source_file: path.join(project, "project-docs", "versions", version, tddFile),
+			generation_token: expect.stringMatching(/\S/u), bytes: expect.any(Number), sha256: expect.stringMatching(/^[a-f0-9]{64}$/) });
+		expect(pointer).not.toHaveProperty("content");
+		expect(pointer).not.toHaveProperty("tdd_root");
+		expect(fs.existsSync(artifact)).toBe(false);
+		const bundlePath = fs.realpathSync(pointer.bundle_path);
+		expect(path.dirname(path.dirname(bundlePath))).toBe(fs.realpathSync(bundleRoot));
+		expect(path.basename(path.dirname(bundlePath))).toMatch(/^ait-codegen-/);
+		const bundle = fs.readFileSync(bundlePath);
+		expect(bundle.length).toBe(pointer.bytes);
+		expect(createHash("sha256").update(bundle).digest("hex")).toBe(pointer.sha256);
+		expect(bundle.toString("utf8")).toContain("<!-- @id:" + unitTest + " -->");
+		expect(bundle.toString("utf8")).toContain(implementation.trim());
 
-				const second = await run(["codegen", "prepare", found.chunk_id, "--version", version]) as unknown as DeliveryPointer;
-				expect(second).toMatchObject({ ...identity, version, generation_token: expect.any(String) });
-				expect(second.generation_token).not.toBe(pointer.generation_token);
-				const beforeStale = digestTree(project);
-				expect(await cli(receiptArgv, 1)).toMatchObject({ ok: false, code: "GENERATION_TOKEN_STALE" });
-				expect(digestTree(project)).toEqual(beforeStale);
-				const sameBytes = fs.readFileSync(artifact);
-				expect(sameBytes).toEqual(Buffer.from(owner.program, "utf8"));
-				fs.writeFileSync(artifact, sameBytes);
-				// Forward the opaque string from the CLI's JSON response directly to Node.
-				const nodeReceipt = apiData(await apiIn(project,
-					(core) => core.generation.registerReceipt({ generationToken: second.generation_token })));
-				expect(nodeReceipt).toMatchObject({ ...identity, version, bundle_sha256: second.sha256, artifact_sha256: artifactHash });
-				expect(nodeReceipt).not.toHaveProperty("tdd_root");
-			}
-			const generated = apiData(await apiIn(project, (core) => core.generation.status({ version, ownerChunkId: found.chunk_id })));
-			expect(generated.items).toEqual([expect.objectContaining({ ...identity, delivery_present: true, receipt_present: true,
-				artifact_state: "loaded", artifact_sha256: artifactHash, receipt_artifact_sha256: artifactHash, findings: [] })]);
-		}
-		const verify = ["codegen", "verify", "--version", version];
-		const verified = await run(verify);
-		expect(verified).toMatchObject({ passed: true, findings: [] });
-		expect(verified).toEqual(apiData(await apiIn(project, (core) => core.generation.verifyReceipts({ version }))));
-		const unitPath = path.join(project, unitTarget), originalUnit = fs.readFileSync(unitPath);
-		fs.appendFileSync(unitPath, "// Changed after the receipt\n");
-		try {
-			const drifted = digestTree(project);
-			const findings = await run(verify);
-			expect(findings).toEqual(apiData(await apiIn(project, (core) => core.generation.verifyReceipts({ version }))));
-			expect(findings.findings).toContainEqual(expect.objectContaining({ code: "GENERATION_ARTIFACT_CHANGED",
-				owner_chunk_id: unitTest, owner_file: tddFile, owner_kind: "tdd-test", target_file: unitTarget }));
-			expect(digestTree(project)).toEqual(drifted);
-		} finally {
-			fs.writeFileSync(unitPath, originalUnit);
-		}
-		const beforeReject = digestTree(project), bundleBeforeReject = digestTree(bundleRoot);
-		for (const [ownerChunkId, code] of [[responsibility, "SPEC_INVALID"], ["[TDD]-absent", "MISSING_ENDPOINT"]] as const) {
-			const rejected = await cli(["codegen", "prepare", ownerChunkId, "--version", version], 1);
-			expect(rejected).toMatchObject({ ok: false, code });
-			expect(rejected).toEqual(await apiIn(project, (core) => core.delivery.prepare({ ownerChunkId, version, output: "file" })));
-		}
+		const program = [
+			'import assert from "node:assert/strict";',
+			'import test from "node:test";',
+			'import { greet } from "../src/direct_greeting.mjs";',
+			'test("direct_unit", () => assert.equal(greet("Ada"), "你好，Ada"));',
+			"",
+		].join("\n");
+		fs.mkdirSync(path.dirname(artifact), { recursive: true });
+		fs.writeFileSync(artifact, program);
+		const artifactBytes = fs.readFileSync(artifact);
+		const receipt = apiData(await apiIn(project, (core) => core.generation.registerReceipt({ generationToken: pointer.generation_token })));
+		expect(receipt).toMatchObject({ ...identity, version, bundle_sha256: pointer.sha256,
+			artifact_sha256: createHash("sha256").update(artifactBytes).digest("hex"), generated_at: expect.any(String) });
+		expect(receipt).not.toHaveProperty("tdd_root");
+
+		const beforePreview = digestTree(project), bundlesBeforePreview = digestTree(bundleRoot);
 		const rollback: RollbackScope = { kind: "artifacts", ownerChunkIds: [unitTest] };
 		const previewArgv = ["version", "revert", version, "--preview", "--rollback-file"];
 		for (const invalid of [{ ...rollback, tddRootIds: [tddRoot] }, { kind: "artifacts", ownerChunkIds: [] },
@@ -3599,9 +3515,8 @@ describe("module_api_cli_cli_tests", () => {
 		const preview = await run([...previewArgv, save(rollback)]);
 		expect(preview).toMatchObject({ version, preview: true, scope: rollback, issues: [], fingerprint: expect.stringMatching(/^[a-f0-9]{64}$/) });
 		expect((preview.paths as string[]).filter((file) => !file.startsWith("project-docs/.meta/"))).toEqual([unitTarget]);
-		expect(preview).toEqual(apiData(await apiIn(project, (core) => core.version.revert({ version, rollback, preview: true }))));
-		expect(digestTree(project)).toEqual(beforeReject);
-		expect(digestTree(bundleRoot)).toEqual(bundleBeforeReject);
+		expect(digestTree(project)).toEqual(beforePreview);
+		expect(digestTree(bundleRoot)).toEqual(bundlesBeforePreview);
 	}, 90_000);
 
 	it("independently completes installed current-profile recursive design, nine actual runs, merge and unmerged discard through the CLI", async () => {

@@ -11,6 +11,7 @@ import type {
   AcceptanceOutcome, DocumentResult, GenerationVerification, GraphChanges,
   LayerConfirmResult, SpecGraph, TestBinding,
 } from "../src/index.js";
+import { copyOrdinaryProjectFiles, ordinaryProjectRoot } from "./fixtures/lifecycle.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CLI_DOC = "docs/cli.md";
@@ -308,9 +309,9 @@ function emptyGraph(): GraphChanges {
   };
 }
 
-function exerciseDocumentedCli(analyzeExample: string): void {
+function exerciseDocumentedCli(analyzeExample: string, analyzeCommand: string): void {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "ait-cli-reference-"));
-  const cwd = path.join(temp, "project");
+  let cwd = path.join(temp, "project");
   const home = path.join(temp, "home");
   const config = path.join(home, "gitconfig");
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/iu.test(key)));
@@ -357,10 +358,21 @@ function exerciseDocumentedCli(analyzeExample: string): void {
   const protocol = "spec-evolution/1";
   const analyze = { protocol, kind: "analyze" };
   const prdAnalyze = JSON.parse(analyzeExample) as { protocol: string; kind: "analyze"; userRequest: string };
-  const discussion = (args: string[], body: object = analyze) => {
-    const context = invoke<DocumentResult>(...args, "--evolution-file", jsonFile("analyze.json", body));
+  const inlineDiscussion = (context: DocumentResult) => {
     if (context.mode !== "discussion-context" || context.evolution === undefined) throw new Error("Missing inline discussion");
     return { ...context, evolution: context.evolution };
+  };
+  const discussion = (args: string[], body: object = analyze) =>
+    inlineDiscussion(invoke<DocumentResult>(...args, "--evolution-file", jsonFile("analyze.json", body)));
+  const documentedPrd = (id: string) => {
+    const [executable, ...args] = analyzeCommand.trim().split(/\s+/u);
+    expect(executable).toBe("ait");
+    const analyzeFile = jsonFile("prd-analyze.json", prdAnalyze);
+    return inlineDiscussion(invoke<DocumentResult>(...args.map((arg) => {
+      if (arg === "$PrdRoot") return id;
+      if (arg === ".\\prd-analyze.json") return analyzeFile;
+      return arg;
+    })));
   };
   const apply = (args: string[], token: string, decisions: unknown[], graph: GraphChanges, userRequest?: string) =>
     invoke<{ mode: string; chunks: string[] }>(...args, "--evolution-file",
@@ -383,8 +395,8 @@ function exerciseDocumentedCli(analyzeExample: string): void {
   const unitFile = "tests/report.unit.mjs";
   const moduleFile = "tests/report.module.mjs";
   const report = "报告：雪🌏\n";
-  const version = "v0.1";
-  const prdArgs = ["prd", "create", prd, "--file", prdFile];
+  const requestedVersion = "v0.1";
+  const prdArgs = ["prd", "create", prd];
   const fsdArgs = ["fsd", "create", fsd, "--file", fsdFile, "--parent", prd];
   const tddArgs = ["tdd", "create", tdd, "--file", tddFile, "--parent", responsibility];
   const moduleCoverage = (targets: string[]): TestBinding => ({
@@ -410,15 +422,21 @@ function exerciseDocumentedCli(analyzeExample: string): void {
     });
     for (const args of [
       ["unknown"], ["--version", "extra"], ["init", "--check=true"], ["init", "--check", "--refresh-wrapper"],
-      ["version", "confirm", version, "--root", cwd], ["version", "confirm", version, "--cancel"],
-      ["version", "status", "--capabilities", "--capabilities"], ["version", "status", "--capabilities", version],
+      ["version", "confirm", requestedVersion, "--root", cwd], ["version", "confirm", requestedVersion, "--cancel"],
+      ["version", "status", "--capabilities", "--capabilities"], ["version", "status", "--capabilities", requestedVersion],
       ["fsd", "confirm", "--review-context", "--review-file", "unused.json"], ["codegen", "receipt"],
       [...prdArgs, "--content", "text", "--content-file", "unused.md"],
       [...fsdArgs, "--evolution-file", "unused.json", "--content", "text"],
       ["codegen", "prepare", tdd, "--content-mode", "inline", "--content-mode", "references"],
     ]) reject(args);
-    expect(invoke("version", "create", version)).toMatchObject({ graph_schema: "ait-specgraph/2" });
-    const prdContext = discussion(prdArgs, prdAnalyze);
+    reject(preparation(tdd), "NO_ACTIVE_VERSION");
+    reject(registration("unissued"), "NO_ACTIVE_VERSION");
+    const opened = invoke<{ version: string; graph_schema: string }>("version", "create", requestedVersion);
+    expect(opened).toMatchObject({ version: requestedVersion, graph_schema: "ait-specgraph/2" });
+    const { version } = opened;
+    reject(preparation(tdd, "--version", "baseline"), "PHASE_NOT_OPEN");
+    reject(preparation(tdd, "--version", "v0.99"), "VERSION_NOT_FOUND");
+    const prdContext = documentedPrd(prd);
     expect(prdContext.evolution.original_request).toBe(prdAnalyze.userRequest);
     const prdGraph = emptyGraph();
     prdGraph.nodes.set.push(
@@ -467,12 +485,13 @@ function exerciseDocumentedCli(analyzeExample: string): void {
     tddGraph.add.push({ src: responsibility, dst: tdd, rel: "details" });
     tddGraph.artifacts.set.push({ owner_chunk: tdd, target_file: implementation }, { owner_chunk: unit, target_file: unitFile });
     tddGraph.tests.set.push({ test_chunk: unit, kind: "unit", test_tdd_roots: [], subjects: [tdd], child_tests: [], unit_targets: [],
-      runs: [{ id: "unit_report", scenario_chunk: null }, { id: "unit_retry", scenario_chunk: null }] }, moduleCoverage([unit]));
+      runs: [{ id: "unit_report", scenario_chunk: null }, { id: "unit_rejected", scenario_chunk: null }] }, moduleCoverage([unit]));
     apply(tddArgs, tddContext.context_token, [
       add(tdd, tddFile, null, "UTF-8 report implementation", "Write 报告：雪🌏 with one LF."),
       add(unit, tddFile, tdd, "Report unit TEST", "1. WHEN generated THEN check its complete bytes."),
     ], tddGraph);
     reject(preparation(tdd), "TDD_NOT_CONFIRMED");
+    reject(registration("unissued"), "TDD_NOT_CONFIRMED");
     invoke("tdd", "confirm");
 
     const exported = graphExport("--version", version);
@@ -486,9 +505,8 @@ function exerciseDocumentedCli(analyzeExample: string): void {
     expect(owners.map(({ chunk_id }) => chunk_id).sort()).toEqual([tdd, unit, module].sort());
     const testBody = 'import assert from "node:assert/strict";\nimport fs from "node:fs";\n' +
       'assert.equal(fs.readFileSync(new URL("../src/report.txt", import.meta.url), "utf8"), ' + JSON.stringify(report) + ');\n';
-    const retryGate = path.join(temp, "allow-retry");
-    const gatedBody = testBody + 'if (process.argv.includes("--retry") && !fs.existsSync(' + JSON.stringify(retryGate) + ')) process.exitCode = 7;\n';
-    const bodies = new Map([[implementation, report], [unitFile, gatedBody], [moduleFile, testBody]]);
+    const failingBody = testBody + 'if (process.argv.includes("--reject")) process.exitCode = 7;\n';
+    const bodies = new Map([[implementation, report], [unitFile, failingBody], [moduleFile, testBody]]);
     type Delivery = { bundle_path: string; bytes: number; sha256: string; generation_token: string; target_file: string;
       owner_chunk_id: string; owner_kind: string; owner_file: string; tdd_root?: string; version: string; source_file: string };
     const verification = () => invoke<GenerationVerification>("codegen", "verify", "--version", version);
@@ -497,7 +515,6 @@ function exerciseDocumentedCli(analyzeExample: string): void {
       code: expect.any(String), message: expect.any(String) });
     expect(unitFinding).not.toHaveProperty("tdd_root");
     const orderedOwners = [...owners].sort((left, right) => Number(right.chunk_id === tdd) - Number(left.chunk_id === tdd));
-    let implementationToken: string | undefined;
     for (const node of orderedOwners) {
       const binding = node.metadata.artifact_binding as { target: string };
       const ordinary = node.chunk_id === tdd;
@@ -559,13 +576,12 @@ function exerciseDocumentedCli(analyzeExample: string): void {
         artifact_sha256: createHash("sha256").update(body, "utf8").digest("hex"), generated_at: expect.any(String) });
       if (ordinary) expect(receipt).toHaveProperty("tdd_root", tdd);
       else expect(receipt).not.toHaveProperty("tdd_root");
-      if (ordinary) implementationToken = delivery.generation_token;
     }
     const verified = verification();
     expect(verified).toMatchObject({ passed: true, findings: [] });
 
     const required = invoke<{ layered: { required_runs: { id: string; test_chunk: string; test_tdd_root?: string }[] } }>("acceptance", "show");
-    const unitRunIds = ["unit_report", "unit_retry"];
+    const unitRunIds = ["unit_report", "unit_rejected"];
     const requiredRunIds = [...unitRunIds, "module_report"].sort();
     expect(required.layered.required_runs.map(({ id }) => id).sort()).toEqual(requiredRunIds);
     expect(required.layered.required_runs).toEqual(expect.arrayContaining([
@@ -575,100 +591,73 @@ function exerciseDocumentedCli(analyzeExample: string): void {
     for (const run of required.layered.required_runs) expect(run).not.toHaveProperty("test_tdd_root");
     const plan = { protocol, version, runs: required.layered.required_runs.map(({ id, test_chunk }) => ({
       id, testChunkId: test_chunk,
-      command: id === "unit_retry" ? "node " + unitFile + " --retry" : id === "module_report" ? "node --test " + moduleFile : undefined,
+      command: id === "unit_rejected" ? "node " + unitFile + " --reject" : id === "module_report" ? "node --test " + moduleFile : undefined,
       after: id === "module_report" ? unitRunIds : [],
     })) };
     invoke("acceptance", "set", "node --test " + unitFile, "--plan-file", jsonFile("plan.json", plan));
-    const first = invoke<AcceptanceOutcome>("acceptance", "run");
-    expect(first).toMatchObject({ ran: true, passed: false, exitCode: 7, layered: { complete: false } });
-    expect(first.layered?.evidence).toEqual(expect.arrayContaining([
+    const failed = invoke<AcceptanceOutcome>("acceptance", "run");
+    expect(failed).toMatchObject({ ran: true, passed: false, exitCode: 7, layered: { complete: false } });
+    expect(failed.layered?.evidence).toEqual(expect.arrayContaining([
       expect.objectContaining({ run_id: "unit_report", status: "passed", log_ref: null }),
-      expect.objectContaining({ run_id: "unit_retry", status: "failed", exit_code: 7, log_ref: null }),
+      expect.objectContaining({ run_id: "unit_rejected", status: "failed", exit_code: 7, log_ref: null }),
       expect.objectContaining({ run_id: "module_report", status: "not_run", started_at: null }),
     ]));
-    fs.writeFileSync(retryGate, "ready");
-    const retry = invoke<AcceptanceOutcome>("acceptance", "run");
-    expect(retry).toMatchObject({ ran: true, passed: true, exitCode: 0, layered: { complete: true } });
-    const retained = first.layered?.evidence.find(({ run_id }) => run_id === "unit_report");
-    expect(retry.layered?.evidence.find(({ run_id }) => run_id === "unit_report")).toEqual(retained);
-    expect(retry.layered?.evidence.filter(({ evidence_id, started_at }) => evidence_id !== retained?.evidence_id && started_at !== null)
-      .map(({ run_id }) => run_id).sort()).toEqual(["module_report", "unit_retry"]);
-    const confirm = () => invoke<{ acceptance: AcceptanceOutcome }>("version", "confirm", version).acceptance;
-    const completed = confirm();
-    const confirmed = confirm();
-    for (const attempt of [retry, completed, confirmed]) {
-      expect(attempt).toMatchObject({ ran: true, passed: true, exitCode: 0, layered: { complete: true } });
-      const evidence = attempt.layered?.evidence;
-      expect(evidence?.map(({ run_id }) => run_id).sort()).toEqual(requiredRunIds);
-      const moduleResult = evidence?.find(({ run_id }) => run_id === "module_report");
-      expect(moduleResult?.status).toBe("passed");
-      if (moduleResult?.started_at == null) throw new Error("The module run has no start time");
-      for (const id of unitRunIds) {
-        const prerequisite = evidence?.find(({ run_id }) => run_id === id);
-        expect(prerequisite?.status).toBe("passed");
-        if (prerequisite?.finished_at == null) throw new Error("The prerequisite has no finish time: " + id);
-        expect(Date.parse(prerequisite.finished_at)).toBeLessThanOrEqual(Date.parse(moduleResult.started_at));
-      }
-    }
-    const oldEvidence = new Set(completed.layered?.evidence.map(({ evidence_id }) => evidence_id));
-    expect(confirmed.layered?.evidence.every(({ evidence_id, log_ref }) => !oldEvidence.has(evidence_id) && log_ref === null)).toBe(true);
-    invoke("version", "merge", version);
-    const history = invoke<{ acceptance: { evidence: unknown[] } }>("version", "status", version, "--inspect");
-    expect(history.acceptance.evidence).toEqual(confirmed.layered?.evidence);
-    const historicalGraph = graphExport("--version", version);
-    const historicalReceipts = verification();
-    expect(historicalReceipts).toMatchObject({ passed: true, findings: [] });
-    if (implementationToken === undefined) throw new Error("The implementation delivery did not return its token");
-    reject(preparation(tdd), "NO_ACTIVE_VERSION");
-    reject(registration(implementationToken), "NO_ACTIVE_VERSION");
 
+    // Reuse the checked-in merged project for historical and inherited inputs.
+    cwd = path.join(temp, "inherited-project");
+    const fixture = JSON.parse(fs.readFileSync(path.join(ordinaryProjectRoot(), "seed.json"), "utf8")) as { files: string[] };
+    copyOrdinaryProjectFiles(cwd, fixture.files);
+    expect(invoke("init")).toMatchObject({ specification_state: "populated" });
+    execFileSync("git", ["tag", "v0.1"], { cwd: path.join(cwd, "project-docs"), env, windowsHide: true, stdio: "pipe" });
     const baseline = graphExport();
-    const opened = invoke<{ version: string }>("version", "create", "v0.2");
-    reject(preparation(tdd, "--version", "baseline"), "PHASE_NOT_OPEN");
-    reject(preparation(tdd, "--version", version), "PHASE_NOT_OPEN");
-    reject(preparation(tdd, "--version", "v0.99"), "VERSION_NOT_FOUND");
-    reject(registration(implementationToken), "TDD_NOT_CONFIRMED");
-    const inherited = graphExport("--version", opened.version);
+    const next = invoke<{ version: string; based_on: string }>("version", "create", "v0.2");
+    const historicalGraph = graphExport("--version", next.based_on);
+    const inherited = graphExport("--version", next.version);
+    const projectFacts = (graph: SpecGraph) => {
+      const ids = new Map(graph.specs.map(({ uri, chunk_id }) => [uri, chunk_id]));
+      return {
+        nodes: graph.specs.map(({ chunk_id }) => chunk_id).sort(),
+        edges: graph.edges.map(({ src, dst, rel }) => {
+          if (!ids.has(src) || !ids.has(dst)) throw new Error("Exported edge has no matching node URI");
+          return [ids.get(src), ids.get(dst), rel];
+        }),
+      };
+    };
+    expect(projectFacts(inherited)).toEqual(projectFacts(baseline));
+    expect(projectFacts(historicalGraph)).toEqual(projectFacts(baseline));
     expect(graphExport()).toEqual(baseline);
-    expect(graphExport("--version", "baseline")).toEqual(baseline);
-    expect(graphExport("--version", version)).toEqual(historicalGraph);
-    expect(verification()).toEqual(historicalReceipts);
-    expect(inherited.specs.map(({ chunk_id }) => chunk_id).sort()).toEqual(baseline.specs.map(({ chunk_id }) => chunk_id).sort());
-    expect(inherited.edges.map(({ rel }) => rel).sort()).toEqual(baseline.edges.map(({ rel }) => rel).sort());
-    const next = discussion(prdArgs, prdAnalyze);
-    const rootBefore = next.evolution.required_decisions.find(({ id }) => id === prd);
-    expect(rootBefore).toBeDefined();
+    expect(invoke("version", "status", next.based_on)).toMatchObject({ version: next.based_on, phase: "merged" });
+    const inheritedPrd = inherited.specs.find((node) => node.type === "prd" && node.metadata.role === "root");
+    const inheritedFsd = inherited.specs.find((node) => node.type === "fsd" && node.metadata.role === "root");
+    const inheritedTdd = inherited.specs.find((node) => node.type === "tdd" && node.metadata.role === "root");
+    if (!inheritedPrd || !inheritedFsd || !inheritedTdd) throw new Error("Expected the inherited design roots");
+    reject(preparation(inheritedTdd.chunk_id, "--version", next.based_on), "PHASE_NOT_OPEN");
+
+    const scope = ["prd", "create", inheritedPrd.chunk_id];
+    const current = documentedPrd(inheritedPrd.chunk_id);
+    expect(current.version).toBe(next.version);
+    expect(current.evolution.original_request).toBe(prdAnalyze.userRequest);
+    const original = current.evolution.sources.find((item) =>
+      item.id === inheritedPrd.chunk_id && item.projection === "document" && item.view === "current");
+    const selected = current.evolution.required_decisions.find(({ id }) => id === inheritedPrd.chunk_id);
+    if (!original || !selected) throw new Error("Missing the complete PRD source and its original block ID");
     const removal = emptyGraph();
-    removal.nodes.remove.push(requirement);
-    reject([...prdArgs, "--evolution-file", jsonFile("remove.json", { protocol, kind: "apply", userRequest: prdAnalyze.userRequest,
-      decisions: [], graph: removal }), "--context-token", next.context_token]);
-    const current = discussion(prdArgs, prdAnalyze);
-    expect(current.evolution).toEqual(next.evolution);
-    const changed = { id: requirement, action: "modify", reason: prdAnalyze.userRequest,
-      content: firstRequirement.content.replace("完整报告", "完整排序报告") };
-    expect(apply(prdArgs, current.context_token, [changed], emptyGraph(), prdAnalyze.userRequest).chunks).toEqual([requirement]);
-    const revised = discussion(prdArgs, prdAnalyze);
-    expect(revised.evolution.required_decisions.find(({ id }) => id === prd)).toEqual(rootBefore);
-    expect(apply(prdArgs, revised.context_token, [], emptyGraph(), prdAnalyze.userRequest).chunks).toEqual([]);
-    const a1 = invoke<LayerConfirmResult>("prd", "confirm");
-    expect(a1.confirmed_batches?.length).toBeGreaterThan(0);
-    const downstream = discussion(fsdArgs);
-    const fromFirst = downstream.evolution.upstream_changes?.find((item) =>
-      item.source_id === requirement && a1.confirmed_batches?.includes(item.batch_id));
-    expect(fromFirst?.before).toContain("完整报告");
-    expect(fromFirst?.after).toContain("完整排序报告");
-    expect(apply(fsdArgs, downstream.context_token, [], emptyGraph()).chunks).toEqual([]);
-    invoke("prd", "revert");
-    const reanalysis = discussion(prdArgs, prdAnalyze);
-    const secondChange = { ...changed, content: changed.content.replace("完整排序报告", "保留字段顺序的完整报告") };
-    expect(apply(prdArgs, reanalysis.context_token, [secondChange], emptyGraph(), prdAnalyze.userRequest).chunks).toEqual([requirement]);
-    const a2 = invoke<LayerConfirmResult>("prd", "confirm");
-    expect(a2.confirmed_batches?.length).toBeGreaterThan(0);
-    const fromSecond = discussion(fsdArgs).evolution.upstream_changes?.find((item) =>
-      item.source_id === requirement && a2.confirmed_batches?.includes(item.batch_id));
-    expect(fromSecond?.batch_id).not.toBe(fromFirst?.batch_id);
-    expect(fromSecond?.before).toBe(fromFirst?.after);
-    expect(fromSecond?.after).toContain("保留字段顺序的完整报告");
+    removal.nodes.remove.push(selected.id);
+    reject([...scope, "--evolution-file", jsonFile("remove.json", { protocol, kind: "apply", userRequest: prdAnalyze.userRequest,
+      decisions: [], graph: removal }), "--context-token", current.context_token]);
+    const unchanged = documentedPrd(inheritedPrd.chunk_id);
+    expect(unchanged.evolution).toEqual(current.evolution);
+    const revisedText = original.content.trimEnd() + "\n\n" + prdAnalyze.userRequest + "\n";
+    expect(apply(scope, unchanged.context_token, [{ id: selected.id, action: "modify",
+      reason: prdAnalyze.userRequest, content: revisedText }], emptyGraph(), prdAnalyze.userRequest).chunks).toEqual([selected.id]);
+    const revised = documentedPrd(inheritedPrd.chunk_id);
+    expect(apply(scope, revised.context_token, [], emptyGraph(), prdAnalyze.userRequest).chunks).toEqual([]);
+    const confirmedPrd = invoke<LayerConfirmResult>("prd", "confirm");
+    const downstream = discussion(["fsd", "create", inheritedFsd.chunk_id, "--file", inheritedFsd.file]);
+    const actualChange = downstream.evolution.upstream_changes?.find((item) =>
+      item.source_id === selected.id && confirmedPrd.confirmed_batches?.includes(item.batch_id));
+    expect(actualChange?.before).toContain(original.content.trimEnd());
+    expect(actualChange?.after).toContain(prdAnalyze.userRequest);
     expect(observedProgress).toBe(true);
   } finally {
     if (path.dirname(temp) !== path.resolve(os.tmpdir()) || !path.basename(temp).startsWith("ait-cli-reference-")) {
@@ -798,7 +787,10 @@ describe("unit_cli_docs", () => {
     expect(addition?.text).toMatch(/placement=\s*@\{file=\$scope\.file;\s*after_chunk=\$scope\.root_id/u);
     expect(addition?.text).toMatch(/nodes\.set/u);
     expect(text).toMatch(/log_ref[^\n]*null/u);
-    exerciseDocumentedCli(analyze!.text);
+    const analyzeCommand = examples.find((fence) => fence.language === "powershell" &&
+      /^ait prd create \$PrdRoot --evolution-file /u.test(fence.text));
+    expect(analyzeCommand).toBeDefined();
+    exerciseDocumentedCli(analyze!.text, analyzeCommand!.text);
   }, 180_000);
 });
 

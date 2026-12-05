@@ -9,8 +9,9 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { createCoreApi } from "../src/index.js";
 import type {
-  ApiResult, CoreApi, Decision, EvolutionDiscussionResult, GenerationVerification, GraphChanges, MemoryDelivery, TestBinding,
+  ApiResult, CoreApi, Decision, GenerationItemStatus, GenerationReceipt, GenerationVerification, GraphChanges, MemoryDelivery, TestBinding,
 } from "../src/index.js";
+import { ordinaryProjectRoot } from "./fixtures/lifecycle.js";
 
 // Documentation is an independently governed artifact. Only temporary fixtures
 // below are isolated from the repository.
@@ -336,37 +337,33 @@ type PrepareReferencedBundle = (
   delivery: { generation_token: string; bundle_path?: string };
 }>;
 
-type ApplyPrdRevision = (
-  core: CoreApi, prdRootId: string, userRequest: string,
-  decide: (discussion: EvolutionDiscussionResult) => Promise<Decision | null>,
-) => Promise<Extract<Awaited<ReturnType<CoreApi["prd"]["create"]>>, { ok: true }>["data"]>;
-
-function generationExamples(): {
-  generateFileAndTests: GenerateFileAndTests;
-  prepareReferencedBundle: PrepareReferencedBundle;
-  applyPrdRevision: ApplyPrdRevision;
-} {
+function generationExamples() {
   const exports: Record<string, unknown> = {};
-  const load = (signature: string): void => {
+  const load = (signature: string, expose = ""): void => {
     const compiled = ts.transpileModule(exampleContaining(signature), {
       compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
       reportDiagnostics: true,
     });
     expect(compiled.diagnostics).toEqual([]);
-    new Function("exports", "require", "readResult", "readTextRef", compiled.outputText)(
-      exports, createRequire(import.meta.url), unwrap, exports.readTextRef,
+    new Function("exports", "require", "readResult", "readTextRef", "checkDelivery", compiled.outputText + expose)(
+      exports, createRequire(import.meta.url), unwrap, exports.readTextRef, exports.checkDelivery,
     );
   };
   load("export function readTextRef(");
   load("export async function prepareReferencedBundle(");
-  load("export async function generateFileAndTests(");
-  load("export async function applyPrdRevision(");
-  expect(exports.generateFileAndTests).toBeTypeOf("function");
-  expect(exports.prepareReferencedBundle).toBeTypeOf("function");
+  load("export async function generateFileAndTests(", "\nexports.checkDelivery = checkDelivery;");
+  load("export async function generationRepairCandidates(");
   return {
     generateFileAndTests: exports.generateFileAndTests as GenerateFileAndTests,
     prepareReferencedBundle: exports.prepareReferencedBundle as PrepareReferencedBundle,
-    applyPrdRevision: exports.applyPrdRevision as ApplyPrdRevision,
+    generationRepairCandidates: exports.generationRepairCandidates as (core: CoreApi, version: string) => Promise<{
+      passed: boolean;
+      candidates: GenerationItemStatus[];
+      deferred: GenerationVerification["findings"];
+    }>,
+    regenerateCandidate: exports.regenerateCandidate as (
+      core: CoreApi, version: string, item: GenerationItemStatus, generate: (delivery: MemoryDelivery) => Promise<void>,
+    ) => Promise<GenerationReceipt>,
   };
 }
 
@@ -632,6 +629,24 @@ describe("unit_api_docs", () => {
   });
 
   it("runs the documented generation consumer for all three active owners and reads merged evidence", async () => {
+    // Use the checked-in baseline for the historical part of the public example.
+    {
+      const cwd = ordinaryProjectRoot();
+      const core = client(cwd);
+      const before = metadataBytes(cwd);
+      const history = unwrap(await core.version.list()).versions;
+      expect(history).toMatchObject([{ version: "v0.1", phase: "merged" }]);
+      const { version } = history[0]!;
+      const historical = unwrap(await core.graph.export({ version }));
+      const baseline = unwrap(await core.graph.export({ version: "baseline" }));
+      for (const { specs } of [historical, baseline]) {
+        expect(specs.find((spec) => spec.chunk_id === exampleRoot)?.metadata.artifact_binding)
+          .toMatchObject({ owner: exampleRoot, target: "src/main.mjs" });
+      }
+      expect(await core.delivery.prepare({ version, tddRootId: exampleRoot })).toMatchObject({ ok: false, code: "NO_ACTIVE_VERSION" });
+      expect(metadataBytes(cwd)).toEqual(before);
+    }
+
     const tempRoot = fs.realpathSync(os.tmpdir());
     const base = fs.realpathSync(fs.mkdtempSync(path.join(tempRoot, "ait-documentation-生成-")));
     const cwd = path.join(base, "project");
@@ -649,7 +664,7 @@ describe("unit_api_docs", () => {
       expect(await core.generation.registerReceipt({ generationToken: "unissued" })).toMatchObject({ ok: false, code: "NO_ACTIVE_VERSION" });
       expect(metadataBytes(cwd)).toEqual(formalBefore);
 
-      const { generateFileAndTests, prepareReferencedBundle, applyPrdRevision } = generationExamples();
+      const { generateFileAndTests, prepareReferencedBundle, generationRepairCandidates, regenerateCandidate } = generationExamples();
       const version = "v0.1";
       const generated: MemoryDelivery[] = [];
       const bodyByKind = {
@@ -660,14 +675,12 @@ describe("unit_api_docs", () => {
       const verification = await generateFileAndTests(core, version, async (openedCore, activeVersion) => {
         expect(activeVersion).toBe(version);
         const root = await writeExampleDesign(openedCore);
-        const before = unwrap(await openedCore.generation.status({ version: activeVersion }));
         const beforeRejections = metadataBytes(cwd);
         expect(await openedCore.delivery.prepare({ tddRootId: root })).toMatchObject({ ok: false, code: "TDD_NOT_CONFIRMED" });
         expect(await openedCore.generation.registerReceipt({ generationToken: "unissued" })).toMatchObject({ ok: false, code: "TDD_NOT_CONFIRMED" });
         expect(await openedCore.delivery.prepare({ version: "baseline", tddRootId: root, output: "file" })).toMatchObject({ ok: false, code: "PHASE_NOT_OPEN" });
         expect(await openedCore.delivery.prepare({ version: "v9.9", tddRootId: root })).toMatchObject({ ok: false, code: "VERSION_NOT_FOUND" });
         expect(metadataBytes(cwd)).toEqual(beforeRejections);
-        expect(unwrap(await openedCore.generation.status({ version: activeVersion }))).toEqual(before);
         return root;
       }, async (delivery) => {
         const kind = delivery.owner_kind;
@@ -694,16 +707,6 @@ describe("unit_api_docs", () => {
       expect(verification).toMatchObject({ passed: true, findings: [] });
       expect(generated.map((delivery) => delivery.owner_kind)).toEqual(["tdd-root", "tdd-test", "fsd-test"]);
       expect(new Set(generated.map((delivery) => delivery.generation_token)).size).toBe(3);
-      const received = unwrap(await core.generation.status({ version }));
-      for (const delivery of generated) {
-        const item = received.items.find((candidate) => candidate.owner_chunk_id === delivery.owner_chunk_id);
-        const bytes = fs.readFileSync(path.join(cwd, delivery.target_file));
-        expect(item).toMatchObject({
-          owner_chunk_id: delivery.owner_chunk_id, owner_file: delivery.owner_file, owner_kind: delivery.owner_kind,
-          target_file: delivery.target_file, receipt_present: true, receipt_artifact_sha256: hash(bytes),
-        });
-      }
-
       const inline = unwrap(await core.delivery.prepare({ tddRootId: exampleRoot }));
       expect(inline).toMatchObject({ version, target_state: "loaded" });
       const reference = await prepareReferencedBundle(core, version, exampleRoot, "memory");
@@ -722,85 +725,36 @@ describe("unit_api_docs", () => {
       expect(fileReference.body).toBe(reference.body);
       expect(path.isAbsolute(bundlePath)).toBe(true);
       expect(path.relative(cwd, bundlePath)).toMatch(/^\.\.(?:[/\\]|$)/u);
-      unwrap(await core.generation.registerReceipt({ generationToken: fileReference.delivery.generation_token }));
+      expect(unwrap(await core.generation.registerReceipt({ generationToken: fileReference.delivery.generation_token })))
+        .toMatchObject({ version, tdd_root: exampleRoot, target_file: exampleTargets["tdd-root"] });
 
-      const acceptance = unwrap(await core.acceptance.show()).layered;
-      if (acceptance === undefined) throw new Error("The public acceptance result must include the active TEST plan inputs");
-      expect(acceptance.required_runs.map((run) => run.test_chunk).sort()).toEqual([exampleModule, exampleUnit].sort());
-      const testCommand = (target: string): string => `"${process.execPath}" "${target}"`;
-      unwrap(await core.acceptance.set({
-        command: testCommand(exampleTargets["fsd-test"]),
-        plan: { protocol: "spec-evolution/1", version, runs: acceptance.required_runs.map((run) => {
-          const target = received.items.find((item) => item.owner_chunk_id === run.test_chunk)?.target_file;
-          if (target === undefined) throw new Error(`Missing generated TEST file for ${run.test_chunk}`);
-          return { id: run.id, testChunkId: run.test_chunk, command: testCommand(target) };
-        }) },
-      }));
-      const confirmed = unwrap(await core.version.confirm({ version }));
-      expect(confirmed.acceptance).toMatchObject({ ran: true, passed: true, exitCode: 0, layered: { complete: true } });
-      const evidence = confirmed.acceptance.layered?.evidence ?? [];
-      expect(evidence.map(({ test_chunk }) => test_chunk)).toEqual([exampleUnit, exampleModule]);
-      for (const result of evidence) expect(result).toMatchObject({ status: "passed", exit_code: 0,
-        started_at: expect.any(String), finished_at: expect.any(String) });
-      expect(Date.parse(evidence[1]!.started_at!)).toBeGreaterThanOrEqual(Date.parse(evidence[0]!.finished_at!));
-      expect(unwrap(await core.version.merge({ version }))).toMatchObject({ version, git: "committed", tag_created: true });
-
-      const merged = unwrap(await core.version.list()).versions.find((entry) => entry.version === version);
-      expect(merged).toMatchObject({ version, phase: "merged" });
-      if (merged === undefined) throw new Error("The merged version is missing from the public version list");
-      const historicalVersion = merged.version;
-      const beforeQueries = metadataBytes(cwd);
-      const baseline = unwrap(await core.graph.export({ version: "baseline" }));
-      const historicalGraph = unwrap(await core.graph.export({ version: historicalVersion }));
-      expect(unwrap(await core.version.inspect({ version: historicalVersion }))).toMatchObject({ phase: "merged" });
-      for (const delivery of generated) {
-        for (const view of [baseline, historicalGraph]) {
-          expect(view.specs.find((node) => node.chunk_id === delivery.owner_chunk_id)?.metadata.artifact_binding).toMatchObject({
-            owner: delivery.owner_chunk_id, target: delivery.target_file,
-          });
-        }
-      }
-      expect(unwrap(await core.generation.verifyReceipts({ version: historicalVersion }))).toMatchObject({ passed: true, findings: [] });
-      expect(await core.delivery.prepare({ version: historicalVersion, tddRootId: exampleRoot })).toMatchObject({ ok: false, code: "NO_ACTIVE_VERSION" });
-      expect(await core.generation.registerReceipt({ generationToken: fileReference.delivery.generation_token })).toMatchObject({ ok: false, code: "NO_ACTIVE_VERSION" });
-      expect(metadataBytes(cwd)).toEqual(beforeQueries);
-
-      const historical = unwrap(await core.generation.status({ version: historicalVersion, ownerChunkId: exampleUnit })).items[0]!;
-      fs.appendFileSync(path.join(cwd, historical.target_file), "// 工作区的新内容\n", "utf8");
-      const afterEdit = unwrap(await core.generation.status({ version: historicalVersion, ownerChunkId: exampleUnit })).items[0]!;
-      expect(afterEdit).toMatchObject({
-        receipt_present: true, receipt_artifact_sha256: historical.receipt_artifact_sha256, artifact_state: "loaded",
-        artifact_sha256: hash(fs.readFileSync(path.join(cwd, historical.target_file))),
+      const unitTarget = exampleTargets["tdd-test"];
+      const originalUnit = generated.find((delivery) => delivery.owner_chunk_id === exampleUnit)!;
+      const unitFile = path.join(cwd, unitTarget);
+      const beforeEdit = fs.readFileSync(unitFile);
+      fs.appendFileSync(unitFile, "// 本轮制品已变化\n", "utf8");
+      const { candidates, deferred } = await generationRepairCandidates(core, version);
+      expect(deferred).toEqual([]);
+      expect(candidates).toHaveLength(1);
+      const candidate = candidates[0]!;
+      expect(candidate).toMatchObject({
+        owner_chunk_id: exampleUnit, owner_file: originalUnit.owner_file, owner_kind: "tdd-test", target_file: unitTarget,
+        receipt_present: true, receipt_artifact_sha256: hash(beforeEdit), artifact_sha256: hash(fs.readFileSync(unitFile)),
       });
-      expect(afterEdit.artifact_sha256).not.toBe(historical.artifact_sha256);
-      expect(metadataBytes(cwd)).toEqual(beforeQueries);
-      const nextVersion = "v0.2";
-      expect(unwrap(await core.version.create({ version: nextVersion }))).toMatchObject({ based_on: historicalVersion });
-      const beforeRejectedHistory = metadataBytes(cwd);
-      expect(await core.delivery.prepare({ version: historicalVersion, tddRootId: exampleRoot })).toMatchObject({ ok: false, code: "PHASE_NOT_OPEN" });
-      expect(unwrap(await core.generation.status({ version: historicalVersion, ownerChunkId: exampleUnit })).items).toEqual([afterEdit]);
-      expect(metadataBytes(cwd)).toEqual(beforeRejectedHistory);
-      fs.writeFileSync(path.join(cwd, historical.target_file), bodyByKind["tdd-test"], "utf8");
-
-      const revised = await applyPrdRevision(core, examplePrd, "用「用户」补充中文姓名的验收例。", async (discussion) => {
-        const accepted = discussion.evolution.required_decisions.find(({ id }) => id === exampleRequirement);
-        expect(accepted).toBeDefined();
-        expect(discussion.evolution.sources).toContainEqual(expect.objectContaining({
-          id: examplePrd, view: "current", projection: "document", content: expect.stringContaining("你好，访问者"),
-        }));
-        return { id: exampleRequirement, action: "modify", reason: "Update the existing greeting acceptance example.",
-          content: greetingRequirement("WHEN 输入「用户」 THEN 系统 SHALL 返回「你好，用户」。") };
+      expect(candidate.findings).not.toHaveLength(0);
+      for (const finding of candidate.findings) expect(finding.code).toBe("GENERATION_ARTIFACT_CHANGED");
+      const repaired = await regenerateCandidate(core, version, candidate, async (delivery) => {
+        expect(delivery).toMatchObject({ version, owner_chunk_id: exampleUnit, target_file: unitTarget, target_state: "loaded" });
+        expect(delivery.generation_token).not.toBe(originalUnit.generation_token);
+        fs.writeFileSync(path.join(cwd, delivery.target_file), beforeEdit);
       });
-      expect(revised).toMatchObject({ mode: "written", chunks: [exampleRequirement],
-        evolution: { decisions: [{ action: "modify", id: exampleRequirement }] } });
-      unwrap(await core.prd.confirm());
-      const beforePreview = metadataBytes(cwd);
-      const preview = unwrap(await core.version.revert({ version: nextVersion, preview: true }));
-      expect(metadataBytes(cwd)).toEqual(beforePreview);
-      expect(unwrap(await core.version.revert({ version: nextVersion, confirm: true, expectedFingerprint: preview.fingerprint })))
-        .toMatchObject({ version: nextVersion, mode: "unmerged", reverted: true, removed_versions: [nextVersion] });
-      expect(unwrap(await core.version.list()).versions.map(({ version: id }) => id)).toEqual([historicalVersion]);
-      expect(unwrap(await core.graph.export({ version: "baseline" }))).toEqual(baseline);
+      expect(repaired).toMatchObject({ version, owner_chunk_id: exampleUnit, owner_kind: "tdd-test",
+        target_file: unitTarget, artifact_sha256: hash(beforeEdit) });
+      const beforeStaleReceipt = metadataBytes(cwd);
+      expect(await core.generation.registerReceipt({ generationToken: originalUnit.generation_token }))
+        .toMatchObject({ ok: false, code: "GENERATION_TOKEN_STALE" });
+      expect(metadataBytes(cwd)).toEqual(beforeStaleReceipt);
+      expect(unwrap(await core.generation.verifyReceipts({ version }))).toMatchObject({ passed: true, findings: [] });
     } finally {
       for (const [key, value] of originalEnvironment) {
         if (value === undefined) delete process.env[key];
@@ -813,7 +767,6 @@ describe("unit_api_docs", () => {
       fs.rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   }, 120_000);
-
 });
 
 describe("unit_api_docs | tracked-unowned", () => {

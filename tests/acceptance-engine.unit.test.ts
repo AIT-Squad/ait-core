@@ -190,7 +190,7 @@ interface Fixture extends Sandbox { modules: Module[]; baseline: Specs.MutationS
 
 interface Event { runId: string; pid: number; nonce: string; cwd: string; marker: string | null; startedAt?: number; testFile?: string; }
 
-interface ChildFinish { runId: string; nonce: string; finishedAt: number; }
+interface ChildFinish { runId: string; nonce: string; releasedAt: number; finishedAt: number; }
 
 type Behavior = { mode?: "normal" | "controlled" | "exit" | "wait" | "signal" | "tap_skip" | "tap_empty" | "text_skipped" | "json";
   exitCode?: number; waitMs?: number; timeoutMs?: number; report?: unknown; reportPadding?: number; reporter?: "joined" | "split";
@@ -362,10 +362,7 @@ if (typeof globalThis.test === 'function') {
 const runId = process.argv[2];
 const behavior = JSON.parse(process.argv[3] || '{}');
 if (process.argv.includes('--historical-control') && runId === 'root_dogfood') behavior.mode = 'controlled';
-if (process.argv.includes('--continuity-control')) behavior.mode = 'controlled';
-if (process.argv.includes('--schedule-probe')) behavior.waitMs = 2_800;
-const scheduleArg = process.argv.find((arg) => arg.startsWith('--schedule-delay='));
-if (scheduleArg) behavior.delayMs = Number(scheduleArg.slice('--schedule-delay='.length));
+const scheduled = process.argv.includes('--schedule-control');
 if (process.argv[4] === '--assert-literal-argv') assert.deepEqual(process.argv.slice(5), ['two words', 'a&b']);
 (async () => {
 assert.equal(sum(2, 3), 5);
@@ -383,14 +380,27 @@ else if (runId === 'root_dogfood') assert.deepEqual([sum(1, 2), sum(3, 4)], [3, 
 else if (runId === 'module_parent') assert.equal(sum(sum(1, 2), 4), 7);
 else if (runId === 'module_leaf') assert.equal(sum(-3, 3), 0);
 const event = { runId, pid: process.pid, nonce: randomUUID(), cwd: process.cwd(), marker: process.env.AIT_TEST_MARKER || null };
-if (process.argv.includes('--schedule-probe')) event.startedAt = Date.now();
+if (scheduled) event.startedAt = Date.now();
 fs.appendFileSync(path.join(process.cwd(), 'run-events.jsonl'), JSON.stringify(event) + '\n');
-if (process.argv.includes('--schedule-probe')) {
+if (scheduled) {
+  const control = fs.readFileSync(path.join(process.cwd(), 'schedule-control'), 'utf8');
+  const ready = path.join(control, runId + '.ready');
+  const release = path.join(control, event.nonce + '.release');
+  fs.writeFileSync(ready + '.tmp', JSON.stringify(event));
+  fs.renameSync(ready + '.tmp', ready);
+  while (!fs.existsSync(release) && !fs.existsSync(path.join(control, 'release-all'))) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const releasedAt = Date.now();
   process.once('exit', () => {
-    const finished = { runId, nonce: event.nonce, finishedAt: Date.now() };
+    const finished = { runId, nonce: event.nonce, releasedAt, finishedAt: Date.now() };
     fs.appendFileSync(path.join(process.cwd(), 'run-finishes.jsonl'), JSON.stringify(finished) + '\n');
+    fs.writeFileSync(path.join(control, event.nonce + '.finished'), '');
   });
-  if (behavior.delayMs) await new Promise((resolve) => setTimeout(resolve, behavior.delayMs));
+  if (fs.existsSync(path.join(control, event.nonce + '.fail'))) {
+    behavior.mode = 'exit';
+    behavior.exitCode = 7;
+  }
 }
 const stdout = behavior.stdout || 'stdout α 中文\n'.repeat(behavior.stdoutCount || 0);
 const stderr = behavior.stderr || 'stderr β 单独\n'.repeat(behavior.stderrCount || 0);
@@ -553,10 +563,11 @@ async function planInput(fixture: Fixture, behaviors: Record<string, Behavior> =
   const shown = data(await Acceptance.readAcceptanceConfiguration({ project: fixture.project }), "read graph run identities");
   const snapshot = data(await readMutationSnapshot({ project: fixture.project, version: { kind: "version", id: version } }), "read exact planning snapshot");
   const configuredRuns: Acceptance.TestRun[] = shown.scope.targets.flatMap((target) => target.requiredRuns.map((run) => {
-    const artifact = snapshot.semantic.artifacts.find((entry) => entry.tdd === run.testTdd);
+    const artifact = target.targetFile ?? snapshot.semantic.artifacts.find((entry) => entry.tdd === run.testTdd)?.target;
     if (artifact === undefined) throw new Error(`Required run ${run.id} has no actual test artifact`);
-    return { id: run.id, target: target.id, testTdd: run.testTdd, scenario: run.scenario, after: [],
-      command: managedRunnerCommand(fixture.project.cwd, artifact.target, run.id, behaviors[run.id]) };
+    const binding = target.targetFile === undefined ? { testTdd: run.testTdd } : { targetFile: target.targetFile };
+    return { id: run.id, target: target.id, ...binding, scenario: run.scenario, after: [],
+      command: managedRunnerCommand(fixture.project.cwd, artifact, run.id, behaviors[run.id]) };
   }));
   return { version, snapshot: snapshot.semantic, affected: [] as string[],
     generation: data(await readGenerationRecords({ project: fixture.project, version: { kind: "version", id: version } }), "real generation inputs"),
@@ -586,19 +597,46 @@ async function replaceCommands(fixture: Fixture, input: Awaited<ReturnType<typeo
     configuredRuns: input.configuredRuns }), "actual execution sources for custom commands");
 }
 
-async function configureSchedule(fixture: Fixture, settings: Record<string, { after?: string[]; delayMs?: number; timeoutMs?: number }>): Promise<Acceptance.Plan> {
+async function configureSchedule(fixture: Fixture, settings: Record<string, { after?: string[]; timeoutMs?: number }>): Promise<Acceptance.Plan> {
   const input = await planInput(fixture);
-  const runs = input.configuredRuns.map((run) => {
-    const { after = [], delayMs = 0, timeoutMs = 30_000 } = settings[run.id] ?? {};
-    const args = [process.execPath, run.command.args[0]!, run.id, "{}", "--continuity-control", "--schedule-probe", "--schedule-delay=" + delayMs];
-    return { id: run.id, testChunkId: run.target, after, timeoutMs, command: args.map((arg) => '"' + arg + '"').join(" ") };
-  });
-  await executeOperation(fixture.project.cwd, "acceptance.set", { command: "managed scheduling fixtures",
-    plan: { protocol: "spec-evolution/1", version: VERSION, runs } });
-  const configured = data(await Acceptance.readAcceptanceConfiguration({ project: fixture.project }), "configured scheduling plan");
-  expect(configured.check.passed).toBe(true);
-  expect(configured.plan).not.toBeNull();
-  return configured.plan!;
+  input.configuredRuns = input.configuredRuns.map((run) => ({ ...run, after: settings[run.id]?.after ?? [] }));
+  await replaceCommands(fixture, input, ({ id, command }) => ({
+    ...command, args: [...command.args, "--schedule-control"], timeoutMs: settings[id]?.timeoutMs ?? 60_000,
+  }));
+  return savePlan(fixture, input, "managed scheduling fixtures");
+}
+
+interface ScheduleControl {
+  ready(runId: string): Promise<Event>;
+  complete(runId: string, result?: "fail"): Promise<void>;
+}
+
+async function withSchedule<T>(fixture: Fixture, invoke: () => Promise<T>, drive: (control: ScheduleControl) => Promise<void>): Promise<T> {
+  const directory = fs.mkdtempSync(path.join(fixture.base, "schedule-"));
+  fs.writeFileSync(path.join(fixture.project.cwd, "schedule-control"), directory);
+  const execution = invoke();
+  void execution.catch(() => {});
+  const wait = (file: string, label: string) => expect.poll(() => fs.existsSync(file), { timeout: 25_000, interval: 20, message: label }).toBe(true);
+  const ready = async (runId: string): Promise<Event> => {
+    const marker = path.join(directory, runId + ".ready");
+    await wait(marker, runId + " child ready");
+    const event = JSON.parse(fs.readFileSync(marker, "utf8")) as Event;
+    expect(event.runId).toBe(runId);
+    return event;
+  };
+  try {
+    await drive({ ready, async complete(runId, result) {
+      const { nonce } = await ready(runId);
+      if (result === "fail") fs.writeFileSync(path.join(directory, nonce + ".fail"), "");
+      fs.writeFileSync(path.join(directory, nonce + ".release"), "");
+      await wait(path.join(directory, nonce + ".finished"), runId + " child finished");
+    } });
+    return await execution;
+  } finally {
+    // Let waiting children exit if the controller fails before releasing them.
+    fs.writeFileSync(path.join(directory, "release-all"), "");
+    await Promise.allSettled([execution]);
+  }
 }
 
 async function withoutSpecBodyReads<T>(project: Protocol.ProjectContext, invoke: () => Promise<T>): Promise<T> {
@@ -633,22 +671,20 @@ function publicConfirm(fixture: Fixture): Promise<VersionConfirmResult> {
   return executeOperation(fixture.project.cwd, "version.confirm", { version: VERSION }) as Promise<VersionConfirmResult>;
 }
 
-function childIntervals(fixture: Fixture, started: Event[], evidence: Acceptance.Evidence[]) {
+function assertChildCompletions(fixture: Fixture, started: Event[]): void {
   const finishFile = path.join(fixture.project.cwd, "run-finishes.jsonl");
   const finishes = readTrace<ChildFinish>(finishFile);
-  const intervals = new Map<string, { start: number; finish: number }>();
   for (const event of started) {
-    const saved = evidence.find(({ runId }) => runId === event.runId)!;
     const finished = finishes.filter(({ nonce }) => nonce === event.nonce);
     expect(finished, event.runId).toHaveLength(1);
     expect(finished[0]!.runId).toBe(event.runId);
     expect(event.cwd).toBe(fixture.project.cwd);
-    expect(event.startedAt).toBeGreaterThanOrEqual(Date.parse(saved.startedAt!));
-    expect(finished[0]!.finishedAt).toBeGreaterThanOrEqual(event.startedAt!);
-    expect(finished[0]!.finishedAt).toBeLessThanOrEqual(Date.parse(saved.finishedAt!));
-    intervals.set(event.runId, { start: event.startedAt!, finish: finished[0]!.finishedAt });
+    expect(event.pid).toBeGreaterThan(0);
+    const { releasedAt, finishedAt } = finished[0]!;
+    // The child's ready and exit records are independent of the parent's spawn callback.
+    expect(releasedAt).toBeGreaterThanOrEqual(event.startedAt!);
+    expect(finishedAt).toBeGreaterThanOrEqual(releasedAt);
   }
-  return intervals;
 }
 
 function peakRunning(intervals: { start: number; finish: number }[]): number {
@@ -814,34 +850,50 @@ describe("unit_acceptance_engine", () => {
     const rootRuns = ["root_a_fast", "root_b_slow", "root_c_refill", "root_d_join"];
     await withSandbox(async (sandbox) => {
       const fixture = await makeFixture(sandbox, 1, rootRuns);
-      const plan = await configureSchedule(fixture, {
-        root_a_fast: { delayMs: 750 }, root_b_slow: { delayMs: 2_500 }, root_c_refill: { delayMs: 450 },
-        root_d_join: { after: ["root_a_fast", "root_b_slow"] },
-      });
-      expect(plan.runs.map(({ id }) => id)).toEqual(["quality_root", "unit_engine", ...rootRuns]);
+      const plan = await configureSchedule(fixture, { root_d_join: { after: ["root_a_fast", "root_b_slow"] } });
+      const runIds = plan.runs.map(({ id }) => id);
+      expect(runIds).toEqual(["quality_root", "unit_engine", ...rootRuns]);
+      const planPath = path.join(fixture.project.metaRoot, "acceptance", VERSION, "plan.local.json");
+      const planBytes = fs.readFileSync(planPath);
       for (const cores of [1, 2]) {
         const before = events(fixture);
         processorTopology.cores = cores;
         try {
-          const outcome = await assertPublicConfirmation(fixture, plan, await publicConfirm(fixture));
+          const confirmation = await withSchedule(fixture, () => publicConfirm(fixture), async ({ complete, ready }) => {
+            if (cores === 1) {
+              for (const runId of runIds) await complete(runId);
+              return;
+            }
+            await complete("quality_root");
+            await complete("unit_engine");
+            // Both branches must be ready before either can finish. The refill must
+            // finish in the released slot while the slow branch still awaits release.
+            await Promise.all([ready("root_a_fast"), ready("root_b_slow")]);
+            await complete("root_a_fast");
+            await complete("root_c_refill");
+            await complete("root_b_slow");
+            await complete("root_d_join");
+          });
+          const outcome = await assertPublicConfirmation(fixture, plan, confirmation);
           assertRunEvents(fixture, plan, before, undefined, cores === 1 ? "serial" : "parallel");
-          const intervals = childIntervals(fixture, events(fixture).slice(before.length), outcome.evidence);
-          const fast = intervals.get("root_a_fast")!;
-          const slow = intervals.get("root_b_slow")!;
-          const refill = intervals.get("root_c_refill")!;
-          const join = intervals.get("root_d_join")!;
-          expect(peakRunning([...intervals.values()])).toBe(cores);
-          const recordedIntervals = outcome.evidence.map(({ startedAt, finishedAt }) => ({ start: Date.parse(startedAt!), finish: Date.parse(finishedAt!) }));
-          expect(peakRunning(recordedIntervals)).toBe(cores);
+          assertChildCompletions(fixture, events(fixture).slice(before.length));
+          const recorded = outcome.evidence.map(({ runId, startedAt, finishedAt }) => ({
+            runId, start: Date.parse(startedAt!), finish: Date.parse(finishedAt!),
+          }));
+          expect(peakRunning(recorded)).toBe(cores);
+          const byRun = new Map(recorded.map((interval) => [interval.runId, interval]));
+          const fast = byRun.get("root_a_fast")!;
+          const slow = byRun.get("root_b_slow")!;
+          const refill = byRun.get("root_c_refill")!;
+          const join = byRun.get("root_d_join")!;
           expect(join.start).toBeGreaterThanOrEqual(Math.max(fast.finish, slow.finish));
+          expect(fs.readFileSync(planPath)).toEqual(planBytes);
           if (cores === 1) {
-            expect(slow.start).toBeGreaterThanOrEqual(fast.finish);
-            expect(refill.start).toBeGreaterThanOrEqual(slow.finish);
+            for (let index = 1; index < recorded.length; index++) {
+              expect(recorded[index]!.start).toBeGreaterThanOrEqual(recorded[index - 1]!.finish);
+            }
           } else {
-            expect(Math.max(fast.start, slow.start)).toBeLessThan(Math.min(fast.finish, slow.finish));
             expect(refill.start).toBeGreaterThanOrEqual(fast.finish);
-            expect(refill.start).toBeLessThan(slow.finish);
-            expect(slow.finish).toBeGreaterThan(fast.finish);
           }
           const { ledger } = await assertRecordedRuns(fixture, plan, outcome, "version.confirm");
           const executionIds = new Set(outcome.evidence.map(({ id }) => id));
@@ -854,27 +906,18 @@ describe("unit_acceptance_engine", () => {
     });
   });
 
-  it("uses the confirmed direct TEST plan for the first execution and both same-round retries", { timeout: 240_000 }, async () => {
+  it("separates standalone execution and verifies confirmation timeout, retries and a changed-code round", { timeout: 240_000 }, async () => {
     const passingRun = "root_a_pass";
     const failingRun = "root_b_fail";
     const dependentRun = "root_c_dependent";
     const moduleRuns = [passingRun, failingRun, dependentRun];
+    const settings = { [failingRun]: { timeoutMs: 15_000 }, [dependentRun]: { after: [failingRun] } };
     await withSandbox(async (sandbox) => {
       const fixture = await makeDirectFixture(sandbox, moduleRuns);
       const { project } = fixture;
-      const scope = data(await Acceptance.readAcceptanceConfiguration({ project }), "read the confirmed direct TEST scope").scope;
-      const runs = scope.targets.flatMap((target) => target.requiredRuns.map(({ id }) => {
-        expect(target.targetFile, id).toBeDefined();
-        const args = [process.execPath, path.join(project.cwd, target.targetFile!), id, "{}", "--continuity-control"];
-        return { id, testChunkId: target.id, after: id === dependentRun ? [failingRun] : [], timeoutMs: 30_000,
-          command: args.map((arg) => '"' + arg + '"').join(" ") };
-      }));
-      const configured = data(await Acceptance.configureAcceptance({ project, command: "managed direct TESTs",
-        publicPlan: { protocol: "spec-evolution/1", version: VERSION, runs } }), "register the direct TEST plan");
-      expect(configured.check.passed, JSON.stringify(configured.check.issues)).toBe(true);
-      expect(configured.plan).not.toBeNull();
-      const plan = configured.plan!;
-      expect(plan.runs.map(({ id }) => id)).toEqual(["unit_engine", ...moduleRuns]);
+      const plan = await configureSchedule(fixture, settings);
+      const runIds = plan.runs.map(({ id }) => id);
+      expect(runIds).toEqual(["unit_engine", ...moduleRuns]);
       expect(plan.runs.every((run) => run.targetFile !== undefined && run.testTdd === undefined)).toBe(true);
       expect(plan.after).toEqual([
         { run: "unit_engine", prerequisites: [] },
@@ -883,49 +926,82 @@ describe("unit_acceptance_engine", () => {
         { run: dependentRun, prerequisites: [failingRun, "unit_engine"] },
       ]);
 
-      const runRound = async () => {
+      const runRound = async (currentPlan: Acceptance.Plan, drive: (control: ScheduleControl) => Promise<void>) => {
         const { facts } = data(await VersionOwner.prepareFinalConfirmation({ project, version: VERSION, accepted: true }), "prepare confirmed TEST inputs");
-        expect(facts.plan.id).toBe(plan.id);
-        expect(facts.plan.runFingerprints).toEqual(plan.runFingerprints);
+        expect(facts.plan.id).toBe(currentPlan.id);
+        expect(facts.plan.runFingerprints).toEqual(currentPlan.runFingerprints);
         const observed = facts.acceptanceFacts;
         expect(observed).toHaveProperty("view.graph.graphSchema", "ait-specgraph/2");
-        expect(observed).toHaveProperty("runSources", expect.arrayContaining(plan.runs.map(({ id }) => expect.objectContaining({ runId: id }))));
+        expect(observed).toHaveProperty("runSources", expect.arrayContaining(currentPlan.runs.map(({ id }) => expect.objectContaining({ runId: id }))));
         const rename = vi.spyOn(fs.promises, "rename");
         try {
-          const outcome = data(await withoutSpecBodyReads(project, () => Acceptance.executeAcceptance({ project, plan: facts.plan,
-            purpose: "version.confirm", facts: observed })), "execute the observed direct TEST plan");
+          const result = await withSchedule(fixture, () => withoutSpecBodyReads(project, () => Acceptance.executeAcceptance({ project,
+            plan: facts.plan, purpose: "version.confirm", facts: observed })), drive);
+          const outcome = data(result, "execute the observed direct TEST plan");
           const writtenPaths = rename.mock.calls.map(([, target]) => path.relative(project.cwd, String(target)).split(path.sep).join("/"));
           return { outcome, writtenPaths };
         } finally {
           rename.mockRestore();
         }
       };
-      const failureMarker = (runId: string) => path.join(project.cwd, "fail-" + runId);
       const byRun = (outcome: Acceptance.Outcome, runId: string) => outcome.evidence.find((entry) => entry.runId === runId)!;
       processorTopology.cores = 2;
       try {
-        fs.writeFileSync(failureMarker(failingRun), "fail on the first attempt");
-        const { outcome: first, writtenPaths: firstWrites } = await runRound();
-        expect(first).toMatchObject({ ran: true, passed: false, exitCode: 7 });
-        expect(first.evidence.map(({ runId }) => runId)).toEqual(plan.runs.map(({ id }) => id));
+        const standalone = await withSchedule(fixture, () => withoutSpecBodyReads(project, () => run(fixture, plan)), async ({ complete }) => {
+          for (const runId of runIds) await complete(runId);
+        });
+        assertRunEvents(fixture, plan, []);
+        assertRealEvidence(standalone, plan);
+        for (let index = 1; index < standalone.evidence.length; index++) {
+          expect(Date.parse(standalone.evidence[index]!.startedAt!)).toBeGreaterThanOrEqual(Date.parse(standalone.evidence[index - 1]!.finishedAt!));
+        }
+        const standaloneSaved = await assertRecordedRuns(fixture, plan, standalone, "acceptance.run");
+
+        const beforeFirst = events(fixture);
+        const { outcome: first, writtenPaths: firstWrites } = await runRound(plan, async ({ ready, complete }) => {
+          await complete("unit_engine");
+          await Promise.all([ready(passingRun), ready(failingRun)]);
+          await complete(passingRun);
+          // Leave the ready failing child waiting for AIT to terminate it.
+        });
+        expect(first).toMatchObject({ ran: true, passed: false });
+        expect(first.evidence.map(({ runId }) => runId)).toEqual(runIds);
+        expect(first.evidence.map(({ id }) => id).filter((id) => standalone.evidence.some((entry) => entry.id === id))).toEqual([]);
         expect(byRun(first, passingRun)).toMatchObject({ status: "passed", startedAt: expect.any(String), finishedAt: expect.any(String) });
-        expect(byRun(first, failingRun)).toMatchObject({ status: "failed", exitCode: 7, reason: expect.stringMatching(/exited with 7/) });
+        const timedOut = byRun(first, failingRun);
+        expect(timedOut).toMatchObject({ status: "failed", startedAt: expect.any(String), finishedAt: expect.any(String),
+          reason: expect.stringMatching(/exceeded.*timeout/i) });
+        expect(timedOut.exitCode).not.toBe(0);
         expect(byRun(first, dependentRun)).toMatchObject({ status: "not-run", startedAt: null, finishedAt: null,
           exitCode: null, signal: null, reason: expect.stringMatching(/prerequisite/) });
-        assertRunEvents(fixture, plan, [], ["unit_engine", passingRun, failingRun], "parallel");
+        assertRunEvents(fixture, plan, beforeFirst, ["unit_engine", passingRun, failingRun], "parallel");
+        const firstEvents = events(fixture).slice(beforeFirst.length);
+        const waiting = firstEvents.find(({ runId }) => runId === failingRun)!;
+        assertChildCompletions(fixture, firstEvents.filter(({ runId }) => runId !== failingRun));
+        expect(waiting.cwd).toBe(project.cwd);
+        expect(waiting.pid).toBeGreaterThan(0);
+        expect(Date.parse(timedOut.finishedAt!)).toBeGreaterThanOrEqual(Date.parse(timedOut.startedAt!));
+        expect(Date.parse(byRun(first, passingRun).finishedAt!)).toBeLessThanOrEqual(Date.parse(timedOut.finishedAt!));
+        expect(readTrace<ChildFinish>(path.join(project.cwd, "run-finishes.jsonl")).some(({ nonce }) => nonce === waiting.nonce)).toBe(false);
         const firstSaved = await assertRecordedRuns(fixture, plan, first, "version.confirm");
+        expect(firstSaved.round.roundId).not.toBe(standaloneSaved.round.roundId);
+        expect(firstSaved.round.codeFingerprint).toBe(standaloneSaved.round.codeFingerprint);
+        for (const previouslySaved of standaloneSaved.ledger.records) expect(firstSaved.ledger.records).toContainEqual(previouslySaved);
         assertAcceptanceWrites(firstWrites, firstSaved.ledger.index.path, [firstSaved.binding.id, ...first.evidence.map(({ id }) => id)]);
 
         const beforeRetry = events(fixture);
-        fs.unlinkSync(failureMarker(failingRun));
-        fs.writeFileSync(failureMarker(dependentRun), "fail after the upstream attempt passes");
-        const { outcome: second, writtenPaths: secondWrites } = await runRound();
+        const { outcome: second, writtenPaths: secondWrites } = await runRound(plan, async ({ complete }) => {
+          await complete(failingRun);
+          await complete(dependentRun, "fail");
+        });
         expect(second).toMatchObject({ ran: true, passed: false, exitCode: 7 });
         const retainedPasses = first.evidence.filter(({ status }) => status === "passed");
         for (const retained of retainedPasses) expect(byRun(second, retained.runId)).toEqual(retained);
         expect(byRun(second, failingRun)).toMatchObject({ status: "passed", exitCode: 0 });
-        expect(byRun(second, failingRun).id).not.toBe(byRun(first, failingRun).id);
-        expect(byRun(second, dependentRun)).toMatchObject({ status: "failed", exitCode: 7, startedAt: expect.any(String) });
+        expect(byRun(second, failingRun).id).not.toBe(timedOut.id);
+        expect(byRun(second, dependentRun)).toMatchObject({ status: "failed", exitCode: 7, signal: null,
+          reason: expect.stringMatching(/exited with 7/), startedAt: expect.any(String) });
+        expect(byRun(second, dependentRun).id).not.toBe(byRun(first, dependentRun).id);
         expect(Date.parse(byRun(second, dependentRun).startedAt!)).toBeGreaterThanOrEqual(Date.parse(byRun(second, failingRun).finishedAt!));
         assertRunEvents(fixture, plan, beforeRetry, [failingRun, dependentRun]);
         const secondSaved = await assertRecordedRuns(fixture, plan, second, "version.confirm");
@@ -935,23 +1011,75 @@ describe("unit_acceptance_engine", () => {
         assertAcceptanceWrites(secondWrites, secondSaved.ledger.index.path, [byRun(second, failingRun).id, byRun(second, dependentRun).id]);
 
         const beforeLastRetry = events(fixture);
-        fs.unlinkSync(failureMarker(dependentRun));
-        const { outcome: final, writtenPaths: finalWrites } = await runRound();
+        const { outcome: final, writtenPaths: finalWrites } = await runRound(plan, async ({ complete }) => {
+          await complete(dependentRun);
+        });
         assertRunEvents(fixture, plan, beforeLastRetry, [dependentRun]);
         assertRealEvidence(final, plan, second.evidence.filter(({ status }) => status === "passed"));
+        expect(byRun(final, dependentRun).id).not.toBe(byRun(second, dependentRun).id);
         const finalSaved = await assertRecordedRuns(fixture, plan, final, "version.confirm");
         expect(finalSaved.round).toEqual(firstSaved.round);
         expect(finalSaved.binding).toEqual(firstSaved.binding);
         assertAcceptanceWrites(finalWrites, finalSaved.ledger.index.path, [byRun(final, dependentRun).id]);
         for (const previouslySaved of secondSaved.ledger.records) expect(finalSaved.ledger.records).toContainEqual(previouslySaved);
 
-        const beforeStandalone = events(fixture);
-        const standalone = await withoutSpecBodyReads(project, () => run(fixture, plan));
-        assertRunEvents(fixture, plan, beforeStandalone);
-        assertRealEvidence(standalone, plan);
-        const standaloneSaved = await assertRecordedRuns(fixture, plan, standalone, "acceptance.run");
-        expect(standaloneSaved.binding.id).not.toBe(finalSaved.binding.id);
-        expect(standaloneSaved.ledger.records).toEqual(expect.arrayContaining(finalSaved.ledger.records));
+        const beforeIncomplete = events(fixture);
+        const { outcome: incomplete, writtenPaths: incompleteWrites } = await runRound(plan, async ({ ready, complete }) => {
+          await complete("unit_engine");
+          await Promise.all([ready(passingRun), ready(failingRun)]);
+          await complete(failingRun, "fail");
+          await complete(passingRun);
+        });
+        assertRunEvents(fixture, plan, beforeIncomplete, ["unit_engine", passingRun, failingRun], "parallel");
+        expect(incomplete).toMatchObject({ ran: true, passed: false, exitCode: 7 });
+        expect(byRun(incomplete, passingRun).status).toBe("passed");
+        expect(byRun(incomplete, dependentRun).status).toBe("not-run");
+        const incompleteSaved = await assertRecordedRuns(fixture, plan, incomplete, "version.confirm");
+        expect(incompleteSaved.round.roundId).not.toBe(finalSaved.round.roundId);
+        expect(incompleteSaved.round.codeFingerprint).toBe(finalSaved.round.codeFingerprint);
+        assertAcceptanceWrites(incompleteWrites, incompleteSaved.ledger.index.path, [incompleteSaved.binding.id, ...incomplete.evidence.map(({ id }) => id)]);
+
+        const unitArtifact = plan.runs.find(({ id }) => id === "unit_engine")?.targetFile;
+        if (unitArtifact === undefined) throw new Error("The unit run has no bound test file");
+        const revisedCode = IMPLEMENTATION.replace("typeof a !== 'number' || typeof b !== 'number'", "!Number.isFinite(a) || !Number.isFinite(b)");
+        const revisedUnit = fs.readFileSync(path.join(project.cwd, unitArtifact), "utf8") +
+          "\nassert.throws(() => sum(Infinity, 1), TypeError);\n";
+        const changes = [
+          { owner: IMPL_ROOT, target: IMPL_ARTIFACT, content: revisedCode },
+          { owner: IMPL_TEST, target: unitArtifact, content: revisedUnit },
+        ];
+        // The unit delivery must capture the new implementation bytes as its tested source.
+        for (const { owner, target, content } of changes) {
+          const delivery = data(await prepareGeneration({ project, owner }), "prepare changed " + target);
+          if (delivery.mode !== "prepare") throw new Error("Expected a new delivery for " + target);
+          writeFile(project.cwd, target, content);
+          const result = data(await completeGeneration({ project, generationToken: delivery.delivery.token,
+            changedFiles: [target] }), "record changed " + target);
+          if (result.mode !== "result") throw new Error("Expected a receipt for " + target);
+          expect(result.receipt).toMatchObject({ owner, target, artifactSha256: digest(content), active: true });
+        }
+        const revisedPlan = await configureSchedule(fixture, settings);
+        expect(revisedPlan.runs).toEqual(plan.runs);
+        const revisedHashes = new Map(changes.map(({ target, content }) => [target, digest(content)]));
+        expect(revisedPlan.sources.artifacts).toEqual(plan.sources.artifacts.map((artifact) => ({
+          ...artifact, sha256: revisedHashes.get(artifact.path) ?? artifact.sha256,
+        })));
+
+        const beforeRevised = events(fixture);
+        const { outcome: revised, writtenPaths: revisedWrites } = await runRound(revisedPlan, async ({ ready, complete }) => {
+          await complete("unit_engine");
+          await Promise.all([ready(passingRun), ready(failingRun)]);
+          await complete(passingRun);
+          await complete(failingRun);
+          await complete(dependentRun);
+        });
+        assertRunEvents(fixture, revisedPlan, beforeRevised, runIds, "parallel");
+        assertRealEvidence(revised, revisedPlan);
+        const revisedSaved = await assertRecordedRuns(fixture, revisedPlan, revised, "version.confirm");
+        expect(revisedSaved.round.roundId).not.toBe(incompleteSaved.round.roundId);
+        expect(revisedSaved.round.codeFingerprint).not.toBe(incompleteSaved.round.codeFingerprint);
+        expect(revised.evidence.map(({ id }) => id).filter((id) => incompleteSaved.ledger.records.some((record) => record.id === id))).toEqual([]);
+        assertAcceptanceWrites(revisedWrites, revisedSaved.ledger.index.path, [revisedSaved.binding.id, ...revised.evidence.map(({ id }) => id)]);
       } finally {
         processorTopology.cores = undefined;
       }

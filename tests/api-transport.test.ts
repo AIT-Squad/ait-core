@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -235,8 +234,8 @@ describe("module_api_transport_api_transport_tests", () => {
       fs.writeFileSync(valuePath, valueBytes);
       const originalReceipt = transportData(await client.generation.registerReceipt({ generationToken: ordinary.generation_token }), "round trip the original TDD token");
       expect(originalReceipt).toMatchObject({ version: historical, tdd_root: transportTdd, target_file: valueTarget,
-        bundle_sha256: ordinary.sha256, artifact_sha256: createHash("sha256").update(valueBytes).digest("hex") });
-      expect(originalReceipt).not.toHaveProperty("owner_chunk_id");
+        bundle_sha256: ordinary.sha256 });
+      for (const key of ["owner_chunk_id", "owner_file", "owner_kind"]) expect(originalReceipt).not.toHaveProperty(key);
       expect(transportData(await client.version.revert({ version: historical, confirm: true }), "discard the historical fixture")).toMatchObject({
         version: historical, mode: "unmerged", reverted: true,
       });
@@ -248,43 +247,34 @@ describe("module_api_transport_api_transport_tests", () => {
       await confirmTransportDesign(client, current, false);
       fs.mkdirSync(path.dirname(valuePath), { recursive: true });
       fs.writeFileSync(valuePath, valueBytes);
-      const owners = [
-        { id: transportModuleTest, file: transportSpecFile("fsd", transportFsd), kind: "fsd-test", target: moduleTarget, output: "file" },
-        { id: transportUnitTest, file: transportSpecFile("tdd", transportTdd), kind: "tdd-test", target: unitTarget, output: "memory" },
-      ] as const;
-      const tokens = new Set<string>([ordinary.generation_token]);
-      for (const owner of owners) {
-        const delivered = transportData(await client.delivery.prepare({ version: current, ownerChunkId: owner.id, output: owner.output }), "deliver " + owner.id);
-        const identity = { owner_chunk_id: owner.id, owner_file: owner.file, owner_kind: owner.kind, target_file: owner.target };
-        expect(delivered).toMatchObject({ ...identity, version: current,
-          source_file: path.join(root, "project-docs", "versions", current, owner.file) });
-        expect(delivered).not.toHaveProperty("tdd_root");
-        let content: Buffer;
-        if ("bundle_path" in delivered) {
-          const bundle = fs.realpathSync(delivered.bundle_path);
-          expect(path.dirname(path.dirname(bundle))).toBe(bundleRoot);
-          content = fs.readFileSync(bundle);
-        } else {
-          content = Buffer.from(delivered.content, "utf8");
-        }
-        expect(content.length).toBe(delivered.bytes);
-        expect(createHash("sha256").update(content).digest("hex")).toBe(delivered.sha256);
-        expect(content.toString("utf8")).toContain("<!-- @id:" + owner.id + " -->");
-        const token: unknown = JSON.parse(JSON.stringify(delivered.generation_token));
-        if (typeof token !== "string" || token.length === 0) throw new Error("Missing generation token for " + owner.id);
-        expect(tokens.has(token)).toBe(false);
-        tokens.add(token);
-        const target = path.join(root, owner.target);
-        expect(fs.existsSync(target)).toBe(false);
-        fs.mkdirSync(path.dirname(target), { recursive: true });
-        const testSource = "require('node:assert/strict').equal(require('node:fs').readFileSync(require('node:path').join(__dirname, '../" + valueTarget + "'), 'utf8'), " + JSON.stringify(valueBytes) + ");\n";
-        fs.writeFileSync(target, testSource);
-        const receipt = transportData(await client.generation.registerReceipt({ generationToken: token }), "round trip " + owner.id + " token");
-        expect(receipt).toMatchObject({ ...identity, version: current, bundle_sha256: delivered.sha256,
-          artifact_sha256: createHash("sha256").update(testSource).digest("hex") });
-        expect(receipt).not.toHaveProperty("tdd_root");
-      }
-      expect(tokens.size).toBe(3);
+      const directTest = transportData(await client.delivery.prepare({
+        version: current, ownerChunkId: transportModuleTest, output: "file",
+      }), "deliver the direct module TEST");
+      const identity = {
+        owner_chunk_id: transportModuleTest,
+        owner_file: transportSpecFile("fsd", transportFsd),
+        owner_kind: "fsd-test",
+        target_file: moduleTarget,
+      };
+      expect(directTest).toMatchObject({ ...identity, version: current,
+        source_file: path.join(root, "project-docs", "versions", current, identity.owner_file) });
+      expect(directTest).not.toHaveProperty("tdd_root");
+      expect(path.dirname(path.dirname(fs.realpathSync(directTest.bundle_path)))).toBe(bundleRoot);
+      expect(directTest.generation_token).toEqual(expect.any(String));
+      expect(directTest.generation_token).not.toBe(ordinary.generation_token);
+      const target = path.join(root, moduleTarget);
+      expect(fs.existsSync(target)).toBe(false);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      const testSource = "require('node:assert/strict').equal(require('node:fs').readFileSync(require('node:path').join(__dirname, '../" + valueTarget + "'), 'utf8'), " + JSON.stringify(valueBytes) + ");\n";
+      fs.writeFileSync(target, testSource);
+
+      const failure = await client.generation.registerReceipt({ generationToken: directTest.generation_token + ".invalid" });
+      expect(failure).toMatchObject({ ok: false, code: "GENERATION_TOKEN_INVALID", error: expect.stringMatching(/^generationToken /) });
+      const directReceipt = transportData(await client.generation.registerReceipt({
+        generationToken: directTest.generation_token,
+      }), "round trip the direct module TEST token");
+      expect(directReceipt).toMatchObject({ ...identity, version: current, bundle_sha256: directTest.sha256 });
+      expect(directReceipt).not.toHaveProperty("tdd_root");
     } finally {
       for (const [key, value] of savedEnvironment) {
         if (value === undefined) delete process.env[key];

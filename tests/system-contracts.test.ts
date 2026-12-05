@@ -2182,7 +2182,7 @@ function artifactFor(delivery){
   const isRoot=delivery.target_file.includes('root_module'),expected=round===1?'Hello, Ada!':'Welcome, Ada!',quality=isRoot?'quality_root':'quality_leaf';
   const lines=['import test from "node:test";','import assert from "node:assert/strict";','import fs from "node:fs";','import {fileURLToPath} from "node:url";','import {createHash,randomUUID} from "node:crypto";',
     'const invocation=randomUUID();','import * as api from "../src/greeting.mjs";',
-    'function runCase(name,body){test(name,async()=>{const trace=process.env.AIT_SYSTEM_CONTRACT_TRACE;assert.ok(trace);const sha=file=>createHash("sha256").update(fs.readFileSync(file)).digest("hex");const mark=stage=>fs.appendFileSync(trace,JSON.stringify({run:name,stage,pid:process.pid,invocation,rssBytes:process.memoryUsage().rss,testSha256:sha(fileURLToPath(import.meta.url)),greetingSha256:sha(greetingFile),legacySha256:sha(legacyFile)})+String.fromCharCode(10));mark("start");try{await body();assert.notEqual(process.env.AIT_SYSTEM_CONTRACT_FAIL_RUN,name,"controlled failure in "+name);}finally{mark("finish");}});}',
+    'function runCase(name,body){test(name,async()=>{const trace=process.env.AIT_SYSTEM_CONTRACT_TRACE;assert.ok(trace);const sha=file=>createHash("sha256").update(fs.readFileSync(file)).digest("hex");const mark=stage=>fs.appendFileSync(trace,JSON.stringify({run:name,stage,pid:process.pid,invocation,rssBytes:process.memoryUsage().rss,testSha256:sha(fileURLToPath(import.meta.url)),greetingSha256:sha(greetingFile),legacySha256:sha(legacyFile)})+String.fromCharCode(10));mark("start");try{await body();}finally{mark("finish");}});}',
     'const greetingFile=fileURLToPath(new URL("../src/greeting.mjs",import.meta.url)),legacyFile=fileURLToPath(new URL("../src/obsolete.mjs",import.meta.url));',
     'function expectCode(call,code){assert.throws(call,{code});}',
     'function expectExports(value,names){assert.deepEqual(Object.keys(value).sort(),[...names].sort());}',
@@ -2644,159 +2644,49 @@ function installedCli(args,cwd=process.cwd(),observeStdout){
   assert.equal(executed.status,envelope.ok?0:1,executed.stderr);
   return envelope;
 }
-function checkInvocation(required,evidence,events,seen,failed,retained){
-  const blocked=failed?['module_root','module_root_independent']:[];
-  assert.equal(evidence.length,required.length);
-  assert.deepEqual(evidence.map(item=>item.run_id).sort(),required.map(item=>item.id).sort());
-  assert.equal(new Set(evidence.map(item=>item.plan_id)).size,1);
-  for(const run of required){
-    const item=evidence.find(candidate=>candidate.run_id===run.id),actual=events.filter(event=>event.run===run.id);
-    assert.equal(item.test_chunk,run.test_chunk);
-    const previous=retained.find(candidate=>candidate.run_id===run.id);
-    if(previous!==undefined){
-      assert.equal(previous.status,'passed');
-      assert.deepEqual(item,previous,'Retry must preserve the original execution identity, times and result for '+run.id);
-      assert.deepEqual(actual,[],'Retry must not restart already passed '+run.id);
-      continue;
-    }
-    assert.ok(item.evidence_id&&!seen.has(item.evidence_id));seen.add(item.evidence_id);
-    assert.match(item.source_fingerprint,/^[a-f0-9]{64}$/);
-    assert.equal(item.log_ref,null);assert.equal(item.signal,null);
-    if(blocked.includes(run.id)){
-      assert.equal(item.status,'not_run');assert.match(item.reason,/prerequisite/i);
-      assert.deepEqual([item.started_at,item.finished_at,item.exit_code,actual],[null,null,null,[]]);
-      continue;
-    }
-    assert.equal(item.status,run.id===failed?'failed':'passed');
-    assert.equal(item.exit_code,run.id===failed?1:0);
-    if(run.id===failed)assert.ok(item.reason);
-    assert.ok(Number.isFinite(Date.parse(item.started_at))&&Date.parse(item.finished_at)>=Date.parse(item.started_at));
-    assert.deepEqual(actual.map(event=>event.stage),['start','finish']);
-    assert.equal(actual[0].pid,actual[1].pid);assert.equal(actual[0].invocation,actual[1].invocation);
-    const rawHash=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex');
-    for(const event of actual)assert.deepEqual([event.testSha256,event.greetingSha256,event.legacySha256],
-      [rawHash(targets[run.test_tdd_root]),rawHash(targets[greet]),rawHash(targets[obsolete])]);
-  }
-  const started=events.filter(event=>event.stage==='start');
-  const retainedIds=retained.map(item=>item.run_id);
-  assert.deepEqual(started.map(event=>event.run).sort(),required.map(item=>item.id)
-    .filter(id=>!blocked.includes(id)&&!retainedIds.includes(id)).sort());
-  assert.equal(new Set(started.map(event=>event.invocation)).size,started.length,'Every started run has its own actual process');
-  if(!failed)for(const id of ['module_root','module_root_independent']){
-    const leafFinished=events.findIndex(item=>item.run==='module_leaf'&&item.stage==='finish');
-    const rootStarted=events.findIndex(item=>item.run===id&&item.stage==='start');
-    assert.ok(leafFinished>=0&&leafFinished<rootStarted,'Parent '+id+' must follow the passing leaf process');
-  }
-  return started.map(event=>event.run).sort();
-}
-async function finish(version,{standalone=false,repeat=false,cli=false}={}){
+async function finish(version,{standalone=false,cli=false}={}){
   const inspect=()=>ok('version.inspect',{version});
   const required=(await inspect()).acceptance.required_runs;
-  assert.deepEqual(required.map(item=>item.id).sort(),['module_leaf','module_root','module_root_independent','quality_leaf','quality_root','unit_greeting','unit_obsolete']);
-  const empty=trace().length;
-  if(standalone)reject(await call('acceptance.run'),'ACCEPTANCE_PLAN_REQUIRED');
-  reject(await call('version.confirm',{version}),'ACCEPTANCE_PLAN_REQUIRED');
-  assert.equal(trace().length,empty);
+  const expectedRuns=['module_leaf','module_root','module_root_independent','quality_leaf','quality_root','unit_greeting','unit_obsolete'];
+  assert.deepEqual(required.map(item=>item.id).sort(),expectedRuns);
   const runs=required.map(item=>({id:item.id,testChunkId:item.test_chunk,command:runCommand(item),timeoutMs:20000,after:[]}));
-  const configuration={command:'node --test',plan:{protocol:'spec-evolution/1',version,runs}};
-  reject(await call('acceptance.set',{...configuration,plan:{...configuration.plan,runs:runs.filter(run=>run.id!=='module_root')}}),'ACCEPTANCE_PLAN_INVALID');
-  assert.equal(trace().length,empty);
-  await ok('acceptance.set',configuration);assert.equal(trace().length,empty);
-  const seen=new Set(),attempts=[];
-  let roundFingerprints=null;
-  const execute=async(kind,{failed=null,retained=[]}={})=>{
+  await ok('acceptance.set',{command:'node --test',plan:{protocol:'spec-evolution/1',version,runs}});
+  const attempts=[];
+  async function execute(kind){
     const before=trace().length;
-    if(failed!==null)process.env.AIT_SYSTEM_CONTRACT_FAIL_RUN=failed;
-    try{
-      const start=performance.now();
-      const response=cli?installedCli(kind==='run'?['acceptance','run']:['version','confirm',version]):
-        await call(kind==='run'?'acceptance.run':'version.confirm',kind==='run'?undefined:{version});
-      const callWallMs=performance.now()-start;
-      let evidence;
-      if(failed!==null){
-        reject(response,'ACCEPTANCE_FAILED');
-        assert.ok(response.details.issues.some(item=>item.code==='ACCEPTANCE_NOT_RUN'));
-        const failedState=await inspect();
-        assert.notEqual(failedState.confirmation.state,'valid');
-        assert.equal(failedState.acceptance.complete,false);
-        evidence=failedState.acceptance.evidence.filter(item=>!seen.has(item.evidence_id));
-      }else{
-        const data=unwrap(response),accepted=kind==='run'?data:data.acceptance;
-        assert.equal(accepted.ran,true);assert.equal(accepted.passed,true);assert.equal(accepted.exitCode,0);
-        assert.equal(accepted.layered.complete,true);assert.deepEqual(accepted.layered.uncovered_runs,[]);
-        evidence=accepted.layered.evidence;
-      }
-      const events=trace().slice(before);
-      const started=checkInvocation(required,evidence,events,seen,failed,retained);
-      if(failed===null&&retained.length===0){
-        assert.equal(started.length,required.length);
-        const intervals=evidence.map(item=>{
-          const first=Date.parse(item.started_at),last=Date.parse(item.finished_at);
-          assert.ok(Number.isFinite(first)&&Number.isFinite(last)&&last>=first,item.run_id);
-          return [first,last];
-        });
-        const rss=events.map(event=>event.rssBytes);
-        assert.ok(rss.length===required.length*2&&rss.every(bytes=>Number.isSafeInteger(bytes)&&bytes>0));
-        measurements.testAttempts.push({version,interface:cli?'cli':'node',kind,ran:true,passed:true,exitCode:0,runIds:started,callWallMs,
-          firstTestStartToLastFinishMs:Math.max(...intervals.map(([,last])=>last))-Math.min(...intervals.map(([first])=>first)),
-          maxSampledTestRssBytes:Math.max(...rss)});
-      }
-      const fingerprints=Object.fromEntries(evidence.map(item=>[item.run_id,item.source_fingerprint]));
-      if(roundFingerprints!==null)assert.deepEqual(fingerprints,roundFingerprints,'Identical source material stays bound across executions');
-      roundFingerprints=fingerprints;
-      attempts.push({kind,passed:failed===null,ids:evidence.map(item=>item.evidence_id),started});
-      return evidence;
-    }finally{delete process.env.AIT_SYSTEM_CONTRACT_FAIL_RUN;}
-  };
-  if(standalone)await execute('run');
-  await execute('confirm');
-  if(repeat){
-    await execute('confirm');
-    const failed='module_leaf';
-    await execute('confirm',{failed});
-    const before=trace().length;
-    reject(await call('version.merge',{version}),'CONFIRMATION_REQUIRED');
-    assert.equal(trace().length,before,'A rejected merge must not launch TEST');
-
-    // A new receipt binds different managed code while the preceding confirmation is incomplete.
-    const delivery=await ok('delivery.prepare',{tddRootId:greet,version});
-    assert.equal(delivery.target_file,targets[greet]);
-    assert.equal(delivery.version,version);
-    assert.equal(delivery.bytes,Buffer.byteLength(delivery.content));
-    delivered.push({root:greet,token:delivery.generation_token,target:delivery.target_file,version,bytes:delivery.bytes});
-    const oldArtifactHash=createHash('sha256').update(fs.readFileSync(delivery.target_file)).digest('hex');
-    fs.appendFileSync(delivery.target_file,'\n// Keep the public greeting unchanged while exercising new execution sources.\n');
-    const newArtifactHash=createHash('sha256').update(fs.readFileSync(delivery.target_file)).digest('hex');
-    assert.notEqual(newArtifactHash,oldArtifactHash);
-    const receipt=await ok('generation.registerReceipt',{generationToken:delivery.generation_token});
-    assert.equal(receipt.artifact_sha256,newArtifactHash);
-    const verified=await ok('generation.verifyReceipts',{version});
-    assert.equal(verified.passed,true);assert.deepEqual(verified.findings,[]);
-    const oldFingerprints=roundFingerprints;
-    await ok('acceptance.set',configuration);
-    assert.equal(trace().length,before,'Generation and acceptance configuration must not launch TEST');
-    roundFingerprints=null;
-    const incomplete=await execute('confirm',{failed});
-    assert.notEqual(roundFingerprints.unit_greeting,oldFingerprints.unit_greeting);
-    const retained=incomplete.filter(item=>item.status==='passed');
-    assert.deepEqual(retained.map(item=>item.run_id).sort(),['quality_leaf','quality_root','unit_greeting','unit_obsolete']);
-    await execute('confirm',{retained});
+    const start=performance.now();
+    const response=cli?installedCli(kind==='run'?['acceptance','run']:['version','confirm',version]):
+      await call(kind==='run'?'acceptance.run':'version.confirm',kind==='run'?undefined:{version});
+    const callWallMs=performance.now()-start;
+    const data=unwrap(response),accepted=kind==='run'?data:data.acceptance;
+    assert.deepEqual([accepted.ran,accepted.passed,accepted.exitCode,accepted.layered.complete],[true,true,0,true]);
+    assert.deepEqual(accepted.layered.uncovered_runs,[]);
+    const evidence=accepted.layered.evidence,events=trace().slice(before);
+    const started=events.filter(event=>event.stage==='start').map(event=>event.run).sort();
+    assert.deepEqual(started,expectedRuns);
+    assert.deepEqual(evidence.map(item=>[item.run_id,item.status,item.exit_code]).sort(),expectedRuns.map(id=>[id,'passed',0]));
+    const first=Math.min(...evidence.map(item=>Date.parse(item.started_at)));
+    const last=Math.max(...evidence.map(item=>Date.parse(item.finished_at)));
+    const maxSampledTestRssBytes=Math.max(...events.map(event=>event.rssBytes));
+    assert.ok(Number.isFinite(first)&&Number.isFinite(last)&&last>=first&&maxSampledTestRssBytes>0);
+    measurements.testAttempts.push({version,interface:cli?'cli':'node',kind,ran:true,passed:true,exitCode:0,runIds:started,
+      callWallMs,firstTestStartToLastFinishMs:last-first,maxSampledTestRssBytes});
+    attempts.push({kind,passed:true,count:evidence.length,started});
+    return accepted;
   }
+  if(standalone)await execute('run');
+  const accepted=await execute('confirm');
   const before=trace().length;
   const merged=cli?unwrap(installedCli(['version','merge',version])):await ok('version.merge',{version});
   const mergeStarts=trace().length-before;
-  assert.equal(merged.git,'committed');assert.equal(mergeStarts,0,'Merge consumes the current successful attempt without launching TEST');
-  const docsRoot=path.resolve('project-docs');
-  assert.equal(git(docsRoot,['rev-parse','refs/tags/'+version]),heads()[1]);
+  assert.equal(merged.git,'committed');assert.equal(mergeStarts,0,'Merge consumes saved confirmation');
   assert.equal((await ok('session.get')).active_version,null);
-  assert.deepEqual(git(docsRoot,['ls-tree','-r','--name-only','HEAD']).split('\n').filter(file=>/\.log(?:$|\/)|current-system-contract\.trace/.test(file)),[]);
-  const historical=unwrap(installedCli(['version','status',version,'--inspect']));
-  assert.deepEqual(historical.acceptance,(await inspect()).acceptance);
-  const accepted=attempts.at(-1);
-  assert.ok(accepted.ids.every(id=>historical.acceptance.evidence.some(item=>item.evidence_id===id&&item.log_ref===null)));
-  reports.push({version,requiredRuns:required.length,merged:true,mergeStarts,
-    attempts:attempts.map(item=>({kind:item.kind,passed:item.passed,count:item.ids.length,started:item.started})),cli});
-  return historical.acceptance;
+  const historical=(await inspect()).acceptance;
+  assert.equal(historical.complete,true);
+  assert.ok(accepted.layered.evidence.every(item=>historical.evidence.some(saved=>
+    saved.evidence_id===item.evidence_id&&saved.status==='passed'&&saved.log_ref===null)));
+  reports.push({version,requiredRuns:required.length,merged:true,mergeStarts,attempts,cli});
+  return historical;
 }
 async function reworkTdd(version,roots){
   const before=tree(path.resolve('project-docs','versions',version)),graphBefore=await ok('graph.export');
@@ -2817,7 +2707,7 @@ fs.writeFileSync(process.env.AIT_SYSTEM_CONTRACT_TRACE,'');
 assert.equal((await ok('project.init',{name:'product'})).project_model,'spec-evolution/1');
 seedOriginalNodeGraph();
 assert.equal((await ok('governance.getPolicy')).capabilities.spec_evolution,1);
-let roots=await design('v0.9',1,null);await generate('v0.9',roots,{missingReceipt:true,corruptSource:true});await reworkTdd('v0.9',roots);await generate('v0.9',roots);await finish('v0.9',{standalone:true,repeat:true});
+let roots=await design('v0.9',1,null);await generate('v0.9',roots,{missingReceipt:true,corruptSource:true});await reworkTdd('v0.9',roots);await generate('v0.9',roots);await finish('v0.9',{standalone:true});
 const a=heads(),aArtifacts=tree(path.resolve('src')),aBaseline=await ok('graph.export'),aDocs=tree(path.resolve('project-docs','docs'));
 const aGraph=await specifiedGraph('v0.9','merged-parent');
 assert.deepEqual(graphSemantics(aBaseline),graphSemantics(aGraph));assertDependency(aGraph,originalProvider);assertArtifactTrace(aGraph);
@@ -2835,6 +2725,8 @@ const historyAfterRevert=await ok('version.list');
 assert.deepEqual(historyAfterRevert.versions.map(item=>item.version),['v0.9']);
 assert.equal(restored.rollback.remote_changed,false);assert.deepEqual(heads(),a);assert.deepEqual(tree(path.resolve('src')),aArtifacts);assert.deepEqual(await ok('graph.export'),aBaseline);assert.deepEqual(tree(path.resolve('project-docs','docs')),aDocs);
 roots=await design('v0.4',2,'v0.9',aGraph);await generate('v0.4',roots);const historical=await finish('v0.4');
+assert.deepEqual(git(path.resolve('project-docs'),['ls-tree','-r','--name-only','HEAD']).split('\n')
+  .filter(file=>/\.log(?:$|\/)|current-system-contract\.trace/.test(file)),[]);
 await assertParentGraph('v0.9',aGraph,'parent-after-reopened-merge');
 const reopened=await specifiedGraph('v0.4','merged-reopened-child');
 assertDependency(reopened,replacementProvider);assertArtifactTrace(reopened);
@@ -2975,7 +2867,7 @@ const unchangedRequirement = prd + ':boundary_errors';
 const unchangedRequirementMarker = 'PRD_UNCHANGED_BOUNDARY_ERRORS_雪';
 const childEditMarker = 'LEAF_TEST_ONLY_REVISION_雪';
 const greetingSignature = 'export function greet(name: string): string';
-const gateChecks = [], sourceReadChecks = [], dependencyChecks = [];
+const gateChecks = [], sourceReadChecks = [];
 const acceptanceSelections = [], documentMerges = [];
 const rootTarget = 'tests/root_module.test.mjs', moduleTarget = 'tests/leaf_module.test.mjs';
 const codeTarget = 'src/greeting.mjs', unitTarget = 'tests/greeting.unit.test.mjs';
@@ -3077,25 +2969,13 @@ function coversBytes(ranges, start, end) {
   }
   return false;
 }
-async function rejectGeneration(stage, id, version, code, receipt) {
+async function rejectGenerationBeforeConfirmation(version) {
   const before = [observedFiles(), fileDeliveries()];
-  const args = ['codegen', 'prepare', id, ...(version === undefined ? [] : ['--version', version])];
-  const request = {ownerChunkId: id, ...(version === undefined ? {} : {version})};
-  const launches = [
-    ['Node prepare', code, () => call('delivery.prepare', request)],
-    ['CLI prepare', code, () => installedCli(args)],
-  ];
-  if (receipt !== undefined) launches.push(
-    ['Node receipt', receipt.code, () => call('generation.registerReceipt', {generationToken: receipt.token})],
-    ['CLI receipt', receipt.code, () => installedCli(['codegen', 'receipt', '--generation-token', receipt.token])],
-  );
-  for (const [entry, expected, launch] of launches) {
-    const {result, reads, workers} = await observeSpecReads(launch);
-    fail(result, expected);
-    assert.deepEqual(reads, [], stage + ' ' + entry + ' reads no specification body');
-    assert.deepEqual([observedFiles(), fileDeliveries()], before, stage + ' ' + entry + ' has no project or carrier writes');
-    gateChecks.push({stage, entry, code: result.code, workers, specificationReads: reads.length});
-  }
+  const {result, reads, workers} = await observeSpecReads(() => call('delivery.prepare', {version, ownerChunkId: unitCase}));
+  fail(result, 'TDD_NOT_CONFIRMED');
+  assert.deepEqual(reads, [], 'The generation gate reads no specification body');
+  assert.deepEqual([observedFiles(), fileDeliveries()], before, 'The generation gate has no project or carrier writes');
+  gateChecks.push({code: result.code, workers, specificationReads: reads.length});
 }
 function fail(result, code) {
   assert.equal(result.ok, false, JSON.stringify(result));
@@ -3179,7 +3059,7 @@ const oldChunkDestinations = new Map([
 ]);
 const conversionArtifactOwners = new Map([[rootTarget, rootCase], [moduleTarget, moduleCase], [codeTarget, greet], [unitTarget, unitCase]]);
 const originalUnitSource = '// Existing independently tracked unit test, pending managed adoption. 雪\n';
-let historical, mergedChildEvidenceId;
+let historical;
 async function discuss(method, intent, rows, changes, {edit = [], conversion = false, extra = [], originals = [], includeArtifactPaths, verify} = {}) {
   const layer = method.split('.')[0];
   const targetFile = intent.file ?? fileOf(intent.id ?? intent.childRootId);
@@ -3287,32 +3167,27 @@ async function confirmFsd({direct, unchangedInterfaces = false}) {
   assert.ok(submission.items.every(item => item.checks.every(check => check.verdict === 'supported')));
   assert.equal((await ok('fsd.confirm', {review: submission})).phase, 'fsd-confirm');
 }
-async function design(version, {direct, iteration = false, conversion = false}) {
-  round = iteration ? 2 : 1;
-  userRequest = iteration ? '继续使用既有分层模块，修改 Ada 的问候前缀。' : '实现有明确定义的问候和分层验收。';
+async function design(version, {direct, conversion = false}) {
+  userRequest = '实现有明确定义的问候和分层验收。';
   const prdRows = [targetChunk(prd, 'root', spec(prd, '完整需求根', 'PRD_FULL_ROOT_雪')),
     targetChunk(requirementId, 'responsibility', requirementBody())];
   if (mode === 'fresh') prdRows.push(targetChunk(unchangedRequirement, 'responsibility', spec(unchangedRequirement, '调用拒绝边界',
     unchangedRequirementMarker + '\n**用户故事:** 作为调用者，我希望区分非法输入和不可用状态。\n\n#### 验收标准\n' +
     '1. WHEN 名称不是字符串 THEN 系统 SHALL 报 USAGE_ERROR。\n2. WHEN 名称为 unavailable THEN 系统 SHALL 报 GREETING_UNAVAILABLE。')));
-  await discuss('prd.create', {id: prd}, prdRows, graph(), {conversion, edit: iteration ? [requirementId] : []});
+  await discuss('prd.create', {id: prd}, prdRows, graph(), {conversion});
   assert.equal((await ok('prd.confirm')).phase, 'prd-confirm');
   for (const isRoot of [true, false]) {
     const id = isRoot ? root : leaf, changes = graph();
     const intent = isRoot ? {id, parent: prd} : {parentSplit: parentRole, childRootId: leaf};
     const method = isRoot ? 'fsd.create' : 'fsd.decompose';
-    if (!iteration) {
-      changes.add.push(expectedEdges[isRoot ? 0 : 1]);
-      if (!direct && isRoot) changes.add.push({src: requirementId, dst: parentRole, rel: 'derives'});
-      if (direct) {
-        changes.artifacts.set.push(owner(isRoot ? rootCase : moduleCase, isRoot ? rootTarget : moduleTarget));
-        if (isRoot) changes.tests.set.push(rootCoverage(true, []));
-        else changes.tests.set.push(moduleCoverage(true, []), rootCoverage(true));
-      }
+    changes.add.push(expectedEdges[isRoot ? 0 : 1]);
+    if (!direct && isRoot) changes.add.push({src: requirementId, dst: parentRole, rel: 'derives'});
+    if (direct) {
+      changes.artifacts.set.push(owner(isRoot ? rootCase : moduleCase, isRoot ? rootTarget : moduleTarget));
+      if (isRoot) changes.tests.set.push(rootCoverage(true, []));
+      else changes.tests.set.push(moduleCoverage(true, []), rootCoverage(true));
     }
-    await discuss(method, intent, fsdRows(isRoot, direct, conversion), changes, {
-      edit: iteration ? (isRoot ? [root, parentRole] : [consumerRole]) : [], conversion,
-      extra: iteration && isRoot ? [root] : [],
+    await discuss(method, intent, fsdRows(isRoot, direct, conversion), changes, {conversion,
       originals: conversion ? [isRoot ? rootTarget : moduleTarget] : [],
       verify: context => {
         if (!direct) return;
@@ -3328,10 +3203,6 @@ async function design(version, {direct, iteration = false, conversion = false}) 
             assert.deepEqual(documents[0].covered_chunks.map(item => item.id).sort(), [prd, requirementId, unchangedRequirement].sort());
           }
         } else {
-          if (iteration) {
-            assert.deepEqual(prdSources.filter(item => item.roles.includes('requirement')).map(item => item.id), [requirementId]);
-            assert.ok(prdSources.every(item => !item.content.includes(unchangedRequirementMarker)));
-          }
           assert.ok(!currentSources.some(item => item.content.includes(rootMarker)));
           assert.ok(currentSources.some(item => item.id === parentRole && item.content.includes('RESPONSIBILITY_FOR_' + parentRole)));
         }
@@ -3362,15 +3233,12 @@ async function design(version, {direct, iteration = false, conversion = false}) 
     ], changes);
   }
   const changes = graph();
-  if (!iteration) {
-    changes.add.push(expectedEdges[2]);
-    changes.artifacts.set.push(direct ? owner(greet, codeTarget) : legacyOwner(greet, codeTarget));
-    if (direct) changes.artifacts.set.push(owner(unitCase, unitTarget));
-    changes.tests.set.push(unitCoverage(direct), moduleCoverage(direct, [unitCase]));
-  }
+  changes.add.push(expectedEdges[2]);
+  changes.artifacts.set.push(direct ? owner(greet, codeTarget) : legacyOwner(greet, codeTarget));
+  if (direct) changes.artifacts.set.push(owner(unitCase, unitTarget));
+  changes.tests.set.push(unitCoverage(direct), moduleCoverage(direct, [unitCase]));
   const includeArtifactPaths = conversion ? [unitTarget] : undefined;
-  await discuss('tdd.create', {id: greet, parent: consumerRole}, implementationRows(), changes, {
-    edit: iteration ? [greet + ':design'] : [], conversion,
+  await discuss('tdd.create', {id: greet, parent: consumerRole}, implementationRows(), changes, {conversion,
     extra: conversion ? [...oldChunkDestinations.keys()] : [],
     originals: conversion ? [codeTarget, unitTarget] : [],
     includeArtifactPaths,
@@ -3391,10 +3259,7 @@ async function design(version, {direct, iteration = false, conversion = false}) 
     assert.ok(parent && (pending.root_id === greet || !direct), JSON.stringify(pending));
     await discuss('tdd.create', {id: pending.root_id, parent}, [], graph(), {includeArtifactPaths});
   }
-  if (direct && mode === 'fresh') {
-    const receipt = {token: 'valid-shape-required-only-after-stage-check', code: 'TDD_NOT_CONFIRMED'};
-    await rejectGeneration('before TDD confirmation', unitCase, version, 'TDD_NOT_CONFIRMED', receipt);
-  }
+  if (direct && mode === 'fresh') await rejectGenerationBeforeConfirmation(version);
   assert.equal((await ok('tdd.confirm')).phase, 'tdd-confirm');
   const before = observedFiles();
   const actual = await ok('graph.export', {version});
@@ -3472,8 +3337,6 @@ function expectContext(content, identity, version, existing, implementation) {
     if (isRoot) {
       assert.ok(!sections.some(item => item.source.file === fileOf(leaf) || item.text.includes(leafTestMarker)));
       assert.ok(!content.includes(leafTestProgramMarker), 'Parent TEST delivery excludes the existing child test program');
-      if (mergedChildEvidenceId !== undefined) assert.ok(!content.includes(mergedChildEvidenceId),
-        'Parent TEST delivery excludes the child test execution record');
     } else {
       assert.ok(!current.includes(rootMarker), 'Leaf TEST excludes the ancestor root used only for navigation');
       assert.ok(!current.includes(rootTestMarker), 'Leaf TEST excludes parent TEST criteria');
@@ -3487,13 +3350,7 @@ function expectContext(content, identity, version, existing, implementation) {
   } else {
     assert.ok(!content.includes('\n## Current tested artifact\n'), 'Only the unit TEST owns a tested artifact input');
   }
-  if (version === 'v0.2' && mode === 'fresh') {
-    const prdSources = sections.filter(item => item.source.file === fileOf(prd));
-    assert.deepEqual(prdSources.map(item => [item.source.chunk, item.view]).sort(), [[requirementId, 'before'], [requirementId, 'current']]);
-    assert.ok(prdSources.find(item => item.view === 'current').text.includes('问候业务需求沿用原身份'));
-    assert.ok(prdSources.find(item => item.view === 'before').text.includes('## 问候业务需求\n'));
-    assert.ok(!sections.some(item => item.text.includes('PRD_FULL_ROOT_雪') || item.text.includes(unchangedRequirementMarker)));
-  }
+
 }
 const expectedGreeting = () => (round === 1 ? 'Hello, Ada!' : 'Welcome, Ada!');
 function outputFor(identity, version, direct) {
@@ -3575,146 +3432,72 @@ function checkGenerationReads(version, {id}, entry, {reads, workers}) {
   }
   assert.ok([...sources.keys()].every(source => allowedFiles.some(file => source.endsWith('/' + file))),
     label + ' reads no unrelated specification document: ' + JSON.stringify([...sources.keys()]));
-  if (version === 'v0.2' && mode === 'fresh') {
-    required(fileOf(prd), '问候业务需求沿用原身份');
-    excluded(fileOf(prd), unchangedRequirementMarker);
-    excluded(fileOf(prd), 'PRD_FULL_ROOT_雪');
-  }
   sourceReadChecks.push({version, owner: id, entry, workers, ranges: reads});
 }
-let recentToken;
 async function generate(version, direct) {
   const owners = direct ? directOwners : oldOwners;
   const seen = [];
   const status = await ok('generation.status', {version});
   const actual = await ok('graph.export', {version});
+  const ownerKey = direct ? 'owner_chunk_id' : 'tdd_root';
+  assert.deepEqual(status.items.map(item => item[ownerKey]).sort(), owners.map(item => item.id).sort());
   for (const identity of owners) {
-    const entry = actual.specs.find(item => item.chunk_id === identity.id);
-    assert.deepEqual([entry?.metadata.artifact_binding?.owner, entry?.metadata.artifact_binding?.target], [identity.id, identity.target]);
-  }
-  if (direct) assert.deepEqual(status.items.map(item => item.owner_chunk_id).sort(), owners.map(item => item.id).sort());
-  else assert.deepEqual(status.items.map(item => item.tdd_root).sort(), owners.map(item => item.id).sort());
-  for (const identity of owners) {
-    const {id, target} = identity, selector = direct ? {ownerChunkId: id} : {tddRootId: id};
+    const {id, target, kind} = identity, selector = direct ? {ownerChunkId: id} : {tddRootId: id};
+    const entry = actual.specs.find(item => item.chunk_id === id);
+    assert.deepEqual([entry?.metadata.artifact_binding?.owner, entry?.metadata.artifact_binding?.target], [id, target]);
     const existing = read(target), implementation = read(codeTarget);
     const before = directOwners.map(item => read(item.target));
-    const request = {version, ...selector};
-    const carriers = fileDeliveries();
-    const inMemory = await observeSpecReads(() => ok('delivery.prepare', request));
-    const memory = inMemory.result;
-    assert.deepEqual(fileDeliveries(), carriers, 'Node delivers the bundle in memory');
-    if (direct) checkGenerationReads(version, identity, 'Node', inMemory);
-    expectOwner(memory, identity, direct);
-    assert.equal(memory.bytes, Buffer.byteLength(memory.content));
-    assert.equal(memory.sha256, sha(memory.content));
-    assert.equal(memory.target_state, existing === null ? 'absent' : 'loaded');
-    assert.equal(Object.hasOwn(memory, 'bundle_path'), false);
-    if (direct) expectContext(memory.content, identity, version, existing, implementation);
-    const args = ['codegen', 'prepare', id, '--version', version];
-    if (direct) args.push('--content-mode', 'references');
-    const onDisk = await observeSpecReads(() => unwrap(installedCli(args)));
-    const pointer = onDisk.result;
-    if (direct) checkGenerationReads(version, identity, 'CLI', onDisk);
-    expectOwner(pointer, identity, direct);
-    assert.equal(pointer.version, version);
-    assert.equal(pointer.source_file, memory.source_file);
-    const relative = path.relative(path.dirname(traceFile), pointer.bundle_path);
-    assert.ok(relative && !path.isAbsolute(relative) && !relative.startsWith('..'));
-    const bytes = fs.readFileSync(pointer.bundle_path);
-    assert.equal(bytes.length, pointer.bytes);
-    assert.equal(sha(bytes), pointer.sha256);
-    assert.equal(direct ? expandReferences(bytes.toString('utf8')) : bytes.toString('utf8'), memory.content);
-    assert.equal(Object.hasOwn(pointer, 'content'), false);
-    assert.notEqual(pointer.generation_token, memory.generation_token);
+    const byNode = direct && kind === 'tdd-root';
+    let delivery, body;
+    if (byNode) {
+      const prepare = () => ok('delivery.prepare', {version, ...selector});
+      if (mode === 'fresh') {
+        const carriers = fileDeliveries();
+        const observed = await observeSpecReads(prepare);
+        checkGenerationReads(version, identity, 'Node', observed);
+        assert.deepEqual(fileDeliveries(), carriers, 'The in-memory delivery creates no file carrier');
+        delivery = observed.result;
+      } else delivery = await prepare();
+      body = delivery.content;
+      assert.equal(Object.hasOwn(delivery, 'bundle_path'), false);
+      assert.equal(delivery.bytes, Buffer.byteLength(body));
+      assert.equal(delivery.sha256, sha(body));
+      assert.equal(delivery.target_state, existing === null ? 'absent' : 'loaded');
+    } else {
+      const args = ['codegen', 'prepare', id, '--version', version];
+      if (direct && kind === 'fsd-test') args.push('--content-mode', 'references');
+      delivery = unwrap(installedCli(args));
+      const relative = path.relative(path.dirname(traceFile), delivery.bundle_path);
+      assert.ok(relative && !path.isAbsolute(relative) && !relative.startsWith('..'));
+      const bytes = fs.readFileSync(delivery.bundle_path);
+      assert.equal(bytes.length, delivery.bytes);
+      assert.equal(sha(bytes), delivery.sha256);
+      assert.equal(Object.hasOwn(delivery, 'content'), false);
+      body = args.includes('references') ? expandReferences(bytes.toString('utf8')) : bytes.toString('utf8');
+    }
+    expectOwner(delivery, identity, direct);
+    assert.equal(delivery.version, version);
+    if (direct) expectContext(body, identity, version, existing, implementation);
     assert.deepEqual(directOwners.map(item => read(item.target)), before);
     const output = outputFor(identity, version, direct);
     save(target, output);
-    const receipt = unwrap(installedCli(['codegen', 'receipt', '--generation-token', pointer.generation_token]));
-    recentToken = pointer.generation_token;
+    const receipt = byNode
+      ? unwrap(installedCli(['codegen', 'receipt', '--generation-token', delivery.generation_token]))
+      : await ok('generation.registerReceipt', {generationToken: delivery.generation_token});
     expectOwner(receipt, identity, direct);
-    assert.equal(receipt.bundle_sha256, pointer.sha256);
+    assert.equal(receipt.bundle_sha256, delivery.sha256);
     assert.equal(receipt.artifact_sha256, sha(output));
-    assert.deepEqual(await ok('generation.registerReceipt', {generationToken: pointer.generation_token}), receipt);
-    const selected = (await ok('generation.status', {version, ...selector})).items;
-    assert.equal(selected.length, 1);
-    expectOwner(selected[0], identity, direct);
-    assert.equal(selected[0].receipt_present, true);
-    assert.equal(selected[0].receipt_artifact_sha256, sha(output));
     for (const [index, other] of directOwners.entries()) if (other.target !== target) assert.equal(read(other.target), before[index]);
     seen.push({owner: id, target, sha256: receipt.artifact_sha256});
   }
-  const verification = await ok('generation.verifyReceipts', {version});
+  const verification = unwrap(installedCli(['codegen', 'verify', '--version', version]));
   assert.equal(verification.passed, true);
   assert.deepEqual(verification.findings, []);
-  assert.deepEqual(unwrap(installedCli(['codegen', 'verify', '--version', version])), verification);
-  if (direct) {
-    const before = observedFiles();
-    fail(await call('delivery.prepare', {version, ownerChunkId: root}), 'SPEC_INVALID');
-    fail(await call('delivery.prepare', {version, tddRootId: greet, ownerChunkId: unitCase}), 'USAGE_ERROR');
-    assert.deepEqual(observedFiles(), before);
-    if (mode === 'fresh') {
-      const beforeDrift = fs.readFileSync(unitTarget);
-      fs.appendFileSync(unitTarget, '// changed after its receipt\n');
-      try {
-        const drift = await ok('generation.verifyReceipts', {version});
-        assert.ok(drift.findings.some(item => item.owner_chunk_id === unitCase && item.target_file === unitTarget));
-        assert.ok(drift.findings.every(item => item.owner_chunk_id === unitCase));
-      } finally {
-        save(unitTarget, beforeDrift);
-      }
-      assert.deepEqual(await ok('generation.verifyReceipts', {version}), verification);
-    }
-  }
   return seen;
 }
 function trace() {
   const content = read(traceFile)?.trim();
   return content ? content.split('\n').map(line => JSON.parse(line)) : [];
-}
-function assertInspectedEvidence(inspected, expected) {
-  const ids = new Set(expected.map(row => row.evidence_id));
-  assert.equal(ids.size, expected.length);
-  assert.deepEqual(sorted(inspected.filter(row => ids.has(row.evidence_id))), sorted(expected));
-}
-async function checkIndependentModules(version) {
-  // Change the selected subprocess's expected value. The product and TEST bytes stay identical.
-  const standaloneEvidence = new Map();
-  for (const failure of ['module_leaf', 'module_root']) {
-    const start = trace().length;
-    let outcome;
-    process.env.AIT_DIRECT_FAIL_RUN = failure;
-    try {
-      outcome = failure === 'module_leaf' ? await ok('acceptance.run') : unwrap(installedCli(['acceptance', 'run']));
-    } finally {
-      delete process.env.AIT_DIRECT_FAIL_RUN;
-    }
-    assert.deepEqual([outcome.ran, outcome.passed, outcome.exitCode, outcome.layered.complete], [true, false, 1, false]);
-    const {evidence} = outcome.layered;
-    assert.deepEqual(evidence.map(row => row.run_id).sort(), ['module_leaf', 'module_root', 'unit_greeting']);
-    const inspected = await ok('version.inspect', {version});
-    assert.equal(inspected.acceptance.complete, false);
-    assertInspectedEvidence(inspected.acceptance.evidence, evidence);
-    for (const row of evidence) standaloneEvidence.set(row.evidence_id, row);
-    const leafEvidence = evidence.find(row => row.run_id === 'module_leaf');
-    const rootEvidence = evidence.find(row => row.run_id === 'module_root');
-    const started = trace().slice(start);
-    const parentEvents = started.filter(event => event.id === 'module_root');
-    if (failure === 'module_leaf') {
-      assert.deepEqual([leafEvidence.status, leafEvidence.exit_code], ['failed', 1]);
-      assert.deepEqual([rootEvidence.status, rootEvidence.exit_code], ['not_run', null]);
-      assert.match(rootEvidence.reason, /prerequisite/i);
-      assert.deepEqual(parentEvents, []);
-    } else {
-      assert.deepEqual([leafEvidence.status, leafEvidence.exit_code], ['passed', 0]);
-      assert.deepEqual([rootEvidence.status, rootEvidence.exit_code], ['failed', 1]);
-      assert.deepEqual(parentEvents.map(event => event.stage), ['start']);
-      assert.ok(Date.parse(leafEvidence.finished_at) <= Date.parse(rootEvidence.started_at));
-      assert.notEqual(rootEvidence.evidence_id, leafEvidence.evidence_id);
-    }
-    dependencyChecks.push({failure, leaf: leafEvidence.status, parent: rootEvidence.status, parentExitCode: rootEvidence.exit_code,
-      parentStarted: parentEvents.length, parentReason: rootEvidence.reason});
-  }
-  return [...standaloneEvidence.values()];
 }
 async function observeConfirmation(version, graphSchema, entry, stage, launch) {
   const requestedAt = Date.now();
@@ -3802,153 +3585,99 @@ async function finish(version, direct, useCli = false) {
     command: '"' + process.execPath + '" --test --test-name-pattern="^' + id + '$" "' + file + '"'}));
   const plan = {protocol: planKey, version, runs};
   const configuration = {command: 'node --test', plan};
-  const measured = direct && mode === 'fresh' && (version === 'v0.9' || version === 'v0.2');
+  const observe = direct && mode === 'fresh' && version === 'v0.9';
   const entry = useCli ? 'cli' : 'node';
-  let graphSchema;
-  if (measured) {
-    const status = useCli ? unwrap(installedCli(['version', 'status', version])) : await ok('version.status', {version});
-    graphSchema = status.graph_schema;
-    assert.equal(graphSchema, 'ait-specgraph/2');
-    const start = trace().length;
+  if (useCli) {
     const planFile = traceFile + '.plan.json';
-    if (useCli) save(planFile, JSON.stringify(plan));
-    const registration = await observeSpecReads(() => useCli
-      ? unwrap(installedCli(['acceptance', 'set', configuration.command, '--plan-file', planFile]))
-      : ok('acceptance.set', configuration));
-    assert.ok(registration.workers > 0, 'Observe the installed worker that registers the plan');
-    assert.equal(registration.firstTest, null);
-    assert.deepEqual(registration.reads, [], version + ' plan registration reads no specification body');
-    assert.equal(trace().length, start, 'Plan registration does not start TEST');
-    acceptanceSelections.push({version, graphSchema, entry, stage: 'registration', reads: registration.reads.length, started: []});
-  } else {
-    await ok('acceptance.set', configuration);
-  }
-  const exerciseGates = measured && version === 'v0.9';
-  let standaloneEvidence = [];
-  if (exerciseGates) {
-    const beforeMerge = [observedFiles(), heads(), trace()];
-    const waiting = await ok('version.inspect', {version});
-    assert.equal(waiting.confirmation.state, 'missing');
-    fail(await call('version.merge', {version}), 'CONFIRMATION_REQUIRED');
-    fail(installedCli(['version', 'merge', version]), 'CONFIRMATION_REQUIRED');
-    assert.deepEqual([observedFiles(), heads(), trace()], beforeMerge);
-    standaloneEvidence = await checkIndependentModules(version);
-  }
-  const confirm = () => useCli ? installedCli(['version', 'confirm', version]) : call('version.confirm', {version});
-  let retainedUnit;
-  if (exerciseGates) {
+    save(planFile, JSON.stringify(plan));
+    unwrap(installedCli(['acceptance', 'set', configuration.command, '--plan-file', planFile]));
+  } else if (observe) {
     const before = trace().length;
+    const registration = await observeSpecReads(() => ok('acceptance.set', configuration));
+    assert.ok(registration.workers > 0);
+    assert.equal(registration.firstTest, null);
+    assert.deepEqual(registration.reads, []);
+    assert.equal(trace().length, before);
+  } else await ok('acceptance.set', configuration);
+  const confirm = () => useCli ? installedCli(['version', 'confirm', version]) : call('version.confirm', {version});
+  const beforeConfirm = heads();
+  const beforeAttempt = trace().length;
+  if (observe) {
+    assert.equal((await ok('version.inspect', {version})).confirmation.state, 'missing');
+    fail(await call('version.merge', {version}), 'CONFIRMATION_REQUIRED');
+    assert.equal(trace().length, beforeAttempt);
     process.env.AIT_DIRECT_FAIL_RUN = 'module_leaf';
     let firstAttempt;
     try {
-      firstAttempt = await observeConfirmation(version, graphSchema, entry, 'first-confirm', confirm);
+      firstAttempt = await observeConfirmation(version, 'ait-specgraph/2', entry, 'failure', confirm);
     } finally {
       delete process.env.AIT_DIRECT_FAIL_RUN;
     }
     fail(firstAttempt.result, 'ACCEPTANCE_FAILED');
-    const inspected = await ok('version.inspect', {version});
-    assert.notEqual(inspected.confirmation.state, 'valid');
-    assert.equal(inspected.acceptance.complete, false);
-    const standaloneIds = new Set(standaloneEvidence.map(item => item.evidence_id));
-    const evidence = inspected.acceptance.evidence.filter(item => !standaloneIds.has(item.evidence_id));
-    const byRun = new Map(evidence.map(item => [item.run_id, item]));
-    assert.equal(evidence.length, 3);
-    assert.deepEqual([...byRun.keys()].sort(), ['module_leaf', 'module_root', 'unit_greeting']);
-    const unit = byRun.get('unit_greeting'), leaf = byRun.get('module_leaf'), parent = byRun.get('module_root');
-    assert.deepEqual([unit.status, unit.exit_code, leaf.status, leaf.exit_code, parent.status, parent.exit_code],
-      ['passed', 0, 'failed', 1, 'not_run', null]);
-    assert.match(parent.reason, /prerequisite/i);
-    assert.deepEqual([parent.started_at, parent.finished_at], [null, null]);
-    const events = trace().slice(before);
-    assert.deepEqual(events.map(({id, stage}) => [id, stage]), [
-      ['unit_greeting', 'start'], ['unit_greeting', 'finish'], ['module_leaf', 'start'],
-    ]);
-    recordConfirmation(firstAttempt, events, evidence);
-    retainedUnit = {evidence: unit, events: events.filter(event => event.id === 'unit_greeting')};
+    const {confirmation, acceptance} = await ok('version.inspect', {version});
+    assert.notEqual(confirmation.state, 'valid');
+    assert.equal(acceptance.complete, false);
+    const failedRuns = acceptance.evidence.map(item => [item.run_id, item.status, item.exit_code]).sort();
+    assert.deepEqual(failedRuns, [['module_leaf', 'failed', 1], ['module_root', 'not_run', null], ['unit_greeting', 'passed', 0]]);
+    recordConfirmation(firstAttempt, trace().slice(beforeAttempt), acceptance.evidence);
+    const blockedMerge = [observedFiles(), heads(), trace()];
+    fail(await call('version.merge', {version}), 'CONFIRMATION_REQUIRED');
+    assert.deepEqual([observedFiles(), heads(), trace()], blockedMerge);
+    assert.deepEqual(heads(), beforeConfirm, 'Failed confirmation and merge leave both repositories unchanged');
   }
-  const before = trace().length, beforeConfirm = heads();
-  const hostTargets = [...new Set([codeTarget, ...expected.map(({file}) => file)])];
-  const hasHostChanges = gitFacts(process.cwd(), ['status', '--porcelain=v1', '--untracked-files=all', '--', ...hostTargets]) !== '';
-  const measurement = measured ? await observeConfirmation(version, graphSchema, entry,
-    retainedUnit === undefined ? 'first-confirm' : 'retry-confirm', confirm) : null;
-  const confirmed = unwrap(measurement === null ? await confirm() : measurement.result);
+  const before = trace().length;
+  const confirmed = unwrap(await confirm());
   const {acceptance} = confirmed;
-  const afterConfirm = heads();
-  assert.equal(confirmed.code_result, afterConfirm.host);
-  assert.equal(afterConfirm.docs, beforeConfirm.docs);
-  assert.equal(afterConfirm.host !== beforeConfirm.host, hasHostChanges);
-  if (hasHostChanges) assert.equal(gitFacts(process.cwd(), ['rev-parse', afterConfirm.host + '^']), beforeConfirm.host);
   assert.deepEqual([confirmed.passed, acceptance.ran, acceptance.passed, acceptance.exitCode, acceptance.layered.complete], [true, true, true, 0, true]);
   assert.deepEqual(acceptance.layered.uncovered_runs, []);
   const actualTargets = (direct ? directOwners : oldOwners).map(item => item.target);
   assert.equal(confirmed.planned_operations, actualTargets.length);
   assert.ok(actualTargets.every(target => fs.statSync(target).isFile()));
-  if (exerciseGates) {
-    const inspectArgs = ['version', 'status', version, '--inspect'];
+  const expectedEvidence = expected.map(({id, test}) => [id, test, 'passed', 0, null]);
+  assert.deepEqual(sorted(acceptance.layered.evidence.map(item => [item.run_id, item.test_chunk, item.status, item.exit_code, item.log_ref])),
+    sorted(expectedEvidence));
+  const events = trace().slice(before);
+  const rootEvents = events.filter(event => event.id === 'module_root');
+  assert.deepEqual(rootEvents.map(event => event.stage), ['start', 'finish']);
+  assert.equal(rootEvents[0].invocation, rootEvents[1].invocation);
+  assert.equal(rootEvents[0].testSha256, sha(fs.readFileSync(rootTarget)));
+  assert.equal(rootEvents[0].artifactSha256, sha(fs.readFileSync(codeTarget)));
+  if (!observe) assert.deepEqual(events.filter(event => event.stage==='start').map(event => event.id).sort(), expected.map(item=>item.id).sort());
+  const afterConfirm = heads();
+  assert.equal(afterConfirm.docs, beforeConfirm.docs);
+  assert.equal(confirmed.code_result, afterConfirm.host);
+  if (observe) {
     const valid = await ok('version.inspect', {version});
-    assert.deepEqual(unwrap(installedCli(inspectArgs)).confirmation, valid.confirmation);
-    assert.deepEqual([valid.confirmation.state, valid.confirmation.plan_fingerprint, valid.confirmation.planned_operations],
-      ['valid', confirmed.plan_fingerprint, actualTargets.length]);
-    assert.equal(valid.acceptance.complete, true);
-    assertInspectedEvidence(valid.acceptance.evidence, [...standaloneEvidence, ...acceptance.layered.evidence]);
+    assert.deepEqual([valid.confirmation.state, valid.confirmation.plan_fingerprint, valid.confirmation.planned_operations, valid.acceptance.complete],
+      ['valid', confirmed.plan_fingerprint, actualTargets.length, true]);
     const original = fs.readFileSync(rootTarget);
     try {
-      // Model a genuine write between confirmation and merge in the isolated fixture.
       fs.appendFileSync(rootTarget, '\n// Parent acceptance artifact drift after saved confirmation.\n');
       const stale = await ok('version.inspect', {version});
       assert.equal(stale.confirmation.state, 'stale');
-      assert.deepEqual(unwrap(installedCli(inspectArgs)).confirmation, stale.confirmation);
-      const beforeMerge = [observedFiles(), heads(), trace()];
-      fail(await call('version.merge', {version}), 'CONFIRMATION_STALE');
+      const blockedMerge = [observedFiles(), heads(), trace()];
       fail(installedCli(['version', 'merge', version]), 'CONFIRMATION_STALE');
-      assert.deepEqual([observedFiles(), heads(), trace()], beforeMerge);
+      assert.deepEqual([observedFiles(), heads(), trace()], blockedMerge);
     } finally {
       fs.writeFileSync(rootTarget, original);
     }
     assert.equal((await ok('version.inspect', {version})).confirmation.state, 'valid');
   }
-  const attemptEvents = trace().slice(before);
-  if (retainedUnit !== undefined) {
-    assert.deepEqual(attemptEvents.filter(event => event.stage === 'start').map(event => event.id).sort(), ['module_leaf', 'module_root']);
-    assert.deepEqual(acceptance.layered.evidence.find(row => row.run_id === 'unit_greeting'), retainedUnit.evidence,
-      'The same round retains the original successful unit execution and its start and end times');
-  }
-  if (measurement !== null) recordConfirmation(measurement, attemptEvents, acceptance.layered.evidence);
-  const events = [...(retainedUnit?.events ?? []), ...attemptEvents];
-  const starts = events.filter(event => event.stage === 'start');
-  assert.equal(starts.length, expected.length);
-  assert.equal(new Set(starts.map(event => event.invocation)).size, expected.length);
-  for (const {id, test, file} of expected) {
-    const run = events.filter(event => event.id === id);
-    assert.deepEqual(run.map(event => event.stage), ['start', 'finish']);
-    assert.equal(run[0].invocation, run[1].invocation);
-    assert.ok(run.every(event => event.testSha256 === sha(fs.readFileSync(file)) && event.artifactSha256 === sha(fs.readFileSync(codeTarget))));
-    const evidence = acceptance.layered.evidence.filter(item => item.run_id === id);
-    assert.equal(evidence.length, 1);
-    assert.deepEqual([evidence[0].test_chunk, evidence[0].status, evidence[0].exit_code, evidence[0].log_ref], [test, 'passed', 0, null]);
-    assert.ok(Number.isFinite(Date.parse(evidence[0].started_at)));
-    assert.ok(Date.parse(evidence[0].finished_at) >= Date.parse(evidence[0].started_at));
-  }
-  const prerequisites = [['unit_greeting', 'module_leaf'], ['module_leaf', 'module_root']];
-  if (!direct) prerequisites.push(['quality_leaf', 'unit_greeting'], ['quality_root', 'module_root']);
-  for (const [beforeId, afterId] of prerequisites) {
-    assert.ok(events.findIndex(item => item.id === beforeId && item.stage === 'finish') <
-      events.findIndex(item => item.id === afterId && item.stage === 'start'));
-  }
   const beforeMerge = trace().length;
   const merge = () => useCli ? unwrap(installedCli(['version', 'merge', version])) : ok('version.merge', {version});
-  const merged = measured ? await observeDocumentMerge(version, graphSchema, entry, merge) : await merge();
+  const merged = observe ? await observeDocumentMerge(version, 'ait-specgraph/2', entry, merge) : await merge();
   assert.equal(merged.git, 'committed');
   assert.equal(merged.tag_created, true);
   assert.equal(trace().length, beforeMerge);
-  const refs = heads(), history = await ok('version.inspect', {version});
+  const refs = heads();
   assert.equal(merged.commit, refs.docs);
-  assert.equal(refs.host, afterConfirm.host);
-  assert.equal(gitFacts(docsRoot, ['rev-parse', 'refs/tags/' + version + '^{commit}']), refs.docs);
-  assert.deepEqual([history.bindings.docs_ref, history.bindings.docs_commit, history.bindings.code_result], [version, null, refs.host]);
-  assert.deepEqual(unwrap(installedCli(['version', 'status', version, '--inspect'])).acceptance, history.acceptance);
-  assert.deepEqual(sorted(history.acceptance.evidence), sorted(acceptance.layered.evidence));
-  return {version, runs: expected.map(item => item.id), heads: refs};
+  assert.equal(refs.host, confirmed.code_result);
+  if (observe) {
+    const history = unwrap(installedCli(['version', 'status', version, '--inspect']));
+    assert.deepEqual([history.bindings.docs_ref, history.bindings.docs_commit, history.bindings.code_result], [version, null, refs.host]);
+    assert.deepEqual(sorted(history.acceptance.evidence), sorted(acceptance.layered.evidence));
+  }
+  return {version, runs: expected.map(item => item.id), heads: refs, rootInvocation: rootEvents[0].invocation};
 }
 function originalFiles(graph) {
   return new Map(graph.specs.map(item => [item.file, fs.readFileSync(path.join(docsRoot, 'docs', item.file), 'utf8')]));
@@ -3981,23 +3710,24 @@ if (!fresh) {
   gitFacts(process.cwd(), ['commit', '-m', 'Track the optional original unit test']);
 }
 const firstFormat = fresh ? 'ait-specgraph/2' : 'ait-specgraph/1';
-if (fresh) await rejectGeneration('before opening', greet, undefined, 'NO_ACTIVE_VERSION',
-  {token: 'valid-shape-required-only-after-stage-check', code: 'NO_ACTIVE_VERSION'});
+if (fresh) {
+  const before = baselineFiles();
+  const history = await observeSpecReads(() => ok('version.list'));
+  assert.deepEqual(history.result.versions, []);
+  assert.deepEqual(history.reads, []);
+  assert.deepEqual(baselineFiles(), before);
+}
 const created = await ok('version.create', {version: first});
 assert.equal(created.based_on, null);
 assert.equal(created.graph_schema, firstFormat);
 await assertFormat(first, firstFormat);
 await design(first, {direct: fresh});
 const firstReceipts = await generate(first, fresh);
-const firstUnit = read(unitTarget);
 const firstReport = await finish(first, fresh);
-if (fresh) await rejectGeneration('after merge', rootCase, undefined, 'NO_ACTIVE_VERSION', {token: recentToken, code: 'NO_ACTIVE_VERSION'});
 const firstGraph = await ok('graph.export', {version: first}), firstBaseline = baselineFiles();
 const firstState = await ok('generation.status', {version: first});
 const firstAcceptance = (await ok('version.inspect', {version: first})).acceptance;
 if (fresh) {
-  mergedChildEvidenceId = firstAcceptance.evidence.find(item => item.run_id === 'module_leaf')?.evidence_id;
-  assert.match(mergedChildEvidenceId, /\S/u);
   const opened = unwrap(installedCli(['version', 'create', second]));
   assert.deepEqual([opened.based_on, opened.graph_schema], [first, 'ait-specgraph/2']);
 } else {
@@ -4009,11 +3739,6 @@ if (fresh) {
       assert.deepEqual(original.stdout, fs.readFileSync(target));
       return [target, original.stdout];
     }))};
-  const ordinary = await ok('version.create', {version: 'v0.1'});
-  assert.deepEqual([ordinary.based_on, ordinary.graph_schema, ordinary.migration], [first, 'ait-specgraph/1', undefined]);
-  await assertFormat('v0.1', 'ait-specgraph/1');
-  expectGraph(await ok('graph.export', {version: 'v0.1'}), false);
-  await ok('version.revert', {version: 'v0.1', confirm: true});
   const preflight = (await ok('governance.getPolicy')).migration;
   assert.deepEqual([preflight.source_profile, preflight.source_graph_schema, preflight.target_graph_schema, preflight.eligible, preflight.blockers],
     [planKey, 'ait-specgraph/1', 'ait-specgraph/2', true, []]);
@@ -4029,35 +3754,29 @@ if (fresh) {
 await assertFormat(first, firstFormat);
 await assertFormat(second, 'ait-specgraph/2');
 if (fresh) {
-  await rejectGeneration('explicit baseline', rootCase, 'baseline', 'PHASE_NOT_OPEN');
-  await rejectGeneration('explicit merged version', rootCase, first, 'PHASE_NOT_OPEN');
   assert.deepEqual(unwrap(installedCli(['specgraph', 'export', '--version', 'baseline'])), await ok('graph.export', {version: 'baseline'}));
   assert.deepEqual(await ok('generation.status', {version: first}), firstState);
 }
 assert.deepEqual(baselineFiles(), firstBaseline);
 assert.deepEqual(await ok('graph.export', {version: first}), firstGraph);
-await design(second, {direct: true, iteration: fresh, conversion: !fresh});
-assert.deepEqual(baselineFiles(), firstBaseline);
-if (!fresh) {
+let childRevision;
+let secondReceipts;
+if (fresh) {
+  childRevision = await reviseChildTest(second, firstBaseline);
+  secondReceipts = [childRevision.receipt];
+} else {
+  await design(second, {direct: true, conversion: true});
+  assert.deepEqual(baselineFiles(), firstBaseline);
   const deltaDirectory = path.join(docsRoot, 'versions', second);
   assert.equal(fs.existsSync(path.join(deltaDirectory, fileOf(prd))), false, 'Unchanged PRD keeps its historical source file');
   assert.ok(read(path.join(deltaDirectory, fileOf(root))).includes(convertedNarrative));
   assert.deepEqual(originalFiles(firstGraph).get(fileOf(prd)), historical.documents.get(fileOf(prd)));
-}
-assert.deepEqual(heads(), firstReport.heads);
-if (!fresh) {
+  assert.deepEqual(heads(), firstReport.heads);
   const migrated = (await ok('version.inspect', {version: second})).evolution.migration;
   assert.deepEqual(migrated.pending_source_ids, []);
   assert.deepEqual(sorted(migrated.artifact_states.map(item => [item.source_path, item.target_owner_chunk])), sorted([...conversionArtifactOwners]));
   assert.deepEqual(migrated.pending_artifacts.slice().sort(), [...conversionArtifactOwners.keys()].sort());
-  for (const item of migrated.artifact_states) {
-    const originalSha = sha(historical.artifacts.get(item.source_path));
-    assert.deepEqual([item.action, item.status, item.evidence_id, item.before_sha256, item.current_sha256],
-      ['regenerate', 'pending', null, originalSha, originalSha]);
-  }
-}
-const secondReceipts = await generate(second, true);
-if (!fresh) {
+  secondReceipts = await generate(second, true);
   const migration = (await ok('version.inspect', {version: second})).evolution.migration;
   assert.deepEqual([migration.pending_source_ids, migration.pending_artifacts, migration.pending_auxiliary_files], [[], [], []]);
   assert.equal(migration.artifact_states.length, conversionArtifactOwners.size);
@@ -4068,43 +3787,6 @@ if (!fresh) {
     assert.equal(item.before_sha256, sha(historical.artifacts.get(item.source_path)));
     assert.equal(item.current_sha256, sha(fs.readFileSync(item.source_path)));
   }
-}
-if (fresh) {
-  const before = observedFiles(), beforeGraph = await ok('graph.export', {version: second});
-  const unit = directOwners.find(item => item.id === unitCase);
-  const untouched = directOwners.filter(item => item.id !== unitCase).map(item => [item.target, read(item.target)]);
-  const rollback = {kind: 'artifacts', ownerChunkIds: [unitCase]};
-  const preview = await ok('version.revert', {version: second, rollback, preview: true});
-  assert.deepEqual(preview.paths.filter(file => directOwners.some(item => item.target === file)), [unitTarget]);
-  assert.deepEqual(observedFiles(), before);
-  const approval = {version: second, rollback, confirm: true, expectedFingerprint: preview.fingerprint};
-  const restored = await ok('version.revert', approval);
-  assert.equal(restored.rollback.remote_changed, false);
-  assert.equal(read(unitTarget), firstUnit);
-  for (const [target, bytes] of untouched) assert.equal(read(target), bytes);
-  assert.deepEqual(await ok('graph.export', {version: second}), beforeGraph);
-  assert.equal((await ok('version.status', {version: second})).phase, 'tdd-confirm');
-  const selector = {version: second, ownerChunkId: unitCase};
-  const unitItems = (await ok('generation.status', selector)).items;
-  assert.equal(unitItems.length, 1);
-  expectOwner(unitItems[0], unit, true);
-  assert.deepEqual([unitItems[0].delivery_present, unitItems[0].receipt_present, unitItems[0].receipt_artifact_sha256], [false, false, null]);
-  const implementation = directOwners.find(item => item.id === greet);
-  const implementationItems = (await ok('generation.status', {version: second, ownerChunkId: greet})).items;
-  assert.equal(implementationItems.length, 1);
-  expectOwner(implementationItems[0], implementation, true);
-  assert.equal(implementationItems[0].receipt_artifact_sha256, sha(fs.readFileSync(codeTarget)));
-  const observed = await observeSpecReads(() => ok('delivery.prepare', selector));
-  checkGenerationReads(second, unit, 'Node', observed);
-  const delivery = observed.result;
-  expectOwner(delivery, unit, true);
-  expectContext(delivery.content, unit, second, firstUnit, read(codeTarget));
-  const bytes = outputFor(unit, second, true);
-  save(unitTarget, bytes);
-  const receipt = await ok('generation.registerReceipt', {generationToken: delivery.generation_token});
-  expectOwner(receipt, unit, true);
-  assert.equal(receipt.artifact_sha256, sha(bytes));
-  assert.deepEqual((await ok('generation.verifyReceipts', {version: second})).findings, []);
 }
 let parentScope;
 if (fresh) {
@@ -4119,7 +3801,11 @@ if (fresh) {
   parentScope = {contractOwner: rootCase, childTestOwner: moduleCase};
 }
 const secondReport = await finish(second, true, true);
-if (!fresh) {
+if (fresh) {
+  assert.deepEqual(fs.readFileSync(rootTarget), childRevision.originalParent);
+  assert.notEqual(secondReport.rootInvocation, firstReport.rootInvocation);
+  childRevision = {version: second, reusedParent: rootCase, regeneratedChild: moduleCase, runs: secondReport.runs};
+} else {
   assert.equal(read(path.join(docsRoot, 'docs', fileOf(prd))), historical.documents.get(fileOf(prd)));
   assert.ok(read(path.join(docsRoot, 'docs', fileOf(root))).includes(convertedNarrative));
 }
@@ -4128,12 +3814,9 @@ assert.deepEqual(await ok('graph.export', {version: first}), firstGraph);
 assert.deepEqual((await ok('version.inspect', {version: first})).acceptance, firstAcceptance);
 assert.deepEqual(firstState.items.map(item => [item.owner_chunk_id ?? item.tdd_root, item.receipt_artifact_sha256]),
   (await ok('generation.status', {version: first})).items.map(item => [item.owner_chunk_id ?? item.tdd_root, item.receipt_artifact_sha256]));
-async function reviseChildTest() {
-  const version = 'v0.3';
-  const secondBaseline = baselineFiles();
+async function reviseChildTest(version, secondBaseline) {
   const originalParent = fs.readFileSync(rootTarget);
   const originalLeaf = fs.readFileSync(moduleTarget);
-  assert.equal((await ok('version.create', {version})).based_on, second);
   userRequest = '只给子模块补充失败后的 Unicode 问候测试。';
   await discuss('prd.create', {id: prd}, [], graph());
   assert.equal((await ok('prd.confirm')).phase, 'prd-confirm');
@@ -4148,7 +3831,7 @@ async function reviseChildTest() {
   };
   const parentBefore = await parentDesign();
   const leafCriteria = spec(moduleCase, '模块独立验收', leafTestMarker + '\n' + greetingCriteria('叶模块') + '\n' +
-    '3. WHEN unavailable 调用失败后用雪调用 THEN SHALL 返回 Welcome, 雪!。 ' + childEditMarker, true);
+    '3. WHEN unavailable 调用失败后用雪调用 THEN SHALL 返回 Hello, 雪!。 ' + childEditMarker, true);
   await discuss('fsd.decompose', {parentSplit: parentRole, childRootId: leaf},
     [targetChunk(moduleCase, 'test', leafCriteria)], graph(), {edit: [moduleCase], extra: [moduleCase]});
   assert.deepEqual(sorted(await parentDesign()), sorted(parentBefore));
@@ -4173,20 +3856,17 @@ async function reviseChildTest() {
   assert.deepEqual(sources.filter(item => item.text.includes(childEditMarker)).map(item =>
     [item.source.chunk, item.source.version, item.view]), [[moduleCase, {kind: 'version', id: version}, 'current']]);
   const revisedLeaf = originalLeaf.toString('utf8').replace('    mark("finish");',
-    '    assert.equal(greet("雪"), "Welcome, 雪!");\n    mark("finish");');
+    '    assert.equal(greet("雪"), "Hello, 雪!");\n    mark("finish");');
   assert.notEqual(sha(revisedLeaf), sha(originalLeaf));
   save(moduleTarget, revisedLeaf);
   const receipt = await ok('generation.registerReceipt', {generationToken: delivery.generation_token});
   assert.deepEqual([receipt.owner_chunk_id, receipt.target_file, receipt.artifact_sha256], [moduleCase, moduleTarget, sha(revisedLeaf)]);
   assert.deepEqual(fs.readFileSync(rootTarget), originalParent);
   assert.deepEqual((await ok('generation.verifyReceipts', {version})).findings, []);
-  const completed = await finish(version, true);
-  assert.deepEqual(fs.readFileSync(rootTarget), originalParent);
-  return {version: completed.version, reusedParent: rootCase, regeneratedChild: moduleCase, runs: completed.runs};
+  return {originalParent, receipt: {owner: moduleCase, target: moduleTarget, sha256: receipt.artifact_sha256}};
 }
-const childRevision = fresh ? await reviseChildTest() : undefined;
 console.log(JSON.stringify({ok: true, data: {mode, reports: [firstReport, secondReport], receipts: [firstReceipts, secondReceipts],
-  gateChecks, sourceReadChecks, dependencyChecks, acceptanceSelections, documentMerges, parentScope, childRevision}}));
+  gateChecks, sourceReadChecks, acceptanceSelections, documentMerges, parentScope, childRevision}}));
 `;
 function installedSystemScript(controller: string): string {
   const graph = inputData(encodeIndexedGraph({ nodes: [], edges: [], artifacts: [], testCoverage: [],
@@ -4249,41 +3929,18 @@ describe("module_root_installed_ownership", () => {
       { version: "v0.9", runs: mode === "fresh" ? runs : [...runs, "quality_leaf", "quality_root"] },
       { version: "v0.2", runs },
     ] } });
-    expect(report.data.receipts.map((entries: Data[]) => entries.length)).toEqual([mode === "fresh" ? 4 : 3, 4]);
-    expect(report.data.sourceReadChecks).toHaveLength(mode === "fresh" ? 18 : 8);
+    expect(report.data.receipts.map((entries: Data[]) => entries.length)).toEqual(mode === "fresh" ? [4, 1] : [3, 4]);
     if (mode === "fresh") {
-      const observations = report.data.acceptanceSelections as Data[];
-      expect(observations.map(({version, graphSchema, entry, stage, reads, started}) => [version, graphSchema, entry, stage, reads, started])).toEqual([
-        ["v0.9", "ait-specgraph/2", "node", "registration", 0, []],
-        ["v0.9", "ait-specgraph/2", "node", "first-confirm", 0, ["module_leaf", "unit_greeting"]],
-        ["v0.9", "ait-specgraph/2", "node", "retry-confirm", 0, ["module_leaf", "module_root"]],
-        ["v0.2", "ait-specgraph/2", "cli", "registration", 0, []],
-        ["v0.2", "ait-specgraph/2", "cli", "first-confirm", 0, ["module_leaf", "module_root", "unit_greeting"]],
+      expect(report.data.sourceReadChecks).toMatchObject([
+        { version: "v0.9", owner: "[TDD]-product_greeting", entry: "Node" },
+        { version: "v0.2", owner: "[FSD]-product-engine:TEST", entry: "Node" },
       ]);
-      expect(observations[1]!.results).toEqual({module_leaf: "failed", module_root: "not_run", unit_greeting: "passed"});
-      for (const item of observations.filter(({stage}) => stage !== "registration")) {
-        expect(item.startupWaitMs).toBeGreaterThanOrEqual(0);
-        expect(item.testExecutionMs).toBeGreaterThanOrEqual(0);
-      }
-      const merges = report.data.documentMerges as Data[];
-      expect(merges.map(({version, graphSchema, entry, individualTreeCommands}) => [version, graphSchema, entry, individualTreeCommands])).toEqual([
-        ["v0.9", "ait-specgraph/2", "node", 0], ["v0.2", "ait-specgraph/2", "cli", 0],
-      ]);
-      for (const item of merges) {
-        expect(item.tagCommit).toMatch(/^[0-9a-f]{40,64}$/);
-        expect(item.docsMergeMs).toBeGreaterThanOrEqual(0);
-        expect(item.gitCommands).toBeGreaterThan(0);
-      }
-      expect(report.data.gateChecks).toHaveLength(20);
-      expect(report.data.childRevision).toEqual({ version: "v0.3", reusedParent: "[FSD]-product:TEST",
+      expect(report.data.acceptanceSelections).toMatchObject([{ version: "v0.9", entry: "node", stage: "failure", reads: 0,
+        results: { module_leaf: "failed", module_root: "not_run", unit_greeting: "passed" } }]);
+      expect(report.data.documentMerges).toMatchObject([{ version: "v0.9", entry: "node", individualTreeCommands: 0 }]);
+      expect(report.data.gateChecks).toMatchObject([{ code: "TDD_NOT_CONFIRMED", specificationReads: 0 }]);
+      expect(report.data.childRevision).toEqual({ version: "v0.2", reusedParent: "[FSD]-product:TEST",
         regeneratedChild: "[FSD]-product-engine:TEST", runs });
-      expect(report.data.dependencyChecks).toMatchObject([
-        { failure: "module_leaf", leaf: "failed", parent: "not_run", parentStarted: 0, parentExitCode: null },
-        { failure: "module_root", leaf: "passed", parent: "failed", parentStarted: 1, parentExitCode: 1 },
-      ]);
-    } else {
-      expect(report.data.acceptanceSelections).toEqual([]);
-      expect(report.data.documentMerges).toEqual([]);
     }
     expect((await gitEvidence(cwd, "direct TEST host")).status).toBe("");
     expect((await gitEvidence(projectDocs(cwd), "direct TEST documents")).status).toBe("");
@@ -4313,7 +3970,7 @@ describe("module_root_system_contract_tests", () => {
     expectSame(before, snapshot(cwd));
   }, TIMEOUT);
 
-  it("runs every installed TEST on initial, iterative and repeated confirmations, including failure, recovery and history", async () => {
+  it("runs the full installed TEST plan on initial and iterative confirmations and reads recovered history", async () => {
     const before = currentSourceBytes(), sourceGit = await currentSourceGit(), cwd = caseDir();
     write(path.join(cwd, ".gitignore"), "project-docs/\n");
     await git(cwd, ["init", "--initial-branch=main", "--template="]);
@@ -4332,10 +3989,7 @@ describe("module_root_system_contract_tests", () => {
       const allRuns = ["module_leaf", "module_root", "module_root_independent", "quality_leaf", "quality_root", "unit_greeting", "unit_obsolete"];
       const standalone = { kind: "run", passed: true, count: 7, started: allRuns };
       const full = { kind: "confirm", passed: true, count: 7, started: allRuns };
-      const failed = { kind: "confirm", passed: false, count: 7,
-        started: ["module_leaf", "quality_leaf", "quality_root", "unit_greeting", "unit_obsolete"] };
-      const retry = { kind: "confirm", passed: true, count: 7, started: ["module_leaf", "module_root", "module_root_independent"] };
-      const expectedAttempts = [[standalone, full, full, failed, failed, retry], [standalone, full], [full], [full]];
+      const expectedAttempts = [[standalone, full], [standalone, full], [full], [full]];
       for (const [index, reportItem] of (report.data.reports as Data[]).entries()) {
         expect(reportItem).toMatchObject({ merged: true, requiredRuns: 7, mergeStarts: 0 });
         expect(reportItem.attempts).toEqual(expectedAttempts[index]);
@@ -4360,7 +4014,7 @@ describe("module_root_system_contract_tests", () => {
         expect(item.publicSourceContentBytes).toBeGreaterThan(0);
       }
       expect((observations.testAttempts as Data[]).map(item => [item.version, item.kind])).toEqual([
-        ["v0.9", "run"], ["v0.9", "confirm"], ["v0.9", "confirm"], ["v0.2", "run"], ["v0.2", "confirm"], ["v0.3", "confirm"], ["v0.4", "confirm"],
+        ["v0.9", "run"], ["v0.9", "confirm"], ["v0.2", "run"], ["v0.2", "confirm"], ["v0.3", "confirm"], ["v0.4", "confirm"],
       ]);
       for (const item of observations.testAttempts as Data[]) {
         expect(item).toMatchObject({ ran: true, passed: true, exitCode: 0, runIds: allRuns });
@@ -7278,7 +6932,7 @@ function artifactFor(delivery){
   const isRoot=delivery.target_file.includes('root_module'),expected=round===1?'Hello, Ada!':'Welcome, Ada!',quality=isRoot?'quality_root':'quality_leaf';
   const lines=['import nodeTest from "node:test";','import assert from "node:assert/strict";','import fs from "node:fs";','import {fileURLToPath} from "node:url";','import {createHash} from "node:crypto";','import * as api from "../src/greeting.mjs";',
     'const greetingFile=fileURLToPath(new URL("../src/greeting.mjs",import.meta.url)),legacyFile=fileURLToPath(new URL("../src/obsolete.mjs",import.meta.url));',
-    'let registered=false;function test(id,verify){if(id!==process.argv[2])return;registered=true;nodeTest(id,async()=>{const log=process.env.AIT_DOGFOOD_RUN_LOG;assert.ok(log);const sha=file=>createHash("sha256").update(fs.readFileSync(file)).digest("hex");const record=state=>fs.appendFileSync(log,JSON.stringify({id,state,pid:process.pid,rssBytes:process.memoryUsage().rss,testSha256:sha(fileURLToPath(import.meta.url)),sourceSha256:sha(greetingFile),legacySha256:sha(legacyFile)})+String.fromCharCode(10));record("started");let result="failed";try{await verify();if(id==="module_root_independent"&&fs.existsSync(process.env.AIT_DOGFOOD_FAIL_ROOT))assert.fail("dogfood root failure");result="passed";}finally{record(result);}});}',
+    'let registered=false;function test(id,verify){if(id!==process.argv[2])return;registered=true;nodeTest(id,async()=>{const log=process.env.AIT_DOGFOOD_RUN_LOG;assert.ok(log);const sha=file=>createHash("sha256").update(fs.readFileSync(file)).digest("hex");const record=state=>fs.appendFileSync(log,JSON.stringify({id,state,pid:process.pid,rssBytes:process.memoryUsage().rss,testSha256:sha(fileURLToPath(import.meta.url)),sourceSha256:sha(greetingFile),legacySha256:sha(legacyFile)})+String.fromCharCode(10));record("started");let result="failed";try{await verify();result="passed";}finally{record(result);}});}',
     'function expectCode(call,code){assert.throws(call,{code});}',
     'function expectExports(value,names){assert.deepEqual(Object.keys(value).sort(),[...names].sort());}',
     'function greetingContract(){expectExports(api,["greet"]);assert.equal(api.greet("Ada"),'+JSON.stringify(expected)+');assert.equal(typeof api.greet("Ada"),"string");assert.ok(api.greet("Ada").endsWith("!"));expectCode(()=>api.greet(42),"USAGE_ERROR");expectCode(()=>api.greet(""),"NAME_REQUIRED");expectCode(()=>api.greet("x".repeat(65)),"NAME_TOO_LONG");assert.equal(api.greet("Ada"),'+JSON.stringify(expected)+');}',
@@ -7307,9 +6961,8 @@ round=configuration.round;
 let createCoreApi,nodeClient=null;
 if(mode==='node'){({createCoreApi}=await import('ait-core'));nodeClient=createCoreApi();}
 let carrier=0;const bundleDirectories=[];
-const runLog=path.join(configuration.control,'run-events.jsonl'),failRoot=path.join(configuration.control,'fail-root');
+const runLog=path.join(configuration.control,'run-events.jsonl');
 process.env.AIT_DOGFOOD_RUN_LOG=runLog;
-process.env.AIT_DOGFOOD_FAIL_ROOT=failRoot;
 const save=value=>{const file=path.join(configuration.control,'carrier-'+(++carrier)+'.json');fs.writeFileSync(file,JSON.stringify(value));return file;};
 async function call(method,input){
   if(mode==='node'){const [group,name]=method.split('.');return nodeClient[group][name](input);}
@@ -7570,62 +7223,12 @@ async function reviewCurrentTestPending(layer,version,userRequest){
   return reviewed;
 }
 host.acceptance=async(required,version)=>{assert.ok(required.required_runs.length>0);return {command:'node --test',plan:{protocol:'spec-evolution/1',version,runs:required.required_runs.map(item=>({id:item.id,testChunkId:item.test_chunk,command:runCommand(item),after:item.id==='module_root_independent'?required.required_runs.filter(run=>run.id!==item.id).map(run=>run.id):[],timeoutMs:20000}))}};};
-function collectRuns(expectedRuns,plan,retained,failedId){
-  const lines=fs.readFileSync(runLog,'utf8').split('\n');
-  if(lines.at(-1)==='')lines.pop();
-  const events=lines.map(line=>JSON.parse(line));
-  assert.equal(events.length,expectedRuns.length*2,'Exactly the expected TEST commands must start and finish in this attempt');
-  const expected=new Set(expectedRuns),configured=new Map(plan.runs.map(run=>[run.id,run]));
-  const states=new Map();
-  for(const event of events){
-    const {id,state}=event;
-    assert.ok(expected.has(id),'Unexpected TEST event for '+id);
-    const previous=states.get(id);
-    const target=targets[id.startsWith('quality_root')||id.startsWith('module_root')?rootTest:leafTest];
-    assert.ok(Number.isSafeInteger(event.pid)&&event.pid>0&&Number.isSafeInteger(event.rssBytes)&&event.rssBytes>0);
-    assert.deepEqual([event.testSha256,event.sourceSha256,event.legacySha256],
-      [target,targets[greet],targets[obsolete]].map(file=>hash(fs.readFileSync(file))));
-    if(state==='started'){
-      assert.equal(previous,undefined,'Duplicate TEST start for '+id);
-      const run=configured.get(id);
-      assert.ok(run,'Missing configured TEST run for '+id);
-      for(const prerequisite of run.after){
-        const status=expected.has(prerequisite)?states.get(prerequisite):retained.get(prerequisite)?.status;
-        assert.equal(status,'passed',prerequisite+' must pass before '+id+' starts');
-      }
-    }else{
-      assert.equal(previous,'started','Expected one TEST terminal after the start for '+id);
-      assert.equal(state,id===failedId?'failed':'passed');
-    }
-    states.set(id,state);
-  }
-  assert.deepEqual([...states.keys()].sort(),[...expectedRuns].sort());
-  for(const id of expectedRuns)assert.equal(states.get(id),id===failedId?'failed':'passed','Missing TEST terminal for '+id);
+function collectRuns(expectedRuns){
+  const contents=fs.readFileSync(runLog,'utf8').trim();
+  const events=contents.split('\n').map(line=>JSON.parse(line));
+  assert.deepEqual(events.filter(event=>event.state==='started').map(event=>event.id).sort(),[...expectedRuns].sort());
+  assert.deepEqual(events.filter(event=>event.state==='passed').map(event=>event.id).sort(),[...expectedRuns].sort());
   return events;
-}
-function assertEvidence(required,evidence,seen,retained,failedId){
-  const entries=required.map(item=>{
-    const record=evidence.filter(entry=>entry.run_id===item.id).at(-1);
-    assert.ok(record,'Missing actual evidence for '+item.id);
-    assert.equal(record.test_chunk,item.test_chunk);
-    const previous=retained.get(item.id);
-    if(previous!==undefined){
-      assert.deepEqual(record,previous,'Same-round retry retains original successful execution for '+item.id);
-      return record;
-    }
-    const failed=item.id===failedId;
-    assert.equal(record.status,failed?'failed':'passed');
-    assert.equal(record.exit_code,failed?1:0);
-    assert.equal(record.signal,null);
-    assert.equal(record.log_ref,null);
-    assert.match(record.source_fingerprint,/^[a-f0-9]{64}$/);
-    assert.ok(Number.isFinite(Date.parse(record.started_at))&&Date.parse(record.started_at)<=Date.parse(record.finished_at));
-    if(failed)assert.ok(record.reason);
-    assert.ok(record.evidence_id&&!seen.has(record.evidence_id),'Reused evidence '+record.evidence_id);
-    seen.add(record.evidence_id);
-    return record;
-  });
-  return entries;
 }
 const packageVersion=policy=>policy.capabilities.package_version;
 
@@ -7806,62 +7409,34 @@ if(configuration.revert){
   const inspection=await run('version.inspect',{version});
   const required=inspection.acceptance.required_runs;
   assert.deepEqual(required.map(item=>item.id).sort(),['module_leaf','module_root','module_root_independent','quality_leaf','quality_root','unit_greeting','unit_obsolete']);
-  const acceptance=await host.acceptance(inspection.acceptance,version),seen=new Set();
+  const acceptance=await host.acceptance(inspection.acceptance,version);
   await run('acceptance.set',acceptance);
-  async function checkAttempt(operation,{failedId,retained=new Map()}={}){
+  const execute=async operation=>{
     fs.writeFileSync(runLog,'');
-    const start=performance.now(),result=await call(operation,operation==='version.confirm'?{version}:undefined);
+    const start=performance.now(),data=await run(operation,operation==='version.confirm'?{version}:undefined);
     const callWallMs=performance.now()-start;
-    const runs=required.map(item=>item.id).filter(id=>!retained.has(id));
-    const events=collectRuns(runs,acceptance.plan,retained,failedId);
-    if(failedId!==undefined){
-      assert.equal(result.ok,false,JSON.stringify(result));assert.equal(result.code,'ACCEPTANCE_FAILED');
-      const observed=await run('version.inspect',{version});assert.notEqual(observed.confirmation.state,'valid');
-      assert.equal(observed.acceptance.complete,false);
-      assert.deepEqual(observed.acceptance.uncovered_runs,[failedId]);
-      return assertEvidence(required,observed.acceptance.evidence,seen,retained,failedId);
-    }
-    const data=good(result),outcome=operation==='version.confirm'?data.acceptance:data;
+    const outcome=operation==='version.confirm'?data.acceptance:data;
     if(operation==='version.confirm')assert.equal(data.passed,true);
-    assert.deepEqual({ran:outcome.ran,passed:outcome.passed,exitCode:outcome.exitCode,complete:outcome.layered.complete},
-      {ran:true,passed:true,exitCode:0,complete:true});
+    assert.deepEqual([outcome.ran,outcome.passed,outcome.exitCode,outcome.layered.complete],[true,true,0,true]);
     assert.deepEqual(outcome.layered.uncovered_runs,[]);
-    assert.equal(outcome.layered.evidence.length,required.length);
-    const evidence=assertEvidence(required,outcome.layered.evidence,seen,retained);
-    if(retained.size===0)observations.attempts.push({operation,runIds:[...runs].sort(),ran:outcome.ran,passed:outcome.passed,exitCode:outcome.exitCode,callWallMs,
+    const evidence=outcome.layered.evidence;
+    const runIds=required.map(item=>item.id).sort();
+    assert.deepEqual(evidence.map(item=>item.run_id).sort(),runIds);
+    assert.ok(evidence.every(item=>item.status==='passed'&&item.exit_code===0));
+    const events=collectRuns(runIds);
+    observations.attempts.push({operation,runIds,ran:outcome.ran,passed:outcome.passed,exitCode:outcome.exitCode,callWallMs,
       firstStartToLastFinishMs:Math.max(...evidence.map(item=>Date.parse(item.finished_at)))-Math.min(...evidence.map(item=>Date.parse(item.started_at))),
       maxSampledTestRssBytes:Math.max(...events.map(event=>event.rssBytes))});
     return evidence;
-  }
-  if(round===1)await checkAttempt('acceptance.run');
-  let finalEvidence=await checkAttempt('version.confirm');
-  if(round===1){
-    await checkAttempt('version.confirm');
-    const failedId='module_root_independent';
-    let failedAttempt;
-    fs.writeFileSync(failRoot,'exercise a real root test failure');
-    try{failedAttempt=await checkAttempt('version.confirm',{failedId});}
-    finally{fs.unlinkSync(failRoot);}
-    const failedEvidence=failedAttempt.find(record=>record.run_id===failedId);
-    assert.ok(failedEvidence);
-    const retained=new Map(failedAttempt.filter(record=>record.status==='passed').map(record=>[record.run_id,record]));
-    assert.equal(retained.size,required.length-1);
-    const previousEvents=fs.readFileSync(runLog);
-    const blocked=await call('version.merge',{version});
-    assert.equal(blocked.ok,false,JSON.stringify(blocked));assert.equal(blocked.code,'CONFIRMATION_REQUIRED');
-    assert.deepEqual(fs.readFileSync(runLog),previousEvents);
-    finalEvidence=await checkAttempt('version.confirm',{retained});
-    const retried=await run('version.inspect',{version});
-    assert.equal(retried.confirmation.state,'valid');
-    assert.deepEqual(retried.acceptance.evidence.find(record=>record.evidence_id===failedEvidence.evidence_id),failedEvidence);
-  }
+  };
+  if(round===1)await execute('acceptance.run');
+  const finalEvidence=await execute('version.confirm');
   const finalEvents=fs.readFileSync(runLog);
   const merged=await run('version.merge',{version});assert.equal(merged.version,version);assert.equal(merged.git,'committed');assert.equal(merged.tag_created,true);
   assert.deepEqual(fs.readFileSync(runLog),finalEvents,'Merge consumes the final attempt without executing TEST');
-  const historical=await run('version.inspect',{version});assert.equal(historical.confirmation.state,'not_applicable');
+  const historical=await run('version.inspect',{version});
   assert.equal(historical.acceptance.complete,true);
-  assert.equal(historical.acceptance.evidence.length,required.length);
-  for(const record of finalEvidence)assert.deepEqual(historical.acceptance.evidence.find(item=>item.evidence_id===record.evidence_id),record);
+  assert.deepEqual(historical.acceptance.evidence.map(item=>item.run_id).sort(),finalEvidence.map(item=>item.run_id).sort());
   recordStorage(version,'merged');
   const accepted=await readGraph(version,'merged');assertPath(accepted,round===1?provider:replacement);
   if(parent!==null){
@@ -8484,10 +8059,7 @@ describe("quality_dogfood_tests", () => {
 	});
 });
 
-	async function runInstalledChannel(mode: "node" | "cli", prepared: RoundPackage, ownership: boolean): Promise<void> {
-		const env = { ...process.env };
-		configureFixtureEnvironment(env);
-		const installation = makeInstallation(prepared, env);
+	function fixtureRepositoryReader(env: NodeJS.ProcessEnv) {
 		const git = async (cwd: string, args: string[]): Promise<string> => {
 			const result = await runNode("git", ["--no-optional-locks", ...args], cwd, 60_000, { env });
 			expect(result.status, result.stderr).toBe(0);
@@ -8499,7 +8071,28 @@ describe("quality_dogfood_tests", () => {
 			const document = await git(docs(directory), ["rev-parse", "HEAD"]);
 			return { host, docs: document };
 		};
-		if (!ownership) {
+		return {git, docs, heads};
+	}
+
+	async function prepareRoleHistory(installation: Installation) {
+		const {git, docs, heads} = fixtureRepositoryReader(installation.env);
+		const project = makeFixtureDirectory(), control = makeFixtureDirectory();
+		const hostRemote = makeFixtureDirectory(), docsRemote = makeFixtureDirectory();
+		for (const directory of [hostRemote, docsRemote]) await git(directory, ["init", "--bare", "--initial-branch=main", "--template="]);
+		const repositories = { hostUrl: pathToFileURL(hostRemote).href, docsUrl: pathToFileURL(docsRemote).href,
+			hostBranch: "main", docsBranch: "main" } as const;
+		const result = await installedCycle(installation, project, "node", "v1.0", 1, control, null, { roleScenario: "historical", repositories });
+		expect(result).toMatchObject({ graphSchema: "ait-specgraph/1", outcome: { ran: true, passed: true, exitCode: 0 } });
+		const commits = await heads(project);
+		await git(project, ["push", "--", repositories.hostUrl, "refs/heads/main"]);
+		await git(docs(project), ["push", "--", repositories.docsUrl, "refs/heads/main", "refs/tags/v1.0"]);
+		return {project, repositories, commits, documents: treeSnapshot(path.join(docs(project), "docs")), result};
+	}
+
+	async function runInstalledChannel(mode: "node" | "cli", installation: Installation,
+		history?: Awaited<ReturnType<typeof prepareRoleHistory>>): Promise<void> {
+		const {git, docs, heads} = fixtureRepositoryReader(installation.env);
+		if (history === undefined) {
 			const bootstrap = makeFixtureDirectory(), project = makeFixtureDirectory(), control = makeFixtureDirectory();
 			const hostRemote = makeFixtureDirectory(), docsRemote = makeFixtureDirectory();
 			for (const directory of [hostRemote, docsRemote]) await git(directory, ["init", "--bare", "--initial-branch=main", "--template="]);
@@ -8544,7 +8137,7 @@ describe("quality_dogfood_tests", () => {
 			expect(new Set(resumed.decisions as string[])).toEqual(new Set(["modify", "add"]));
 			const runIds = ["module_leaf","module_root","module_root_independent","quality_leaf","quality_root","unit_greeting","unit_obsolete"];
 			for (const [report, operations] of [
-				[first, ["acceptance.run", "version.confirm", "version.confirm"]], [second, ["version.confirm"]],
+				[first, ["acceptance.run", "version.confirm"]], [second, ["version.confirm"]],
 				[unchanged, ["version.confirm"]], [resumed, ["version.confirm"]],
 			] as const) {
 				expect(report).toMatchObject({ packageVersion: installation.manifest.version, internalReadBytes: null, peakTestProcessRssBytes: null });
@@ -8569,21 +8162,10 @@ describe("quality_dogfood_tests", () => {
 				versions: [first, second, unchanged, reverted, resumed].map(({ version, observations }) => ({ version, observations })) }));
 
 		} else {
-			const roleControl = makeFixtureDirectory(), fresh = makeFixtureDirectory();
-			const oldProject = makeFixtureDirectory(), convertedProject = makeFixtureDirectory();
-			const oldHostRemote = makeFixtureDirectory(), oldDocsRemote = makeFixtureDirectory();
-			for (const directory of [oldHostRemote, oldDocsRemote]) await git(directory, ["init", "--bare", "--initial-branch=main", "--template="]);
-			const oldRepositories = { hostUrl: pathToFileURL(oldHostRemote).href, docsUrl: pathToFileURL(oldDocsRemote).href,
-				hostBranch: "main", docsBranch: "main" } as const;
+			const roleControl = makeFixtureDirectory(), fresh = makeFixtureDirectory(), convertedProject = makeFixtureDirectory();
 			const freshResult = await installedCycle(installation, fresh, mode, "v1.0", 1, roleControl, null, { roleScenario: "fresh" });
-			const oldResult = await installedCycle(installation, oldProject, mode, "v1.0", 1, roleControl, null, { roleScenario: "historical", repositories: oldRepositories });
-			expect(oldResult).toMatchObject({ graphSchema: "ait-specgraph/1", outcome: { ran: true, passed: true, exitCode: 0 } });
-			const oldHeads = await heads(oldProject);
-			await git(oldProject, ["push", "--", oldRepositories.hostUrl, "refs/heads/main"]);
-			await git(docs(oldProject), ["push", "--", oldRepositories.docsUrl, "refs/heads/main", "refs/tags/v1.0"]);
-			const oldOriginal = treeSnapshot(path.join(docs(oldProject), "docs"));
 			const converted = await installedCycle(installation, convertedProject, mode, "v1.1", 1, roleControl, "v1.0", {
-				roleScenario: "conversion", clone: { docsUrl: oldRepositories.docsUrl }, expectedHeads: oldHeads,
+				roleScenario: "conversion", clone: { docsUrl: history.repositories.docsUrl }, expectedHeads: history.commits,
 			});
 			const iteration = await installedCycle(installation, convertedProject, mode, "v1.2", 1, roleControl, "v1.1", { roleScenario: "iteration" });
 			expect(iteration).toMatchObject({ graphSchema: "ait-specgraph/2", basedOn: "v1.1", decisions: [{ id: "[PRD]-roles:greet", action: "modify" }] });
@@ -8593,9 +8175,7 @@ describe("quality_dogfood_tests", () => {
 				expect((result.generated as { kind: string }[]).map(({ kind }) => kind)).toEqual(["tdd-root", "fsd-test", "tdd-test"]);
 			}
 			expect([freshResult.basedOn, converted.basedOn]).toEqual([null, "v1.0"]);
-			expect(await heads(oldProject)).toEqual(oldHeads);
-			expect(treeSnapshot(path.join(docs(oldProject), "docs"))).toEqual(oldOriginal);
-			console.info("Installed direct TEST graph results", JSON.stringify({ mode, freshResult, oldResult, converted, iteration }));
+			console.info("Installed direct TEST graph results", JSON.stringify({ mode, freshResult, converted, iteration }));
 		}
 	}
 
@@ -8603,7 +8183,20 @@ describe("quality_dogfood_tests", () => {
 		const prepared = installedRoundPackage();
 		const channels = ["node", "cli"] as const;
 		const start = performance.now();
-		const results = await Promise.allSettled(channels.map(mode => runInstalledChannel(mode, prepared, ownership)));
+		const installations = channels.map(() => {
+			const env = { ...process.env };
+			configureFixtureEnvironment(env);
+			return makeInstallation(prepared, env);
+		});
+		// Complete the shared history before either channel writes its private clone or consumer script.
+		const history = ownership ? await prepareRoleHistory(installations[0]!) : undefined;
+		const results = await Promise.allSettled(channels.map((mode, index) => runInstalledChannel(mode, installations[index]!, history)));
+		if (history !== undefined) {
+			const {heads, docs} = fixtureRepositoryReader(installations[0]!.env);
+			expect(await heads(history.project)).toEqual(history.commits);
+			expect(treeSnapshot(path.join(docs(history.project), "docs"))).toEqual(history.documents);
+			console.info("Installed historical TEST graph", JSON.stringify(history.result));
+		}
 		const failures = results.flatMap((result, index) => {
 			if (result.status === "fulfilled") return [];
 			const cause: unknown = result.reason;

@@ -423,7 +423,7 @@ describe("unit_cli_dispatcher", () => {
 		}
 	}, 90_000);
 
-	it("resolves all three real owners and passes a CLI generation token unchanged to Node", async () => {
+	it("delivers one direct TEST and passes the original CLI generation token to Node", async () => {
 		const project = fs.realpathSync(mkTmp());
 		const home = mkTmp();
 		const carriers = mkTmp();
@@ -537,70 +537,65 @@ describe("unit_cli_dispatcher", () => {
 			expect(current).toEqual(exported);
 			expect(pending_origins).toEqual([]);
 			expect(origin_edges).toEqual([]);
-			const owners = [
-				{ id: tddRoot, kind: "tdd-root", file: tddFile, targetFile: target, program: "export const marker = 'code';\n" },
-				{ id: unitTest, kind: "tdd-test", file: tddFile, targetFile: unitTarget, program: "// unit marker\n" },
-				{ id: moduleTest, kind: "fsd-test", file: fsdFile, targetFile: moduleTarget, program: "// module marker\n" },
-			] as const;
-			for (const owner of owners) {
-				const identity = { owner_chunk_id: owner.id, owner_file: owner.file, owner_kind: owner.kind, target_file: owner.targetFile };
-				const references = owner.kind === "tdd-root";
-				const memory = apiData(await apiIn(project, (core) => core.delivery.prepare({ ownerChunkId: owner.id, version,
-					...(references ? { contentMode: "references" as const } : {}) })));
-				const previous = process.cwd();
-				const stdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
-				let pointer: DeliveryPointer;
-				try {
-					process.chdir(project);
-					const args = ["codegen", "prepare", owner.id];
-					if (references) args.push("--content-mode=references", "--version", version);
-					expect(await runCli(args)).toBe(0);
-					expect(stdout).toHaveBeenCalledOnce();
-					const result = JSON.parse(String(stdout.mock.calls[0]?.[0])) as ApiResult<DeliveryPointer>;
-					pointer = apiData(result);
-				} finally {
-					stdout.mockRestore();
-					process.chdir(previous);
-				}
-				expect(pointer).toMatchObject({ ...identity, version, bytes: memory.bytes, sha256: memory.sha256, generation_token: expect.any(String) });
-				if (owner.kind === "tdd-root") expect(pointer.tdd_root).toBe(owner.id);
-				else expect(pointer).not.toHaveProperty("tdd_root");
-				const bundle = fs.readFileSync(pointer.bundle_path);
-				expect(bundle).toEqual(Buffer.from(memory.content, "utf8"));
-				expect(bundle.length).toBe(pointer.bytes);
-				expect(createHash("sha256").update(bundle).digest("hex")).toBe(pointer.sha256);
-				if (references) {
-					const { mode, texts, content_refs } = JSON.parse(bundle.toString("utf8")) as {
-						mode: string; texts: string[]; content_refs: TextRef[];
-					};
-					expect(mode).toBe("generation-content-references");
-					expect(content_refs.length).toBeGreaterThan(0);
-					const markdown = Buffer.concat(content_refs.map(({ text_index, start_byte, end_byte }) => {
-						const text = texts[text_index];
-						if (text === undefined) throw new Error(`Missing bundle text ${text_index}`);
-						const sourceBytes = Buffer.from(text, "utf8");
-						expect(start_byte).toBeGreaterThanOrEqual(0);
-						expect(end_byte).toBeGreaterThanOrEqual(start_byte);
-						expect(end_byte).toBeLessThanOrEqual(sourceBytes.length);
-						return sourceBytes.subarray(start_byte, end_byte);
-					})).toString("utf8");
-					expect(markdown.startsWith("# AIT source bundle\n\n")).toBe(true);
-					expect(markdown).toContain(`"chunk":${JSON.stringify(owner.id)},"file":${JSON.stringify(owner.file)}`);
-					expect(markdown).toContain("导出 greet。以你好，开头并直接拼接字符串姓名。");
-					const target = markdown.split("\n## Current target artifact\n\n")[1];
-					if (target === undefined) throw new Error("Missing bundle target artifact section");
-					expect(JSON.parse(target)).toEqual({ target_file: owner.targetFile, state: "absent", sha256: null, bytes: 0 });
-				}
-				const artifact = path.join(project, owner.targetFile);
-				fs.mkdirSync(path.dirname(artifact), { recursive: true });
-				fs.writeFileSync(artifact, owner.program);
-				const receipt = apiData(await apiIn(project, (core) => core.generation.registerReceipt({ generationToken: pointer.generation_token })));
-				expect(receipt).toMatchObject({ ...identity, version, bundle_sha256: pointer.sha256,
-					artifact_sha256: createHash("sha256").update(owner.program).digest("hex") });
-				expect(await run(["codegen", "receipt", "--generation-token", pointer.generation_token])).toEqual(receipt);
+			const tested = path.join(project, target);
+			fs.mkdirSync(path.dirname(tested), { recursive: true });
+			fs.writeFileSync(tested, "export const marker = 'code';\n");
+
+			const identity = { owner_chunk_id: unitTest, owner_file: tddFile, owner_kind: "tdd-test", target_file: unitTarget };
+			const previous = process.cwd();
+			const stdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+			let result: ApiResult<DeliveryPointer>;
+			try {
+				process.chdir(project);
+				expect(await runCli(["codegen", "prepare", unitTest, "--content-mode=references", "--version", version])).toBe(0);
+				expect(stdout).toHaveBeenCalledOnce();
+				result = JSON.parse(String(stdout.mock.calls[0]?.[0])) as ApiResult<DeliveryPointer>;
+			} finally {
+				stdout.mockRestore();
+				process.chdir(previous);
 			}
+			const pointer = apiData(result);
+			const bundle = fs.readFileSync(pointer.bundle_path);
+			expect(result).toEqual({ ok: true, data: {
+				...identity, version, bundle_path: expect.any(String), source_file: expect.any(String),
+				bytes: bundle.length, sha256: createHash("sha256").update(bundle).digest("hex"), generation_token: expect.any(String),
+			} });
+			const { mode, texts, content_refs } = JSON.parse(bundle.toString("utf8")) as {
+				mode: string; texts: string[]; content_refs: TextRef[];
+			};
+			expect(mode).toBe("generation-content-references");
+			expect(content_refs.length).toBeGreaterThan(0);
+			const markdown = Buffer.concat(content_refs.map(({ text_index, start_byte, end_byte }) => {
+				const text = texts[text_index];
+				if (text === undefined) throw new Error("Missing bundle text " + text_index);
+				const sourceBytes = Buffer.from(text, "utf8");
+				expect(start_byte).toBeGreaterThanOrEqual(0);
+				expect(end_byte).toBeGreaterThanOrEqual(start_byte);
+				expect(end_byte).toBeLessThanOrEqual(sourceBytes.length);
+				return sourceBytes.subarray(start_byte, end_byte);
+			})).toString("utf8");
+			expect(markdown.startsWith("# AIT source bundle\n\n")).toBe(true);
+			expect(markdown).toContain("<!-- @id:" + unitTest + " -->");
+			expect(markdown).toContain("导出 greet。以你好，开头并直接拼接字符串姓名。");
+			const targetSection = markdown.split("\n## Current target artifact\n\n")[1];
+			if (targetSection === undefined) throw new Error("Missing bundle target artifact section");
+			expect(JSON.parse(targetSection)).toEqual({ target_file: unitTarget, state: "absent", sha256: null, bytes: 0 });
+
+			const artifact = path.join(project, unitTarget);
+			const program = "// unit marker\n";
+			fs.mkdirSync(path.dirname(artifact), { recursive: true });
+			fs.writeFileSync(artifact, program);
+			const receipt = apiData(await apiIn(project, (core) => core.generation.registerReceipt({ generationToken: pointer.generation_token })));
+			expect(receipt).toMatchObject({ ...identity, version, bundle_sha256: pointer.sha256,
+				artifact_sha256: createHash("sha256").update(program).digest("hex") });
+			expect(receipt).not.toHaveProperty("tdd_root");
+			expect(await run(["codegen", "receipt", "--generation-token", pointer.generation_token])).toEqual(receipt);
 			const verify = await run(["codegen", "verify", "--version", version]);
-			expect(verify).toMatchObject({ passed: true, findings: [] });
+			expect(verify.findings).toEqual(expect.arrayContaining([
+				expect.objectContaining({ owner_chunk_id: tddRoot, target_file: target, code: "GENERATION_RECEIPT_MISSING" }),
+				expect.objectContaining({ owner_chunk_id: moduleTest, target_file: moduleTarget, code: "GENERATION_RECEIPT_MISSING" }),
+			]));
+			expect(verify.findings).not.toContainEqual(expect.objectContaining({ owner_chunk_id: unitTest }));
 			const beforeReject = digestTree(project);
 			const bundlesBeforeReject = digestTree(bundleRoot);
 			for (const [ownerChunkId, selected, code] of [

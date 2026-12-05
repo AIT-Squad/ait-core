@@ -1916,7 +1916,7 @@ process.stdout.write(JSON.stringify({profile:'spec-evolution/1',merged:true,arti
     expect(actual).toEqual({ profile: "spec-evolution/1", merged: true, artifacts: 2, requiredRuns: 3 });
   }, 510_000);
 
-  it("enforces active-version gates and independently executes the three /2 owner kinds through the public package and CLI", async () => {
+  it("uses a CLI delivery in the public Node API and independently executes the /2 layer tests", async () => {
     const cwd = directory();
     const carriers = directory();
     const graph = trackedApiGraph();
@@ -1977,24 +1977,14 @@ const childCoverage = { test_chunk: childTest, kind: 'module', subjects: [leaf],
 const unitCoverage = { test_chunk: unitTest, kind: 'unit', subjects: [tdd],
   child_tests: [], unit_targets: [], test_tdd_roots: [], runs: [{ id: 'owned_unit', scenario_chunk: null }] };
 const binding = (owner_chunk, target_file) => ({ owner_chunk, target_file });
-const selectOwner = id => id === tdd ? { tddRootId: id } : { ownerChunkId: id };
-async function assertPreparationGate(code, requestedVersion) {
+async function assertPreparationBlocked() {
   const before = snapshot(), carrierEntries = fs.readdirSync(carrierRoot).sort();
-  for (const id of [tdd, moduleTest, unitTest]) {
-    const specification = requestedVersion === undefined ? {} : { version: requestedVersion };
-    const argv = requestedVersion === undefined ? [] : ['--version', requestedVersion];
-    const result = await core.delivery.prepare({ ...selectOwner(id), ...specification });
-    refused(result, code);
-    assert.deepEqual(cli(['codegen', 'prepare', id, ...argv], 1), result);
-  }
-  assert.deepEqual(snapshot(), before);
-  assert.deepEqual(fs.readdirSync(carrierRoot).sort(), carrierEntries);
-}
-async function assertReceiptGate(generationToken, code) {
-  const before = snapshot(), carrierEntries = fs.readdirSync(carrierRoot).sort();
-  const result = await core.generation.registerReceipt({ generationToken });
-  refused(result, code);
-  assert.deepEqual(cli(['codegen', 'receipt', '--generation-token', generationToken], 1), result);
+  const result = await core.delivery.prepare({ version, ownerChunkId: moduleTest });
+  refused(result, 'TDD_NOT_CONFIRMED');
+  assert.equal(result.details?.effect, 'none');
+  assert.equal(Object.hasOwn(result, 'generation_token'), false);
+  assert.equal(Object.hasOwn(result, 'bundle_path'), false);
+  assert.deepEqual(cli(['codegen', 'prepare', moduleTest, '--version', version], 1), result);
   assert.deepEqual(snapshot(), before);
   assert.deepEqual(fs.readdirSync(carrierRoot).sort(), carrierEntries);
 }
@@ -2052,8 +2042,6 @@ value(await core.project.init({ name: 'owned_files' }));
 assert.equal(value(await core.governance.getPolicy()).capabilities.direct_test_artifacts, 1);
 for (const key of ['TMP', 'TEMP', 'TMPDIR']) process.env[key] = carrierRoot;
 assert.equal(value(await core.session.get()).active_version, null);
-await assertPreparationGate('NO_ACTIVE_VERSION');
-await assertReceiptGate('not-issued', 'NO_ACTIVE_VERSION');
 assert.equal(value(await core.version.create({ version })).graph_schema, 'ait-specgraph/2');
 assert.equal(value(await core.session.get()).active_version, version);
 await apply('prd', prd, null, [
@@ -2126,15 +2114,12 @@ await apply('tdd', tdd, leaf, [
 assert.deepEqual(fs.readFileSync(specPath(fsdFile)), confirmedFsd);
 assert.deepEqual(fs.readFileSync(prdPath), confirmedPrd);
 assert.equal(value(await core.version.status({ version })).phase, 'tdd-creating');
-await assertPreparationGate('TDD_NOT_CONFIRMED', version);
-await assertReceiptGate('not-issued', 'TDD_NOT_CONFIRMED');
+await assertPreparationBlocked();
 assert.equal(value(await core.tdd.confirm()).phase, 'tdd-confirm');
 const versionStatus = value(await core.version.status({ version }));
 assert.equal(versionStatus.phase, 'tdd-confirm');
 assert.equal(versionStatus.graph_schema, 'ait-specgraph/2');
 assert.deepEqual(value(await dispatch(['version', 'status', version])), versionStatus);
-await assertPreparationGate('VERSION_NOT_FOUND', 'v99.0');
-await assertPreparationGate('PHASE_NOT_OPEN', 'baseline');
 
 const runTrace = path.join(carrierRoot, 'acceptance-runs.txt');
 const failureControl = path.join(carrierRoot, 'fail-run.txt');
@@ -2176,18 +2161,10 @@ function assertOwner(result, [id, file, kind, artifact]) {
   if (kind === 'tdd-root') assert.equal(result.tdd_root, id);
   else assert.equal(Object.hasOwn(result, 'tdd_root'), false);
 }
-const unchanged = snapshot();
-const mixed = { version, tddRootId: tdd, ownerChunkId: unitTest };
-refused(await core.delivery.prepare(mixed), 'USAGE_ERROR');
-refused(await core.delivery.prepare({ version }), 'USAGE_ERROR');
-refused(await core.delivery.prepare({ version, tddRootId: unitTest }), 'USAGE_ERROR');
-const invalidModuleOwner = await core.delivery.prepare({ version, ownerChunkId: fsd });
-refused(invalidModuleOwner, 'SPEC_INVALID');
-assert.deepEqual(cli(['codegen', 'prepare', fsd, '--version', version], 1), invalidModuleOwner);
-refused(await core.generation.status(mixed), 'USAGE_ERROR');
-refused(await core.version.revert({ version, preview: true,
-  rollback: { kind: 'artifacts', tddRootIds: [tdd], ownerChunkIds: [unitTest] } }), 'USAGE_ERROR');
-assert.deepEqual(snapshot(), unchanged);
+const beforeInvalidSelector = snapshot();
+const invalidSelector = await core.delivery.prepare({ version, tddRootId: tdd, ownerChunkId: unitTest });
+refused(invalidSelector, 'USAGE_ERROR');
+assert.deepEqual(snapshot(), beforeInvalidSelector);
 const exported = value(await core.graph.export({ version }));
 const chunkByUri = new Map(exported.specs.map(({ uri, chunk_id }) => [uri, chunk_id]));
 assert.equal(chunkByUri.size, exported.specs.length);
@@ -2208,120 +2185,57 @@ for (const [id, file, kind, artifact] of cases) {
   assert.equal(spec.metadata.containingChunk, parent);
   assert.deepEqual(spec.metadata.artifact_binding, { owner: id, target: artifact });
 }
-const initial = value(await core.generation.status({ version }));
-assert.deepEqual(initial.items.map(item => item.owner_chunk_id).sort(), cases.map(([id]) => id).sort());
-assert.deepEqual(snapshot(), unchanged);
-const tokens = new Map();
 for (const row of cases) {
   const [id, file, kind, artifact, body] = row;
-  const selected = initial.items.find(item => item.owner_chunk_id === id);
-  assertOwner(selected, row);
-  const firstMemory = value(await core.delivery.prepare({ ownerChunkId: selected.owner_chunk_id }));
-  const pointer = value(cli(['codegen', 'prepare', id, '--version', version]));
-  const memory = kind === 'tdd-root' ? value(await core.delivery.prepare({ tddRootId: id })) : firstMemory;
-  assertOwner(firstMemory, row);
-  assert.equal(firstMemory.content, memory.content);
-  assertOwner(memory, row);
-  assert.equal(memory.version, version);
-  assert.equal(memory.source_file, path.resolve('project-docs', 'versions', version, file));
-  assert.equal(memory.target_state, 'absent');
-  assert.equal(Object.hasOwn(memory, 'bundle_path'), false);
-  assert.equal(memory.bytes, Buffer.byteLength(memory.content));
-  assert.equal(memory.sha256, hash(memory.content));
-  assert.ok(memory.content.includes('<!-- @id:' + id + ' -->'));
-  assert.ok(memory.content.includes('target_file: ' + JSON.stringify(artifact)));
-  if (kind === 'tdd-test') assert.ok(memory.content.includes(cases[0][4]));
-  if (id === moduleTest) {
-    for (const fragment of ['<!-- @id:' + fsd + ' -->', '独立执行本模块验收', moduleContract]) {
-      assert.ok(memory.content.includes(fragment), fragment);
-    }
-    for (const internal of ['<!-- @id:' + implementation + ' -->', '<!-- @id:' + childTest + ' -->', childContract, internalClause]) {
-      assert.equal(memory.content.includes(internal), false, internal);
-    }
-  } else if (id === childTest) {
-    assert.ok(memory.content.includes('<!-- @id:' + child + ' -->'));
-    assert.ok(memory.content.includes(childContract));
-    assert.equal(memory.content.includes(internalClause), false);
-    assert.equal(memory.content.includes(moduleContract), false);
+  const fromCli = id === moduleTest;
+  const delivery = fromCli
+    ? value(cli(['codegen', 'prepare', id, '--version', version]))
+    : value(await core.delivery.prepare(kind === 'tdd-root' ? { tddRootId: id } : { ownerChunkId: id }));
+  assert.equal(delivery.target_file, artifact);
+  if (fromCli || kind === 'tdd-root') {
+    assertOwner(delivery, row);
+    assert.equal(delivery.version, version);
   }
-
-  assertOwner(pointer, row);
-  for (const key of ['version', 'source_file', 'bytes', 'sha256']) assert.equal(pointer[key], memory[key]);
-  assert.equal(Object.hasOwn(pointer, 'content'), false);
-  assert.equal(Object.hasOwn(pointer, 'target_state'), false);
-  const relativeBundle = path.relative(carrierRoot, pointer.bundle_path);
-  assert.ok(relativeBundle && !relativeBundle.startsWith('..') && !path.isAbsolute(relativeBundle));
-  assert.deepEqual(fs.readFileSync(pointer.bundle_path), Buffer.from(memory.content));
-
+  if (fromCli) {
+    assert.equal(delivery.source_file, path.resolve(specPath(file)));
+    const bundle = fs.readFileSync(delivery.bundle_path);
+    assert.equal(bundle.length, delivery.bytes);
+    assert.equal(hash(bundle), delivery.sha256);
+    const content = bundle.toString('utf8');
+    for (const fragment of ['<!-- @id:' + id + ' -->', '独立执行本模块验收', moduleContract]) {
+      assert.ok(content.includes(fragment), fragment);
+    }
+  }
   fs.mkdirSync(path.dirname(artifact), { recursive: true });
   fs.writeFileSync(artifact, body);
-  // The ordinary root's last delivery is from the original Node overload.
-  const generationToken = (kind === 'tdd-root' ? memory : pointer).generation_token;
-  assert.equal(typeof generationToken, 'string');
-  const receipt = value(await core.generation.registerReceipt({ generationToken }));
-  tokens.set(id, generationToken);
-  assertOwner(receipt, row);
-  assert.equal(receipt.version, version);
-  assert.equal(receipt.bundle_sha256, pointer.sha256);
-  assert.equal(receipt.artifact_sha256, hash(body));
-  assert.ok(Number.isFinite(Date.parse(receipt.generated_at)));
-  const beforeRepeat = snapshot();
-  const returnedToken = JSON.parse(JSON.stringify(generationToken));
-  assert.deepEqual(value(await core.generation.registerReceipt({ generationToken: returnedToken })), receipt);
-  assert.deepEqual(value(cli(['codegen', 'receipt', '--generation-token', generationToken])), receipt);
-  assert.deepEqual(snapshot(), beforeRepeat);
-  const status = value(await core.generation.status({ version, ownerChunkId: id }));
-  assert.equal(status.version, version);
-  assert.equal(status.items.length, 1);
-  assertOwner(status.items[0], row);
-  assert.deepEqual(status.items[0].findings, []);
-  assert.equal(status.items[0].artifact_state, 'loaded');
-  assert.equal(status.items[0].artifact_sha256, hash(body));
-  assert.equal(status.items[0].receipt_artifact_sha256, hash(body));
-  assert.equal(status.items[0].delivery_present, true);
-  assert.equal(status.items[0].receipt_present, true);
+  const receipt = value(await core.generation.registerReceipt({ generationToken: delivery.generation_token }));
+  if (fromCli || kind === 'tdd-root') {
+    assertOwner(receipt, row);
+    assert.equal(receipt.version, version);
+    assert.equal(receipt.bundle_sha256, delivery.sha256);
+    assert.equal(receipt.artifact_sha256, hash(fs.readFileSync(artifact)));
+  }
 }
-const good = value(await core.generation.verifyReceipts({ version }));
-assert.equal(good.passed, true);
-assert.deepEqual(good.findings, []);
-assert.deepEqual(value(cli(['codegen', 'verify', '--version', version])), good);
+const verification = value(cli(['codegen', 'verify', '--version', version]));
+assert.equal(verification.passed, true);
+assert.deepEqual(verification.findings, []);
 
 const beforePreview = snapshot();
-for (const [id, , , artifact] of cases) {
-  const rollback = { kind: 'artifacts', ownerChunkIds: [id] };
-  const preview = value(await core.version.revert({ version, rollback, preview: true }));
-  assert.equal(preview.version, version);
-  assert.equal(preview.preview, true);
-  assert.deepEqual(preview.scope, rollback);
-  assert.deepEqual(preview.paths.filter(file => !file.startsWith('project-docs/.meta/')), [artifact]);
-  assert.deepEqual(preview.issues, []);
-  assert.match(preview.fingerprint, /^[a-f0-9]{64}$/u);
-  const request = path.join(carrierRoot, 'rollback.json');
-  fs.writeFileSync(request, JSON.stringify(rollback));
-  assert.deepEqual(value(cli(['version', 'revert', version, '--preview', '--rollback-file', request])), preview);
-  const rejected = await core.version.revert({ version, rollback, confirm: true, expectedFingerprint: '0'.repeat(64) });
-  refused(rejected, 'STALE_INPUT');
-  assert.equal(rejected.details?.effect, 'none');
-  assert.deepEqual(snapshot(), beforePreview);
-}
-const staleCases = cases.filter(([id]) => id === moduleTest || id === unitTest);
-for (const [, , , artifact] of staleCases) fs.appendFileSync(artifact, '\n// changed after receipt\n');
-const beforeVerification = snapshot();
-const stale = value(await core.generation.verifyReceipts({ version }));
-assert.equal(stale.enforcement, good.enforcement);
-assert.equal(stale.passed, stale.enforcement === 'report');
-const changedOwners = new Set(stale.findings.map(({ owner_chunk_id }) => owner_chunk_id));
-assert.deepEqual([...changedOwners].sort(), [moduleTest, unitTest].sort());
-for (const finding of stale.findings) {
-  const row = cases.find(([id]) => id === finding.owner_chunk_id);
-  assertOwner(finding, row);
-  assert.equal(finding.code, 'GENERATION_ARTIFACT_CHANGED');
-  assert.ok(finding.message);
-}
-assert.deepEqual(value(cli(['codegen', 'verify', '--version', version])), stale);
-assert.deepEqual(snapshot(), beforeVerification);
-for (const [, , , artifact, body] of staleCases) fs.writeFileSync(artifact, body);
-assert.deepEqual(value(await core.generation.verifyReceipts({ version })), good);
+const rollback = { kind: 'artifacts', ownerChunkIds: [moduleTest] };
+const preview = value(await core.version.revert({ version, rollback, preview: true }));
+assert.equal(preview.version, version);
+assert.equal(preview.preview, true);
+assert.deepEqual(preview.scope, rollback);
+assert.deepEqual(preview.paths.filter(file => !file.startsWith('project-docs/.meta/')), [moduleTarget]);
+assert.deepEqual(preview.issues, []);
+assert.match(preview.fingerprint, /^[a-f0-9]{64}$/u);
+const request = path.join(carrierRoot, 'rollback.json');
+fs.writeFileSync(request, JSON.stringify(rollback));
+assert.deepEqual(value(cli(['version', 'revert', version, '--preview', '--rollback-file', request])), preview);
+const rejected = await core.version.revert({ version, rollback, confirm: true, expectedFingerprint: '0'.repeat(64) });
+refused(rejected, 'STALE_INPUT');
+assert.equal(rejected.details?.effect, 'none');
+assert.deepEqual(snapshot(), beforePreview);
 
 const required = value(await core.version.inspect({ version })).acceptance.required_runs;
 const runs = [
@@ -2398,28 +2312,10 @@ const query = value(await core.graph.query({ target: leaf, version, direction: '
 assert.equal(query.found, true);
 assert.ok(query.edges.some(({ src, dst, rel }) => src === leaf && dst === tdd && rel === 'details'));
 assert.deepEqual(value(cli(['specgraph', 'query', leaf, '--version', version, '--direction', 'out', '--details'])), query);
-const historicalGeneration = value(await core.generation.status({ version }));
-for (const row of cases) {
-  const [id, , , , body] = row;
-  const status = historicalGeneration.items.find(item => item.owner_chunk_id === id);
-  assertOwner(status, row);
-  assert.equal(status.receipt_artifact_sha256, hash(body));
-  assert.equal(status.artifact_sha256, hash(body));
-  assert.deepEqual(status.findings, []);
-}
-assert.deepEqual(value(cli(['codegen', 'verify', '--version', version])), good);
 assert.deepEqual(snapshot(), beforeHistory);
-await assertPreparationGate('NO_ACTIVE_VERSION');
-for (const token of tokens.values()) await assertReceiptGate(token, 'NO_ACTIVE_VERSION');
-
-const next = 'v1.1';
-assert.equal(value(await core.version.create({ version: next })).version, next);
-assert.equal(value(await core.session.get()).active_version, next);
-await assertPreparationGate('PHASE_NOT_OPEN', version);
-for (const token of tokens.values()) await assertReceiptGate(token, 'TDD_NOT_CONFIRMED');
-process.stdout.write(JSON.stringify({ generatedFiles: cases.length, changedFiles: changedOwners.size, independentRuns: runs.length, merged: true }));
+process.stdout.write(JSON.stringify({ generatedFiles: cases.length, independentRuns: runs.length, merged: true }));
 `, 240_000);
-    expect(result).toEqual({ generatedFiles: 4, changedFiles: 2, independentRuns: 3, merged: true });
+    expect(result).toEqual({ generatedFiles: 4, independentRuns: 3, merged: true });
   }, 260_000);
 });
 

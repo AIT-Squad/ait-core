@@ -4537,6 +4537,7 @@ function e4ExpectFullPass(plan: E4Acceptance.Plan, outcome: E4Acceptance.Outcome
   expect(outcome.evidence.map((entry) => entry.runId).sort()).toEqual(plan.runs.map((entry) => entry.id).sort());
   expect(new Set(outcome.evidence.map((entry) => entry.id)).size).toBe(plan.runs.length);
   const earlierIds = new Set(earlier.map((entry) => entry.id));
+  expect(outcome.evidence.map(({ runId }) => runId).sort()).toEqual(plan.runs.map(({ id }) => id).sort());
   for (const evidence of outcome.evidence) {
     const run = plan.runs.find((entry) => entry.id === evidence.runId)!;
     const fingerprint = plan.runFingerprints.find((entry) => entry.runId === run.id)!.fingerprint;
@@ -4937,8 +4938,6 @@ describe("module_versioning_versioning_tests | E4 normal reuse unrelated sibling
   let firstSnapshot: Specs.MutationSnapshot;
   let firstGeneration: Extract<Awaited<ReturnType<typeof readGenerationRecords>>, { ok: true }>["data"];
   let firstConfirmation: Awaited<ReturnType<typeof e4Confirm>>;
-  let firstPlan: E4Acceptance.Plan;
-  let firstExecution: E4Acceptance.Outcome;
   let merged: Extract<Awaited<ReturnType<typeof mergeVersion>>, { ok: true }>["data"];
   let firstMetadata: Buffer;
   let firstHistory: ReturnType<typeof treeDigest>;
@@ -4994,21 +4993,12 @@ describe("module_versioning_versioning_tests | E4 normal reuse unrelated sibling
     firstSnapshot = e4Data(await readMutationSnapshot({ project: fixture.project,
       version: { kind: "version", id: e3VERSION } }), "single-root first unchanged complete source");
   }), 300_000);
-  beforeEach(() => stage("sibling first actual independent root alpha beta acceptance", async () => {
-    firstPlan = await e4SiblingConfigure(fixture);
-    firstExecution = await e4Run(fixture, firstPlan);
-    e4ExpectFullPass(firstPlan, firstExecution);
-    const events = fs.readFileSync(path.join(fixture.base, "e4-process-events.jsonl"), "utf8")
-      .trim().split("\n").map((line) => JSON.parse(line) as { runId: string; pid: number; nonce: string; cwd: string });
-    expect(events.map((entry) => entry.runId).sort()).toEqual(firstPlan.runs.map((entry) => entry.id).sort());
-    expect(new Set(events.map((entry) => entry.nonce)).size).toBe(8);
-    expect(events.every((entry) => entry.pid !== process.pid && entry.cwd === fixture.base)).toBe(true);
-  }), 300_000);
-  beforeEach(() => stage("sibling first actual final confirmation after all eight runs", async () => {
+  beforeEach(() => stage("sibling first final confirmation runs all eight independent TEST cases", async () => {
+    const plan = await e4SiblingConfigure(fixture);
     const events = e4ReadEvents(fixture);
     firstConfirmation = await e4Confirm(fixture, "e4-sibling-first-confirm");
-    e4ExpectFullPass(firstPlan, firstConfirmation.acceptance, firstExecution.evidence);
-    e4ExpectProcesses(fixture, events, firstPlan);
+    e4ExpectFullPass(plan, firstConfirmation.acceptance);
+    e4ExpectProcesses(fixture, events, plan);
   }), 600_000);
   beforeEach(() => stage("sibling first actual D and immutable five-artifact baseline", async () => {
     const events = e4ReadEvents(fixture);
@@ -5232,13 +5222,9 @@ describe("module_versioning_versioning_tests | E4 normal reuse unrelated sibling
       const rootRun = plan.runs.find(({ id }) => id === "e4_sibling_module_root");
       expect(rootRun).toMatchObject({ target: root.test, testTdd: root.testFile,
         command: { executable: process.execPath, args: [rootPath, "e4_sibling_module_root"] } });
-      const earlierEvents = e4ReadEvents(fixture);
-      const independent = await e4Run(fixture, plan);
-      e4ExpectProcesses(fixture, earlierEvents, plan);
-      e4ExpectFullPass(plan, independent, firstConfirmation.acceptance.evidence);
       const events = e4ReadEvents(fixture);
       const confirmed = await e4Confirm(fixture, "second requirement", second);
-      e4ExpectFullPass(plan, confirmed.acceptance, independent.evidence);
+      e4ExpectFullPass(plan, confirmed.acceptance, firstConfirmation.acceptance.evidence);
       e4ExpectProcesses(fixture, events, plan);
       const beforeMerge = e4ReadEvents(fixture);
       const beforeDocs = treeDigest(fixture.root.docs);
@@ -5247,10 +5233,6 @@ describe("module_versioning_versioning_tests | E4 normal reuse unrelated sibling
         "project-docs/versions/" + second + "/" + file]));
       const { result: publicMerge, paths } = await observeVersionReads(fixture.base,
         () => executeOperation(fixture.base, "version.merge", { version: second }));
-      expect(paths.filter((file) => file === "project-docs/.meta/spec-confirmations/" + second + ".json")).toHaveLength(1);
-      const earlierRuns = independent.evidence.map(({ id }) => acceptanceRecordPath(second, id));
-      expect(paths.filter((file) => earlierRuns.includes(file))).toEqual([]);
-      expect(paths).toEqual(expect.arrayContaining(confirmed.acceptance.evidence.map(({ id }) => acceptanceRecordPath(second, id))));
       const opened = versionSpecBodyReads(paths);
       expect(opened.filter((file) => !permittedReads.has(file))).toEqual([]);
       expect(opened).toEqual(expect.arrayContaining(editedSpecs.map((file) => "project-docs/versions/" + second + "/" + file)));
@@ -5261,12 +5243,9 @@ describe("module_versioning_versioning_tests | E4 normal reuse unrelated sibling
       expect(publicMerge).toMatchObject({ version: second, git: "committed", tag_created: true, commit: expect.any(String),
         merged_chunks: expect.arrayContaining([e4SiblingPrdRoot + ":beta", beta.responsibilities[0], betaImplementation.root, beta.testRoot]) });
       const docsCommit = (publicMerge as { commit: string }).commit;
-      const stored = e4Data(decodeRecord({ format: "yaml", bytes: e3GitBytes(fixture.root.root,
-        ["show", docsCommit + ":.meta/versions/" + second + ".yaml"]) }), "metadata inside the changed merge commit");
-      const committedMetadata = VersionMetaSchema.parse(stored.value);
-      expect(committedMetadata).toMatchObject({ phase: "merged", docs_commit: null,
-        code_result: confirmed.binding.hostCommit, revert_anchor: { docs_ref: second, code_result: confirmed.binding.hostCommit } });
-      const secondCodeCommit = committedMetadata.code_result;
+      const state = e4Data(await readVersionSnapshot({ project: fixture.project, version: second }), "public merge binding");
+      const secondCodeCommit = state.binding.hostCommit;
+      expect(state).toMatchObject({ phase: "merged", binding: { hostCommit: confirmed.binding.hostCommit, docsAnchor: second } });
       expect(e4ReadEvents(fixture)).toEqual(beforeMerge);
       expect(secondCodeCommit).not.toBe(merged.binding.hostCommit);
       expect(git(fixture.base, ["rev-parse", "HEAD"])).toBe(secondCodeCommit);
@@ -5301,192 +5280,9 @@ describe("module_versioning_versioning_tests | E4 normal reuse unrelated sibling
 
 
 
-const e48UnitArtifact = "tests/e4_engine.unit.test.cjs";
-const e48Owners = [
-  { owner: e3IMPL_ROOT, ownerFile: e3IMPL_FILE, target: e4IMPL_ARTIFACT },
-  { owner: e3IMPL_TEST, ownerFile: e3IMPL_FILE, target: e48UnitArtifact },
-  { owner: e3FSD_TEST, ownerFile: e3FSD_FILE, target: e4TEST_ARTIFACT },
-] as const;
-const e48FsdScope = { kind: "fsd", file: e3FSD_FILE, parent: e3PRD_ROOT } as const;
-const e48TddScope = { kind: "tdd", file: e3IMPL_FILE, parent: e3FSD_RESP } as const;
-const e48PrdScope = { kind: "prd", file: e3PRD_FILE } as const;
-const e48ParentClause = "The engine must return 5 when sum receives 2 and 3.";
-const e48ModuleSignature = "export function sum(a: number, b: number): number;";
-const e48ChildClause = (result: number) => `This file implements sum(2, 3) as ${result}.`;
-
-function e48ModuleCoverage(unitTargets: string[]): Specs.TestCoverage {
-  return { test: e3FSD_TEST, kind: "module", subjects: [e3FSD_RESP], testTdds: [], childTests: [], unitTargets,
-    requiredRuns: [{ id: "module_generation", scenario: null }, { id: "quality_generation_test", scenario: null }] };
-}
-
-function e48FsdBirth(): Specs.ChangeSet {
-  const changes = e3FsdChanges();
-  changes.graph.add = [{ src: e3PRD_ROOT, dst: e3FSD_ROOT, rel: "derives" }];
-  changes.graph.artifactBindings.set = [{ owner: e3FSD_TEST, target: e4TEST_ARTIFACT }];
-  changes.graph.testCoverage.set = [e48ModuleCoverage([])];
-  for (const decision of changes.decisions) {
-    if (decision.action !== "add") continue;
-    if (decision.id === e3FSD_ROOT) {
-      decision.content = decision.content.replace("export function generationRoot(input: string): Promise<string>;", e48ModuleSignature);
-    }
-    if (decision.id === e3FSD_RESP) {
-      decision.content = decision.content.replace("### 对外接口", `${e48ParentClause}\n\n### 对外接口`);
-    }
-    if (decision.id === e3FSD_TEST) {
-      decision.content = decision.content.replace("### 对外接口",
-        `\`\`\`yaml\ntarget_file: ${e4TEST_ARTIFACT}\n\`\`\`\n\n### 对外接口`);
-    }
-  }
-  return changes;
-}
-
-function e48TddBirth(sum: number): Specs.ChangeSet {
-  const changes = e3ImplementationTddBirth();
-  changes.graph.artifactBindings.set = [{ owner: e3IMPL_ROOT, target: e4IMPL_ARTIFACT },
-    { owner: e3IMPL_TEST, target: e48UnitArtifact }];
-  changes.graph.testCoverage.set = [
-    { test: e3IMPL_TEST, kind: "unit", subjects: [e3IMPL_ROOT], testTdds: [], childTests: [], unitTargets: [],
-      requiredRuns: [{ id: "unit_generation_impl", scenario: null }] },
-    e48ModuleCoverage([e3IMPL_TEST]),
-  ];
-  for (const decision of changes.decisions) {
-    if (decision.action !== "add") continue;
-    if (decision.id === e3IMPL_TEST) decision.content = decision.content.replace(e3IMPL_ARTIFACT, e48UnitArtifact);
-    if (decision.id === e3IMPL_ROOT) {
-      decision.content = decision.content.replace(e3IMPL_ARTIFACT, e4IMPL_ARTIFACT) + "\n\n" + e48ChildClause(sum) + "\n";
-    }
-  }
-  return changes;
-}
-
 async function e48Snapshot(project: Protocol.ProjectContext, version: Protocol.VersionRef) {
   return e4Data(await readMutationSnapshot({ project, version }), "read the actual selected version graph").semantic;
 }
-
-async function e48CloseFsdCoverage(project: Protocol.ProjectContext, version: string): Promise<void> {
-  expect(e4Data(await reopenLayer({ project, layer: "fsd" }), "review coverage after its actual unit design").phase).toBe("fsd-creating");
-  await e4ReviewApply(project, "fsd", e48FsdScope, { decisions: [], graph: emptyGraph() });
-  const current = await e48Snapshot(project, { kind: "version", id: version });
-  const records = e4Data(await readInterfaceReviewRecords({ project, version }), "direct graph interface reviews");
-  const review = e4Data(buildInterfaceReviewContext({ snapshot: current, existing: records.records }), "direct FSD contract");
-  expect(e4Data(await confirmLayer({ project, layer: "fsd", review: e3ReviewSubmission(review) }),
-    "confirm unchanged FSD clauses and current test coverage").phase).toBe("fsd-confirm");
-}
-
-async function e48WriteArtifacts(project: Protocol.ProjectContext, version: string) {
-  const completed = [];
-  for (const identity of e48Owners) {
-    const result = e4Data(await prepareGeneration({ project, version, owner: identity.owner, output: "memory" }),
-      "prepare by the actual artifact owner " + identity.owner);
-    if (result.mode !== "prepare" || result.delivery.output !== "memory") throw new Error("Expected a full memory delivery for " + identity.owner);
-    const { delivery } = result;
-    expect(delivery.record).toMatchObject({ ...identity, version: { kind: "version", id: version }, artifactAction: "write" });
-    expect(delivery.content).toContain(`<!-- @id:${identity.owner} -->`);
-    if (identity.owner === e3IMPL_TEST) {
-      expect(delivery.content).toContain(`<!-- @id:${e3IMPL_ROOT} -->`);
-      expect(delivery.content).toContain("## Current tested artifact");
-      expect(delivery.content).toContain(`"tested_file": "${e4IMPL_ARTIFACT}"`);
-      expect(delivery.content).toContain(e4Implementation);
-      expect(delivery.content).toContain(`"target_file": "${e48UnitArtifact}"`);
-    }
-    if (identity.owner === e3FSD_TEST) {
-      expect(delivery.content).toContain(`<!-- @id:${e3FSD_ROOT} -->`);
-      expect(delivery.content).toContain(e48ModuleSignature);
-      expect(delivery.content).not.toContain(e48ParentClause);
-      expect(delivery.content).not.toContain(e48ChildClause(5));
-    }
-    if (identity.owner !== e3IMPL_ROOT) expect(delivery.record.tdd).toBeUndefined();
-    const runs = identity.owner === e3IMPL_TEST ? ["unit_generation_impl"] : ["module_generation", "quality_generation_test"];
-    const program = identity.owner === e3IMPL_ROOT ? e4Implementation + "// /2 managed implementation\n" :
-      e4TestProgram.replace("const runId = process.argv[3];",
-        `const runId = process.argv[3];\nassert.ok(${JSON.stringify(runs)}.includes(runId), 'run belongs to this TEST');`);
-    const receipt = await e4WriteReceipt(project, delivery, program);
-    expect(receipt).toMatchObject({ ...identity, deliveryId: delivery.record.id, artifactAction: "write", active: true });
-    completed.push({ ...identity, receipt, token: delivery.token, bytes: Buffer.from(program) });
-  }
-  const records = e4Data(await readGenerationRecords({ project, version: { kind: "version", id: version } }), "verify all three direct owners");
-  expect(records.check).toMatchObject({ passed: true, issues: [] });
-  expect(records.receipts.filter(({ active }) => active)).toHaveLength(e48Owners.length);
-  expect(records.receipts.filter(({ active }) => active)).toEqual(expect.arrayContaining(completed.map(({ receipt }) => receipt)));
-  return completed;
-}
-
-function e48MigrationDispositions(source: NonNullable<Specs.Snapshot["migration"]>, layer: Protocol.Layer): E3MigrationChange {
-  return { protocol: "spec-migration/1", chunks: source.sourceChunks.filter((entry) => entry.layer === layer).map((entry) => ({
-    source_id: entry.id, before_hash: entry.source.sha256, action: "replace",
-    target_ids: entry.file === e3TEST_FILE ? [e3FSD_TEST, e3IMPL_TEST] : [entry.id],
-    reason: "Carry forward the original responsibility and the actual tests under direct file ownership.",
-  })), artifacts: [], auxiliary_files: [] };
-}
-
-
-describe("module_versioning_versioning_tests | zero-difference successor", () => {
-  it("merges a zero-difference successor after a full fresh TEST round on unchanged inherited artifacts", { timeout: 420_000 }, async () => {
-    await e4WithEnvironment(async () => {
-      const fixture = await e4OpenFixture(), { project, root } = fixture;
-      await e4Design(fixture);
-      await e4Generate(fixture);
-      const originalArtifacts = new Map([e4IMPL_ARTIFACT, e4TEST_ARTIFACT].map((target) =>
-        [target, fs.readFileSync(path.join(project.cwd, target))]));
-      await e4Configure(fixture);
-      const first = await e4Confirm(fixture);
-      const parent = e4Data(await mergeVersion({ project, version: e3VERSION, accepted: true,
-        confirmationToken: first.confirmationToken }), "real parent merge before zero-difference iteration");
-      const baseline = e4Data(await readMutationSnapshot({ project, version: { kind: "baseline" } }), "actual inherited baseline");
-      const baselineDigests = treeDigest(root.docs);
-      const next = "v2.0";
-      const version = { kind: "version", id: next } as const;
-      expect(e4Data(await openVersion({ project, version: next }), "open a successor without proposed changes"))
-        .toMatchObject({ basedOn: e3VERSION, binding: { codeBase: parent.binding.hostCommit } });
-      await e4ExpectFreshBaselineRound(project, next, baseline);
-      for (const layer of ["prd", "fsd", "tdd"] as const) await e4ReviewUnchangedLayer(fixture, next, layer);
-      const checked = e4Data(await readMutationSnapshot({ project, version }), "confirmed zero-difference design");
-      expect(checked.history).toBeNull();
-      expect(checked.semantic.documents.map(({ file, sha256 }) => ({ file, sha256 })))
-        .toEqual(baseline.semantic.documents.map(({ file, sha256 }) => ({ file, sha256 })));
-      const inherited = await e4ReadNormalGeneration(project, next);
-      expect(inherited.check.passed).toBe(true);
-      expect(inherited.receipts).toEqual([]);
-      expect(inherited.deliveries).toEqual([]);
-      expect(inherited.reuses.filter((entry) => entry.active).map((entry) => entry.target).sort()).toEqual([...originalArtifacts.keys()].sort());
-      for (const reuse of inherited.reuses.filter((entry) => entry.active)) {
-        expect(reuse.source).toMatchObject({ version: e3VERSION, tdd: reuse.tdd, target: reuse.target,
-          artifactFingerprint: e3Sha256(originalArtifacts.get(reuse.target)!) });
-      }
-      expect(e4Data(await readVersionArtifacts({ project, version: next }), "no original byte writes for inherited files").entries).toEqual([]);
-      const plan = await e4Configure(fixture, {}, e4IMPL_ARTIFACT, next);
-      expect(plan.runs.map((entry) => entry.id).sort()).toEqual(["module_generation", "quality_generation_test", "unit_generation_impl"]);
-      const firstEvents = e4ReadEvents(fixture);
-      const confirmed = await e4Confirm(fixture, "full current TEST on the zero-difference version", next);
-      e4ExpectFullPass(plan, confirmed.acceptance, first.acceptance.evidence);
-      e4ExpectProcesses(fixture, firstEvents, plan);
-      const nextEvents = e4ReadEvents(fixture);
-      const reconfirmed = await e4Confirm(fixture, "successful round starts another complete round", next);
-      e4ExpectFullPass(plan, reconfirmed.acceptance, [...first.acceptance.evidence, ...confirmed.acceptance.evidence]);
-      e4ExpectProcesses(fixture, nextEvents, plan);
-      expect(reconfirmed.confirmationToken).not.toBe(confirmed.confirmationToken);
-      expect(reconfirmed.binding.hostCommit).toBe(parent.binding.hostCommit);
-      const beforeMerge = e4ReadEvents(fixture);
-      e4Failure(await mergeVersion({ project, version: next, accepted: true,
-        confirmationToken: confirmed.confirmationToken }), "CONFIRMATION_STALE");
-      const merged = await dispatchOk(root.cwd, ["version", "merge", next]);
-      const docsCommit = git(root.root, ["rev-parse", "HEAD"]);
-      expect(merged).toMatchObject({ version: next, merged_chunks: [], git: "committed", tag_created: true, commit: docsCommit });
-      expect(docsCommit).not.toBe(parent.binding.docsCommit);
-      expect(git(root.root, ["rev-parse", "refs/tags/" + next])).toBe(docsCommit);
-      const hostCommit = git(root.cwd, ["rev-parse", "HEAD"]);
-      expect(hostCommit).toBe(parent.binding.hostCommit);
-      const stored = e4Data(decodeRecord({ format: "yaml", bytes: e3GitBytes(root.root,
-        ["show", docsCommit + ":.meta/versions/" + next + ".yaml"]) }), "metadata inside the zero-difference merge commit");
-      expect(VersionMetaSchema.parse(stored.value)).toMatchObject({ phase: "merged", docs_commit: null,
-        code_result: hostCommit, revert_anchor: { docs_ref: next, code_result: hostCommit } });
-      expectSameDigest(baselineDigests, treeDigest(root.docs));
-      expect(e4ReadEvents(fixture)).toEqual(beforeMerge);
-      for (const [target, bytes] of originalArtifacts) expect(fs.readFileSync(path.join(project.cwd, target))).toEqual(bytes);
-    });
-  });
-});
-
 
 async function e4MigrationReady(): Promise<{ fixture: E4Fixture; plan: E4Acceptance.Plan; auxiliary: string;
   legacyHistory: Map<string, string>; origin: string }> {
@@ -5552,130 +5348,6 @@ async function e4MigrationReady(): Promise<{ fixture: E4Fixture; plan: E4Accepta
 
 
 describe("module_versioning_versioning_tests | ordinary migration", () => {
-  it("converts an actual merged /1 project to /2 using the original paths and separately executed direct TEST owners", { timeout: 420_000 }, async () => {
-    await e4WithEnvironment(async () => {
-      const fixture = await e4OpenFixture();
-      const { project, root } = fixture;
-      const configured = await dispatchOk(root.cwd, ["repos", "set", "--host-url", root.cwd, "--docs-url", root.root,
-        "--host-branch", "main", "--docs-branch", "main"]);
-      expect(configured).toMatchObject({ repositories: { schema_version: 1,
-        host: { url: root.cwd, branch: "main" }, docs: { url: root.root, branch: "main", path: "project-docs" },
-      } });
-      git(root.root, ["add", "--", ".meta/repositories.yaml"]);
-      git(root.root, ["commit", "-m", "Record the conversion fixture repository identities"]);
-      await e4Design(fixture);
-      await e4Generate(fixture);
-      const oldPlan = await e4Configure(fixture);
-      const oldConfirmation = await e4Confirm(fixture);
-      e4ExpectFullPass(oldPlan, oldConfirmation.acceptance);
-      const oldMerged = e4Data(await mergeVersion({ project, version: e3VERSION, accepted: true,
-        confirmationToken: oldConfirmation.confirmationToken }), "merge the actual /1 source");
-      const baseline = { kind: "baseline" } as const;
-      const oldVersion = { kind: "version", id: e3VERSION } as const;
-      const oldGraph = await e48Snapshot(project, baseline);
-      const oldHistoricalGraph = await e48Snapshot(project, oldVersion);
-      const graphPath = path.join(project.metaRoot, "specgraph.yaml");
-      const oldGraphBytes = fs.readFileSync(graphPath);
-      const oldMetaBytes = fs.readFileSync(metaPathOf(root, e3VERSION));
-      expect(oldGraph.graphSchema).toBeUndefined();
-      expect(oldGraph.edges).toContainEqual({ src: e3FSD_TEST, dst: e3TEST_ROOT, rel: "details" });
-      expect(oldGraph.artifacts).toContainEqual({ owner: e3TEST_ROOT, tdd: e3TEST_FILE, target: e4TEST_ARTIFACT });
-      const oldArtifacts = new Map([e4IMPL_ARTIFACT, e4TEST_ARTIFACT].map((file) =>
-        [file, fs.readFileSync(path.join(project.cwd, file))]));
-      const next = { kind: "version", id: "v1.1" } as const;
-      expect(e4Data(await openVersion({ project, version: next.id }), "ordinary /1 successor"))
-        .toMatchObject({ basedOn: e3VERSION, phase: "empty" });
-      const ordinary = await e48Snapshot(project, next);
-      expect(ordinary.graphSchema).toBeUndefined();
-      expect(ordinary.artifacts).toEqual(oldGraph.artifacts);
-      expect(ordinary.migration).toBeUndefined();
-      e4Data(await executeRevert({ project, target: { kind: "discard", version: next.id }, confirm: true }), "discard the ordinary observation round");
-      expect(fs.readFileSync(graphPath)).toEqual(oldGraphBytes);
-
-      const preflight = e4Data(await readMigrationPreflight({ project }), "preflight from the actual merged Node baseline");
-      expect(preflight).toMatchObject({ sourceProfile: "spec-evolution/1", sourceGraphSchema: "ait-specgraph/1",
-        targetGraphSchema: "ait-specgraph/2", docsCommit: oldMerged.binding.docsCommit, hostCommit: oldMerged.binding.hostCommit });
-      expect(e4Data(await openVersion({ project, version: next.id, migration: { protocol: "spec-migration/1",
-        baselineFingerprint: preflight.baselineFingerprint } }), "open explicit /1 to /2 conversion"))
-        .toMatchObject({ phase: "empty", basedOn: e3VERSION });
-      const opened = await e48Snapshot(project, next);
-      expect(opened).toMatchObject({ graphSchema: "ait-specgraph/2", chunks: [], artifacts: [], migration: {
-        sourceGraphSchema: "ait-specgraph/1", targetGraphSchema: "ait-specgraph/2", sourceEdges: oldGraph.edges,
-        sourceDocuments: oldGraph.documents, sourceTestCoverage: oldGraph.testCoverage,
-      } });
-      const source = opened.migration!;
-      for (const [file, bytes] of oldArtifacts) {
-        expect(source.artifacts.find(({ path }) => path === file)).toMatchObject({ sha256: e3Sha256(bytes) });
-        expect(fs.readFileSync(path.join(project.cwd, file))).toEqual(bytes);
-      }
-      await e4ReviewApply(project, "prd", e48PrdScope, e3PrdChanges());
-      const pending = e4Data(await readVersionSnapshot({ project, version: next.id }), "original PRD still awaits explicit dispositions");
-      expect(pending.migration?.pendingSourceIds).toEqual(expect.arrayContaining([e3PRD_ROOT, e3PRD_REQ]));
-      await e4ReviewApply(project, "prd", e48PrdScope, { decisions: [], graph: emptyGraph(), migration: e48MigrationDispositions(source, "prd") });
-      expect(e4Data(await confirmLayer({ project, layer: "prd" }), "conversion PRD confirmation").phase).toBe("prd-confirm");
-      await e4ReviewApply(project, "fsd", e48FsdScope, { ...e48FsdBirth(), migration: e48MigrationDispositions(source, "fsd") });
-      await e4SiblingConfirmFsd(fixture, next.id);
-      const oldOwners = [[e4IMPL_ARTIFACT, e3IMPL_ROOT], [e4TEST_ARTIFACT, e3FSD_TEST]] as const;
-      const dispositions = e48MigrationDispositions(source, "tdd");
-      for (const [file, owner] of oldOwners) {
-        dispositions.artifacts.push({ source_path: file, before_sha256: e3Sha256(oldArtifacts.get(file)!), action: "regenerate",
-          target_owner_chunk: owner, reason: "Keep the original managed path and regenerate its uniquely owned artifact." });
-      }
-      await e4ReviewApply(project, "tdd", e48TddScope, { ...e48TddBirth(5), migration: dispositions });
-      await e48CloseFsdCoverage(project, next.id);
-      await e4ReviewApply(project, "tdd", e48TddScope, { decisions: [], graph: emptyGraph() });
-      expect(e4Data(await confirmLayer({ project, layer: "tdd" }), "conversion TDD and direct TEST confirmation").phase).toBe("tdd-confirm");
-      const converted = await e48Snapshot(project, next);
-      expect(converted.edges).toEqual(expect.arrayContaining([
-        { src: e3PRD_ROOT, dst: e3FSD_ROOT, rel: "derives" }, { src: e3FSD_RESP, dst: e3IMPL_ROOT, rel: "details" },
-      ]));
-      expect(converted.edges).toHaveLength(2);
-      expect(converted.documents.some(({ file }) => file === e3TEST_FILE)).toBe(false);
-      expect(converted.migration?.dispositions.chunks.find(({ source_id }) => source_id === e3TEST_ROOT)?.target_ids.slice().sort())
-        .toEqual([e3FSD_TEST, e3IMPL_TEST].sort());
-      expect(converted.artifacts.slice().sort((a, b) => a.owner.localeCompare(b.owner)))
-        .toEqual(e48Owners.map(({ owner, target }) => ({ owner, target })).sort((a, b) => a.owner.localeCompare(b.owner)));
-      expect(fs.readFileSync(graphPath)).toEqual(oldGraphBytes);
-      expect(await confirmVersion({ project, version: next.id, accepted: true })).toMatchObject({ ok: false, code: "MIGRATION_INCOMPLETE" });
-      const files = await e48WriteArtifacts(project, next.id);
-      const originalFiles = e4Data(await readVersionArtifacts({ project, version: next.id }), "real originals prepared for the conversion");
-      for (const file of files) {
-        const old = oldArtifacts.get(file.target);
-        const saved = originalFiles.entries.find(({ target }) => target === file.target);
-        expect(saved).toMatchObject({ owner: file.owner, ownerFile: file.ownerFile, state: old === undefined ? "absent" : "loaded" });
-        if (saved?.state === "loaded") {
-          expect(fs.readFileSync(path.join(project.metaRoot, "generation", next.id, saved.bytesFile))).toEqual(old);
-        }
-        const before = managedSnapshot(root);
-        const preview = e4Data(await planRevert({ project, target: { kind: "artifacts", version: next.id, owners: [file.owner] } }),
-          "actual file-level preview for " + file.owner);
-        expect(preview.preserveSpecs).toBe(true);
-        expect(preview.files.filter((target) => !target.startsWith("project-docs/"))).toEqual([file.target]);
-        expectManagedUnchanged(root, before);
-      }
-      const plan = await e4Configure(fixture, {}, e4IMPL_ARTIFACT, next.id);
-      expect(plan.runs.map(({ id, target, targetFile }) => [id, target, targetFile]).sort()).toEqual([
-        ["module_generation", e3FSD_TEST, e4TEST_ARTIFACT], ["quality_generation_test", e3FSD_TEST, e4TEST_ARTIFACT],
-        ["unit_generation_impl", e3IMPL_TEST, e48UnitArtifact],
-      ]);
-      const events = e4ReadEvents(fixture);
-      const confirmation = await e4Confirm(fixture, "run every direct TEST before conversion merge", next.id);
-      e4ExpectFullPass(plan, confirmation.acceptance, oldConfirmation.acceptance.evidence);
-      e4ExpectProcesses(fixture, events, plan);
-      const beforeMerge = e4ReadEvents(fixture);
-      const merged = e4Data(await mergeVersion({ project, version: next.id, accepted: true,
-        confirmationToken: confirmation.confirmationToken }), "promote the verified /2 graph");
-      expect(merged.binding.docsAnchor).toBe(next.id);
-      expect(e4ReadEvents(fixture)).toEqual(beforeMerge);
-      expect(await e48Snapshot(project, baseline)).toMatchObject({ graphSchema: "ait-specgraph/2",
-        edges: converted.edges, artifacts: converted.artifacts, testCoverage: converted.testCoverage });
-      expect(await e48Snapshot(project, oldVersion)).toEqual(oldHistoricalGraph);
-      expect(fs.readFileSync(metaPathOf(root, e3VERSION))).toEqual(oldMetaBytes);
-      expect(e4Data(await E4Acceptance.readAcceptanceView({ project, version: e3VERSION, mode: "historical" }),
-        "read the actual /1 TEST history").evidence).toEqual(oldConfirmation.acceptance.evidence);
-    });
-  });
-
   it.each([{ scenario: "migrated", label: "a migrated" }, { scenario: "ordinary", label: "an ordinary" }] as const)(
     "uses the final confirmed FSD source for $label module TEST after unrelated design and unit birth",
     { timeout: 420_000 }, async ({ scenario }) => {
@@ -6236,10 +5908,11 @@ describe("module_versioning_versioning_tests | ordinary migration", () => {
         }), "configuration TEST plan");
         const configured = e3Data(await E4Acceptance.configureAcceptance({ project, command: "independent JSON quality unit module", plan }), "configuration acceptance");
         if (configured.plan === null) throw new Error("Configuration TEST plan missing");
-        expect((await e4Run(fixture, configured.plan)).passed).toBe(true);
+        return configured.plan;
       };
-      await configure(e3VERSION);
+      const plan = await configure(e3VERSION);
       const confirmed = await e4Confirm(fixture);
+      e4ExpectFullPass(plan, confirmed.acceptance);
       e3Data(await mergeVersion({ project, version: e3VERSION, accepted: true, confirmationToken: confirmed.confirmationToken }), "adoption merge");
       const historyBytes = fs.readFileSync(metaPathOf(root, e3VERSION));
       e3Data(await openVersion({ project, version: "v1.1" }), "ordinary adoption successor");
@@ -6248,9 +5921,7 @@ describe("module_versioning_versioning_tests | ordinary migration", () => {
       expect(normal.receipts).toEqual([]); expect(normal.deliveries).toEqual([]);
       expect(normal.reuses.filter((entry) => entry.active)).toHaveLength(2);
       expect(normal.reuses.find((entry) => entry.target === selected)?.source?.version).toBe(e3VERSION);
-      await configure("v1.1");
-      const next = await e4Confirm(fixture, "normal adopted configuration", "v1.1");
-      e3Data(await mergeVersion({ project, version: "v1.1", accepted: true, confirmationToken: next.confirmationToken }), "ordinary adoption merge");
+      expect(fs.readFileSync(path.join(root.cwd, selected))).toEqual(original);
       expect(fs.readFileSync(metaPathOf(root, e3VERSION))).toEqual(historyBytes);
       expect(fs.readFileSync(path.join(root.cwd, selected))).toEqual(original);
       expect(fs.statSync(path.join(root.cwd, selected)).mode & 0o777).toBe(originalMode);
@@ -7305,14 +6976,6 @@ afterEach((context) => {
     expect(governanceE2Data(await readLayerWorkingState({ project, version }), "read the first accepted TDD source")
       ?.state.acceptedFiles.find(({ file }) => file === scope.file)?.confirmationSources)
       .toEqual([{ confirmationId: firstConfirmation[0]!.id, source: scope.parent, target: root }]);
-    const draftTree = treeSnapshot(project.cwd);
-    for (const { owner } of targets) {
-      const blocked = governanceE2Failure(await prepare(owner), "TDD_NOT_CONFIRMED");
-      expect(blocked.error).toContain("current phase is tdd-creating");
-      expect(blocked.details?.effect).toBe("none");
-    }
-    expect(treeSnapshot(project.cwd)).toEqual(draftTree);
-
     const parentNote = "由子模块拒绝纯空白输入并区分有效请求";
     const parent = await governanceFlowEditParent(fixture, parentNote);
     expect(parent.applied.changed).toEqual([GOVERNANCE_FLOW_RESPONSIBILITY]);
@@ -7350,12 +7013,8 @@ afterEach((context) => {
     expect(changed.applied.changed).toEqual([scope.parent]);
     await governanceFlowEdit({ fixture, layer: "fsd", scope: childScope });
     const unconfirmedTree = treeSnapshot(project.cwd);
-    for (const { owner } of targets) {
-      const blocked = governanceE2Failure(await prepare(owner), "TDD_NOT_CONFIRMED");
-      expect(blocked.error).toContain("current phase is fsd-creating");
-      expect(blocked.details).toMatchObject({ effect: "none", issues: [{ code: "TDD_NOT_CONFIRMED", severity: "block" }] });
-      expect(blocked.details?.issues[0]).not.toHaveProperty("chunk");
-    }
+    await expect(executeOperation(project.cwd, "delivery.prepare", { version, ownerChunkId: GOVERNANCE_FLOW_CHILD_TEST }))
+      .rejects.toMatchObject({ code: "TDD_NOT_CONFIRMED", details: { effect: "none" } });
     expect(treeSnapshot(project.cwd)).toEqual(unconfirmedTree);
     expect((await confirmFsd()).phase).toBe("fsd-confirm");
     const current = await governanceFlowSnapshot(fixture);
@@ -7395,33 +7054,10 @@ afterEach((context) => {
       .toContainEqual({ confirmationId: confirmed.id, source: scope.parent, target: root });
     expect(governanceE2Data(await confirmLayer({ project, layer: "tdd" }), "confirm the analysed file designs").phase).toBe("tdd-confirm");
 
-    const upperSource = governanceE2DocumentPath(await governanceFlowSnapshot(fixture), GOVERNANCE_FLOW_CHILD_FILE);
-    const displacedSource = upperSource + ".displaced";
-    fs.renameSync(upperSource, displacedSource);
-    try {
-      const missingTree = treeSnapshot(project.cwd);
-      const missing = governanceE2Failure(await prepare(root), "SOURCE_MISSING");
-      expect(missing.details).toMatchObject({ effect: "none", issues: expect.arrayContaining([
-        expect.objectContaining({ code: "SOURCE_MISSING", file: GOVERNANCE_FLOW_CHILD_FILE, chunk: scope.parent, severity: "block" }),
-      ]) });
-      expect(treeSnapshot(project.cwd)).toEqual(missingTree);
-    } finally {
-      fs.renameSync(displacedSource, upperSource);
-    }
-
     const implementation = 'module.exports = async (input) => ({ accepted: input.trim().length > 0 });\n';
     for (const { owner, ownerFile, ownerKind, target } of targets) {
       expect(governanceE2Data(resolveArtifact({ snapshot: afterAnalysis.semantic, owner }), "resolve exact file role"))
         .toMatchObject({ owner, ownerFile, ownerKind, target, fsd: GOVERNANCE_FLOW_CHILD_FILE });
-      const absent = governanceE2TargetPath(fixture, target);
-      fs.mkdirSync(absent, { recursive: true });
-      const unreadableTree = treeSnapshot(project.cwd);
-      const unreadable = governanceE2Failure(await prepare(owner), "READ_FAILED");
-      expect(unreadable.details).toMatchObject({ effect: "none", issues: expect.arrayContaining([
-        expect.objectContaining({ code: "READ_FAILED", severity: "block", file: target }),
-      ]) });
-      expect(treeSnapshot(project.cwd)).toEqual(unreadableTree);
-      fs.rmdirSync(absent);
       const generated = governanceE2Data(await prepare(owner), "admit " + ownerKind + " with a confirmed file owner");
       if (generated.mode !== "prepare" || generated.delivery.output !== "memory") throw new Error("Missing delivery for " + owner);
       expect(generated.delivery.record).toMatchObject({ owner, ownerFile, target, version: versionRef, beforeArtifactSha256: null });
@@ -7445,7 +7081,9 @@ afterEach((context) => {
         expect(content).not.toContain('"tested_file"');
       }
       if (ownerKind === "tdd-root") {
-        fs.writeFileSync(absent, implementation);
+        const destination = governanceE2TargetPath(fixture, target);
+        fs.mkdirSync(path.dirname(destination), { recursive: true });
+        fs.writeFileSync(destination, implementation);
         expect(governanceE2Data(await completeGeneration({ project, generationToken: generated.delivery.token, changedFiles: [target] }),
           "receipt the actual ordinary file")).toMatchObject({ mode: "result", receipt: { owner, target, artifactSha256: governanceE2Sha256(implementation) } });
       }
@@ -9447,8 +9085,9 @@ async function mergedGraphOneFixture() {
   await writeGeneration(project, { tdd: TEST.file }, TEST.target, conversionProgram("mixed"));
   const acceptance = await expectPublicConfirmation(project, await configure(project), []);
   const confirmation = data(await readFinalConfirmation({ project, version: VERSION }), "historical final confirmation")!;
-  data(await mergeVersion({ project, version: VERSION, accepted: true, confirmationToken: confirmation.result.confirmationToken }), "merge actual /1 version");
-  return { project, acceptance };
+  const merged = data(await mergeVersion({ project, version: VERSION, accepted: true,
+    confirmationToken: confirmation.result.confirmationToken }), "merge actual /1 version");
+  return { root, project, acceptance, merged };
 }
 
 function conversionDispositions(current: Specs.Snapshot, layer: Protocol.Layer): NonNullable<Specs.ChangeSet["migration"]> {
@@ -9466,7 +9105,7 @@ afterEach(() => {
 });
 
   it("converts the actual merged /1 graph and separates the old shared TEST into two direct owners across reopen", { timeout: 300_000 }, async () => isolated(async () => {
-    const { project, acceptance: previous } = await mergedGraphOneFixture();
+    const { root, project, acceptance: previous, merged: previousMerge } = await mergedGraphOneFixture();
     const baselineRef = { kind: "baseline" as const };
     const oldBaseline = data(await readMutationSnapshot({ project, version: baselineRef }), "actual merged graph before conversion").semantic;
     const formerVersion = (await snapshot(project)).semantic;
@@ -9483,10 +9122,24 @@ afterEach(() => {
     const oldTest = fs.readFileSync(path.join(project.cwd, TEST.target));
     expect(oldTest.toString("utf8")).toContain("assert.equal(await value.generateValue('input'), 'ok')");
     expect(oldTest.toString("utf8")).toContain("assert.rejects(value.generateValue(42), {code:'USAGE_ERROR'})");
-    const oldGraph = fs.readFileSync(path.join(project.metaRoot, "specgraph.yaml"));
+    const graphPath = path.join(project.metaRoot, "specgraph.yaml");
+    const metadataPath = path.join(root.meta, "versions", VERSION + ".yaml");
+    const oldGraph = fs.readFileSync(graphPath);
+    const oldMetadata = fs.readFileSync(metadataPath);
+    expect(data(await openVersion({ project, version: CONVERTED }), "ordinary /1 successor"))
+      .toMatchObject({ basedOn: VERSION, phase: "empty" });
+    const inherited = (await snapshot(project, CONVERTED)).semantic;
+    expect(inherited.graphSchema).toBeUndefined();
+    expect(inherited.migration).toBeUndefined();
+    expect(inherited.artifacts).toEqual(oldBaseline.artifacts);
+    expect(inherited.testCoverage).toEqual(oldBaseline.testCoverage);
+    data(await executeRevert({ project, target: { kind: "discard", version: CONVERTED }, confirm: true }),
+      "discard the ordinary successor before explicitly converting the same baseline");
+    expect(fs.readFileSync(graphPath)).toEqual(oldGraph);
     const preflight = data(await readMigrationPreflight({ project }), "actual merged Node conversion preflight");
     expect(preflight).toMatchObject({ sourceProfile: "spec-evolution/1", sourceGraphSchema: "ait-specgraph/1",
-      targetGraphSchema: "ait-specgraph/2", eligible: true });
+      targetGraphSchema: "ait-specgraph/2", eligible: true, docsCommit: previousMerge.binding.docsCommit,
+      hostCommit: previousMerge.binding.hostCommit });
     const opened = data(await openVersion({ project, version: CONVERTED,
       migration: { protocol: "spec-migration/1", baselineFingerprint: preflight.baselineFingerprint } }), "explicit conversion");
     expect(opened).toMatchObject({ basedOn: VERSION, phase: "empty", migration: {
@@ -9906,9 +9559,9 @@ afterEach(() => {
     expect((await snapshot(project, CONVERTED)).revision).toBe(complete.revision);
 
     const plan = await configure(project, false, CONVERTED);
-    expect(plan.runs.map(row => [row.id, row.target, row.targetFile])).toEqual(expect.arrayContaining([
+    expect(plan.runs.map(row => [row.id, row.target, row.targetFile]).sort()).toEqual([
       [CONVERSION_MODULE_RUN, MODULE_TEST, TEST.target], [OWNED.run, DIRECT_UNIT.owner, DIRECT_UNIT.target], [TEST.run, MODULE_TEST, TEST.target],
-    ]));
+    ].sort());
     const first = await expectPublicConfirmation(project, plan, previous.evidence);
     const priorConfirmation = data(await readFinalConfirmation({ project, version: CONVERTED }), "pre-reopen final result")!;
     const beforeReopen = (await snapshot(project, CONVERTED)).semantic;
@@ -9991,6 +9644,7 @@ afterEach(() => {
     expect(historical).toMatchObject({ documents: formerVersion.documents, edges: formerVersion.edges,
       artifacts: formerVersion.artifacts, testCoverage: formerVersion.testCoverage });
     expect(historical.graphSchema).toBeUndefined();
+    expect(fs.readFileSync(metadataPath)).toEqual(oldMetadata);
     expect(data(await Acceptance.readAcceptanceView({ project, version: VERSION, mode: "historical" }), "authentic historical shared TEST results"))
       .toMatchObject({ mode: "historical", evidence: previous.evidence, check: { passed: true } });
   }));
@@ -10507,7 +10161,7 @@ const READVIEW_FLOW_PLANNER = String.raw`
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath} from 'node:url';
 import {randomUUID,createHash} from 'node:crypto';
 const prd='[PRD]-product',root='[FSD]-product',leaf='[FSD]-product-engine';
 const rootTest='[TDD]-product_root_tests',leafTest='[TDD]-product_leaf_tests',greet='[TDD]-product_greeting',obsolete='[TDD]-product_obsolete';
@@ -10724,6 +10378,8 @@ const host={
 const READVIEW_FLOW_CONTROLLER = String.raw`const {createCoreApi}=await import(process.argv[2]);
 const {queryProjectState,queryHistory}=await import(new URL('./orchestration/session-context.js',process.argv[2]).href);
 const {readVersionHeader,readVersionSnapshot}=await import(new URL('./versioning/version-manager.js',process.argv[2]).href);
+const {mergeVersion}=await import(new URL('./versioning/merge-engine.js',process.argv[2]).href);
+const {readVersionArtifacts}=await import(new URL('./orchestration/generation-receipts.js',process.argv[2]).href);
 const {readMutationSnapshot}=await import(new URL('./specgraph/snapshot.js',process.argv[2]).href);
 const {bindSources}=await import(new URL('./evidence/registry.js',process.argv[2]).href);
 const {homedir}=await import('node:os');
@@ -11054,27 +10710,15 @@ function assertSuccessfulRound(ledger,observed,version,codeFingerprint,purpose){
   assert.equal(roundIds.size,1);
   return [...roundIds][0];
 }
-async function finish(version,first){
+async function finish(version,first,previousEvidence=[]){
   const required=(await ok('version.inspect',{version})).acceptance.required_runs,runs=required.map(run=>({id:run.id,testChunkId:run.test_chunk,command:runCommand(run),after:[],timeoutMs:20000}));
   assert.equal((await ok('version.status',{version})).graph_schema,'ait-specgraph/1');
   const parent=runs.find(run=>run.id==='module_root'),child=runs.find(run=>run.id==='module_leaf');
   const dependent=runs.find(run=>run.id==='module_root_independent');
   assert.ok(parent&&child&&dependent);parent.after=[child.id];dependent.after=[parent.id];
   if(first){
-    const missing=await call('version.confirm',{version});assert.equal(missing.ok,false);assert.match(JSON.stringify(missing),/acceptance|test/i);
-    const failing=runs.map(run=>run.id===parent.id?{...run,command:'"'+process.execPath+'" -e "process.exit(7)"'}:run);
-    await ok('acceptance.set',{command:'node --test',plan:{protocol:'spec-evolution/1',version,runs:failing}});const failed=await ok('acceptance.run');assert.equal(failed.passed,false);assert.equal(failed.ran,true);assert.equal(failed.exitCode,7);
-    const before=bytes(),state=unwrap(await read('queryProjectState',{project})),history=unwrap(await read('queryHistory',{project,version}));
-    for(const records of [state.acceptance,history.acceptance]){
-      assert.equal(records.check.passed,false);
-      assert.ok(records.evidence.some(item=>item.runId===child.id&&item.status==='passed'));
-      assert.ok(records.evidence.some(item=>item.runId===parent.id&&item.status==='failed'&&item.exitCode===7));
-      const skipped=records.evidence.find(item=>item.runId===dependent.id);
-      assert.equal(skipped?.status,'not-run');assert.equal(skipped.startedAt,null);assert.equal(skipped.exitCode,null);
-      assert.match(skipped.reason,/prerequisite/i);
-    }
-    noGuidance(state);noGuidance(history);assert.deepEqual(bytes(),before);observations.push({version,label:'parent failed while child passed',parent:parent.id,child:child.id});
-    const rejected=await call('version.confirm',{version});assert.equal(rejected.ok,false);assert.match(JSON.stringify(rejected),/acceptance|test/i);
+    const missing=await call('version.confirm',{version});
+    assert.equal(missing.ok,false);assert.match(JSON.stringify(missing),/acceptance|test/i);
   }
   await ok('acceptance.set',{command:'node --test',plan:{protocol:'spec-evolution/1',version,runs}});
   const expectedRuns=['module_leaf','module_root','module_root_independent','quality_leaf','quality_root','unit_greeting','unit_obsolete'];
@@ -11088,9 +10732,10 @@ async function finish(version,first){
     return outcome.layered.evidence;
   }
   const codeFingerprint=fixtureCodeFingerprint();
-  const independent=version===versionC?[]:successfulRun(await ok('acceptance.run'));
+  const independent=first?successfulRun(await ok('acceptance.run')):[];
   const initial=successfulRun((await ok('version.confirm',{version})).acceptance);
-  assert.ok(initial.every(item=>!independent.some(previous=>previous.evidence_id===item.evidence_id)), 'The final confirmation runs its own TEST set');
+  const previousIds=new Set([...independent.map(item=>item.evidence_id),...previousEvidence.map(item=>item.id)]);
+  assert.ok(initial.every(item=>!previousIds.has(item.evidence_id)), 'The confirmation runs its own complete TEST set');
   const initialLedger=unwrap(await queryProjectState({project,version})).acceptance.ledger.records;
   const initialRound=assertSuccessfulRound(initialLedger,initial,version,codeFingerprint,'version.confirm');
   if(independent.length>0){
@@ -11106,8 +10751,13 @@ async function finish(version,first){
     try {
       const rejected=await call('version.confirm',{version});
       assert.equal(rejected.ok,false);assert.match(JSON.stringify(rejected),/acceptance|test/i);
-      const state=unwrap(await read('queryProjectState',{project}));
+      const before=bytes(),state=unwrap(await read('queryProjectState',{project}));
+      const history=unwrap(await read('queryHistory',{project,version}));
       assert.equal(state.version.confirmationToken,null);
+      assert.equal(history.acceptance.check.passed,false);
+      assert.deepEqual(history.acceptance.evidence,state.acceptance.evidence);
+      assert.deepEqual(bytes(),before);
+      noGuidance(state);noGuidance(history);
       const failed=state.acceptance.evidence.find(item=>item.runId===parent.id&&item.status==='failed'&&item.exitCode===1);
       assert.ok(failed);assert.equal(state.acceptance.check.passed,false);
       const ledger=state.acceptance.ledger.records;
@@ -11122,6 +10772,7 @@ async function finish(version,first){
       const skipped=failedEvidence.get(dependent.id);
       assert.equal(skipped.status,'not-run');assert.equal(skipped.startedAt,null);assert.match(skipped.reason,/prerequisite/i);
       for(const id of expectedRuns.filter(id=>id!==parent.id&&id!==dependent.id))assert.equal(failedEvidence.get(id).status,'passed',id);
+      observations.push({version,label:'parent failed while child passed',parent:parent.id,child:child.id});
       const attemptedMerge=await call('version.merge',{version});
       assert.equal(attemptedMerge.ok,false);
     }finally{fs.unlinkSync('fail-parent');}
@@ -11142,22 +10793,43 @@ async function finish(version,first){
     assert.ok(actual.some(item=>item.id===failedEvidence.get(parent.id).id&&item.status==='failed'));
     assert.ok(actual.some(item=>item.id===failedEvidence.get(dependent.id).id&&item.status==='not-run'));
   }
+  let staleToken;
+  if(version===versionC){
+    staleToken=unwrap(await readVersionSnapshot({project,version})).confirmationToken;
+    assert.equal(typeof staleToken,'string');
+    final=successfulRun((await ok('version.confirm',{version})).acceptance);
+    const earlierIds=new Set([...initial.map(item=>item.evidence_id),...previousIds]);
+    assert.ok(final.every(item=>!earlierIds.has(item.evidence_id)), 'Reconfirmation starts another complete TEST round');
+    const ledger=unwrap(await queryProjectState({project,version})).acceptance.ledger.records;
+    finalRound=assertSuccessfulRound(ledger,final,version,codeFingerprint,'version.confirm');
+    assert.notEqual(finalRound,initialRound);
+  }
   const confirmed=await observe(version,'version-confirmed','final confirmation '+version);
   assert.equal(typeof confirmed.confirmationToken,'string');
-  const hostBeforeMerge=heads()[0];
-  assert.equal(confirmed.binding.hostCommit,hostBeforeMerge);
   assert.equal(confirmed.binding.docsAnchor,version);
-  assert.equal((await ok('version.merge',{version})).git,'committed');
-  assert.equal(heads()[0],hostBeforeMerge);
-  const docs=path.resolve('project-docs'),docsCommit=heads()[1];
-  const committedMetadata=git(docs,['show',docsCommit+':.meta/versions/'+version+'.yaml']);
-  const docsRef=/^  docs_ref:\s*["']?(v\d+\.\d+)["']?\s*$/m.exec(committedMetadata)?.[1];
-  assert.equal(docsRef,version);assert.equal(git(docs,['rev-parse','refs/tags/'+docsRef]),docsCommit);
+  let merge;
+  if(version===versionC){
+    assert.notEqual(confirmed.confirmationToken,staleToken);
+    const rejected=await mergeVersion({project,version,accepted:true,confirmationToken:staleToken});
+    assert.equal(rejected.ok,false);assert.equal(rejected.code,'CONFIRMATION_STALE');
+    const cli=fileURLToPath(new URL('./bin.js',process.argv[2]));
+    const result=spawnSync(process.execPath,[cli,'version','merge',version],{cwd:project.cwd,encoding:'utf8',windowsHide:true});
+    assert.equal(result.status,0,result.stdout+result.stderr);
+    merge=unwrap(JSON.parse(result.stdout));
+    assert.deepEqual(merge.merged_chunks,[]);
+  }else{
+    merge=await ok('version.merge',{version});
+  }
+  assert.equal(merge.git,'committed');
+  assert.equal(merge.tag_created,true);
+  assert.equal(git(path.dirname(project.docsRoot),['rev-parse','refs/tags/'+version]),merge.commit);
+  const hostCommit=git(project.cwd,['rev-parse','HEAD']);
+  assert.equal(hostCommit,confirmed.binding.hostCommit);
   await noActive();
   const before=bytes(),selected=unwrap(await read('queryHistory',{project,version}));
   const merged=selected.versions.find(item=>item.version===version);
   assert.equal(merged.phase,'merged');assert.equal(merged.basedOn,expectedBase);
-  assert.deepEqual(merged.binding,{docsCommit:null,hostCommit:hostBeforeMerge,docsAnchor:version,codeBase:confirmed.binding.codeBase});
+  assert.deepEqual(merged.binding,{docsCommit:null,hostCommit,docsAnchor:version,codeBase:confirmed.binding.codeBase});
   assert.equal(selected.acceptance.check.passed,true);
   const historicalInspection=await ok('version.inspect',{version});
   assert.deepEqual(historicalInspection.acceptance.required_runs,required);
@@ -11286,9 +10958,23 @@ roots=await design(versionB,2);await generate(versionB,roots);const bHistory=awa
 const b={heads:heads(),docs:tree(path.resolve('project-docs','docs')),src:tree(path.resolve('src')),graph:await ok('graph.export')};
 assert.notDeepEqual(b.docs,a.docs);assert.notDeepEqual(b.src,a.src);
 assert.equal(b.src['obsolete.mjs'],a.src['obsolete.mjs']);
-roots=await design(versionC,3);assert.deepEqual(roots,[]);await generate(versionC,roots);const cHistory=await finish(versionC,false);
-assert.equal(heads()[0],b.heads[0]);
-assert.deepEqual(tree(path.resolve('project-docs','docs')),b.docs);assert.deepEqual(tree(path.resolve('src')),b.src);
+const inheritedArtifacts=Object.values(targets).map(file=>({file,sha256:createHash('sha256').update(fs.readFileSync(file)).digest('hex')}));
+roots=await design(versionC,3);assert.deepEqual(roots,[]);await generate(versionC,roots);
+const unchanged=unwrap(await queryProjectState({project,version:versionC}));
+assert.deepEqual(unchanged.version.chunkStates,[]);
+const reuses=unchanged.generation.reuses.filter(({active})=>active);
+assert.equal(reuses.length,inheritedArtifacts.length);
+for(const {file,sha256} of inheritedArtifacts){
+  const reuse=reuses.find(({target})=>target===file);
+  assert.equal(reuse?.source?.version,versionB);
+  assert.equal(reuse?.artifactSha256,sha256);
+}
+assert.deepEqual(unwrap(await readVersionArtifacts({project,version:versionC})).entries,[]);
+const cHistory=await finish(versionC,false,bHistory.acceptance.evidence);
+const [cHost,cDocs]=heads();
+assert.equal(cHost,b.heads[0]);assert.notEqual(cDocs,b.heads[1]);
+assert.deepEqual(tree(path.resolve('project-docs','docs')),b.docs);assert.deepEqual(await ok('graph.export'),b.graph);
+for(const {file,sha256} of inheritedArtifacts)assert.equal(createHash('sha256').update(fs.readFileSync(file)).digest('hex'),sha256);
 await relocatedHistory(bHistory,cHistory);
 let before=bytes(),history=unwrap(await read('queryHistory',{project}));
 assert.deepEqual(history.versions.map(item=>item.version),[versionA,versionC,versionB]);

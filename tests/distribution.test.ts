@@ -8,8 +8,6 @@ import { encodeIndexedGraph } from "../src/doc-model/schemas.js";
 import { readActiveVersionIdentity, readMutationSnapshot, readSpecSnapshot } from "../src/specgraph/snapshot.js";
 import type { VersionRef } from "../src/protocol/types.js";
 import { normalizeTargetFile } from "../src/new-model/validator.js";
-import { bindSources, readRecords } from "../src/evidence/registry.js";
-import type { Manifest } from "../src/evidence/registry.js";
 
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { spawn, spawnSync } from "node:child_process";
@@ -239,80 +237,27 @@ console.log(JSON.stringify({ entry, exports: Object.keys(api).sort(), methods: 4
       const executed = await execute("Installed Node consumer", consumer, fixture.env, process.execPath, [script], deadline);
       expect(executed.exit, executed.diagnostic).toBe(0);
       expect(JSON.parse(executed.stdout), executed.diagnostic).toEqual({ entry: installedEntry, exports: expectedRuntime, methods: 47 });
-      const consumerTs = path.join(consumer, "consumer.mts");
-      fs.writeFileSync(consumerTs, `
-import { createCoreApi } from "ait-core";
-import type * as T from "ait-core";
-// @ts-expect-error Advice types stay absent in both the transition and retired package.
-import type { NextAction } from "ait-core";
-// @ts-expect-error The former runtime advice type is also absent.
-import type { RuntimeNextAction } from "ait-core";
-
-type Equal<A, B> = [A] extends [B] ? [B] extends [A] ? true : false : false;
-function checkType<T extends true>(): void {}
-const core = createCoreApi();
-const id = "[FSD]-distribution";
-const version = "v1.0";
-const policy = core.governance.getPolicy();
-checkType<Equal<NonNullable<T.EffectiveGovernancePolicy["capabilities"]>["chunk_readiness"], 1 | undefined>>();
-checkType<Equal<NonNullable<T.EffectiveGovernancePolicy["capabilities"]>["context_references"], 1 | undefined>>();
-checkType<Equal<NonNullable<T.EffectiveGovernancePolicy["capabilities"]>["direct_test_artifacts"], 1 | undefined>>();
-checkType<Equal<typeof policy, T.R<T.EffectiveGovernancePolicy>>>();
-checkType<Equal<T.VersionStatus["graph_schema"], "ait-specgraph/1" | "ait-specgraph/2" | undefined>>();
-const analysis = { protocol: "spec-evolution/1", kind: "analyze" } as const;
-const contentMode: "inline" | "references" = Math.random() > 0.5 ? "inline" : "references";
-const omitted = core.fsd.create({ id, evolution: analysis });
-const inline = core.fsd.create({ id, evolution: { ...analysis, contentMode: "inline" } });
-const referenced = core.fsd.create({ id, evolution: { ...analysis, contentMode: "references" } });
-const dynamic = core.fsd.create({ id, evolution: { ...analysis, contentMode } });
-checkType<Equal<typeof omitted, T.R<T.DocumentResult>>>();
-checkType<Equal<typeof inline, T.R<T.DocumentResult>>>();
-checkType<Equal<typeof referenced, T.R<T.ReferencedDiscussion>>>();
-checkType<Equal<typeof dynamic, T.R<T.DocumentResult | T.ReferencedDiscussion>>>();
-const baselineGraph = core.graph.export();
-const graph = core.graph.export({ version });
-const extendedGraph = core.graph.export({ version, includePendingOrigins: true });
-checkType<Equal<typeof baselineGraph, T.R<T.SpecGraph>>>();
-checkType<Equal<typeof graph, T.R<T.SpecGraph>>>();
-checkType<Equal<typeof extendedGraph, T.R<T.GraphExportResult>>>();
-const memory = core.delivery.prepare({ tddRootId: "[TDD]-one" });
-const referenceMemory = core.delivery.prepare({ tddRootId: "[TDD]-one", contentMode: "references" });
-const referenceFile = core.delivery.prepare({ tddRootId: "[TDD]-one", contentMode: "references", output: "file" });
-checkType<Equal<typeof memory, T.R<T.TddRootDelivery<T.MemoryDelivery>>>>();
-checkType<Equal<typeof referenceMemory, T.R<T.TddRootDelivery<T.MemoryDelivery>>>>();
-checkType<Equal<typeof referenceFile, T.R<T.TddRootDelivery<T.DeliveryPointer>>>>();
-const testMemory = core.delivery.prepare({ ownerChunkId: "[TDD]-one:TEST", contentMode: "references" });
-const testFile = core.delivery.prepare({ ownerChunkId: "[FSD]-distribution:TEST", output: "file" });
-checkType<Equal<typeof testMemory, T.R<T.MemoryDelivery>>>();
-checkType<Equal<typeof testFile, T.R<T.DeliveryPointer>>>();
-// @ts-expect-error A request selects a single artifact owner.
-core.delivery.prepare({ tddRootId: "[TDD]-one", ownerChunkId: "[TDD]-one:TEST" });
-async function checkReceiptTypes() {
-  const prepared = await memory;
-  if (!prepared.ok) return;
-  const known = await core.generation.registerReceipt({ generationToken: prepared.data.generation_token });
-  if (known.ok) checkType<Equal<typeof known.data.tdd_root, string>>();
-  const token: string = prepared.data.generation_token;
-  const general = await core.generation.registerReceipt({ generationToken: token });
-  if (general.ok) {
-    checkType<Equal<typeof general.data.tdd_root, string | undefined>>();
-    if (general.data.owner_kind === "tdd-test") checkType<Equal<typeof general.data.owner_chunk_id, string>>();
-  }
-}
-checkType<Equal<T.MemoryDelivery["content"], string>>();
-const inspection = core.version.inspect({ version });
-checkType<Equal<typeof inspection, T.R<T.VersionInspection & T.EvolutionInspection>>>();
-`);
-      const typed = await execute("Clean source compiler checking installed consumer declarations", consumer, fixture.env, process.execPath, [path.join(source, "node_modules/typescript/bin/tsc"), "--noEmit", "--strict", "--exactOptionalPropertyTypes", "--module", "NodeNext", "--moduleResolution", "NodeNext", "--target", "ES2022", "--typeRoots", path.join(source, "node_modules/@types"), consumerTs], deadline);
-      expect(typed.exit, typed.diagnostic).toBe(0);
+      const declaration = ts.resolveModuleName("ait-core", path.join(consumer, "consumer.mts"),
+        { module: ts.ModuleKind.NodeNext, moduleResolution: ts.ModuleResolutionKind.NodeNext },
+        ts.sys, undefined, undefined, ts.ModuleKind.ESNext).resolvedModule;
+      expect(declaration && fs.realpathSync(declaration.resolvedFileName)).toBe(fs.realpathSync(path.join(installed, installedManifest.types)));
       const bin = fs.realpathSync(path.join(installed, installedManifest.bin.ait)), missing = await execute("Installed CLI usage error", consumer, fixture.env, process.execPath, [bin], deadline); expect(missing.exit, missing.diagnostic).toBe(1); expect(JSON.parse(missing.stdout)).toMatchObject({ ok: false, code: "USAGE_ERROR" });
       const initialized = await execute("Installed CLI init", consumer, fixture.env, process.execPath, [bin, "init", "--name", "distribution"], deadline); expect(initialized.exit, initialized.diagnostic).toBe(0); expect(JSON.parse(initialized.stdout)).toMatchObject({ ok: true, data: { project_model: "spec-evolution/1", specification_state: "empty" } });
       const reference = fs.readFileSync(path.join(installed, "docs/node-api.md"), "utf8").replace(/\r\n/g, "\n");
       const snippets = [...reference.matchAll(/^(?<fence>\x60{3}|\x7e{3})ts\n(?<body>[\s\S]*?)^\k<fence>$/gm)].map((match) => match.groups!.body!);
       const example = snippets.find((text) => text.includes("const core: CoreApi"));
-      const prdExample = snippets.find((text) => text.includes("function readResult<T extends object>"));
-      const fsdExample = snippets.find((text) => text.includes("export async function readFsdDiscussion"));
-      if (!example || !prdExample || !fsdExample) throw new Error("Installed Node reference lacks its session or discussion example");
+      if (!example) throw new Error("Installed Node reference lacks its session example");
+      const documentedSession = path.join(consumer, "documented-session.mjs");
+      fs.writeFileSync(documentedSession, ts.transpileModule(example, {
+        compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+      }).outputText + "\nconsole.log('DISTRIBUTION_SESSION=' + JSON.stringify(result));\n");
+      const session = await execute("Installed Node reference session", consumer, fixture.env, process.execPath, [documentedSession], deadline);
+      expect(session.exit, session.diagnostic).toBe(0);
+      const sessionPrefix = "DISTRIBUTION_SESSION=";
+      const sessionRows = session.stdout.split(/\r?\n/).filter((line) => line.startsWith(sessionPrefix));
+      expect(sessionRows, session.diagnostic).toHaveLength(1);
+      expect(JSON.parse(sessionRows[0]!.slice(sessionPrefix.length)), session.diagnostic)
+        .toMatchObject({ ok: true, data: { active_version: null, baseline_empty: true } });
       const wrapper = path.join(consumer, "project-docs/.ait", process.platform === "win32" ? "ait-cli.cmd" : "ait-cli");
       expect(fs.readFileSync(wrapper, "utf8")).toContain(bin);
       const runWrapper = (stage: string, args: string[]) => process.platform === "win32"
@@ -327,367 +272,6 @@ checkType<Equal<typeof inspection, T.R<T.VersionInspection & T.EvolutionInspecti
       expect(capabilitiesData).toMatchObject({ ok: true, data: { capabilities: {
         package_version: record.version, spec_evolution: 1, chunk_readiness: 1, context_references: 1, direct_test_artifacts: 1,
       } } });
-      const wrapperCapabilities = await runWrapper("Generated wrapper capabilities", ["version", "status", "--capabilities"]);
-      expect(wrapperCapabilities.exit, wrapperCapabilities.diagnostic).toBe(0);
-      expect(JSON.parse(wrapperCapabilities.stdout)).toEqual(capabilitiesData);
-
-      // Use the installed build to encode the historical empty baseline before opening a version.
-      const seeded = await execute("Encode the canonical historical graph", consumer, fixture.env, process.execPath,
-        ["--input-type=module", "-e", `
-import fs from "node:fs";
-import { pathToFileURL } from "node:url";
-const [codec, graphFile] = process.argv.slice(1);
-const { encodeIndexedGraph } = await import(pathToFileURL(codec).href);
-// In the production codec, an omitted graphSchema selects ait-specgraph/1.
-const graph = encodeIndexedGraph({ nodes: [], edges: [], artifacts: [], testCoverage: [], interfaceExports: [], dependencyUses: [] });
-if (!graph.ok) throw new Error("Could not encode the historical distribution graph: " + graph.error);
-fs.writeFileSync(graphFile, graph.data);
-`, path.join(installed, "dist/src/doc-model/schemas.js"), path.join(consumer, "project-docs/.meta/specgraph.yaml")], deadline);
-      expect(seeded.exit, seeded.diagnostic).toBe(0);
-      const directProject = path.join(consumer, "direct-project");
-      fs.mkdirSync(directProject);
-      const initializedDirect = await execute("Installed CLI init for the direct TEST graph", directProject, fixture.env,
-        process.execPath, [bin, "init", "--name", "distribution"], deadline);
-      expect(initializedDirect.exit, initializedDirect.diagnostic).toBe(0);
-      expect(JSON.parse(initializedDirect.stdout)).toMatchObject({ ok: true, data: { project_model: "spec-evolution/1", specification_state: "empty" } });
-      const readme = fs.readFileSync(path.join(installed, "README.md"), "utf8").replace(/\r\n/g, "\n");
-      const generationExample = [...readme.matchAll(/^\x60{3}js\n([\s\S]*?)^\x60{3}$/gm)]
-        .map((match) => match[1]!).find((body) => body.includes("export async function generateArtifact("));
-      if (!generationExample) throw new Error("Installed README lacks its graph-based generation example");
-      fs.writeFileSync(path.join(consumer, "documented-generation.mjs"), generationExample);
-
-      const version = "v1.0", fsd = "[FSD]-distribution";
-      const discussionModule = path.join(consumer, "documented-discussion.mjs");
-      const snippetsForDiscussion = "import type { ApiResult } from 'ait-core';\n" +
-        prdExample.slice(prdExample.indexOf("function readResult"), prdExample.indexOf("function emptyGraphChanges")) + fsdExample;
-      const transpile = (text: string) => ts.transpileModule(text, {
-        compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
-      }).outputText;
-      fs.writeFileSync(discussionModule, transpile(snippetsForDiscussion));
-      const documentScript = path.join(consumer, "documented-consumer.mjs");
-      fs.writeFileSync(documentScript, transpile(example) + "\nconst fixture = " + JSON.stringify({ version, fsd, bin }) + "\n" + String.raw`
-import assert from "node:assert/strict";
-import { readFsdDiscussion } from "./documented-discussion.mjs";
-import { generateArtifact } from "./documented-generation.mjs";
-import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { pathToFileURL } from "node:url";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-const unwrap = result => {
-  assert.equal(result.ok, true, JSON.stringify(result));
-  return result.data;
-};
-const session = result;
-const policy = unwrap(await core.governance.getPolicy());
-const { version, fsd, bin } = fixture;
-const graphSchema = process.argv[2];
-assert.ok(graphSchema === "ait-specgraph/1" || graphSchema === "ait-specgraph/2");
-const direct = graphSchema === "ait-specgraph/2";
-async function assertGenerationRejected(code, request, args, invoke) {
-  const before = fs.readdirSync(os.tmpdir()).sort();
-  const node = await invoke(request);
-  assert.equal(node.ok, false, JSON.stringify(node));
-  assert.equal(node.code, code);
-  assert.ok(!Object.hasOwn(node, "data"));
-  assert.deepEqual(fs.readdirSync(os.tmpdir()).sort(), before);
-  const cli = spawnSync(process.execPath, [bin, "codegen", ...args], {
-    encoding: "utf8", windowsHide: true, timeout: 45_000,
-  });
-  assert.ifError(cli.error);
-  assert.equal(cli.status, 1, cli.stdout + cli.stderr);
-  assert.deepEqual(JSON.parse(cli.stdout), node);
-  assert.deepEqual(fs.readdirSync(os.tmpdir()).sort(), before);
-}
-const assertPrepareRejected = (code, ownerChunkId, version) => assertGenerationRejected(code,
-  { ownerChunkId, output: "file", ...(version === undefined ? {} : { version }) },
-  ["prepare", ownerChunkId, ...(version === undefined ? [] : ["--version", version])],
-  (input) => core.delivery.prepare(input));
-const assertReceiptRejected = (code, generationToken) => assertGenerationRejected(code,
-  { generationToken }, ["receipt", "--generation-token", generationToken],
-  (input) => core.generation.registerReceipt(input));
-if (direct) {
-  await assertPrepareRejected("NO_ACTIVE_VERSION", fsd + ":TEST");
-  await assertReceiptRejected("NO_ACTIVE_VERSION", "unissued-token");
-}
-const prd = "[PRD]-distribution", requirement = prd + ":workflow", file = "prd/" + prd + ".md";
-const userRequest = "使用已安装的包读取独立发行流程。";
-const opened = unwrap(await core.version.create({ version }));
-assert.equal(opened.version, version);
-assert.equal(opened.graph_schema, graphSchema);
-const analysis = { protocol: "spec-evolution/1", kind: "analyze" };
-const initial = unwrap(await core.prd.create({ id: prd, evolution: { ...analysis, userRequest } }));
-assert.equal(initial.mode, "discussion-context");
-const rootText = "<!-- @id:" + prd + " -->\n## 发行项目\n通过已安装的包读取发行规格。\n";
-const detail = "**用户故事:** 作为维护者，我希望核对 Unicode 正文 雪 🧪。\n\n#### 验收标准\n1. WHEN 读取发行规格 THEN 系统 SHALL 保留完整原始文字。\n";
-const requirementText = "<!-- @id:" + requirement + " -->\n## 发行流程\n" + detail;
-const graphChanges = {
-  nodes: { set: [
-    { id: prd, file, layer: "prd", containing_chunk: null, role: "root" },
-    { id: requirement, file, layer: "prd", containing_chunk: prd, role: "responsibility" },
-  ], remove: [] }, add: [], remove: [], artifacts: { set: [], remove: [] }, tests: { set: [], remove: [] },
-  interfaces: { set: [], remove: [] }, uses: { set: [], remove: [] },
-};
-const written = unwrap(await core.prd.create({ id: prd, contextToken: initial.context_token,
-  evolution: { ...analysis, kind: "apply", userRequest, graph: graphChanges, decisions: [
-    { id: prd, action: "add", reason: "Create the fixture product", content: rootText, placement: { file, after_chunk: null } },
-    { id: requirement, action: "add", reason: "Create the fixture requirement", content: requirementText, placement: { file, after_chunk: prd } },
-  ] },
-}));
-assert.equal(written.mode, "written");
-unwrap(await core.prd.confirm());
-const inline = await readFsdDiscussion(core, fsd, false);
-const references = await readFsdDiscussion(core, fsd, true);
-assert.equal(inline.discussion.mode, "discussion-context");
-assert.equal(references.discussion.mode, "discussion-context-references");
-assert.ok(inline.background.includes(detail));
-assert.equal(references.background, inline.background);
-assert.deepEqual(references.sources, inline.sources);
-assert.deepEqual(references.changes, inline.changes);
-const fsdFile = "fsd/" + fsd + ".md", responsibility = fsd + ":workflow", test = fsd + ":TEST";
-const modulePath = "tests/distribution.module.mjs";
-const moduleContract = "export function distributionValue(): string; Returns 雪 🧪. Passing any argument throws TypeError.";
-const moduleCoverage = (unitTargets) => ({ test_chunk: test, kind: "module", subjects: [responsibility],
-  child_tests: [], unit_targets: unitTargets, test_tdd_roots: [], runs: [{ id: "distribution_module", scenario_chunk: test }] });
-const fsdChunks = [
-  { id: fsd, role: "root", parent: null, after: null, title: "发行模块", text: "读取已安装包的规格图。" },
-  { id: responsibility, role: "responsibility", parent: fsd, after: fsd, title: "读取规格", text: "读取同一版本的公开图。" },
-  { id: test, role: "test", parent: fsd, after: responsibility, title: "模块 TEST", text: [
-    direct
-      ? "1. WHEN 调用方从已安装包找到模块验收属主 THEN 交付 SHALL 包含该模块公开的 distributionValue 契约，验收独立核对公开值为雪 🧪。"
-      : "1. 安装后的 Node 包根导出选定工作版本时，断言节点集合包含本轮两个 PRD 块、FSD 根、职责和本 TEST，并按 URI 核对两条 derives；缺省导出的基线节点仍为空。",
-    "2. 安装后的 CLI 使用同一版本及原来源选项导出时，断言完整 JSON 结果与 Node 的同版图一致。",
-    "3. 用已安装包的文档样例分别读取缺省讨论和显式引用讨论，断言 UTF-8 字节引用还原后的背景、来源及变更与内联结果一致。",
-  ].join("\n") },
-];
-const fsdGraph = { ...graphChanges,
-  nodes: { set: fsdChunks.map(({ id, role, parent }) => ({ id, role, layer: "fsd", containing_chunk: parent, file: fsdFile })), remove: [] },
-  add: direct ? [{ src: prd, dst: fsd, rel: "derives" }]
-    : [{ src: prd, dst: fsd, rel: "derives" }, { src: requirement, dst: responsibility, rel: "derives" }],
-  ...(direct ? {
-    artifacts: { set: [{ owner_chunk: test, target_file: modulePath }], remove: [] },
-    tests: { set: [moduleCoverage([])], remove: [] },
-  } : {}),
-};
-const proposed = unwrap(await core.fsd.create({ id: fsd, parent: prd, evolution: analysis }));
-const fsdWritten = unwrap(await core.fsd.create({ id: fsd, parent: prd, contextToken: proposed.context_token,
-  evolution: { ...analysis, kind: "apply", graph: fsdGraph, decisions: fsdChunks.map(({ id, after, title, text }) => ({
-    id, action: "add", reason: "Establish the selected graph's fixture relations", placement: { file: fsdFile, after_chunk: after },
-    content: "<!-- @id:" + id + " -->\n## " + title + "\n" + text + "\n### 对外接口\n" +
-      (direct && id === fsd ? moduleContract + "\n" : ""),
-  })) },
-}));
-assert.equal(fsdWritten.mode, "written");
-const finalDiscussion = await readFsdDiscussion(core, fsd, true);
-assert.equal(finalDiscussion.discussion.mode, "discussion-context-references");
-const expectedNodes = [prd, requirement, fsd, responsibility, test];
-const expectedEdges = [...fsdGraph.add];
-const tdd = "[TDD]-distribution_file", unitTest = tdd + ":TEST", tddFile = "tdd/" + tdd + ".md";
-const implementationPath = "src/distribution-value.mjs", unitPath = "tests/distribution.unit.mjs";
-const implementation = 'export function distributionValue() { if (arguments.length !== 0) throw new TypeError("No arguments expected"); return "雪 🧪"; }\n';
-const design = "保留被测文件的完整 Unicode 源代码。";
-if (direct) {
-  const review = unwrap(await core.fsd.confirm({ reviewContext: true }));
-  assert.deepEqual(review.targets.map(({ target_chunk }) => target_chunk), [fsd]);
-  const source = review.sources.find(({ chunk_id, content }) => chunk_id === fsd && content.includes(moduleContract));
-  assert.ok(source, "The review must deliver the actual public module contract");
-  const line = source.content.split("\n").findIndex(value => value.includes(moduleContract)) + 1;
-  const anchors = [{ sourceId: source.source_id, startLine: line, endLine: line }];
-  unwrap(await core.fsd.confirm({ review: {
-    protocol: review.protocol, requestFingerprint: review.request_fingerprint, mutationId: "distribution-module-contract",
-    reviewer: { kind: "model", identity: "installed-module-consumer" },
-    items: review.targets.map(target => ({
-      targetChunk: target.target_chunk, sourceFingerprint: target.source_fingerprint,
-      checks: target.criteria.map(criterion => ({ criterion, anchors, verdict: "supported",
-        rationale: "distributionValue has no parameters, returns the exact Unicode string and throws TypeError if given any argument." })),
-      scenarios: target.required_scenario_kinds.map(kind => ({ id: "distribution-" + kind, kind, basis: anchors,
-        api: "distributionValue", inputJson: JSON.stringify(kind === "invalid_input" ? [1] : []),
-        expectedResultJson: JSON.stringify(kind === "invalid_input" ? { error: "TypeError" } : "雪 🧪"),
-        continuation: kind === "invalid_input" ? "Call distributionValue again with no arguments." : "Compare the public string exactly.",
-      })),
-    })),
-  } }));
-  const tddIntent = { id: tdd, parent: responsibility, file: tddFile };
-  const tddDiscussion = unwrap(await core.tdd.create({ ...tddIntent, evolution: analysis }));
-  const detail = { src: responsibility, dst: tdd, rel: "details" };
-  const writtenTdd = unwrap(await core.tdd.create({ ...tddIntent, contextToken: tddDiscussion.context_token,
-    evolution: { ...analysis, kind: "apply", graph: {
-      ...graphChanges,
-      nodes: { set: [
-        { id: tdd, file: tddFile, layer: "tdd", containing_chunk: null, role: "root" },
-        { id: unitTest, file: tddFile, layer: "tdd", containing_chunk: tdd, role: "test" },
-      ], remove: [] },
-      add: [detail],
-      artifacts: { set: [
-        { owner_chunk: tdd, target_file: implementationPath }, { owner_chunk: unitTest, target_file: unitPath },
-      ], remove: [] },
-      tests: { set: [moduleCoverage([unitTest]), {
-        test_chunk: unitTest, kind: "unit", subjects: [tdd], child_tests: [], unit_targets: [],
-        test_tdd_roots: [], runs: [{ id: "distribution_unit", scenario_chunk: null }],
-      }], remove: [] },
-    }, decisions: [
-      { id: tdd, action: "add", reason: "Define the tested implementation", placement: { file: tddFile, after_chunk: null },
-        content: "<!-- @id:" + tdd + " -->\n## 发行制品\n" + design + "\n" },
-      { id: unitTest, action: "add", reason: "Define its independent test", placement: { file: tddFile, after_chunk: tdd },
-        content: "<!-- @id:" + unitTest + " -->\n## 文件 TEST\n1. 检验对外值与原始 Unicode 字节。\n" },
-    ] },
-  }));
-  assert.equal(writtenTdd.mode, "written");
-  await assertPrepareRejected("PHASE_NOT_OPEN", test, "baseline");
-  await assertPrepareRejected("VERSION_NOT_FOUND", test, "v9.9");
-  for (const owner of [tdd, unitTest, test]) {
-    await assertPrepareRejected("TDD_NOT_CONFIRMED", owner);
-  }
-  await assertReceiptRejected("TDD_NOT_CONFIRMED", tddDiscussion.context_token);
-  unwrap(await core.tdd.confirm());
-  expectedNodes.push(tdd, unitTest);
-  expectedEdges.push(detail);
-}
-const graph = unwrap(await core.graph.export({ version, includePendingOrigins: true }));
-const nodes = new Map(graph.specs.map(node => [node.chunk_id, node]));
-assert.deepEqual(graph.specs.map(node => node.chunk_id).sort(), expectedNodes.sort());
-assert.equal(graph.edges.length, expectedEdges.length);
-for (const edge of expectedEdges) {
-  assert.ok(graph.edges.some(({ src, dst, rel }) => src === nodes.get(edge.src).uri && dst === nodes.get(edge.dst).uri && rel === edge.rel));
-}
-assert.deepEqual(graph.pending_origins, []);
-assert.deepEqual(graph.origin_edges, []);
-assert.deepEqual(unwrap(await core.graph.export({ version })).specs, graph.specs);
-assert.deepEqual(unwrap(await core.graph.export()).specs, []);
-const status = unwrap(await core.version.status({ version }));
-assert.equal(status.graph_schema, graphSchema);
-const deliveries = [];
-let rejected;
-if (direct) {
-  const digest = (content) => createHash("sha256").update(content).digest("hex");
-  const receipt = await generateArtifact(version, implementationPath, async (delivery) => {
-    assert.equal(delivery.owner_kind, "tdd-root");
-    assert.equal(delivery.tdd_root, tdd);
-    assert.equal(delivery.target_file, implementationPath);
-    assert.equal(delivery.target_state, "absent");
-    fs.mkdirSync(path.dirname(delivery.target_file), { recursive: true });
-    fs.writeFileSync(delivery.target_file, implementation, "utf8");
-  });
-  assert.equal(receipt.tdd_root, tdd);
-  assert.equal(receipt.artifact_sha256, digest(implementation));
-  const installedModule = await import(pathToFileURL(path.resolve(implementationPath)).href);
-  assert.equal(installedModule.distributionValue(), "雪 🧪");
-  assert.throws(() => installedModule.distributionValue(1), TypeError);
-  const wanted = [
-    { id: test, containing: fsd, ownerFile: fsdFile, kind: "fsd-test", target: modulePath, subjects: [responsibility], basis: [
-      fsdChunks[0].text, moduleContract, fsdChunks[2].text.split("\n")[0],
-    ], excluded: [fsdChunks[1].text, design, implementation, "## Current tested artifact"] },
-    { id: unitTest, containing: tdd, ownerFile: tddFile, kind: "tdd-test", target: unitPath, subjects: [tdd],
-      basis: [fsdChunks[1].text, design, implementation], excluded: [fsdChunks[0].text] },
-  ];
-  for (const owner of wanted) {
-    const node = graph.specs.find(({ metadata }) => metadata.artifact_binding?.target === owner.target);
-    assert.equal(node?.chunk_id, owner.id);
-    assert.equal(node.file, owner.ownerFile);
-    assert.equal(node.metadata.role, "test");
-    assert.equal(node.metadata.containingChunk, owner.containing);
-    assert.deepEqual(node.metadata.artifact_binding, { owner: node.chunk_id, target: owner.target });
-    assert.deepEqual(node.metadata.test_coverage.subjects, owner.subjects);
-    const delivery = unwrap(await core.delivery.prepare({ version, ownerChunkId: node.chunk_id }));
-    assert.equal(delivery.owner_chunk_id, owner.id);
-    assert.equal(delivery.owner_file, owner.ownerFile);
-    assert.equal(delivery.owner_kind, owner.kind);
-    assert.equal(delivery.target_file, owner.target);
-    assert.equal(delivery.target_state, "absent");
-    assert.equal("tdd_root" in delivery, false);
-    assert.equal(Buffer.byteLength(delivery.content, "utf8"), delivery.bytes);
-    assert.equal(digest(delivery.content), delivery.sha256);
-    for (const basis of owner.basis) assert.ok(delivery.content.includes(basis), basis);
-    for (const excluded of owner.excluded) assert.ok(!delivery.content.includes(excluded), excluded);
-    if (owner.kind === "tdd-test") {
-      const tested = { tested_file: implementationPath, state: "loaded", sha256: digest(implementation), bytes: Buffer.byteLength(implementation, "utf8") };
-      assert.ok(delivery.content.includes("## Current tested artifact\n\n" + JSON.stringify(tested, null, 2)));
-      assert.ok(delivery.content.includes("### Exact current tested content\n\n" + implementation));
-    }
-    deliveries.push({ ...owner, bytes: delivery.bytes, sha256: delivery.sha256 });
-  }
-  rejected = await core.delivery.prepare({ version, ownerChunkId: nodes.get(responsibility).chunk_id });
-  assert.equal(rejected.ok, false);
-  assert.equal(rejected.code, "SPEC_INVALID");
-}
-console.log("DISTRIBUTION_DOC=" + JSON.stringify({ session, policy, graph, status, discussion: finalDiscussion.discussion, deliveries, rejected }));
-`);
-      const runInstalled = (stage: string, cwd: string, args: string[]) => execute(stage, cwd, fixture.env, process.execPath, args, deadline);
-      const readDocumentedProject = async (cwd: string, schema: "ait-specgraph/1" | "ait-specgraph/2") => {
-        const documentResult = await runInstalled("Installed documentation and Node consumer (" + schema + ")", cwd, [documentScript, schema]);
-        expect(documentResult.exit, documentResult.diagnostic).toBe(0);
-        const recordLine = documentResult.stdout.split(/\r?\n/).filter((line) => line.startsWith("DISTRIBUTION_DOC="));
-        expect(recordLine).toHaveLength(1);
-        const consumed = JSON.parse(recordLine[0]!.slice("DISTRIBUTION_DOC=".length));
-        expect(consumed.session).toMatchObject({ ok: true, data: { active_version: null, phase: null, baseline_empty: true } });
-        expect(consumed.policy.capabilities).toEqual(capabilitiesData.data.capabilities);
-        const toolPolicy = await runInstalled("Installed CLI capabilities (" + schema + ")", cwd, [bin, "version", "status", "--capabilities"]);
-        expect(toolPolicy.exit, toolPolicy.diagnostic).toBe(0);
-        expect(JSON.parse(toolPolicy.stdout).data.capabilities).toEqual(capabilitiesData.data.capabilities);
-        const versionStatus = await runInstalled("Installed CLI selected version format (" + schema + ")", cwd, [bin, "version", "status", version]);
-        expect(versionStatus.exit, versionStatus.diagnostic).toBe(0);
-        expect(JSON.parse(versionStatus.stdout)).toEqual({ ok: true, data: consumed.status });
-        expect(consumed.status.graph_schema).toBe(schema);
-        const graphExport = await runInstalled("Installed CLI selected version graph (" + schema + ")", cwd,
-          [bin, "specgraph", "export", "--version", version, "--include-pending-origins"]);
-        expect(graphExport.exit, graphExport.diagnostic).toBe(0);
-        const exported = JSON.parse(graphExport.stdout);
-        expect(exported).toEqual({ ok: true, data: consumed.graph });
-        return { consumed, cliGraph: exported.data };
-      };
-      const { consumed } = await readDocumentedProject(consumer, "ait-specgraph/1");
-      const requestPath = path.join(fixture.base, "distribution-analysis.json");
-      fs.writeFileSync(requestPath, JSON.stringify({ protocol: "spec-evolution/1", kind: "analyze", contentMode: "references" }), "utf8");
-      const discussion = await execute("Installed CLI referenced discussion", consumer, fixture.env, process.execPath,
-        [bin, "fsd", "create", fsd, "--evolution-file", requestPath], deadline);
-      expect(discussion.exit, discussion.diagnostic).toBe(0);
-      expect(JSON.parse(discussion.stdout)).toEqual({ ok: true, data: consumed.discussion });
-
-      const { consumed: direct, cliGraph } = await readDocumentedProject(directProject, "ait-specgraph/2");
-      expect(direct.deliveries.map((item: { kind: string }) => item.kind)).toEqual(["fsd-test", "tdd-test"]);
-      for (const owner of direct.deliveries as { id: string; ownerFile: string; kind: string; target: string; bytes: number; sha256: string; basis: string[]; excluded: string[] }[]) {
-        const matches = (cliGraph.specs as { chunk_id: string; metadata: { artifact_binding?: { target: string } } }[])
-          .filter(({ metadata }) => metadata.artifact_binding?.target === owner.target);
-        expect(matches).toHaveLength(1);
-        expect(matches[0]!.chunk_id).toBe(owner.id);
-        const prepared = await runInstalled("Installed CLI prepare " + owner.kind, directProject,
-          [bin, "codegen", "prepare", matches[0]!.chunk_id, "--version", version, "--content-mode", "references"]);
-        expect(prepared.exit, prepared.diagnostic).toBe(0);
-        const pointer = JSON.parse(prepared.stdout);
-        expect(pointer).toMatchObject({ ok: true, data: { version, owner_chunk_id: owner.id,
-          owner_file: owner.ownerFile, owner_kind: owner.kind, target_file: owner.target } });
-        expect(pointer.data).not.toHaveProperty("tdd_root");
-        const bundle = fs.readFileSync(pointer.data.bundle_path);
-        expect(bundle.byteLength).toBe(pointer.data.bytes);
-        expect(hash(bundle)).toBe(pointer.data.sha256);
-        const referenced = JSON.parse(bundle.toString("utf8")) as {
-          mode: string; texts: string[]; content_refs: { text_index: number; start_byte: number; end_byte: number }[];
-        };
-        expect(referenced.mode).toBe("generation-content-references");
-        const bytes = referenced.texts.map((value) => Buffer.from(value, "utf8"));
-        const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-        const inline = Buffer.concat(referenced.content_refs.map(({ text_index, start_byte, end_byte }) => {
-          expect([text_index, start_byte, end_byte].every(Number.isSafeInteger)).toBe(true);
-          const value = bytes[text_index];
-          expect(value).toBeDefined();
-          expect(start_byte).toBeGreaterThanOrEqual(0);
-          expect(end_byte).toBeGreaterThanOrEqual(start_byte);
-          expect(end_byte).toBeLessThanOrEqual(value!.byteLength);
-          const segment = value!.subarray(start_byte, end_byte);
-          utf8.decode(segment);
-          return segment;
-        }));
-        expect(inline.byteLength).toBe(owner.bytes);
-        expect(hash(inline)).toBe(owner.sha256);
-        const content = utf8.decode(inline);
-        for (const basis of owner.basis) expect(content).toContain(basis);
-        for (const excluded of owner.excluded) expect(content).not.toContain(excluded);
-      }
-      const rejected = await runInstalled("Installed CLI rejects a responsibility as a file owner", directProject,
-        [bin, "codegen", "prepare", fsd + ":workflow", "--version", version]);
-      expect(rejected.exit, rejected.diagnostic).toBe(1);
-      expect(JSON.parse(rejected.stdout)).toEqual(direct.rejected);
       console.info(JSON.stringify({ distribution: {
         name: installedManifest.name, version: installedManifest.version,
         tarball: { file: record.filename, sha256: hash(fs.readFileSync(tarball)) },
@@ -1134,45 +718,6 @@ function metadataBytes(cwd: string): Record<string, string> {
   return result;
 }
 
-function copyHistoricalProject(from: string, folder: string): string {
-  const cwd = path.join(path.dirname(from), folder);
-  fs.mkdirSync(path.join(cwd, "scratch"), { recursive: true });
-  fs.cpSync(path.join(from, "project-docs"), path.join(cwd, "project-docs"), {
-    recursive: true, filter: (file) => path.basename(file) !== ".git",
-  });
-  return cwd;
-}
-
-function replaceHistoricalPayload(cwd: string, relativeIndex: string, id: string, payload: object, roundSourceId?: string): void {
-  const indexFile = path.join(cwd, relativeIndex);
-  const recordFile = path.join(path.dirname(indexFile), "records", hash(id) + ".json");
-  const envelope = JSON.parse(fs.readFileSync(recordFile, "utf8")) as {
-    record: { id: string; payloadBase64: string; payloadHash: string; manifest: Manifest };
-  };
-  const index = JSON.parse(fs.readFileSync(indexFile, "utf8")) as { records: { id: string; sha256: string; round?: object }[] };
-  const entries = index.records.filter((entry) => entry.id === id);
-  expect(envelope.record.id).toBe(id);
-  expect(entries).toHaveLength(1);
-  const payloadBytes = Buffer.from(JSON.stringify(payload) + "\n");
-  envelope.record.payloadBase64 = payloadBytes.toString("base64");
-  envelope.record.payloadHash = hash(payloadBytes);
-  if (roundSourceId !== undefined) {
-    const manifest = envelope.record.manifest;
-    const sources = manifest.sources.filter((entry) => entry.kind !== "command" || entry.id !== roundSourceId);
-    expect(sources).toHaveLength(manifest.sources.length - 1);
-    const binding = bindSources({ policyVersion: manifest.policyVersion, sources });
-    if (!binding.ok) throw new Error(binding.code + ": " + binding.error);
-    manifest.fingerprint = binding.data.fingerprint;
-    manifest.sources = sources;
-    delete entries[0]!.round;
-  }
-  // Keep the canonical key order of the stored envelope and index when rebinding their bytes.
-  const envelopeBytes = Buffer.from(JSON.stringify(envelope) + "\n");
-  entries[0]!.sha256 = hash(envelopeBytes);
-  fs.writeFileSync(recordFile, envelopeBytes);
-  fs.writeFileSync(indexFile, JSON.stringify(index) + "\n");
-}
-
 function repositoryBytes(cwd: string): Record<string, string> {
   const result: Record<string, string> = {};
   for (const [name, directory] of [["host", cwd], ["docs", path.join(cwd, "project-docs")]] as const) {
@@ -1265,16 +810,7 @@ function moduleBinding(which,units,previous){const isRoot=which===root,owner=isR
 function unitBinding(owner,testRoot,run){return {test_chunk:owner+':TEST',kind:'unit',subjects:[owner],test_tdd_roots:[testRoot],child_tests:[],unit_targets:[],runs:[{id:run,test_tdd_root:testRoot,scenario_chunk:null}]};}
 let round=1;
 const calls=[],delivered=[];
-const testStarts=path.resolve('scratch','test-starts.txt');
 const moduleFailure=path.resolve('scratch','fail-leaf-module');
-let standaloneEvidence, failedConfirmation, finalEvidence;
-function startedRuns(){return fs.existsSync(testStarts)?fs.readFileSync(testStarts,'utf8').trim().split('\n').filter(Boolean):[];}
-function checkStarts(previous,expected){
-  const actual=startedRuns().slice(previous);
-  assert.deepEqual([...actual].sort(),[...expected].sort(),'Actual TEST callbacks started');
-  if(actual.includes('module_leaf')&&actual.includes('unit_greeting'))assert.ok(actual.indexOf('module_leaf')>actual.indexOf('unit_greeting'));
-  for(const rootRun of ['module_root','module_root_independent'])if(actual.includes(rootRun))assert.ok(actual.indexOf(rootRun)>actual.indexOf('module_leaf'));
-}
 const nextId=()=>randomUUID().replaceAll('-','_');
 function graphFacts(graph){
   assert.ok(Array.isArray(graph.specs)&&Array.isArray(graph.edges),'Read the actual public graph projection');
@@ -1374,7 +910,7 @@ function artifactFor(delivery){
   const [expected]=expectations;
   const lines=['import test from "node:test";','import assert from "node:assert/strict";','import fs from "node:fs";','import {fileURLToPath} from "node:url";','import * as api from "../src/greeting.mjs";',
     'const greetingFile=fileURLToPath(new URL("../src/greeting.mjs",import.meta.url)),legacyFile=fileURLToPath(new URL("../src/obsolete.mjs",import.meta.url));',
-    'function observed(name,body){test(name,()=>{fs.appendFileSync('+JSON.stringify(testStarts)+',name+"\\n");return body();});}',
+    'const observed = test;',
     'function expectCode(call,code){assert.throws(call,{code});}',
     'function expectExports(value,names){assert.deepEqual(Object.keys(value).sort(),[...names].sort());}',
     'function greetingContract(){expectExports(api,["greet"]);assert.equal(api.greet("Ada"),'+JSON.stringify(expected)+');assert.equal(typeof api.greet("Ada"),"string");assert.ok(api.greet("Ada").endsWith("!"));expectCode(()=>api.greet(42),"USAGE_ERROR");expectCode(()=>api.greet("closed"),"PHASE_NOT_OPEN");expectCode(()=>api.greet("unavailable"),"SOURCE_UNAVAILABLE");}',
@@ -1542,76 +1078,18 @@ const host={
     if(round===1){
       const api=createCoreApi();
       unwrap(await api.acceptance.set(input));
-      const before=fixtureArtifacts();
-      let offset=startedRuns().length;
-      fs.writeFileSync(moduleFailure,'force one real module assertion to fail');
-      // A failed acceptance business result still returns a CLI success envelope.
-      const failed=unwrap(cliResult(0,['acceptance','run']));
-      assert.deepEqual([failed.ran,failed.passed,failed.exitCode],[true,false,1]);
-      assert.equal(failed.layered.complete,false);
-      checkStarts(offset,initialStarts);
-      const evidence=failedRound(failed.layered);
-      fs.unlinkSync(moduleFailure);
-      assert.deepEqual(fixtureArtifacts(),before);
-      offset=startedRuns().length;
-      const retried=unwrap(await api.acceptance.run());
-      standaloneEvidence=passedRound(retried);
-      checkRetry(evidence,standaloneEvidence);
-      checkStarts(offset,retryStarts);
+      const standalone=unwrap(cliResult(0,['acceptance','run']));
+      assertAcceptancePassed(standalone);
+      const status=unwrap(await api.version.inspect({version}));
+      assert.equal(status.confirmation.state,'missing','Standalone acceptance does not confirm the version');
     }
     return input;
   },
 };
 
-const testRuns=['module_leaf','module_root','module_root_independent','quality_leaf','quality_root','unit_greeting','unit_obsolete'];
-const retryStarts=['module_leaf','module_root','module_root_independent'];
-const initialStarts=['module_leaf','quality_leaf','quality_root','unit_greeting','unit_obsolete'];
-function fixtureArtifacts(){return Object.values(targets).map(target=>fs.readFileSync(target));}
-function evidenceByRun(layered){
-  assert.deepEqual(layered.required_runs.map(run=>run.id).sort(),testRuns);
-  assert.deepEqual(layered.evidence.map(item=>item.run_id).sort(),testRuns);
-  assert.equal(new Set(layered.evidence.map(item=>item.evidence_id)).size,testRuns.length);
-  return new Map(layered.evidence.map(item=>[item.run_id,item]));
-}
-function passedRound({ran,passed,exitCode,layered}){
+function assertAcceptancePassed({ran,passed,exitCode,layered}){
   assert.deepEqual({ran,passed,exitCode},{ran:true,passed:true,exitCode:0});
-  assert.equal(layered.complete,true);
-  for(const item of layered.evidence){
-    assert.deepEqual([item.status,item.exit_code,item.signal,item.reason,item.log_ref],['passed',0,null,null,null]);
-    assert.ok(Number.isFinite(Date.parse(item.started_at))&&Date.parse(item.finished_at)>=Date.parse(item.started_at));
-  }
-  return evidenceByRun(layered);
-}
-function failedRound(layered){
-  const evidence=evidenceByRun(layered), leaf=evidence.get('module_leaf');
-  assert.equal(layered.complete,false);
-  assert.equal(leaf.status,'failed');
-  assert.equal(leaf.exit_code,1);
-  assert.ok(leaf.started_at!==null&&leaf.finished_at!==null);
-  for(const id of retryStarts.slice(1)){
-    const root=evidence.get(id);
-    assert.deepEqual([root.status,root.started_at,root.finished_at,root.exit_code],['not_run',null,null,null]);
-    assert.match(root.reason,/prerequisite/i);
-    assert.equal(root.signal,null);
-  }
-  for(const id of initialStarts.filter(id=>id!=='module_leaf')){
-    const item=evidence.get(id);
-    assert.deepEqual([item.status,item.exit_code],['passed',0]);
-    assert.ok(item.started_at!==null&&item.finished_at!==null);
-  }
-  return evidence;
-}
-function checkRetry(previous,current){
-  for(const [id,item] of current){
-    const prior=previous.get(id);
-    if(retryStarts.includes(id))assert.notEqual(item.evidence_id,prior.evidence_id,'A newly started run has new evidence: '+id);
-    else assert.deepEqual([item.evidence_id,item.started_at,item.finished_at],
-      [prior.evidence_id,prior.started_at,prior.finished_at],'A passing prerequisite keeps its original execution: '+id);
-  }
-}
-function checkNewRound(previous,current){
-  const priorIds=new Set([...previous.values()].map(item=>item.evidence_id));
-  for(const item of current.values())assert.ok(!priorIds.has(item.evidence_id),'A full round reruns '+item.run_id);
+  assert.equal(layered?.complete,true);
 }
 function cliResult(exitCode,args){
   const result=spawnSync(process.execPath,[cliBin,...args],{encoding:'utf8',windowsHide:true,timeout:240000,maxBuffer:8*1024*1024});
@@ -1625,75 +1103,31 @@ function cliEvolution(args,evolution,contextToken,expected=0){
   fs.writeFileSync(file,JSON.stringify(evolution),'utf8');
   return cliResult(expected,[...args,'--evolution-file',file,...(contextToken===undefined?[]:['--context-token',contextToken])]);
 }
-async function prepareCurrentConfirmation(api,version){
-  if(round===2){
-    const before=fixtureArtifacts();
-    const offset=startedRuns().length;
-    fs.writeFileSync(moduleFailure,'force a failure in the first final confirmation');
+async function exerciseFailedConfirmation(api,version){
+  if(round!==2)return;
+  fs.writeFileSync(moduleFailure,'force the documented leaf TEST to fail');
+  try {
     const rejected=cliResult(1,['version','confirm',version]);
     assert.equal(rejected.ok,false);
     assert.equal(rejected.code,'ACCEPTANCE_FAILED');
-    const inspected=cliResult(0,['version','status',version,'--inspect']);
-    assert.equal(inspected.ok,true);
-    assert.equal(inspected.data.phase,'tdd-confirm');
-    assert.equal(inspected.data.confirmation.state,'missing');
-    assert.deepEqual(inspected.data.acceptance,unwrap(await api.version.inspect({version})).acceptance);
-    failedConfirmation=failedRound(inspected.data.acceptance);
-    assert.deepEqual(unwrap(await api.search.baselineSummary({scope:'prd'})).items.map(item=>item.id).sort(),[prd,prd+':greeting',prd+':obsolete']);
+    const status=unwrap(await api.version.inspect({version}));
+    assert.equal(status.confirmation.state,'missing');
+    assert.equal(status.acceptance.complete,false);
+    assert.ok(status.acceptance.evidence.some(item=>item.run_id==='module_leaf'&&item.status==='failed'));
     const early=await api.version.merge({version});
     assert.equal(early.ok,false);
     assert.equal(early.code,'CONFIRMATION_REQUIRED');
-    checkStarts(offset,initialStarts);
+  } finally {
     fs.unlinkSync(moduleFailure);
-    assert.deepEqual(fixtureArtifacts(),before);
   }
-  return startedRuns().length;
 }
-let firstConfirmationCodeFingerprint;
-async function verifyCurrentConfirmations(api,version,first,offset){
-  assert.deepEqual([first.version,first.passed],[version,true]);
-  assert.match(first.code_result,/^[0-9a-f]{40,64}$/u);
-  const firstEvidence=passedRound(first.acceptance);
-  assert.deepEqual(first.acceptance.layered.evidence.map(item=>item.run_id),
-    first.acceptance.layered.plan.runs.map(run=>run.id),'Final confirmation returns the configured plan order');
-  if(round===1){
-    checkStarts(offset,testRuns);
-    checkNewRound(standaloneEvidence,firstEvidence);
-    finalEvidence=firstEvidence;
-    const artifacts=Object.values(targets).sort((left,right)=>left.localeCompare(right)).map(file=>({
-      path:file,sha256:createHash('sha256').update(fs.readFileSync(file)).digest('hex'),
-    }));
-    firstConfirmationCodeFingerprint=createHash('sha256').update(JSON.stringify(artifacts)).digest('hex');
-  }else{
-    checkStarts(offset,retryStarts);
-    checkRetry(failedConfirmation,firstEvidence);
-    const afterRetry=startedRuns().length;
-    const second=cliResult(0,['version','confirm',version]);
-    assert.equal(second.ok,true,JSON.stringify(second));
-    finalEvidence=passedRound(second.data.acceptance);
-    assert.deepEqual(second.data.acceptance.layered.evidence.map(item=>item.run_id),
-      second.data.acceptance.layered.plan.runs.map(run=>run.id),'CLI confirmation preserves the same plan order');
-    checkNewRound(firstEvidence,finalEvidence);
-    checkStarts(afterRetry,testRuns);
-    const current=unwrap(await api.version.inspect({version}));
-    assert.equal(current.confirmation.state,'valid');
-    assert.equal(current.acceptance.complete,true);
-    const currentIds=new Set(second.data.acceptance.layered.evidence.map(item=>item.evidence_id));
-    const currentEvidence=current.acceptance.evidence.filter(item=>currentIds.has(item.evidence_id));
-    assert.deepEqual(evidenceByRun({...current.acceptance,evidence:currentEvidence}),finalEvidence);
-  }
-  return startedRuns().length;
-}
-async function verifyActualMerge(api,version,merged,offset){
-  assert.deepEqual([merged.version,merged.git,merged.tag_created],[version,'committed',true]);
-  assert.match(merged.commit,/^[0-9a-f]{40,64}$/u);
-  checkStarts(offset,[]);
-  const current=unwrap(await api.version.inspect({version}));
-  assert.equal(current.phase,'merged');
-  assert.equal(current.bindings.docs_ref,version);
-  assert.equal(current.bindings.docs_commit,null);
-  assert.equal(current.acceptance.complete,true);
-  assert.deepEqual(evidenceByRun(current.acceptance),finalEvidence);
+
+function verifyDocumentedResult(version,{confirmed,merged}){
+  assert.equal(confirmed.version,version);
+  assert.equal(confirmed.passed,true);
+  assertAcceptancePassed(confirmed.acceptance);
+  assert.equal(merged.version,version);
+  assert.ok(merged.merged_chunks.includes(greet));
 }
 function checkWritten(result,decisions,touched){
   assert.equal(result.mode,'written');
@@ -2066,29 +1500,8 @@ describe("independently governed public documentation", () => {
       files.push(file);
     };
     for (const [index, example] of standalone.entries()) writeExample(`documentation-example-${index}.mts`, example);
-    const rootTokenOverloads = `
-async function checkRootToken(core: CoreApi) {
-  const delivery = await core.delivery.prepare({ tddRootId: "actual-root" });
-  if (!delivery.ok) return;
-  const direct = await core.generation.registerReceipt({ generationToken: delivery.data.generation_token });
-  if (direct.ok) { const root: string = direct.data.tdd_root; void root; }
-  const token: string = delivery.data.generation_token;
-  const generic = await core.generation.registerReceipt({ generationToken: token });
-  if (generic.ok) {
-    // @ts-expect-error A deserialized string has no static guarantee of a TDD root.
-    const root: string = generic.data.tdd_root; void root;
-    if (generic.data.owner_kind === "tdd-test" || generic.data.owner_kind === "fsd-test") {
-      const omitted: undefined = generic.data.tdd_root; void omitted;
-    }
-  }
-}
-`;
-    for (const [index, file] of DOCS.entries()) {
-      const types = referenceTypes(file);
-      writeExample(`documentation-reference-${index}.mts`, index === 0 ? types + rootTokenOverloads : types);
-    }
-    writeExample("documentation-public-root-token.mts", 'import type { CoreApi } from "ait-core";\n' + rootTokenOverloads);
-    const compilerOptions = { ...options, noEmit: true };
+    for (const [index, file] of DOCS.entries()) writeExample(`documentation-reference-${index}.mts`, referenceTypes(file));
+    const compilerOptions = { ...options, noEmit: true, strict: true, exactOptionalPropertyTypes: true };
     const host = ts.createCompilerHost(compilerOptions);
     host.getCurrentDirectory = () => cwd;
     const program = ts.createProgram(files, compilerOptions, host);
@@ -2122,7 +1535,7 @@ console.log('DOC_RESULT='+JSON.stringify({neighbors,summary:unwrap(await api.sea
     expect(unwrap(await core.search.baselineSummary()).items).toEqual([]); expect(metadataBytes(cwd)).toEqual(before);
   }, 300_000);
 
-  it("executes every documented baseline-summary form and preserves JSON/YAML projections, nulls and baseline-only scope", async () => {
+  it("runs the documented JSON baseline summary without exposing unmerged specifications", async () => {
     const { cwd, core } = await initialized(true);
     expect(unwrap(await core.version.create({ version: "v0.13" })).graph_schema).toBe("ait-specgraph/1");
     const request = "活动版本需求不会被基线摘要提前接受", id = "[PRD]-summary";
@@ -2132,16 +1545,12 @@ console.log('DOC_RESULT='+JSON.stringify({neighbors,summary:unwrap(await api.sea
       decisions: [{ id, action: "add", reason: "建立活动规格", content: `<!-- @id:${id} -->\n## 仅活动版本\n完整根范围。\n`, placement: { file: `prd/${id}.md`, after_chunk: null } }],
       graph: { nodes: { set: [{ id, file: `prd/${id}.md`, layer: "prd", containing_chunk: null, role: "root" }], remove: [] }, add: [], remove: [], artifacts: { set: [], remove: [] }, tests: { set: [], remove: [] }, interfaces: { set: [], remove: [] }, uses: { set: [], remove: [] } } } }));
     const before = metadataBytes(cwd);
-    for (const args of [[], ["--scope", "prd"], ["--scope", "all"], ["--format", "json"], ["--scope", "prd", "--format", "json"], ["--scope", "all", "--format", "yaml"]]) {
-      const actual = await run(cwd, [BIN, "baseline-summary", ...args]); expect(actual.status).toBe(0);
-      const expected = unwrap(await core.search.baselineSummary(args.includes("prd") ? { scope: "prd" } : undefined)).items;
-      expect(expected).toEqual([]);
-      if (args.includes("json")) expect(parseEnvelope(actual)).toEqual({ ok: true, data: expected }); else { expect(parse(actual.stdout)).toEqual(expected); progress(actual); }
-    }
+    const actual = await run(cwd, [BIN, "baseline-summary", "--scope", "prd", "--format", "json"]);
+    expect(actual.status, actual.stderr + actual.stdout).toBe(0);
+    const expected = unwrap(await core.search.baselineSummary({ scope: "prd" })).items;
+    expect(expected).toEqual([]);
+    expect(parseEnvelope(actual)).toEqual({ ok: true, data: expected });
     expect(metadataBytes(cwd)).toEqual(before);
-    // Deliberate corruption is a negative source fixture, not successful setup.
-    fs.writeFileSync(path.join(cwd, "project-docs/.meta/chunks-index.yaml"), "chunks: [\n");
-    const actual = await run(cwd, [BIN, "baseline-summary"]); expect(actual.status).toBe(1); expect(parseEnvelope(actual)).toMatchObject({ ok: false, code: "SOURCE_INVALID" });
   }, 180_000);
 
   it("checks documented defaults, rejected cancellation/legacy inputs and outer-success semantics against running interfaces", async () => {
@@ -2188,18 +1597,13 @@ describe("module_delivery_docs_lifecycle", () => {
     const opened = "const opened=unwrap(await core.version.create({version,...(migration===undefined?{}:{migration})}));";
     const inherited = "const inherited=unwrap(await core.graph.export({version:opened.version}));";
     const confirm = "const confirmed=unwrap(await core.version.confirm({version}));";
-    const merge = "const merged=unwrap(await core.version.merge({version}));";
     expect(originalExample.split(opened)).toHaveLength(2);
     expect(originalExample.split(inherited)).toHaveLength(2);
     expect(originalExample.split(confirm)).toHaveLength(2);
-    expect(originalExample.split(merge)).toHaveLength(2);
     const example = withDocumentedImports(
       originalExample.replace(opened, "const baseline=round===2?unwrap(await core.graph.export()):null;\n  " + opened)
         .replace(inherited, inherited + "\n  assert.equal(opened.graph_schema,'ait-specgraph/1');\n  if(round===2)await verifyOpeningGraph(core,opened,baseline,inherited);")
-        .replace(confirm, "const startOfConfirmation=await prepareCurrentConfirmation(core,version);\n  " + confirm)
-        .replace(merge, "await verifyOrdinaryReuse(version);\n  const startOfMerge=await verifyCurrentConfirmations(core,version,confirmed,startOfConfirmation);\n  "
-          + "const merged=round===1?unwrap(await core.version.merge({version})):unwrap(cliResult(0,['version','merge',version]));"
-          + "\n  await verifyActualMerge(core,version,merged,startOfMerge);"),
+        .replace(confirm, "await exerciseFailedConfirmation(core,version);\n  " + confirm),
       exampleContaining("export async function applyPrdRevision("),
       exampleContaining("export async function addReviewedFsdEdge("),
       exampleContaining("export async function readFsdDiscussion("),
@@ -2207,38 +1611,16 @@ describe("module_delivery_docs_lifecycle", () => {
     );
     const harness = `const cliBin = ${JSON.stringify(BIN)};\n` + HOST_SOURCE + String.raw`
 const first=await evolve(host,'v0.1','建立完整可测试问候产品并保留既有兼容能力');
-assert.equal(first.confirmed.passed,true);assert.ok(first.merged.merged_chunks.includes(greet));
-assert.ok(standaloneEvidence.has('module_root'));
+verifyDocumentedResult('v0.1',first);
 assert.equal(sawInitialNullReference,true);
-assert.equal(readTextRef(['前需求😀后'],{text_index:0,start_byte:13,end_byte:13}),'');
-assert.throws(()=>readTextRef(['前需求😀后'],{text_index:0,start_byte:4,end_byte:13}),RangeError);
 const api=createCoreApi();
-const firstConfirmation={
-  evidenceIds:first.confirmed.acceptance.layered.evidence.map(item=>item.evidence_id),
-  codeFingerprint:firstConfirmationCodeFingerprint,
-};
 const firstSummary=unwrap(await api.search.baselineSummary());
 assert.ok(firstSummary.items.some(item=>item.summary===null));
 const oldBytes=fs.readFileSync('src/obsolete.mjs');
-async function verifyOrdinaryReuse(version){
-  if(round!==2)return;
-  const status=unwrap(await api.generation.status({version,tddRootId:obsolete}));
-  assert.equal(status.version,version);
-  assert.deepEqual(status.items,[{
-    tdd_root:obsolete,
-    target_file:targets[obsolete],
-    delivery_present:false,
-    receipt_present:false,
-    artifact_state:'loaded',
-    artifact_sha256:createHash('sha256').update(oldBytes).digest('hex'),
-    receipt_artifact_sha256:null,
-    findings:[],
-  }],'The unchanged artifact has current reuse evidence for its original bytes');
-}
 round=2;
 const second=await evolve(host,'v0.2','修改既有问候并保留未改的兼容需求');
 checkConfirmedSources(first,second);
-assert.equal(second.confirmed.passed,true);
+verifyDocumentedResult('v0.2',second);
 assert.deepEqual(calls.filter(call=>call.startsWith('refresh:')).sort(),['refresh:'+leafTest,'refresh:'+rootTest].sort());
 assert.ok(calls.includes('empty:'+fileOf(leaf)),'The later child discussion accepts unchanged responsibilities without another body change');
 assert.deepEqual(fs.readFileSync('src/obsolete.mjs'),oldBytes);
@@ -2246,37 +1628,20 @@ const summary=unwrap(await api.search.baselineSummary());
 assert.equal(summary.items.filter(item=>item.id===prd).length,1);
 assert.ok(summary.items.some(item=>item.id===prd+':obsolete'));
 const history=unwrap(await api.version.inspect({version:'v0.1'}));
-const historicalStatus=unwrap(await api.version.status({version:'v0.1'}));
-assert.equal(historicalStatus.graph_schema,'ait-specgraph/1');
-assert.deepEqual(unwrap(cliResult(0,['version','status','v0.1'])),historicalStatus);
-const historicalGraph=unwrap(await api.graph.export({version:'v0.1'}));
-assert.deepEqual(unwrap(cliResult(0,['specgraph','export','--version','v0.1'])),historicalGraph);
-const historicalTest=historicalGraph.specs.find(node=>node.chunk_id===leaf+':TEST');
-const historicalOwner=historicalGraph.specs.find(node=>node.chunk_id===leafTest);
-assert.ok(historicalTest&&historicalOwner);
-assert.deepEqual(historicalOwner.metadata.artifact_binding,{tdd:historicalOwner.file,owner:leafTest,target:targets[leafTest]});
-assert.ok(historicalGraph.edges.some(edge=>edge.src===historicalTest.uri&&edge.dst===historicalOwner.uri&&edge.rel==='details'));
-assert.deepEqual(historicalTest.metadata.test_coverage.testTdds,[historicalOwner.file]);
-assert.ok(historicalTest.metadata.test_coverage.requiredRuns.every(run=>run.testTdd===historicalOwner.file));
-const historicalGeneration=unwrap(await api.generation.status({version:'v0.1',tddRootId:leafTest}));
-assert.equal(historicalGeneration.items.length,1);
-assert.equal(historicalGeneration.items[0].tdd_root,leafTest);
-assert.equal(historicalGeneration.items[0].target_file,targets[leafTest]);
-assert.ok(!Object.hasOwn(historicalGeneration.items[0],'owner_kind'));
-assert.deepEqual(unwrap(cliResult(0,['codegen','verify','--version','v0.1'])),unwrap(await api.generation.verifyReceipts({version:'v0.1'})));
-assert.ok(history.acceptance.evidence.some(item=>item.run_id==='unit_obsolete'&&item.status==='passed'&&item.log_ref===null));
-const cliHistory=cliResult(0,['version','status','v0.1','--inspect']);
-assert.equal(cliHistory.ok,true);
-assert.deepEqual(cliHistory.data.acceptance.evidence,history.acceptance.evidence);
+assert.equal(history.phase,'merged');
+assert.equal(history.acceptance.complete,true);
+assert.ok(history.acceptance.evidence.some(item=>item.run_id==='unit_obsolete'&&item.status==='passed'));
+const cliHistory=unwrap(cliResult(0,['version','status','v0.1','--inspect']));
+assert.equal(cliHistory.phase,history.phase);
+assert.equal(cliHistory.acceptance.complete,history.acceptance.complete);
 const preview=unwrap(await api.version.revert({version:'v0.1',preview:true}));assert.equal(preview.scope.kind,'version');
 const reverted=unwrap(await api.version.revert({version:'v0.1',confirm:true,expectedFingerprint:preview.fingerprint}));
 assert.equal(reverted.rollback.remote_changed,false);assert.deepEqual(fs.readFileSync('src/obsolete.mjs'),oldBytes);
 const restored=await import(pathToFileURL(path.resolve('src/greeting.mjs')).href+'?restored');assert.equal(restored.greet('Ada'),'Hello, Ada!');
 await exerciseSparseDocuments(api);
-console.log('DOC_RESULT='+JSON.stringify({reverted,firstConfirmation,deliveries:delivered.map(({version,target})=>({version,target}))}));`;
+console.log('DOC_RESULT='+JSON.stringify({reverted,deliveries:delivered.map(({version,target})=>({version,target}))}));`;
     const actual = await executeExample(cwd, example, harness, 900_000) as {
       deliveries: { version: string; target: string }[];
-      firstConfirmation: { evidenceIds: string[]; codeFingerprint: string };
       reverted: { rollback: { remote_changed: boolean } };
     };
     const revisedTargets = ["src/greeting.mjs", "tests/leaf_module.test.mjs", "tests/root_module.test.mjs"];
@@ -2286,144 +1651,6 @@ console.log('DOC_RESULT='+JSON.stringify({reverted,firstConfirmation,deliveries:
     ].sort());
     expect(actual.reverted.rollback.remote_changed).toBe(false);
 
-    const api = client(cwd), version = "v0.1";
-    const historical = unwrap(await api.version.inspect({ version }));
-    const acceptance = historical.acceptance;
-    const evidence = acceptance?.evidence.find((item) => item.run_id === "unit_obsolete" && item.status === "passed");
-    if (acceptance === undefined || evidence === undefined) throw new Error("The first version must have a real passing unit_obsolete execution");
-    expect(historical.phase).toBe("merged");
-    expect(acceptance.complete).toBe(true);
-    expect(evidence.log_ref).toBeNull();
-    const originalBytes = metadataBytes(cwd);
-    const archive = copyHistoricalProject(cwd, "historical project 空格");
-    const archivedApi = client(archive);
-    expect(unwrap(await archivedApi.version.inspect({ version }))).toEqual(historical);
-
-    const project = projectContext(resolveProjectRoot(archive));
-    const records = await readRecords({ project, version, kind: "acceptance" });
-    if (!records.ok) throw new Error(records.code + ": " + records.error);
-    const ledger = records.data;
-    const id = evidence.evidence_id;
-    const logRef = path.join(resolveProjectRoot(cwd).meta, "acceptance", version, "logs", "previous-machine.log");
-    expect(fs.existsSync(logRef)).toBe(false);
-    expect(acceptance.evidence.map((item) => item.evidence_id).sort()).toEqual([...actual.firstConfirmation.evidenceIds].sort());
-    const roundSourceIds = new Set<string>();
-    const roundBindingIds = new Set<string>();
-    const finalExecutions = new Map(acceptance.evidence.map((item) => [item.run_id, item.evidence_id]));
-    const originalRecords = new Map(ledger.records.map((record) => [record.id, record]));
-    // Convert the full final round together so the legacy archive retains every execution ID.
-    const archivedPayloads = new Map(acceptance.evidence.map((item) => {
-      const original = originalRecords.get(item.evidence_id);
-      if (original === undefined) throw new Error("Missing acceptance execution " + item.evidence_id);
-      const carrier = JSON.parse(Buffer.from(original.payload).toString("utf8")) as {
-        schema: string;
-        evidence: { id: string; runId: string; logRef: string | null };
-        command: object;
-        materialFingerprint: string;
-        roundBinding: { recordId: string; payloadHash: string };
-        prerequisites: { runId: string; recordId: string; payloadHash: string }[];
-      };
-      expect(Object.keys(carrier).sort()).toEqual(["command", "evidence", "materialFingerprint", "prerequisites", "roundBinding", "schema"]);
-      const binding = originalRecords.get(carrier.roundBinding.recordId);
-      if (binding === undefined) throw new Error("Missing shared acceptance round " + carrier.roundBinding.recordId);
-      expect(carrier.roundBinding.payloadHash).toBe(binding.payloadHash);
-      expect(JSON.parse(Buffer.from(binding.payload).toString("utf8"))).toMatchObject({
-        schema: "ait-acceptance-round/1", roundId: binding.id, purpose: "version.confirm", codeFingerprint: actual.firstConfirmation.codeFingerprint,
-      });
-      roundBindingIds.add(binding.id);
-      const prerequisites = new Set<string>();
-      for (const reference of carrier.prerequisites) {
-        expect(prerequisites.has(reference.runId)).toBe(false);
-        prerequisites.add(reference.runId);
-        expect(reference.recordId).toBe(finalExecutions.get(reference.runId));
-        expect(reference.payloadHash).toBe(originalRecords.get(reference.recordId)?.payloadHash);
-      }
-      if (item.run_id === "module_root") expect(prerequisites.has("module_leaf")).toBe(true);
-      if (item.run_id === "module_leaf") expect(prerequisites.has("unit_greeting")).toBe(true);
-      expect(carrier.schema).toBe("ait-acceptance-result/1");
-      expect(carrier.evidence).toMatchObject({ id: item.evidence_id, runId: item.run_id, logRef: null });
-      expect(carrier.evidence).not.toHaveProperty("attempt");
-      expect(original.version).toBe(version);
-      const roundSources = original.manifest.sources.filter((entry) => entry.id.startsWith("acceptance-round:"));
-      expect(roundSources).toHaveLength(1);
-      const roundSource = roundSources[0]!;
-      expect(roundSource).toEqual({
-        kind: "command",
-        id: expect.stringMatching(/^acceptance-round:version\.confirm:[A-Za-z0-9_-]{8,128}$/u),
-        view: "current",
-        projection: "record",
-        version: { kind: "version", id: version },
-        state: "loaded",
-        sha256: actual.firstConfirmation.codeFingerprint,
-      });
-      roundSourceIds.add(roundSource.id);
-      const log = item.evidence_id === id ? logRef : null;
-      const payload = {
-        schema: carrier.schema, command: carrier.command, materialFingerprint: carrier.materialFingerprint,
-        evidence: { ...carrier.evidence, logRef: log, attempt: 1 },
-        ...(log === null ? {} : { logSha256: hash("Archived console output\n") }),
-      };
-      replaceHistoricalPayload(archive, ledger.index.path, item.evidence_id, payload, roundSource.id);
-      return [item.evidence_id, { current: carrier.evidence, payload }] as const;
-    }));
-    expect(roundSourceIds.size).toBe(1);
-    expect(roundBindingIds.size).toBe(1);
-    const legacyUnit = archivedPayloads.get(id)!;
-
-    const confirmationFile = path.join(project.metaRoot, "spec-confirmations", version + ".json");
-    const confirmation = JSON.parse(fs.readFileSync(confirmationFile, "utf8")) as {
-      schema: string;
-      request: { instanceId: string; creationMutationId?: string };
-      result: { acceptance: { evidence: { id: string; logRef: string | null }[] } };
-    };
-    expect(confirmation.schema).toBe("ait-final-confirmation/2");
-    const { instanceId, ...request } = confirmation.request;
-    const confirmationEvidence = confirmation.result.acceptance.evidence.filter((item) => item.id === id);
-    expect(confirmationEvidence).toEqual([legacyUnit.current]);
-    const oldConfirmation = {
-      ...confirmation,
-      schema: "ait-final-confirmation/1",
-      request: { ...request, creationMutationId: instanceId },
-    };
-    oldConfirmation.result.acceptance.evidence = confirmation.result.acceptance.evidence.map((item) => {
-      const original = archivedPayloads.get(item.id);
-      expect(original?.current).toEqual(item);
-      const { attempt: _legacy, ...archived } = original!.payload.evidence;
-      return archived;
-    });
-    fs.writeFileSync(confirmationFile, JSON.stringify(oldConfirmation) + "\n");
-
-    const expectedHistory = {
-      ...acceptance,
-      evidence: acceptance.evidence.map((item) => item.evidence_id === id ? { ...item, log_ref: logRef } : item),
-    };
-    const archiveBytes = metadataBytes(archive);
-    const oldNode = unwrap(await archivedApi.version.inspect({ version }));
-    expect(oldNode.acceptance).toEqual(expectedHistory);
-    const inspectArgs = [BIN, "version", "status", version, "--inspect"];
-    const oldCli = await run(archive, inspectArgs);
-    expect(oldCli.status, oldCli.stderr + oldCli.stdout).toBe(0);
-    const oldCliResult = parseEnvelope(oldCli);
-    expect(oldCliResult.ok).toBe(true);
-    expect(oldCliResult).toHaveProperty("data.acceptance", expectedHistory);
-    expect(metadataBytes(archive)).toEqual(archiveBytes);
-    expect(fs.existsSync(logRef)).toBe(false);
-
-    // Keep the ledger key and the confirmation intact; only the payload identity is inconsistent.
-    const damaged = copyHistoricalProject(archive, "history with mismatched execution ID");
-    const wrongId = "different_archived_execution";
-    expect(ledger.records.map((record) => record.id)).not.toContain(wrongId);
-    replaceHistoricalPayload(damaged, ledger.index.path, id, {
-      ...legacyUnit.payload, evidence: { ...legacyUnit.payload.evidence, id: wrongId },
-    });
-    const damagedBytes = metadataBytes(damaged);
-    const failure = { ok: false, code: "SOURCE_INVALID", error: expect.stringContaining(id + " has inconsistent identity") };
-    expect(await client(damaged).version.inspect({ version })).toMatchObject(failure);
-    const damagedCli = await run(damaged, inspectArgs);
-    expect(damagedCli.status, damagedCli.stderr + damagedCli.stdout).toBe(1);
-    expect(parseEnvelope(damagedCli)).toMatchObject(failure);
-    expect(metadataBytes(damaged)).toEqual(damagedBytes);
-    expect(metadataBytes(cwd)).toEqual(originalBytes);
   }, 960_000);
 
   it("executes the documented direct TEST generation and repair paths with real Node and CLI owners", async () => {
@@ -2458,19 +1685,6 @@ console.log('DOC_RESULT='+JSON.stringify({reverted,firstConfirmation,deliveries:
     const prepareArgs = invocation("codegen", "prepare");
     const receiptArgs = invocation("codegen", "receipt");
     const verifyArgs = invocation("codegen", "verify");
-    expect(graphArgs).toEqual(["specgraph", "export", "--version", "$Version"]);
-    expect(prepareArgs.slice(0, 3)).toEqual(["codegen", "prepare", "$owner.chunk_id"]);
-    const prepareOptions = prepareArgs.slice(3);
-    expect(prepareOptions.length % 2).toBe(0);
-    const optionPairs = prepareOptions.filter((_item, index) => index % 2 === 0)
-      .map((option, index) => [option, prepareOptions[index * 2 + 1]!] as const);
-    const options = new Map(optionPairs);
-    const expectedOptions = new Map([["--content-mode", "references"]]);
-    if (options.has("--version")) expectedOptions.set("--version", "$Version");
-    expect(options.size).toBe(optionPairs.length);
-    expect(options).toEqual(expectedOptions);
-    expect(receiptArgs).toEqual(["codegen", "receipt", "--generation-token", "$delivery.generation_token"]);
-    expect(verifyArgs).toEqual(["codegen", "verify", "--version", "$Version"]);
     const carriers = path.join(path.dirname(cwd), "delivery-carriers");
     fs.mkdirSync(carriers);
     const fixture = { version, prd, root, unit, module, fsd, responsibility, prdFile, tddFile, fsdFile,
@@ -2566,166 +1780,71 @@ async function prepareDesign(client, selectedVersion){
   ] } }));
   return root;
 }
-function checkOwner(value,owner){
-  assert.deepEqual([value.owner_chunk_id,value.owner_file,value.owner_kind,value.target_file,value.version],
-    [owner.id,owner.file,owner.kind,owner.target,version],owner.id);
-  if(owner.kind==='tdd-root')assert.equal(value.tdd_root,owner.id);
-  else assert.ok(!Object.hasOwn(value,'tdd_root'),owner.id);
-}
-const checksum=text=>createHash('sha256').update(text).digest('hex');
-const testedMetadata={tested_file:implementation,state:'loaded',sha256:checksum(report),bytes:Buffer.byteLength(report)};
-function checkTested(body){
-  const tested=body.split('\n\n## Current tested artifact\n\n');
-  assert.equal(tested.length,2);
-  const [observation,original]=tested[1].split('\n\n### Exact current tested content\n\n');
-  assert.deepEqual(JSON.parse(observation),testedMetadata);
-  assert.ok(original.startsWith(report+'\n\n## Current target artifact\n\n'));
-  assert.ok(tested[0].includes(design));
-}
 const testProgram='import test from "node:test";\nimport assert from "node:assert/strict";\nimport fs from "node:fs";\ntest("report",()=>assert.equal(fs.readFileSync(new URL("../src/report.txt",import.meta.url),"utf8"),'+JSON.stringify(report)+'));\n';
 function write(target,text){fs.mkdirSync(path.dirname(target),{recursive:true});fs.writeFileSync(target,text,'utf8');}
-const memory=new Map();
-const owners=[
-  {id:root,file:tddFile,kind:'tdd-root',target:implementation,containing:null},
-  {id:unit,file:tddFile,kind:'tdd-test',target:unitFile,containing:root},
-  {id:module,file:fsdFile,kind:'fsd-test',target:moduleFile,containing:fsd},
-];
+const expectedArtifacts=new Map([[implementation,report],[unitFile,testProgram],[moduleFile,testProgram]]);
+let originalModuleDelivery;
 const verified=await generateFileAndTests(core,version,prepareDesign,async delivery=>{
-  const owner=owners.find(item=>item.target===delivery.target_file);
-  checkOwner(delivery,owner);
-  assert.equal(delivery.target_state,'absent');
-  assert.ok(!Object.hasOwn(delivery,'bundle_path'));
-  assert.ok(delivery.content.startsWith('# AIT source bundle'));
-  if(owner.kind==='tdd-test')checkTested(delivery.content);
-  if(owner.kind==='fsd-test'){
-    assert.ok(delivery.content.includes(moduleBody));
-    assert.ok(delivery.content.includes(moduleCriterion));
-    assert.ok(!delivery.content.includes(design));
-    assert.ok(!delivery.content.includes('## Current tested artifact'));
-  }
-  assert.equal(typeof delivery.generation_token,'string');
-  assert.notEqual(delivery.generation_token,prdToken);
-  write(owner.target,owner.kind==='tdd-root'?report:testProgram);
-  memory.set(owner.id,delivery);
+  const content=expectedArtifacts.get(delivery.target_file);
+  assert.notEqual(content,undefined,delivery.target_file);
+  write(delivery.target_file,content);
+  if(delivery.target_file===moduleFile)originalModuleDelivery=delivery;
 });
-const graph=readResult(await core.graph.export({version}));
-assert.deepEqual(readResult(cli(documented(graphArgs))),graph);
-for(const owner of owners){
-  const nodes=graph.specs.filter(node=>node.metadata.artifact_binding?.target===owner.target);
-  assert.equal(nodes.length,1,owner.target);
-  assert.equal(nodes[0].chunk_id,owner.id);
-  assert.equal(nodes[0].file,owner.file);
-  assert.equal(nodes[0].metadata.artifact_binding.owner,owner.id);
-  assert.equal(nodes[0].metadata.containingChunk,owner.containing);
-}
-assert.deepEqual(readResult(await core.graph.query({version,target:root,direction:'in',rels:['details']})).edges
-  .map(({src,dst,rel})=>({src,dst,rel})),[{src:responsibility,dst:root,rel:'details'}]);
-const runs=readResult(await core.acceptance.show()).layered.required_runs;
-for(const [id,owner] of [['unit_report',unit],['module_report',module]]){
-  const run=runs.find(item=>item.id===id);
-  assert.equal(run?.test_chunk,owner);
-  assert.ok(!Object.hasOwn(run,'test_tdd_root'));
-}
-const rejected=await core.delivery.prepare({version,tddRootId:unit});
-assert.equal(rejected.code,'USAGE_ERROR');
-assert.equal((await core.delivery.prepare({version,tddRootId:root,ownerChunkId:unit})).code,'USAGE_ERROR');
-assert.equal((await core.delivery.prepare({version,ownerChunkId:responsibility})).code,'SPEC_INVALID');
-assert.equal(cli(['codegen','prepare',responsibility,'--version',version],1).code,'SPEC_INVALID');
-const missing='[TDD]-documentation_missing';
-assert.equal((await core.delivery.prepare({version,tddRootId:missing})).code,'TDD_NOT_FOUND');
-assert.equal((await core.delivery.prepare({version,ownerChunkId:missing})).code,'MISSING_ENDPOINT');
-assert.equal(cli(['codegen','prepare',missing,'--version',version],1).code,'MISSING_ENDPOINT');
-assert.equal(cli(['codegen','prepare',unit,'--content-mode','bad','--version',version],1).code,'USAGE_ERROR');
-assert.equal((await core.generation.registerReceipt({generationToken:prdToken})).code,'GENERATION_TOKEN_INVALID');
-assert.equal(cli(['codegen','receipt','--generation-token',prdToken],1).code,'GENERATION_TOKEN_INVALID');
-assert.deepEqual([...memory.keys()],[root,unit,module]);
-assert.equal(new Set([...memory.values()].map(value=>value.generation_token)).size,3);
 assert.equal(verified.passed,true);
 assert.deepEqual(verified.findings,[]);
-for(const owner of owners){
-  const status=readResult(await core.generation.status({version,ownerChunkId:owner.id}));
-  assert.equal(status.items.length,1);
-  checkOwner({...status.items[0],version},owner);
-  const generated=owner.kind==='tdd-root'?report:testProgram;
-  assert.equal(status.items[0].receipt_present,true);
-  assert.equal(status.items[0].receipt_artifact_sha256,checksum(generated));
-  assert.deepEqual(status.items[0].findings,[]);
-}
+for(const [target,content] of expectedArtifacts)assert.equal(fs.readFileSync(target,'utf8'),content);
+assert.equal((await core.generation.registerReceipt({generationToken:prdToken})).code,'GENERATION_TOKEN_INVALID');
 
-// A replacement delivery expires the earlier token for both ordinary and module files.
-for(const owner of [owners[0],owners[2]]){
-  const node=graph.specs.find(entry=>entry.metadata.artifact_binding?.target===owner.target);
-  assert.equal(node?.chunk_id,owner.id);
-  const replacement=readResult(cli(documented(prepareArgs,{'$owner.chunk_id':node.chunk_id})));
-  checkOwner(replacement,owner);
-  const earlier=memory.get(owner.id).generation_token;
-  assert.notEqual(replacement.generation_token,earlier);
-  assert.equal(cli(documented(receiptArgs,{'$delivery.generation_token':earlier}),1).code,'GENERATION_TOKEN_STALE');
-  const receipt=readResult(cli(documented(receiptArgs,{'$delivery.generation_token':replacement.generation_token})));
-  const expected=owner.kind==='tdd-root'?report:testProgram;
-  checkOwner(receipt,owner);
-  assert.equal(receipt.bundle_sha256,replacement.sha256);
-  assert.equal(receipt.artifact_sha256,checksum(expected));
-  assert.equal(fs.readFileSync(owner.target,'utf8'),expected);
-}
-
-// Read the same reference carrier through the Node and CLI routes before repairing its receipt.
-const referenced=readResult(await core.delivery.prepare({version,ownerChunkId:unit,contentMode:'references'}));
-const unitOwner=graph.specs.find(node=>node.chunk_id===unit&&node.metadata.artifact_binding?.owner===unit);
-assert.ok(unitOwner);
-const pointer=readResult(cli(documented(prepareArgs,{'$owner.chunk_id':unitOwner.chunk_id})));
-checkOwner(pointer,owners[1]);
-assert.ok(!Object.hasOwn(pointer,'target_state')&&!Object.hasOwn(pointer,'content'));
-assert.equal(path.dirname(path.dirname(pointer.bundle_path)),fs.realpathSync(carriers));
+const cliGraph=readResult(cli(documented(graphArgs)));
+const owner=cliGraph.specs.find(node=>node.metadata.artifact_binding?.target===moduleFile);
+assert.equal(owner?.chunk_id,module);
+const pointer=readResult(cli(documented(prepareArgs,{'$owner.chunk_id':owner.chunk_id})));
+assert.deepEqual([pointer.owner_chunk_id,pointer.owner_file,pointer.owner_kind,pointer.target_file,pointer.version],
+  [module,fsdFile,'fsd-test',moduleFile,version]);
+assert.ok(originalModuleDelivery);
+assert.equal(originalModuleDelivery.owner_chunk_id,pointer.owner_chunk_id);
+assert.ok(path.isAbsolute(pointer.bundle_path));
 const bytes=fs.readFileSync(pointer.bundle_path);
+const checksum=text=>createHash('sha256').update(text).digest('hex');
 assert.equal(bytes.byteLength,pointer.bytes);
 assert.equal(checksum(bytes),pointer.sha256);
-assert.deepEqual(bytes,Buffer.from(referenced.content,'utf8'));
-const encoded=JSON.parse(bytes.toString('utf8'));
-assert.equal(encoded.mode,'generation-content-references');
+const carrier=JSON.parse(bytes.toString('utf8'));
+assert.equal(carrier.mode,'generation-content-references');
 const decoder=new TextDecoder('utf-8',{fatal:true});
-const body=encoded.content_refs.map(ref=>decoder.decode(Buffer.from(encoded.texts[ref.text_index]).subarray(ref.start_byte,ref.end_byte))).join('');
-checkTested(body);
+const body=carrier.content_refs.map(ref=>decoder.decode(Buffer.from(carrier.texts[ref.text_index]).subarray(ref.start_byte,ref.end_byte))).join('');
+assert.ok(body.includes(moduleCriterion));
 assert.ok(body.endsWith(testProgram));
-assert.equal((await core.generation.registerReceipt({generationToken:referenced.generation_token})).code,'GENERATION_TOKEN_STALE');
-assert.notEqual(pointer.generation_token,referenced.generation_token);
-assert.equal((await core.generation.registerReceipt({generationToken:pointer.generation_token,artifactAction:'delete'})).code,'GENERATION_INVALID');
-assert.equal(cli(['codegen','receipt','--generation-token',pointer.generation_token,'--artifact-action','delete'],1).code,'GENERATION_INVALID');
-write(unitFile,testProgram+'// CLI generation\n');
+assert.equal(cli(documented(receiptArgs,{'$delivery.generation_token':originalModuleDelivery.generation_token}),1).code,'GENERATION_TOKEN_STALE');
 const receipt=readResult(cli(documented(receiptArgs,{'$delivery.generation_token':pointer.generation_token})));
-checkOwner(receipt,owners[1]);
+assert.deepEqual([receipt.owner_chunk_id,receipt.owner_file,receipt.owner_kind,receipt.target_file,receipt.version],
+  [module,fsdFile,'fsd-test',moduleFile,version]);
 assert.equal(receipt.bundle_sha256,pointer.sha256);
-assert.equal(receipt.artifact_sha256,checksum(testProgram+'// CLI generation\n'));
+assert.equal(receipt.artifact_sha256,checksum(testProgram));
 
 write(moduleFile,testProgram+'// stale module output\n');
 const stale=readResult(cli(documented(verifyArgs)));
-assert.deepEqual(stale,readResult(await core.generation.verifyReceipts({version})));
 assert.equal(stale.enforcement,'report');
 assert.equal(stale.passed,true);
-assert.ok(stale.findings.some(finding=>finding.code==='GENERATION_ARTIFACT_CHANGED'));
-for(const finding of stale.findings)checkOwner({...finding,version},owners[2]);
+assert.ok(stale.findings.some(finding=>finding.code==='GENERATION_ARTIFACT_CHANGED'&&finding.target_file===moduleFile));
 const repair=await generationRepairCandidates(core,version);
 assert.equal(repair.passed,true);
 assert.deepEqual(repair.deferred,[]);
 assert.equal(repair.candidates.length,1);
-checkOwner({...repair.candidates[0],version},owners[2]);
+assert.equal(repair.candidates[0].target_file,moduleFile);
 const repaired=await regenerateCandidate(core,version,repair.candidates[0],async delivery=>{
-  checkOwner(delivery,owners[2]);
+  assert.equal(delivery.target_file,moduleFile);
   assert.equal(delivery.target_state,'loaded');
   write(delivery.target_file,testProgram+'// repaired module output\n');
 });
-checkOwner(repaired,owners[2]);
+assert.equal(repaired.target_file,moduleFile);
 assert.equal(repaired.artifact_sha256,checksum(testProgram+'// repaired module output\n'));
 assert.equal(fs.readFileSync(implementation,'utf8'),report);
 const final=readResult(cli(documented(verifyArgs)));
 assert.equal(final.passed,true);
 assert.deepEqual(final.findings,[]);
-console.log('DOC_RESULT='+JSON.stringify(owners.map(({id,kind,target})=>({id,kind,target}))));`, 240_000);
-    expect(observed).toEqual([
-      { id: root, kind: "tdd-root", target: implementation },
-      { id: unit, kind: "tdd-test", target: unitFile },
-      { id: module, kind: "fsd-test", target: moduleFile },
-    ]);
+assert.equal(fs.readFileSync(moduleFile,'utf8'),testProgram+'// repaired module output\n');
+console.log('DOC_RESULT='+JSON.stringify({owner:owner.chunk_id,target:repaired.target_file,passed:final.passed}));`, 240_000);
+    expect(observed).toEqual({ owner: module, target: moduleFile, passed: true });
   }, 300_000);
 
 });

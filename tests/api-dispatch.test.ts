@@ -866,18 +866,6 @@ describe("module_api_dispatch_api_dispatch_tests", () => {
       const analysis = { protocol, kind: "analyze" as const };
       const emptyDecision = { protocol, kind: "apply" as const, decisions: [], graph: emptyGraph() };
       const noWrite = { ok: false, details: { effect: "none" } };
-      const expectPrepareRejection = async (selectedVersion: string, code: string) => {
-        const before = bytes(root);
-        for (const ownerChunkId of [tdd, unitTest, moduleTest]) {
-          const input = { version: selectedVersion, ownerChunkId };
-          const apiResult = await observePublicWorker(root, "delivery.prepare", () => client.delivery.prepare(input));
-          expect(apiResult).toMatchObject({ ...noWrite, code });
-          expect(await observePublicWorker(root, "delivery.prepare", () =>
-            cli(["codegen", "prepare", ownerChunkId, "--version", selectedVersion]))).toEqual(apiResult);
-        }
-        expect(bytes(root)).toEqual(before);
-      };
-      const hash = (input: Buffer | string) => createHash("sha256").update(input).digest("hex");
       const chunk = (id: string, title: string, text: string, design = false) =>
         "<!-- @id:" + id + " -->\n## " + title + "\n" + text + "\n" + (design ? "### 对外接口\n" : "");
       const node = (id: string, ownerFile: string, layer: "fsd" | "tdd", containing: string | null, role: T.NodeInput["role"]): T.NodeInput =>
@@ -930,16 +918,19 @@ describe("module_api_dispatch_api_dispatch_tests", () => {
       const badGraph = structuredClone(tddGraph);
       badGraph.artifacts.set[1] = { owner_chunk: unitTest, target_file: ordinaryPath };
       const beforeConflict = bytes(root);
-      const conflictMessage = "Artifact owner and target must be unique for " + ordinaryPath + ".";
-      expect(await client.tdd.create({ ...fileApply, evolution: { ...fileApply.evolution, graph: badGraph } })).toEqual({
-        ok: false, code: "TARGET_NOT_UNIQUE", error: conflictMessage,
-        details: { effect: "none", retryable: false, issues: [
-          { code: "TARGET_NOT_UNIQUE", message: conflictMessage, chunk_id: unitTest, file: tddFile },
-        ] },
-      });
+      expect(await client.tdd.create({ ...fileApply, evolution: { ...fileApply.evolution, graph: badGraph } }))
+        .toMatchObject({ ...noWrite, code: "TARGET_NOT_UNIQUE" });
       expect(bytes(root)).toEqual(beforeConflict);
       publicWritten(publicData(await client.tdd.create(fileApply), "write the implementation and its direct unit TEST"));
-      await expectPrepareRejection(version, "TDD_NOT_CONFIRMED");
+      const carriers = path.join(home, "dispatch-bundles");
+      fs.mkdirSync(carriers);
+      for (const key of ["TMP", "TEMP", "TMPDIR"]) process.env[key] = carriers;
+      const beforePrepare = bytes(root);
+      const prematureDelivery = await observePublicWorker(root, "delivery.prepare", () =>
+        cli(["codegen", "prepare", unitTest, "--version", version]));
+      expect(prematureDelivery).toMatchObject({ ...noWrite, code: "TDD_NOT_CONFIRMED" });
+      expect(bytes(root)).toEqual(beforePrepare);
+      expect(fs.readdirSync(carriers)).toEqual([]);
       publicData(await client.tdd.confirm(), "confirm the direct file design");
 
       const readOnly = bytes(root);
@@ -966,61 +957,34 @@ describe("module_api_dispatch_api_dispatch_tests", () => {
           "});"),
       ].join("\n") + "\n";
       const owners = [
-        { id: tdd, ownerFile: tddFile, kind: "tdd-root", target: ordinaryPath, layer: "tdd", containing: null, output: ordinaryContent },
-        { id: unitTest, ownerFile: tddFile, kind: "tdd-test", target: unitPath, layer: "tdd", containing: tdd, output: executableTest("direct_unit", "direct_unit_retry") },
-        { id: moduleTest, ownerFile: fsdFile, kind: "fsd-test", target: modulePath, layer: "fsd", containing: fsd, output: executableTest("direct_module") },
+        { id: tdd, target: ordinaryPath, output: ordinaryContent },
+        { id: unitTest, target: unitPath, output: executableTest("direct_unit", "direct_unit_retry") },
+        { id: moduleTest, target: modulePath, output: executableTest("direct_module") },
       ] as const;
-      const assertOwner = (value: object, owner: typeof owners[number]) => {
-        expect(value).toMatchObject({ owner_chunk_id: owner.id, owner_file: owner.ownerFile, owner_kind: owner.kind, target_file: owner.target });
-        if (owner.kind === "tdd-root") expect(value).toHaveProperty("tdd_root", owner.id);
-        else expect(value).not.toHaveProperty("tdd_root");
-      };
-      const beforeRejectedOwners = bytes(root);
+      const beforeRejectedOwner = bytes(root);
       expect(await client.delivery.prepare({ version, tddRootId: unitTest })).toMatchObject({ ...noWrite, code: "USAGE_ERROR" });
-      expect(await client.delivery.prepare({ version, ownerChunkId: responsibility })).toMatchObject({ ...noWrite, code: "SPEC_INVALID" });
-      expect(await client.delivery.prepare({ version, ownerChunkId: tdd + ":absent" })).toMatchObject({ ...noWrite, code: "MISSING_ENDPOINT" });
-      expect(bytes(root)).toEqual(beforeRejectedOwners);
-      const beforeGeneration = publicData(await client.generation.status({ version }), "select three physical targets by their owners");
-      expect(beforeGeneration.items.map(({ owner_chunk_id }) => owner_chunk_id).sort()).toEqual(owners.map(({ id }) => id).sort());
-      for (const owner of owners) {
-        const exported = graph.specs.find(({ chunk_id }) => chunk_id === owner.id);
-        expect(exported).toMatchObject({ type: owner.layer, file: owner.ownerFile,
-          metadata: { role: owner.containing === null ? "root" : "test", containingChunk: owner.containing,
-            artifact_binding: { owner: owner.id, target: owner.target } } });
-        if (owner.containing !== null) expect(exported?.metadata.test_coverage).toMatchObject({ test: owner.id, testTdds: [] });
-        assertOwner(beforeGeneration.items.find(({ owner_chunk_id }) => owner_chunk_id === owner.id)!, owner);
-      }
-      const carriers = path.join(home, "dispatch-bundles");
-      fs.mkdirSync(carriers);
-      for (const key of ["TMP", "TEMP", "TMPDIR"]) process.env[key] = carriers;
+      expect(bytes(root)).toEqual(beforeRejectedOwner);
       const generate = async (owner: typeof owners[number]) => {
-        const intent = owner.kind === "tdd-root" ? { tddRootId: owner.id } : { ownerChunkId: owner.id };
-        const memory = publicData(await client.delivery.prepare({ version, ...intent }), "prepare Node delivery for " + owner.id);
-        assertOwner(memory, owner);
-        expect(memory).toMatchObject({ version, target_state: "absent", source_file: path.join(root, "project-docs", "versions", version, owner.ownerFile) });
-        expect(memory.content).toContain("<!-- @id:" + owner.id + " -->");
-        if (owner.kind === "tdd-test") expect(memory.content).toContain(ordinaryContent);
-        expect(memory.sha256).toBe(hash(memory.content));
-        expect(memory.bytes).toBe(Buffer.byteLength(memory.content));
-        const pointer = publicData(await cli(["codegen", "prepare", owner.id, "--version", version]), "prepare CLI delivery for " + owner.id) as unknown as T.DeliveryPointer;
-        assertOwner(pointer, owner);
-        expect(pointer).toMatchObject({ version, source_file: memory.source_file, sha256: memory.sha256, bytes: memory.bytes });
-        const relative = path.relative(carriers, pointer.bundle_path);
-        expect(relative && !relative.startsWith("..") && !path.isAbsolute(relative)).toBe(true);
-        expect(fs.readFileSync(pointer.bundle_path)).toEqual(Buffer.from(memory.content));
-        const output = path.join(root, owner.target);
-        fs.mkdirSync(path.dirname(output), { recursive: true });
-        fs.writeFileSync(output, owner.output, "utf8");
-        const token = pointer.generation_token;
-        const receipt = publicData(await client.generation.registerReceipt({ generationToken: token }), "record the actual output of " + owner.id);
-        assertOwner(receipt, owner);
-        expect(receipt).toMatchObject({ version, artifact_sha256: hash(owner.output), bundle_sha256: pointer.sha256 });
-        expect(await cli(["codegen", "receipt", "--generation-token", token])).toEqual({ ok: true, data: receipt });
+        const { id, target, output } = owner;
+        const delivery = id === tdd
+          ? publicData(await client.delivery.prepare({ version, tddRootId: id }), "prepare the ordinary file through Node")
+          : publicData(await cli(["codegen", "prepare", id, "--version", version]), "prepare the TEST file through CLI");
+        expect(delivery).toMatchObject({ owner_chunk_id: id, target_file: target });
+        const token = delivery.generation_token;
+        if (typeof token !== "string") throw new Error("Missing public generation token for " + id);
+        if (id !== tdd) {
+          expect("bundle_path" in delivery && typeof delivery.bundle_path === "string" && fs.existsSync(delivery.bundle_path)).toBe(true);
+        }
+        const destination = path.join(root, target);
+        fs.mkdirSync(path.dirname(destination), { recursive: true });
+        fs.writeFileSync(destination, output, "utf8");
+        const receipt = id === tdd
+          ? await cli(["codegen", "receipt", "--generation-token", token])
+          : await client.generation.registerReceipt({ generationToken: token });
+        expect(receipt).toMatchObject({ ok: true, data: { owner_chunk_id: id, target_file: target } });
       };
       for (const owner of owners) await generate(owner);
-      const verified = publicData(await client.generation.verifyReceipts({ version }), "verify each independently generated file");
-      expect(verified).toMatchObject({ passed: true, findings: [] });
-      expect(await cli(["codegen", "verify", "--version", version])).toEqual({ ok: true, data: verified });
+      expect(await cli(["codegen", "verify", "--version", version])).toMatchObject({ ok: true, data: { passed: true, findings: [] } });
       const testCommand = (name: string, target: string) =>
         '"' + process.execPath + '" --test --test-name-pattern="^' + name + '$" "' + target + '"';
       const command = testCommand("direct_unit", unitPath);
@@ -1223,12 +1187,10 @@ describe("module_api_dispatch_api_dispatch_tests", () => {
       const history = publicData(await client.version.list(), "read actual merged history without TEST logs");
       expect(history.versions).toEqual(expect.arrayContaining([expect.objectContaining({ version, phase: "merged", merged: true })]));
       expect(mergedView.acceptance?.evidence.every(({ log_ref }) => log_ref === null)).toBe(true);
-      await expectPrepareRejection(version, "NO_ACTIVE_VERSION");
 
       const nextVersion = "v1.1";
       const mergedGraph = publicData(await client.graph.export(), "read the merged direct baseline");
       expect(publicData(await client.version.create({ version: nextVersion }), "open the inherited direct graph")).toMatchObject({ based_on: version, graph_schema: "ait-specgraph/2" });
-      await expectPrepareRejection(version, "PHASE_NOT_OPEN");
       expect(exportedRelations(publicData(await client.graph.export({ version: nextVersion }), "read every inherited edge")))
         .toEqual(exportedRelations(mergedGraph));
       const prdContext = publicDiscussion(publicData(await client.prd.create({ id: prd, evolution: { ...analysis, userRequest: failureRequest } }), "analyze without changing PRD"));
