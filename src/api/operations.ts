@@ -202,8 +202,18 @@ const rollback = z.union([
   z.object({ kind: z.literal("artifacts"), ownerChunkIds: rollbackIds }).strict(),
 ]);
 const controlledRevertInput = revertInput.extend({ rollback: rollback.optional(), preview: z.boolean().optional(), expectedFingerprint: digest.optional() });
-const acceptancePlan = z.object({ protocol: z.literal("spec-evolution/1"), version: versionName,
-  runs: z.array(z.object({ id: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/), testChunkId: nonemptyString, command: nonemptyString.optional(), after: z.array(nonemptyString).optional(), timeoutMs: z.number().int().min(1).max(2147483647).optional() }).strict()).min(1) }).strict();
+const acceptanceRun = z.object({
+  id: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
+  testChunkId: nonemptyString,
+  command: nonemptyString.optional(),
+  argv: z.array(z.string().refine((value) => !value.includes("\0"), "Arguments cannot contain NUL")).min(1).optional(),
+  after: z.array(nonemptyString).optional(),
+  timeoutMs: z.number().int().min(1).max(2147483647).optional(),
+}).strict().refine(({ argv, command }) => argv === undefined || command === undefined,
+  { message: "A run cannot specify both command and argv", path: ["argv"] });
+const acceptancePlan = z.object({ protocol: z.literal("spec-evolution/1"),
+  version: z.union([versionName, z.literal("current")]), runs: z.array(acceptanceRun).min(1),
+}).strict();
 const acceptanceInput = commandInput.extend({ plan: acceptancePlan.optional() });
 const controlledPrepareFields = { ...prepareInput.omit({ tddRootId: true }).shape, artifactAction: z.literal("delete").optional() };
 const controlledPrepareInput = z.union([
@@ -1322,7 +1332,8 @@ async function projectInitProjection(result: ProjectInitResult, status: "fresh" 
 }
 
 /** Routing observes marker identity only; each selected owner still validates its full sources. */
-async function usesSpecEvolution(root: ProjectRoot, project: Protocol.ProjectContext, operation: string, parsed: object): Promise<boolean> {
+async function usesSpecEvolution(root: ProjectRoot, project: Protocol.ProjectContext, operation: string, parsed: object,
+  acceptanceVersion?: Protocol.VersionId): Promise<boolean> {
   const baseline = take(await readSpecRoutingFact({ project, version: { kind: "baseline" } }));
   if (baseline.persistedProfile === "spec-evolution/1") return true;
   if (operation === "version.create" && (parsed as Public.VersionCreateInput).migration !== undefined) return true;
@@ -1338,8 +1349,7 @@ async function usesSpecEvolution(root: ProjectRoot, project: Protocol.ProjectCon
   if (requested === "baseline" || operation === "search.baselineSummary" || operation === "search.baselineStats" ||
       operation === "graph.export" && requested === undefined ||
       operation === "search.query" && (parsed as Public.SearchInput).scope !== "all") return false;
-  const selected = operation === "version.create" ? activeVersion(root) : requested ??
-    (operation === "acceptance.set" ? (parsed as Public.AcceptanceSetInput).plan?.version : undefined) ?? activeVersion(root);
+  const selected = operation === "version.create" ? activeVersion(root) : requested ?? acceptanceVersion ?? activeVersion(root);
   if (selected === undefined) return false;
   const fact = take(await readSpecRoutingFact({ project, version: { kind: "version", id: selected } }));
   return fact.persistedProfile === "spec-evolution/1" || fact.migration !== null;
@@ -1402,6 +1412,15 @@ async function runControlledOperation(cwd: string, operation: string, input: unk
       ...(value.hostBranch === undefined ? {} : { hostBranch: value.hostBranch }),
       ...(value.docsBranch === undefined ? {} : { docsBranch: value.docsBranch }),
     } }));
+  }
+  if (operation === "acceptance.set") {
+    const value = parsed as z.output<typeof acceptanceInput>;
+    const version = value.plan === undefined ? undefined : await activeAcceptanceVersion(project);
+    if (value.plan !== undefined && value.plan.version !== "current" && value.plan.version !== version) {
+      return rejected("ACCEPTANCE_PLAN_INVALID", "Acceptance plan is not for the active version");
+    }
+    if (!await usesSpecEvolution(root, project, operation, value, version)) return null;
+    return publicAcceptanceOperation(project, version ?? await activeAcceptanceVersion(project), operation, value, execution);
   }
   const controlled = await usesSpecEvolution(root, project, operation, parsed);
   if (operation === "version.inspect") {
@@ -1583,13 +1602,6 @@ async function runControlledOperation(cwd: string, operation: string, input: unk
     }
     return { ...written, layer, id, chunks: applied.changed,
       edges: after.edges.filter((edge) => edge.src === id || edge.dst === id) } satisfies Public.EvolutionWrittenResult;
-  }
-  if (operation === "acceptance.set") {
-    const active = await Lifecycle.readVersionHeader({ project });
-    if (!active.ok && active.code === "NO_ACTIVE_VERSION") {
-      return rejected("NO_ACTIVE_VERSION", "There is no active version");
-    }
-    return publicAcceptanceOperation(project, take(active).version, operation, parsed, execution);
   }
   const active = await activeState(project, false);
   return runControlledDomainOperation(project, active, operation, parsed, execution);
@@ -2139,18 +2151,25 @@ function publicAcceptanceOutcome(outcome: Acceptance.Outcome, view: Acceptance.A
       check: { ...view.check, passed: outcome.passed, issues: outcome.issues } }, source) };
 }
 
+async function activeAcceptanceVersion(project: Protocol.ProjectContext): Promise<Protocol.VersionId> {
+  const active = await Lifecycle.readVersionHeader({ project });
+  if (!active.ok && active.code === "NO_ACTIVE_VERSION") {
+    return rejected("NO_ACTIVE_VERSION", "There is no active version");
+  }
+  return take(active).version;
+}
+
 async function publicAcceptanceOperation(project: Protocol.ProjectContext, version: string, operation: string,
   parsed: object, execution: { effectsPossible: boolean }): Promise<object> {
   if (operation === "acceptance.set") {
-    const value = parsed as Public.AcceptanceSetInput;
-    if (value.plan !== undefined && value.plan.version !== version) {
-      return rejected("ACCEPTANCE_PLAN_INVALID", "Acceptance plan is not for the active version");
-    }
+    const value = parsed as z.output<typeof acceptanceInput>;
     const publicPlan: Acceptance.NormalizedPublicAcceptancePlan | null = value.plan === undefined ? null : {
       protocol: value.plan.protocol,
       version,
-      runs: value.plan.runs.map((run) => ({ id: run.id, testChunkId: run.testChunkId, command: run.command ?? value.command,
-        after: run.after ?? [], timeoutMs: run.timeoutMs ?? 600000 })),
+      runs: value.plan.runs.map(({ id, testChunkId, command, argv, after, timeoutMs }) => ({
+        id, testChunkId, after: after ?? [], timeoutMs: timeoutMs ?? 600000,
+        ...(argv === undefined ? { command: command ?? value.command } : { argv }),
+      })),
     };
     execution.effectsPossible = true;
     const { configuration, observation, savedView } = take(await configureAcceptanceWithObservation({

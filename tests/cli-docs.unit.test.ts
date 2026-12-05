@@ -734,6 +734,40 @@ describe("unit_cli_docs", () => {
   it("describes actual CLI-only JSON carriers, review, delete, effect and summary boundaries", () => {
     const text = document(CLI_DOC);
     for (const term of ["--evolution-file", "--migration-file", "--review-file", "--review-context", "--plan-file", "--rollback-file", "--include-review-context", "--artifact-action delete", "expected-fingerprint", "stdout", "stderr", "baseline-summary"]) expect(text).toContain(term);
+    const set = "acceptance set";
+    expect(documentedMethodRow(CLI_DOC, set, "plan.version")).toMatch(/"current".*唯一活动版本.*vMAJOR\.MINOR/u);
+    expect(documentedMethodRow(CLI_DOC, set, "runs[].command")).toMatch(/argv.*互斥/u);
+    expect(documentedMethodRow(CLI_DOC, set, "runs[].argv")).toMatch(/非空字符串数组.*工具名.*原样.*项目根/u);
+    expect(documentedMethodRow(CLI_DOC, set, "成功data")).toMatch(/data\.layered\.plan\.version.*实际活动版本号/u);
+    const [portablePlan, ...otherPlans] = fences(documentedMethodSection(CLI_DOC, set)).filter(({ language }) => language === "json");
+    expect(otherPlans).toEqual([]);
+    expect(portablePlan).toBeDefined();
+    const plan: unknown = JSON.parse(portablePlan!.text);
+    expect(plan).toEqual({ protocol: "spec-evolution/1", version: "current", runs: [{
+      id: "module_orders", testChunkId: "[FSD]-orders:TEST",
+      argv: ["node", "tests/订单 验收.mjs", "示例 数据/输入 & 输出.json"],
+    }] });
+
+    const documentedTypes = ts.createSourceFile(CLI_DOC, referenceTypes(CLI_DOC), ts.ScriptTarget.Latest, true);
+    const publicTypes = ast("src/api/types.ts");
+    const profile = publicTypes.statements.find((node): node is ts.TypeAliasDeclaration =>
+      ts.isTypeAliasDeclaration(node) && node.name.text === "Profile");
+    if (profile === undefined) throw new Error("Missing the public acceptance protocol");
+    for (const name of ["AcceptanceRun", "AcceptancePlan"]) {
+      const documented = documentedTypes.statements.find((node): node is ts.TypeAliasDeclaration =>
+        ts.isTypeAliasDeclaration(node) && node.name.text === name);
+      const actual = publicTypes.statements.find((node): node is ts.InterfaceDeclaration =>
+        ts.isInterfaceDeclaration(node) && node.name.text === name);
+      if (documented === undefined || !ts.isTypeLiteralNode(documented.type) || actual === undefined) {
+        throw new Error("Missing the CLI or public declaration for " + name);
+      }
+      const fields = (members: ts.NodeArray<ts.TypeElement>) => members.filter(ts.isPropertySignature).map((member) => ({
+        name: propertyName(member.name), optional: member.questionToken !== undefined,
+        type: member.type?.getText().replace(/^Profile$/u, () => profile.type.getText()).replaceAll("'", '"'),
+      }));
+      expect(fields(documented.type.members), name).toEqual(fields(actual.members));
+    }
+
     const scripts = fences(text).filter((fence) => fence.language === "powershell" && fence.text.includes("function Apply-Spec")); expect(scripts).toHaveLength(1);
     expect(scripts[0]!.text).not.toMatch(/import.*ait-core|createCoreApi|\.meta[/\\].*Set-Content/);
     const workflow = scripts[0]!.text;

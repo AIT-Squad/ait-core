@@ -950,13 +950,17 @@ export interface MigrationPreflight {
 export interface AcceptanceRun {
   id: string;
   testChunkId: string;
+  /** Explicit shell command. Omit both command and argv to use the configured default. */
   command?: string;
+  /** Tool name followed by literal arguments. Mutually exclusive with command. */
+  argv?: string[];
   after?: string[];
   timeoutMs?: number;
 }
 
 export interface AcceptancePlan {
   protocol: Profile;
+  /** Input templates may use "current". Returned plans record the actual version. */
   version: string;
   runs: AcceptanceRun[];
 }

@@ -1,10 +1,11 @@
 /**
  * [TDD]-repository_history - explicit version repository boundaries.
  *
- * Only version confirmation, merge, and explicit revert use these operations.
+ * Version confirmation, merge, explicit revert, and cross-version checkout verification use these operations.
  * Before states live in this call and cover its files and Git index only.
  */
 
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -274,11 +275,12 @@ function documentRef(anchor: string): string {
 }
 
 function git(cwd: string, args: readonly string[], options: {
-  input?: string; accepted?: readonly number[]; indexFile?: string;
+  input?: string; accepted?: readonly number[]; indexFile?: string; boundObjects?: boolean;
 } = {}): { status: number; stdout: string } {
   const config = [`core.hooksPath=${process.platform === "win32" ? "NUL" : "/dev/null"}`];
   if (options.indexFile !== undefined) config.push("core.splitIndex=false");
-  const result = runGitSync(cwd, ["--literal-pathspecs", ...args], {
+  const globalOptions = options.boundObjects ? ["--literal-pathspecs", "--no-replace-objects"] : ["--literal-pathspecs"];
+  const result = runGitSync(cwd, [...globalOptions, ...args], {
     env: { GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" },
     config,
     timeoutMs: 120_000,
@@ -795,6 +797,112 @@ async function verifyRestoreAnchor(cwd: string, metadataPath: string, target: Bi
   const tag = documentRef(target.docsAnchor);
   const resolved = objectId(gitLine(cwd, ["rev-parse", "--verify", `${tag}^{commit}`]), "document tag");
   if (resolved !== target.docsCommit) reject("REVERT_PRECHECK_FAILED", "Document tag does not identify the selected binding");
+}
+
+function gitBlobId(bytes: Uint8Array, oid: string): string {
+  return createHash(oid.length === 40 ? "sha1" : "sha256")
+    .update("blob " + bytes.byteLength + "\0").update(bytes).digest("hex");
+}
+
+function matchesCrLfCheckout(cwd: string, target: string, blob: string, bytes: Buffer): boolean {
+  const checkout = bytes.toString("utf8");
+  // The runner decodes Git output as UTF-8. That protocol can prove EOL
+  // equivalence only for losslessly representable text.
+  if (!Buffer.from(checkout).equals(bytes)) return false;
+  const lf = checkout.replaceAll("\r\n", "\n");
+  if (lf === checkout || lf.includes("\r") || lf.replaceAll("\n", "\r\n") !== checkout ||
+    gitBlobId(Buffer.from(lf), blob) !== blob) return false;
+
+  const eol = nulPaths(git(cwd, ["ls-files", "--cached", "--others", "--eol", "-z", "--", target]).stdout);
+  if (!eol.some((row) => {
+    const separator = row.indexOf("\t");
+    return row.slice(separator + 1) === target && /^i\/\S* +w\/crlf +attr\//u.test(row.slice(0, separator));
+  })) return false;
+
+  const options = { boundObjects: true };
+  // Inspect attributes before asking Git to apply its effective checkout EOL rules.
+  const attributes = nulPaths(git(cwd, ["check-attr", "-z", "--all", "--", target], options).stdout);
+  if (attributes.length % 3 !== 0) reject("GIT_FAILED", "Git attributes output is malformed", { file: target });
+  for (let index = 0; index < attributes.length; index += 3) {
+    const [file, name, value] = attributes.slice(index, index + 3);
+    if (file !== target) reject("GIT_FAILED", "Git attributes output did not identify the requested path", { file: target });
+    if (name === "working-tree-encoding" || (name === "ident" && value === "set")) return false;
+    if (name === "filter") {
+      // check-attr prints the same value for a disabled filter and a driver literally named "unset".
+      if (value !== "unset" || git(cwd, ["config", "--get-regexp", "^filter\\.unset\\."], {
+        accepted: [0, 1],
+      }).status === 0) return false;
+    }
+  }
+  const filtered = git(cwd, ["cat-file", "--filters", "--path=" + target, blob], options).stdout;
+  // The normalized candidate already has the raw blob ID. The only permitted
+  // conversion changes ASCII line endings, which survive the runner's UTF-8 decoding.
+  return filtered === checkout;
+}
+
+/** Prove a portable checkout against the exact code commit recorded by a prior version. */
+export function readBaselineArtifactCheckout(input: {
+  project: Protocol.ProjectContext;
+  commit: string;
+  target: Protocol.ProjectPath;
+  bytes: Uint8Array;
+  mode: number;
+}): Protocol.Result<{ matches: boolean; blob: string | null; executable: boolean | null }> {
+  try {
+    if (!exact(input, ["project", "commit", "target", "bytes", "mode"]) ||
+      typeof input.commit !== "string" || !OBJECT_ID_PATTERN.test(input.commit) ||
+      !(input.bytes instanceof Uint8Array) || !Number.isInteger(input.mode) || input.mode < 0 || input.mode > 0o177777) {
+      reject("USAGE_ERROR", "A baseline checkout requires a full commit ID, bytes, and file mode");
+    }
+    const { cwd, docsRoot } = canonicalProject(input.project);
+    const target = canonicalPaths(cwd, [input.target], "target")[0]!;
+    const absolute = path.resolve(cwd, target);
+    const docs = path.dirname(docsRoot);
+    if (target !== input.target || (process.platform === "win32" && target.includes(":")) ||
+      samePath(absolute, docs) || within(docs, absolute)) {
+      reject("INVALID_PATH", "A baseline checkout requires a canonical host file path", { field: "target" });
+    }
+    if (!samePath(gitLine(cwd, ["rev-parse", "--show-toplevel"]), cwd)) {
+      reject("PROJECT_NOT_READY", "The baseline checkout requires the host Git root", { file: cwd });
+    }
+    const options = { boundObjects: true };
+    const commit = git(cwd, ["rev-parse", "--verify", input.commit + "^{commit}"], options).stdout.trim();
+    if (commit !== input.commit) reject("SOURCE_INVALID", "The baseline code binding must name its exact commit");
+    const entries = nulPaths(git(cwd, ["ls-tree", "--full-tree", "-z", commit, "--", target], options).stdout);
+    const leaf = /^(100644|100755) blob ([0-9a-f]{40}|[0-9a-f]{64})\t([\s\S]+)$/u.exec(entries[0] ?? "");
+    if (entries.length !== 1 || leaf === null || leaf[3] !== target) {
+      return success({ matches: false, blob: null, executable: null });
+    }
+    const blob = leaf[2]!;
+    const executable = leaf[1] === "100755";
+    const mismatch = success({ matches: false, blob, executable });
+    try {
+      let directory = cwd;
+      for (const part of target.split("/").slice(0, -1)) {
+        directory = path.join(directory, part);
+        if (!fs.lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return mismatch;
+      }
+      if (!fs.lstatSync(absolute, { throwIfNoEntry: false })?.isFile()) return mismatch;
+    } catch (error) {
+      reject("READ_FAILED", "Unable to inspect the baseline checkout: " + messageOf(error), { file: target });
+    }
+
+    const filemode = git(cwd, ["config", "--bool", "--get", "core.filemode"], { accepted: [0, 1] });
+    if (filemode.stdout.trim() === "false") {
+      const rows = nulPaths(git(cwd, ["ls-files", "--stage", "-z", "--", target]).stdout);
+      const staged = /^(100644|100755) (?:[0-9a-f]{40}|[0-9a-f]{64}) 0\t([\s\S]+)$/u.exec(rows[0] ?? "");
+      if (rows.length !== 1 || staged === null || staged[2] !== target || staged[1] !== leaf[1]) return mismatch;
+    } else if (Boolean(input.mode & 0o100) !== executable) {
+      return mismatch;
+    }
+
+    if (git(cwd, ["cat-file", "-t", blob], options).stdout.trim() !== "blob") {
+      reject("SOURCE_INVALID", "The baseline tree entry does not identify a Git blob", { file: target });
+    }
+    const bytes = Buffer.from(input.bytes.buffer, input.bytes.byteOffset, input.bytes.byteLength);
+    const matches = gitBlobId(bytes, blob) === blob || matchesCrLfCheckout(cwd, target, blob, bytes);
+    return success({ matches, blob, executable });
+  } catch (error) { return failureOf(error); }
 }
 
 /** Commit only the approved host files at final version confirmation. */

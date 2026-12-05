@@ -1,6 +1,6 @@
 # Node API 参考
 
-`ait-core` 为 Node.js 22 及以上环境提供 ESM API。集成代码从包根导入 `createCoreApi`，通过 `CoreApi` 的 47 个分组方法读写项目；类型也从包根导入。本文描述 v0.57 规格对应的公开 Node 接口，包括按所选版本读取有效图、使用直接 TEST 制品及纠正误登记的测试输入。ait-pi 和 ait-skill 可从包根使用这些接口。调用 `core.governance.getPolicy()` 读取已安装包报告的 `package_version` 与 `capabilities`，再决定能否采用 `spec-evolution/1`。0.4.1 保留旧调用形态。
+`ait-core` 为 Node.js 22 及以上环境提供 ESM API。集成代码从包根导入 `createCoreApi`，通过 `CoreApi` 的 47 个分组方法读写项目；类型也从包根导入。本文描述 v0.64 规格对应的公开 Node 接口，包括按所选版本读取有效图、使用直接 TEST 制品、纠正误登记的测试输入和登记可移植的 TEST 计划。ait-pi 和 ait-skill 可从包根使用这些接口。调用 `core.governance.getPolicy()` 读取已安装包报告的 `package_version` 与 `capabilities`，再决定能否采用 `spec-evolution/1`。0.4.1 保留旧调用形态。
 
 ```ts
 import { createCoreApi } from "ait-core";
@@ -1735,16 +1735,42 @@ export async function generateFileAndTests(
 | 项目 | 规约 |
 | --- | --- |
 | 调用签名 | `core.acceptance.set(input:AcceptanceSetInput):R<AcceptanceConfigResult>`。 |
-| 参数与默认 | `command:string` 必填、非空完整 shell 命令；`plan?:AcceptancePlan` 可省略。plan={protocol:"spec-evolution/1",version:string,runs:AcceptanceRun[]}，version 为当前版本，runs 非空，不含其他字段。 |
-| run 字段与默认 | `id:string` 必填、1–128个字母/数字/_/-；`testChunkId:string` 必填，取实际 required_runs 对应目标；`command?:string` 省略使用 set.command；`after?:string[]=[]` 只加前置；`timeoutMs?:number=600000`，整数1..2147483647毫秒。 |
-| 返回分支 | `{command:string\|null,layered?:AcceptanceStatus}`。v1 活动版本必有 layered，未配置时 plan/plan_fingerprint 为 null，evidence=[]，complete=false，required_runs 仍明确。 |
+| 参数与默认 | `command:string` 必填，为非空的默认 shell 命令。`plan?:AcceptancePlan` 可省略。计划须含 `protocol:"spec-evolution/1"`、`version:string` 和非空 `runs:AcceptanceRun[]`。`plan.version` 可用 `"current"` 在登记时绑定唯一活动版本，也可传该活动版本的实际 `vMAJOR.MINOR`。 |
+| run 字段与默认 | `id:string` 必填、1–128 个字母或数字，可包含 `_` 和 `-`。`testChunkId:string` 必填，取实际 `required_runs` 对应目标。`after?:string[]=[]` 只增添前置。`timeoutMs?:number=600000`，取 1 至 2147483647 的整数毫秒。 |
+| run.command | `string`，可省略。提供时为该 run 的显式 shell 命令，与 `argv` 互斥。两字段都省略时使用顶层 `set.command`。 |
+| run.argv | `string[]`，可省略，提供时至少一项。首项是本机可解析的工具名，例如 `"node"`。首项须为不带路径、空白或前导 `-` 的名称。其余字符串作为参数逐项原样传递，支持空格、Unicode 和 shell 特殊字符，禁止 NUL。执行的工作目录为项目根，相对路径参数以此为基准。`argv` 直接启动解析出的本机可执行程序。 |
+| 返回分支 | `{command:string\|null,layered?:AcceptanceStatus}`。v1 活动版本返回 `layered`。已登记计划的 `layered.version` 与 `layered.plan.version` 均为实际版本号。`plan.runs` 保留该 run 的 `argv` 或适用的 shell 命令。缺计划时 `plan`、`plan_fingerprint` 为 `null`，`evidence:[]`、`complete:false`，`required_runs` 仍明确。 |
 | 前置与副作用 | 保存配置及计划。先读取 `show().layered.required_runs`，精确覆盖所有 run ID 与 `test_chunk`，同一 TEST 的多个 run 各自配置。命令或计划变化按影响使旧证据失效。只提高尚未通过项的 `timeoutMs` 时，同轮其余仍适用的通过可保留。省略 plan 只保存默认命令。 |
 | TEST 文件与 run | `ait-specgraph/2` 的 `required_runs[].test_chunk` 直接指向 TEST 的唯一测试文件，在同版 `graph.export` 查对应 `metadata.artifact_binding.target`，`required_runs[].test_tdd_root` 省略。`plan.runs[].testChunkId` 填原 `test_chunk`，命令来自实际配置。已合入旧版的 `test_tdd_root` 继续按其原测试 TDD 解释。 |
-| 错误 | `USAGE_ERROR`、`CONFIG_UNREADABLE`、`ACCEPTANCE_PLAN_INVALID`（缺项/重复/不存在目标/成环）、`ACCEPTANCE_PLAN_STALE`、实际配置写入或来源错误。 |
+| 错误 | 同一 run 同传 `command` 和 `argv`、空 `argv` 或非法输入形状返回 `USAGE_ERROR`。登记计划时无活动版本返回 `NO_ACTIVE_VERSION`。版本与活动版不符、工具名非法或本机无法解析、shell 命令以另一平台的绝对程序路径开头，以及缺运行项、重复、未知目标或依赖成环，都返回 `ACCEPTANCE_PLAN_INVALID`。配置损坏、计划过期及读取或写入失败使用 `CONFIG_UNREADABLE`、`ACCEPTANCE_PLAN_STALE` 或相应来源错误。 |
 | Node 用法 | `await core.acceptance.set({command,plan});`；command/plan 来自真实已声明 TEST/run 的宿主配置，完整多步示例见后文。 |
 | CLI 调用 | `ait acceptance set <command> [--plan-file <UTF-8 JSON>]`。 |
 
 `graph.tests` 承载 TEST 覆盖与固定 run 身份，`set` 保留图中的覆盖。AIT 自动为叶模块加其单测前置，为父模块加直接子模块的必需 TEST 前置，逐层到根。`after` 只增添前置。每个进程结果对应自己的 run，父模块通过须有父模块本次实际执行的结果。
+
+#### 从已合入版本跨平台接手并登记本机验收
+
+先在原机器完成 `version.confirm`、`version.merge` 和已配置的双仓发布。接手者在另一台 Windows、Linux 或 macOS 机器的空目录中创建 client，通过 `core.project.clone({docsUrl})` 获取文档基线和绑定的宿主仓。成功结果中的 `directory` 是本机项目根，`wrapper` 是本机 CLI 入口的绝对路径。需要使用 CLI 时，从 `directory` 调用返回的入口。依赖和 TEST 所需工具由接手机器按项目要求准备。交接依据是已合入的文档标签和绑定的代码提交，本轮未合入的工作态和机器专用 TEST 配置留在原机器。
+
+接手后，可用 `core.version.inspect({version:previousVersion})` 核对已合入版本的文档和代码绑定。调用 `core.version.create({version:nextVersion})` 并检查 `data.based_on` 是所接手的版本。新一轮从 PRD 讨论开始，按本页完整流程完成 FSD、TDD、必要的生成和回执。历史计划和结果可继续查询，新版本用当前机器登记并实际执行自己的计划。
+
+下面是一份项目可共享的 `plan` JSON 模板。项目需有对应脚本和运行项，登记前从 `core.acceptance.show().data.layered.required_runs` 核对实际 `id` 和 `test_chunk` 并覆盖全部必需项。示例中 `示例 数据/输入 & 输出.json` 是传给脚本的单个字面参数。
+
+```json
+{
+  "protocol": "spec-evolution/1",
+  "version": "current",
+  "runs": [
+    {
+      "id": "module_orders",
+      "testChunkId": "[FSD]-orders:TEST",
+      "argv": ["node", "tests/订单 验收.mjs", "示例 数据/输入 & 输出.json"]
+    }
+  ]
+}
+```
+
+用 `core.acceptance.set({command, plan})` 登记这一模板，其中 `command` 是项目配置的默认 shell 命令。若从本机 wrapper 使用 CLI，把 JSON 保存为项目根的 `acceptance-plan.json`。在 Windows 的 PowerShell 中，`$wrapper` 取克隆结果中的 `wrapper`，执行 `& $wrapper acceptance set "node --test" --plan-file acceptance-plan.json`。在 Linux 或 macOS 的 shell 中，`wrapper` 取该机返回的路径，执行 `"$wrapper" acceptance set "node --test" --plan-file acceptance-plan.json`。以登记结果的 `data.layered.plan.version` 核对当前实际版本，再运行 `core.version.confirm({version:nextVersion})`。读取真实 `acceptance.layered.evidence` 确认全部必需项通过后，调用 `core.version.merge({version:nextVersion})`。
 
 ### `core.acceptance.show`
 
@@ -1752,7 +1778,7 @@ export async function generateFileAndTests(
 | --- | --- |
 | 调用签名 | `core.acceptance.show():R<AcceptanceConfigResult>`。 |
 | 参数与默认 | 无参数。 |
-| 返回分支 | `command:string\|null` 是本地覆盖共享后的有效命令；活动新格式追加 `layered:AcceptanceStatus`，未配置仍提供 required_targets/required_runs/uncovered_runs。无 v1 活动版本时 layered 可省略，历史版本从 inspect 读取。 |
+| 返回分支 | `command:string\|null` 是本地覆盖共享后的有效命令。活动新格式追加 `layered:AcceptanceStatus`，未配置仍提供 `required_targets`、`required_runs`、`uncovered_runs`。已登记计划显示实际版本号。无 v1 活动版本时可省略 `layered`。通过 `version.inspect({version})` 读取已合入版本的原计划与结果，按当时的版本、命令和运行环境解释。 |
 | 必需项 | `layered.required_runs` 各项含 `id`、`test_chunk`、`scenario_chunk:string\|null`。/1 对原测试 TDD 另有 `test_tdd_root`；/2 按当前图 TEST 的直接文件绑定查路径并省略该字段。 |
 | 前置与副作用 | 只读，不执行命令、不生成通过记录。 |
 | 错误 | `CONFIG_UNREADABLE` 或来源/存储错误，不降级为空状态。 |
@@ -3461,13 +3487,17 @@ export interface MigrationPreflight {
 export interface AcceptanceRun {
   id: string;
   testChunkId: string;
+  /** Explicit shell command. Omit both command and argv to use the configured default. */
   command?: string;
+  /** Tool name followed by literal arguments. Mutually exclusive with command. */
+  argv?: string[];
   after?: string[];
   timeoutMs?: number;
 }
 
 export interface AcceptancePlan {
   protocol: Profile;
+  /** Input templates may use "current". Returned plans record the actual version. */
   version: string;
   runs: AcceptanceRun[];
 }

@@ -323,6 +323,75 @@ describe("unit_clone_manager", { timeout: 120_000 }, () => {
     expect(git(docs, "status", "--porcelain", "--untracked-files=all")).toBe("");
   });
 
+  it.each([false, true])("preserves docs checkout bytes and host attributes under core.autocrlf=true (resume=%s)", async (resume) => {
+    git(os.homedir(), "config", "--global", "core.autocrlf", "false");
+    const fixture = await makeFixture({ profile: "legacy-v019", hostTree: {
+      ".gitattributes": "explicit-lf.txt text eol=lf\n",
+      "explicit-lf.txt": "host keeps LF\n",
+      "default.txt": "host uses its Git settings\n",
+    } });
+    const sourceDocs = path.join(fixture.root, "docs work", "project-docs");
+    const prd = "docs/prd/[PRD]-clone_fixture.md";
+    const fsd = "docs/fsd/[FSD]-clone_fixture.md";
+    const index = ".meta/chunks-index.yaml";
+    const crlf = (text: string): string => text.replace(/\r?\n/g, "\r\n");
+    fs.writeFileSync(path.join(sourceDocs, fsd), crlf(fs.readFileSync(path.join(sourceDocs, fsd), "utf8")));
+    fs.appendFileSync(path.join(sourceDocs, ".gitattributes"), "docs/explicit-crlf.txt text eol=crlf\n");
+    fs.writeFileSync(path.join(sourceDocs, "docs/explicit-crlf.txt"), "docs honor eol attributes\n");
+    git(sourceDocs, "add", "--", ".gitattributes", fsd, "docs/explicit-crlf.txt");
+    git(sourceDocs, "commit", "-m", "track raw line endings and an explicit checkout attribute");
+    const docsHead = git(sourceDocs, "rev-parse", "HEAD");
+    git(sourceDocs, "push", fixture.docsRemote, "HEAD:refs/heads/" + fixture.docsBranch);
+    const expectedDocs = [prd, fsd, index].map((relative) => [relative, fs.readFileSync(path.join(sourceDocs, relative))] as const);
+    const cwd = directory("autocrlf 中文 space"), docs = path.join(cwd, "project-docs");
+    git(os.homedir(), "config", "--global", "core.autocrlf", "true");
+    if (resume) {
+      fs.mkdirSync(docs);
+      git(docs, "init", "-b", fixture.docsBranch);
+      git(docs, "remote", "add", "origin", fixture.docsRemote);
+      git(docs, "config", "--local", "core.autocrlf", "true");
+      git(docs, "fetch", "origin");
+      expect(fs.readdirSync(docs)).toEqual([".git"]);
+      git(cwd, "init", "-b", fixture.hostBranch);
+      git(cwd, "config", "--local", "core.autocrlf", "true");
+    }
+
+    const result = await cloneProject(cwd, { docsUrl: fixture.docsRemote });
+    expect(result).toMatchObject({ resumed: resume, docs: { commit: docsHead }, host: { commit: fixture.hostHead } });
+    expect(git(docs, "config", "--local", "--get", "core.autocrlf")).toBe("false");
+    expect(git(cwd, "config", "--get", "core.autocrlf")).toBe("true");
+    const hostLineEndings = git(cwd, "config", "--local", "--list").split(/\r?\n/)
+      .filter((entry) => entry.startsWith("core.autocrlf="));
+    expect(hostLineEndings).toEqual(resume ? ["core.autocrlf=true"] : []);
+    expect(git(os.homedir(), "config", "--global", "--get", "core.autocrlf")).toBe("true");
+    for (const [relative, bytes] of expectedDocs) {
+      expect(fs.readFileSync(path.join(docs, relative)), relative).toEqual(bytes);
+    }
+    const attributedDoc = path.join(docs, "docs/explicit-crlf.txt");
+    expect(fs.readFileSync(attributedDoc)).toEqual(Buffer.from("docs honor eol attributes\r\n"));
+    expect(fs.readFileSync(path.join(cwd, "explicit-lf.txt"))).toEqual(Buffer.from("host keeps LF\n"));
+    expect(fs.readFileSync(path.join(cwd, "default.txt"))).toEqual(Buffer.from("host uses its Git settings\r\n"));
+    expect(git(docs, "status", "--porcelain")).toBe("");
+    expect(git(cwd, "status", "--porcelain")).toBe("");
+    expect(result.wrapper).toBe(path.join(docs, ".ait", process.platform === "win32" ? "ait-cli.cmd" : "ait-cli"));
+    const wrapper = fs.readFileSync(result.wrapper);
+    expect(wrapper.length).toBeGreaterThan(0);
+
+    git(docs, "config", "--local", "core.autocrlf", "input");
+    const docsConfig = fs.readFileSync(path.join(docs, ".git", "config"));
+    const hostConfig = fs.readFileSync(path.join(cwd, ".git", "config"));
+    const dirtyDocs = Buffer.from("local docs edit\r\n"), dirtyHost = Buffer.from("local host edit\n");
+    fs.writeFileSync(attributedDoc, dirtyDocs);
+    fs.writeFileSync(path.join(cwd, "explicit-lf.txt"), dirtyHost);
+    const repeated = await cloneProject(cwd, { docsUrl: fixture.docsRemote });
+    expect(repeated).toMatchObject({ resumed: true, docs: result.docs, host: result.host, wrapper: result.wrapper });
+    expect(fs.readFileSync(path.join(docs, ".git", "config"))).toEqual(docsConfig);
+    expect(fs.readFileSync(path.join(cwd, ".git", "config"))).toEqual(hostConfig);
+    expect(fs.readFileSync(attributedDoc)).toEqual(dirtyDocs);
+    expect(fs.readFileSync(path.join(cwd, "explicit-lf.txt"))).toEqual(dirtyHost);
+    expect(fs.readFileSync(repeated.wrapper)).toEqual(wrapper);
+  });
+
   it("retains original Git argv while redacting credentials only from failure display", async () => {
     const cwd = directory("failure-redaction"), docsUrl = "https://github.com/AIT-Squad/ait-core-project-docs.git";
     gitObservation.cloneFailure = "fatal: unable to access '" + docsUrl + "/': failure\nredirected to https://TOKEN_ONLY@example.invalid/team/repo.git?token=QUERY_SECRET#FRAGMENT_SECRET\nother https://alice:PASSWORD_SECRET@example.invalid/path.git";

@@ -392,7 +392,12 @@ async function finishUnbornRepository(
     recordWrite();
     commit = await commitOf(cwd, remoteRef, urls);
   }
-  if (label === "host") await assertNoDocsPathInHost(cwd, remoteRef, urls);
+  if (label === "host") {
+    await assertNoDocsPathInHost(cwd, remoteRef, urls);
+  } else {
+    await git(cwd, ["config", "--local", "--replace-all", "core.autocrlf", "false"], "checkout docs", urls);
+    recordWrite();
+  }
   await git(cwd, ["checkout", "--no-overwrite-ignore", "--track", "-b", branch, "origin/" + branch],
     "checkout " + label, urls);
   recordWrite();
@@ -541,7 +546,7 @@ export async function cloneProject(cwd: string, rawInput: CloneInput): Promise<C
         if (branch.status !== 0) throw gitFailure(directory, args, "resolve docs branch", urls, branch);
       }
       if (fs.mkdirSync(docsDirectory, { recursive: true }) !== undefined) changed = true;
-      await git(docsDirectory, ["clone", "--no-recurse-submodules", "--template=",
+      await git(docsDirectory, ["clone", "--no-recurse-submodules", "--template=", "--config", "core.autocrlf=false",
         ...(input.docsBranch === undefined ? [] : ["--branch", input.docsBranch]), "--", input.docsUrl, "."],
         "clone docs", urls, { remote: { url: input.docsUrl, operation: "read" } });
       changed = true;

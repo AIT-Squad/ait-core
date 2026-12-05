@@ -1489,10 +1489,17 @@ describe("unit_generation_receipts | indexed migration retirement", () => {
 });
 
 describe("unit_generation_receipts | direct module TEST reuse", () => {
-  const checkDirectModuleReuse = async (scenario: "reviewed-sources" | "leaf-interface" | "tdd-reopen" | "same-version-tdd-reopen") => {
+  const checkDirectModuleReuse = async (scenario: "reviewed-sources" | "leaf-interface" | "tdd-reopen" | "same-version-tdd-reopen" | "checkout-handoff") => {
     const verifyLeafInterface = scenario === "leaf-interface";
+    const checkoutHandoff = scenario === "checkout-handoff";
     const workspace = await initializeManagedGeneration("direct");
     const { project } = workspace;
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+    if (checkoutHandoff) {
+      fs.writeFileSync(path.join(workspace.root, ".gitattributes"), "*.cjs text\nsrc/receipt-width.cjs -text\n");
+      git(workspace.root, "add", "--", ".gitattributes");
+      git(workspace.root, "commit", "-m", "Track text and byte-preserving artifacts");
+    }
     const prd = "[PRD]-receipt_reuse", parent = "[FSD]-receipt_reuse", leaf = "[FSD]-receipt_reuse-display";
     const requirementId = prd + ":value";
     const parentDuty = parent + ":display", parentTest = parent + ":TEST";
@@ -1512,12 +1519,16 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
     const tddScope = { kind: "tdd", file: tddFile, parent: leafDuty } as const;
     const widthScope = { kind: "tdd", file: widthFile, parent: widthDuty } as const;
     const parentBytes = "const { format } = require('../src/receipt-value.cjs'); require('node:assert/strict').deepEqual(['first', 'second'].map(format), ['stage:first', 'stage:second']);\r\n";
+    const leafBytes = "require('node:assert/strict').equal(require('../src/receipt-value.cjs').format('leaf'), 'stage:leaf');\r\n" +
+      (checkoutHandoff ? "// Mixed endings retained byte-for-byte by the first successor.\n" : "");
     const artifacts = [
-      { owner: implementation, ownerFile: tddFile, target: implementationTarget, bytes: "exports.format = value => 'stage:' + value;\r\n" },
+      { owner: implementation, ownerFile: tddFile, target: implementationTarget, bytes: "exports.format = value => 'stage:' + value;\r\n" +
+        (checkoutHandoff ? "// Mixed ending in the original generated implementation.\n" : "") },
       { owner: unitTest, ownerFile: tddFile, target: unitTarget, bytes: "require('node:assert/strict').equal(require('../src/receipt-value.cjs').format(0), 'stage:0');\r\n" },
-      { owner: width, ownerFile: widthFile, target: widthTarget, bytes: "exports.width = value => value.length;\r\n" },
+      { owner: width, ownerFile: widthFile, target: widthTarget, bytes: "exports.width = value => value.length;\r\n" +
+        (checkoutHandoff ? "// Protected binary byte: \0\r\n" : "") },
       { owner: widthTest, ownerFile: widthFile, target: widthTestTarget, bytes: "require('node:assert/strict').equal(require('../src/receipt-width.cjs').width(''), 0);\r\n" },
-      { owner: leafTest, ownerFile: leafFile, target: leafTarget, bytes: "require('node:assert/strict').equal(require('../src/receipt-value.cjs').format('leaf'), 'stage:leaf');\r\n" },
+      { owner: leafTest, ownerFile: leafFile, target: leafTarget, bytes: leafBytes },
       { owner: parentTest, ownerFile: parentFile, target: parentTarget, bytes: parentBytes },
     ];
     const coverage = (test: string, kind: Specs.TestCoverage["kind"], subject: string, run: string): Specs.TestCoverage => ({
@@ -1616,8 +1627,8 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
     if (parentReceipt === undefined) throw new Error("Expected the parent's actual write receipt");
     expect(parentReceipt).toMatchObject({ owner: parentTest, ownerFile: parentFile, target: parentTarget,
       artifactAction: "write", artifactSha256: sha256(parentBytes), active: true });
-    const readIndexed = (version: Protocol.VersionRef) => withoutGenerationSpecReads(project, async () => {
-      const selected = e3Data(await readMutationSnapshot({ project, version,
+    const readIndexed = (version: Protocol.VersionRef, at = project) => withoutGenerationSpecReads(at, async () => {
+      const selected = e3Data(await readMutationSnapshot({ project: at, version,
         selection: { files: [], chunks: [] } }), "load the accepted TEST index and graph");
       expect(selected.view.graph.graphSchema).toBe("ait-specgraph/2");
       expect(selected.view.documents).toEqual([]);
@@ -1750,7 +1761,8 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
     const unitPath = path.join(workspace.root, unitTarget);
     const unitBytes = fs.readFileSync(unitPath);
     try {
-      fs.appendFileSync(implementationPath, "// change a tested artifact after registration\r\n");
+      if (checkoutHandoff) fs.writeFileSync(implementationPath, implementationBytes.toString("utf8").replaceAll("\r\n", "\n"));
+      else fs.appendFileSync(implementationPath, "// change a tested artifact after registration\r\n");
       const changed = e3Data((await readIndexed(E3_WORKING)).result, "check changed target and changed unit TEST source");
       expect(changed.check.passed).toBe(false);
       expect(changed.check.issues).toEqual(expect.arrayContaining([
@@ -1795,6 +1807,136 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       confirmationToken: confirmed.confirmationToken }), "merge predecessor receipt sources");
 
     const next = { kind: "version", id: "v1.1" } as const;
+    if (checkoutHandoff) {
+      const clone = (from: Protocol.ProjectContext, crlf: boolean): Protocol.ProjectContext => {
+        const cwd = fs.mkdtempSync(path.join(temporaryRoot, "ait-orchestration-checkout-"));
+        trackDirectory(cwd);
+        const docs = path.join(cwd, "project-docs");
+        git(cwd, "clone", "--quiet", "-c", `core.autocrlf=${crlf}`, "-c", `core.eol=${crlf ? "crlf" : "lf"}`,
+          "-c", "core.filemode=false", "--", from.cwd, cwd);
+        git(cwd, "clone", "--quiet", "-c", "core.autocrlf=false", "--", path.dirname(from.docsRoot), docs);
+        return { cwd, docsRoot: path.join(docs, "docs"), metaRoot: path.join(docs, ".meta") };
+      };
+      const advance = async (at: Protocol.ProjectContext, version: Protocol.VersionId, basedOn: Protocol.VersionId) => {
+        expect(e3Data(await openVersion({ project: at, version }), "open exact merged predecessor").basedOn).toBe(basedOn);
+        await applyGenerationDesign(at, "prd", prdScope, emptyGenerationChanges());
+        await confirmGenerationLayer(at, "prd");
+        await applyGenerationDesign(at, "fsd", parentScope, emptyGenerationChanges());
+        await applyGenerationDesign(at, "fsd", leafScope, emptyGenerationChanges());
+        await confirmGenerationLayer(at, "fsd");
+        await applyGenerationDesign(at, "tdd", tddScope, emptyGenerationChanges());
+        await applyGenerationDesign(at, "tdd", widthScope, emptyGenerationChanges());
+      };
+      const local = (at: Protocol.ProjectContext, target: string) => fs.readFileSync(path.join(at.cwd, target));
+      const ending = (bytes: string, crlf: boolean) => {
+        const normalized = bytes.replaceAll("\r\n", "\n");
+        return Buffer.from(crlf ? normalized.replaceAll("\n", "\r\n") : normalized);
+      };
+      const lf = clone(project, false);
+      expect(lf.cwd).not.toBe(project.cwd);
+      expect(await resolveGenerationToken({ project: lf, generationToken: parentToken })).toMatchObject({ ok: false });
+      for (const { target, bytes } of artifacts) {
+        expect(local(lf, target)).toEqual(target === widthTarget ? Buffer.from(bytes) : ending(bytes, false));
+      }
+      await advance(lf, next.id, E3_VERSION);
+      const snapshot = e3Data(await readMutationSnapshot({ project: lf, version: next }), "read the successor design").semantic;
+      const implementationPath = path.join(lf.cwd, implementationTarget), widthPath = path.join(lf.cwd, widthTarget);
+      const implementationLf = local(lf, implementationTarget), widthOriginal = local(lf, widthTarget);
+      fs.appendFileSync(implementationPath, "// Substantive working-tree change.\n");
+      fs.writeFileSync(widthPath, ending(widthOriginal.toString("utf8"), false));
+      git(lf.cwd, "update-index", "--chmod=+x", "--", parentTarget);
+      try {
+        const rejected = e3Data(await planArtifactReuses({ snapshot, mutationId: "checkout-handoff-drift",
+          recordedAt: "2026-12-06T12:00:00.000Z" }), "plan despite code, binary and Git mode drift");
+        expect(rejected.records.map(({ target }) => target)).toEqual([leafTarget]);
+      } finally {
+        fs.writeFileSync(implementationPath, implementationLf);
+        fs.writeFileSync(widthPath, widthOriginal);
+        git(lf.cwd, "update-index", "--chmod=-x", "--", parentTarget);
+      }
+      const hostCommit = confirmed.binding.hostCommit;
+      if (hostCommit === null) throw new Error("Expected the bound predecessor host commit");
+      const leafPath = path.join(lf.cwd, leafTarget);
+      fs.writeFileSync(leafPath, leafBytes);
+      await confirmGenerationLayer(lf, "tdd");
+      const registered = e3Data((await readIndexed(next, lf)).result, "verify LF reuses from the index");
+      expect(registered.check).toMatchObject({ passed: true, issues: [] });
+      expect(registered.receipts).toEqual([]);
+      expect(registered.reuses).toHaveLength(artifacts.length);
+      for (const { owner, ownerFile, target, bytes } of artifacts) {
+        const hash = sha256(local(lf, target));
+        const reuse = registered.reuses.find(entry => entry.target === target);
+        expect(reuse).toMatchObject({ owner, ownerFile, target, beforeSha256: hash, artifactSha256: hash,
+          source: { version: E3_VERSION, owner, ownerFile, target, artifactFingerprint: sha256(bytes) } });
+        if (hash !== sha256(bytes)) expect(reuse?.source?.checkout).toEqual({ commit: hostCommit,
+          blob: git(lf.cwd, "rev-parse", hostCommit + ":" + target), executable: false });
+        else expect(reuse?.source?.checkout).toBeUndefined();
+      }
+      const originalUnit = original.receipts.find(entry => entry.owner === unitTest);
+      const successorUnit = registered.reuses.find(entry => entry.owner === unitTest);
+      const rawInput = { kind: "artifact", id: implementationTarget, view: "current", projection: "raw", state: "loaded" };
+      expect(original.ledger.records.find(({ id }) => id === originalUnit?.id)?.manifest.sources).toContainEqual({
+        ...rawInput, version: E3_WORKING, sha256: sha256(artifacts[0]!.bytes),
+      });
+      expect(registered.ledger.records.find(({ id }) => id === successorUnit?.id)?.manifest.sources).toContainEqual({
+        ...rawInput, version: next, sha256: sha256(implementationLf),
+      });
+      const full = e3Data(await readGenerationRecords({ project: lf, version: next, mode: "current" }), "verify LF reuses through the full reader");
+      expect(full.check).toMatchObject({ passed: true, issues: [] });
+      expect(full.reuses).toEqual(registered.reuses);
+      expect(e3Data(await readVersionArtifacts({ project: lf, version: next.id }), "read originals after reuse").entries).toEqual([]);
+      const archived = e3Data((await withoutGenerationSpecReads(lf, () =>
+        readGenerationRecords({ project: lf, version: E3_WORKING, mode: "historical" }))).result, "read the original receipts in the clone");
+      expect(archived.receipts).toEqual(original.receipts);
+      expect(archived.ledger.records).toEqual(original.ledger.records);
+
+      const unitPath = path.join(lf.cwd, unitTarget);
+      const unitLf = local(lf, unitTarget), leafMode = fs.statSync(leafPath).mode & 0o777;
+      fs.writeFileSync(unitPath, ending(unitLf.toString("utf8"), true));
+      fs.chmodSync(leafPath, leafMode ^ 0o200);
+      try {
+        expect(fs.statSync(leafPath).mode & 0o777).not.toBe(leafMode);
+        const drifted = e3Data((await readIndexed(next, lf)).result, "reject same-round byte and mode conversions");
+        expect(drifted.check).toMatchObject({ passed: false, issues: expect.arrayContaining([
+          expect.objectContaining({ file: unitTarget, code: "GENERATION_ARTIFACT_CHANGED" }),
+          expect.objectContaining({ file: leafFile, code: "GENERATION_SPEC_CHANGED" }),
+        ]) });
+      } finally {
+        fs.writeFileSync(unitPath, unitLf);
+        fs.chmodSync(leafPath, leafMode);
+      }
+      const docs = path.dirname(lf.docsRoot), ancestor = git(docs, "rev-parse", E3_VERSION);
+      git(docs, "tag", "-f", E3_VERSION, ancestor + "^1");
+      try {
+        expect((await readIndexed(next, lf)).result).toMatchObject({ ok: false, code: expect.stringMatching(/^SOURCE_(MISSING|INVALID)$/u) });
+      } finally {
+        git(docs, "tag", "-f", E3_VERSION, ancestor);
+      }
+      const configured = e3Data(await Acceptance.configureAcceptance({ project: lf, command: "node",
+        publicPlan: { protocol: "spec-evolution/1", version: next.id, runs: configuredRuns } }), "configure successor TESTs");
+      expect(configured.check.passed).toBe(true);
+      const finished = e3Data(await confirmVersion({ project: lf, version: next.id, accepted: true }), "confirm the LF successor");
+      expect(finished.acceptance).toMatchObject({ ran: true, passed: true, exitCode: 0 });
+      e3Data(await mergeVersion({ project: lf, version: next.id, accepted: true, confirmationToken: finished.confirmationToken }),
+        "merge the successor using actual LF reuses");
+      const crlf = clone(lf, true);
+      const later = { kind: "version", id: "v1.2" } as const;
+      expect(local(crlf, implementationTarget)).toEqual(ending(artifacts[0]!.bytes, true));
+      expect(local(crlf, widthTarget)).toEqual(widthOriginal);
+      await advance(crlf, later.id, next.id);
+      await confirmGenerationLayer(crlf, "tdd");
+      const onward = e3Data((await readIndexed(later, crlf)).result, "verify CRLF reuses from the immediate merged successor");
+      expect(onward.check).toMatchObject({ passed: true, issues: [] });
+      expect(onward.reuses).toHaveLength(artifacts.length);
+      for (const { target, artifactSha256 } of registered.reuses) {
+        const hash = sha256(local(crlf, target));
+        const reuse = onward.reuses.find(entry => entry.target === target);
+        expect(reuse).toMatchObject({ beforeSha256: hash, artifactSha256: hash,
+          source: { version: next.id, target, artifactFingerprint: artifactSha256 } });
+        if (hash !== artifactSha256) expect(reuse?.source?.checkout?.commit).toBe(finished.binding.hostCommit);
+      }
+      return;
+    }
     expect(e3Data(await openVersion({ project, version: next.id }), "open successor").basedOn).toBe(E3_VERSION);
     expect(await resolveGenerationToken({ project, generationToken: parentToken })).toMatchObject({ ok: false, code: "STALE_INPUT" });
     const historical = await withoutGenerationSpecReads(project, () =>
@@ -2174,6 +2316,8 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
     () => checkDirectModuleReuse("tdd-reopen"));
   it("renews a direct module TEST whose original write comes from this active version", { timeout: 180_000 },
     () => checkDirectModuleReuse("same-version-tdd-reopen"));
+  it("authenticates checkout reuse across merged parents and keeps active artifact identity exact", { timeout: 300_000 },
+    () => checkDirectModuleReuse("checkout-handoff"));
 });
 
 describe("unit_generation_receipts | ordinary reuse", () => {

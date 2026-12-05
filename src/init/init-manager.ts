@@ -16,6 +16,8 @@ import { readRepositories } from "./repository-config.js";
 const DEFAULT_DOCS_GITIGNORE =
   "versions/*/state.md\n.meta/snapshots/\n.ait/\n.meta/config.local.yaml\n.meta/acceptance/*/plan.local.json\n";
 
+const DEFAULT_DOCS_GITATTRIBUTES = "docs/** -text\nversions/** -text\n.meta/** -text\n";
+
 /** bin 路径解析失败的稳定错误码（不写占位 wrapper 冒充成功）。 */
 export class WrapperPathUnresolvedError extends Error {
   readonly code = "WRAPPER_PATH_UNRESOLVED" as const;
@@ -425,6 +427,10 @@ export async function initializeProject(input: { cwd: Protocol.AbsolutePath; nam
       else changes.push({ path: relative, before: before.data, action: "write", bytes: Buffer.from(content), ...(mode === undefined ? {} : { afterMode: mode }) });
       return initSuccess(null);
     };
+    if (adminKind === "absent" && projectModel === "spec-evolution/1" && specificationState === "empty") {
+      const attributes = append("project-docs/.gitattributes", DEFAULT_DOCS_GITATTRIBUTES);
+      if (!attributes.ok) return attributes;
+    }
     const ignore = append("project-docs/.gitignore", DEFAULT_DOCS_GITIGNORE); if (!ignore.ok) return ignore;
     const wrapperWrite = append(toPosixRel(cwd, wrapper), initWrapper(entrypoint.data), false, isWindows() ? undefined : 0o755); if (!wrapperWrite.ok) return wrapperWrite;
     if (initPathKind(path.join(cwd, ".git")) !== "absent") {

@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { constants } from "node:fs";
+import { access, stat } from "node:fs/promises";
 import path from "node:path";
 import { isScalar, parseDocument } from "yaml";
 import { z } from "zod";
@@ -46,13 +48,16 @@ export interface Evidence { id: string; planId: string; runId: string; target: P
 export interface Configuration { command: string | null; plan: Plan | null;
   scope: Specs.TestScope; check: Protocol.CheckReport; }
 
+type PublicRunIdentity = { id: string; testChunkId: Protocol.ChunkId };
+type PublicRunCommand = { command: string; argv?: never } | { argv: string[]; command?: never };
+
 export interface PublicAcceptancePlan {
   protocol: "spec-evolution/1"; version: Protocol.VersionId;
-  runs: { id: string; testChunkId: Protocol.ChunkId; command?: string; after?: string[]; timeoutMs?: number }[];
+  runs: (PublicRunIdentity & (PublicRunCommand | { command?: never; argv?: never }) & { after?: string[]; timeoutMs?: number })[];
 }
 export interface NormalizedPublicAcceptancePlan {
   protocol: "spec-evolution/1"; version: Protocol.VersionId;
-  runs: { id: string; testChunkId: Protocol.ChunkId; command: string; after: string[]; timeoutMs: number }[];
+  runs: (PublicRunIdentity & PublicRunCommand & { after: string[]; timeoutMs: number })[];
 }
 
 interface StoredPlan { schema: "ait-acceptance-plan/1"; version: string; command: string | null;
@@ -76,7 +81,8 @@ const textSchema = z.string().min(1).refine((value) => !value.includes("\0"));
 
 const issueSchema = z.object({ code: textSchema, message: textSchema, severity: z.enum(["block", "warning"]),
   file: z.string().optional(), chunk: z.string().optional(), field: z.string().optional(), line: z.number().int().positive().optional() }).strict();
-const commandSchema = z.object({ executable: textSchema, args: z.array(z.string().refine((value) => !value.includes("\0"))),
+const commandArgumentSchema = z.string().refine((value) => !value.includes("\0"), "Arguments cannot contain NUL");
+const commandSchema = z.object({ executable: textSchema, args: z.array(commandArgumentSchema),
   cwd: textSchema, env: z.record(z.string()).optional(), timeoutMs: z.number().int().min(1).max(2147483647).optional() }).strict();
 const runSchema = z.object({ id: textSchema, target: textSchema, command: commandSchema,
   testTdd: textSchema.optional(), targetFile: textSchema.optional(),
@@ -776,31 +782,48 @@ async function readLocal<T>(project: Protocol.ProjectContext, relative: string):
   catch (error) { return fail("SOURCE_INVALID", `Cannot decode ${relative}: ${error instanceof Error ? error.message : String(error)}`); }
 }
 function parsePublicPlan(value: unknown, version: string, historical = false): Protocol.Result<NormalizedPublicAcceptancePlan> {
-  const schema = z.object({ protocol: z.literal("spec-evolution/1"), version: z.literal(version),
-    runs: z.array(z.object({ id: textSchema, testChunkId: textSchema, command: textSchema,
-      after: z.array(textSchema), timeoutMs: z.number().int().min(1).max(2147483647) }).strict()) }).strict();
-  const parsed = parse<NormalizedPublicAcceptancePlan & { mutationId?: string }>(historical ? schema.extend({ mutationId: idSchema.optional() }) : schema, value, "public acceptance plan");
+  const runSchema = z.object({ id: textSchema, testChunkId: textSchema, command: textSchema.optional(),
+    argv: z.array(commandArgumentSchema).optional(), after: z.array(textSchema),
+    timeoutMs: z.number().int().min(1).max(2147483647) }).strict();
+  const schema = z.object({ protocol: z.literal("spec-evolution/1"), version: z.literal(version), runs: z.array(runSchema) }).strict();
+  const parsed = parse<z.infer<typeof schema> & { mutationId?: string }>(
+    historical ? schema.extend({ mutationId: idSchema.optional() }) : schema, value, "public acceptance plan");
   if (!parsed.ok) return parsed;
-  const { mutationId: _legacy, ...request } = parsed.data;
-  return success(request);
+  const invalid = historical ? "SOURCE_INVALID" : "ACCEPTANCE_PLAN_INVALID";
+  const runs: NormalizedPublicAcceptancePlan["runs"] = [];
+  for (const { argv, command, ...identity } of parsed.data.runs) {
+    if (argv !== undefined) {
+      if (command !== undefined) return fail(invalid, "Run " + identity.id + " cannot specify both command and argv");
+      if (!portableToolName(argv[0])) return fail(invalid, "Run " + identity.id + " argv must start with a tool name without a path or option");
+      runs.push({ ...identity, argv });
+    } else {
+      if (command === undefined || command.trim() === "") return fail(invalid, "Run " + identity.id + " requires a nonempty command or argv");
+      runs.push({ ...identity, command });
+    }
+  }
+  return success({ protocol: parsed.data.protocol, version: parsed.data.version, runs });
 }
-function publicPlanCheck(value: unknown, plan: Plan | null, project: Protocol.ProjectContext,
-  version: string, historical = false): Protocol.Result<NormalizedPublicAcceptancePlan> {
-  const parsed = parsePublicPlan(value, version, historical); if (!parsed.ok) return parsed;
-  const request = parsed.data;
+function publicPlanCheck(request: NormalizedPublicAcceptancePlan, plan: Plan | null, project: Protocol.ProjectContext,
+  executables?: ReadonlyMap<string, string>): Protocol.Result<NormalizedPublicAcceptancePlan> {
+  const historical = executables === undefined;
   if (plan === null || request.runs.length !== plan.runs.length || new Set(request.runs.map((run) => run.id)).size !== request.runs.length)
     return fail("SOURCE_INVALID", "Public acceptance plan does not match its required run set");
   for (const run of request.runs) {
-    if (run.command.trim().length === 0) return fail("SOURCE_INVALID", "Public acceptance shell command is empty");
     const actual = plan.runs.find((entry) => entry.id === run.id);
     if (actual === undefined || actual.target !== run.testChunkId || !same(sorted(actual.after), sorted(run.after)) ||
       new Set(run.after).size !== run.after.length || actual.command.timeoutMs !== run.timeoutMs ||
       (historical ? !historicalCommandPaths(actual.command) : actual.command.cwd !== project.cwd || !path.isAbsolute(actual.command.executable)) ||
       !same(actual.command.env ?? {}, {}))
       return fail("SOURCE_INVALID", "Public acceptance run differs from its target, explicit prerequisites, cwd or timeout");
-    const args = actual.command.args;
-    const windows = historical ? usesWindowsPaths(actual.command.executable) : process.platform === "win32";
-    const shell = (windows ? path.win32 : path.posix).basename(actual.command.executable).toLowerCase();
+    const { executable, args } = actual.command;
+    const windows = historical ? usesWindowsPaths(executable) : process.platform === "win32";
+    if (run.argv !== undefined) {
+      const matchesTool = historical ? matchesPortableTool(run.argv[0]!, executable, windows) : executable === executables.get(run.id);
+      if (!matchesTool || !same(args, run.argv.slice(1)))
+        return fail("SOURCE_INVALID", "Public acceptance argv differs from its configured tool or arguments");
+      continue;
+    }
+    const shell = (windows ? path.win32 : path.posix).basename(executable).toLowerCase();
     const matches = windows
       ? shell === "cmd.exe" && args.length === 4 && same(args.slice(0, 3).map((arg) => arg.toLowerCase()), ["/d", "/s", "/c"]) && args[3] === run.command
       : (shell === "sh" || shell === "bash") && args.length === 2 && args[0] === "-c" && args[1] === run.command;
@@ -819,7 +842,9 @@ async function readStoredPlan(project: Protocol.ProjectContext, version: string)
     return fail("SOURCE_INVALID", "Saved acceptance plan is invalid");
   const plan = value.plan === null ? success<Plan | null>(null) : parsedPlan(value.plan, true); if (!plan.ok) return plan;
   if (plan.data !== null && plan.data.version !== version) return fail("SOURCE_INVALID", "Saved acceptance plan belongs to another version");
-  const publicPlan = value.publicPlan === undefined ? null : publicPlanCheck(value.publicPlan, plan.data, project, version, true);
+  const request = value.publicPlan === undefined ? success(null) : parsePublicPlan(value.publicPlan, version, true);
+  if (!request.ok) return request;
+  const publicPlan = request.data === null ? null : publicPlanCheck(request.data, plan.data, project);
   if (publicPlan !== null && !publicPlan.ok) return publicPlan;
   return success({ value: { schema: "ait-acceptance-plan/1", version, command: value.command as string | null, plan: plan.data,
     ...(publicPlan?.ok ? { publicPlan: publicPlan.data } : {}) }, before: read.data.before });
@@ -1098,24 +1123,85 @@ export async function readAcceptanceConfiguration(input: { project: Protocol.Pro
     return success(configurationFromObservation(configuration.data, scope.data, stored.data.value, rebuilt.data.currentPlan));
   } catch (error) { return caught(error, "readAcceptanceConfiguration"); }
 }
-function normalizedPublicRuns(project: Protocol.ProjectContext, graph: AcceptanceGraph, scope: Specs.TestScope,
-  version: Protocol.VersionId, value: NormalizedPublicAcceptancePlan): Protocol.Result<TestRun[]> {
-  const parsed = parsePublicPlan(value, version); if (!parsed.ok) return parsed;
+function portableToolName(value: string | undefined): value is string {
+  return value !== undefined && value.length > 0 && value !== "." && value !== ".." &&
+    !value.startsWith("-") && !/[\s\u0000-\u001f\u007f\\/:]/u.test(value);
+}
+function windowsNativeTool(tool: string): boolean {
+  return /\.(?:exe|com)$/i.test(tool);
+}
+function matchesPortableTool(tool: string, executable: string, windows: boolean): boolean {
+  if (!windows) return path.posix.basename(executable) === tool;
+  const name = path.win32.basename(executable).toLowerCase();
+  const expected = tool.toLowerCase();
+  return windowsNativeTool(expected) ? name === expected : name === expected + ".exe" || name === expected + ".com";
+}
+function systemEnvironment(name: string): string | undefined {
+  return process.platform === "win32"
+    ? Object.entries(process.env).find(([key]) => key.toUpperCase() === name)?.[1]
+    : process.env[name];
+}
+async function resolvePortableTool(tool: string, cwd: Protocol.AbsolutePath): Promise<string | undefined> {
   const windows = process.platform === "win32";
-  const systemEnv = (name: string) => Object.entries(process.env).find(([key, entry]) => key.toUpperCase() === name && entry)?.[1];
-  const executable = windows ? systemEnv("COMSPEC") ?? path.win32.join(systemEnv("SYSTEMROOT") ?? "C:\\Windows", "System32", "cmd.exe") : "/bin/sh";
-  if (windows && path.win32.basename(executable).toLowerCase() !== "cmd.exe")
-    return fail("ACCEPTANCE_PLAN_INVALID", "Windows acceptance requires cmd.exe");
+  const names = !windows || windowsNativeTool(tool) ? [tool]
+    : (systemEnvironment("PATHEXT") ?? ".COM;.EXE").split(";")
+      .filter((extension) => /^\.(?:exe|com)$/i.test(extension)).map((extension) => tool + extension);
+  const searchPath = systemEnvironment("PATH");
+  const candidates = searchPath === undefined ? [] : searchPath.split(path.delimiter).flatMap((entry) => {
+    const directory = windows ? entry.replace(/^"(.*)"$/, "$1") : entry;
+    return names.map((name) => path.resolve(cwd, directory, name));
+  });
+  if (matchesPortableTool(tool, process.execPath, windows) && path.basename(process.execPath).toLowerCase().replace(/\.exe$/, "") === "node")
+    candidates.unshift(process.execPath);
+  for (const candidate of candidates) {
+    try {
+      if (!(await stat(candidate)).isFile()) continue;
+      if (!windows) await access(candidate, constants.X_OK);
+      return candidate;
+    } catch {
+      // An unavailable PATH entry does not prevent a later entry from matching.
+    }
+  }
+  return undefined;
+}
+function foreignShellExecutable(command: string): boolean {
+  const prefix = command.trimStart().replace(/^["']/, "");
+  return process.platform === "win32" ? prefix.startsWith("/") && !usesWindowsPaths(prefix) : usesWindowsPaths(prefix);
+}
+async function resolvePublicExecutables(project: Protocol.ProjectContext, plan: NormalizedPublicAcceptancePlan):
+Protocol.AsyncResult<ReadonlyMap<string, string>> {
+  const executables = new Map<string, string>();
+  for (const run of plan.runs) {
+    if (run.argv === undefined) {
+      if (foreignShellExecutable(run.command)) return fail("ACCEPTANCE_PLAN_INVALID", "Run " + run.id + " starts with an absolute executable path for another platform");
+      continue;
+    }
+    const tool = run.argv[0]!;
+    const executable = await resolvePortableTool(tool, project.cwd);
+    if (executable === undefined) return fail("ACCEPTANCE_PLAN_INVALID", "Run " + run.id + " cannot find a local executable for " + tool);
+    executables.set(run.id, executable);
+  }
+  return success(executables);
+}
+function normalizedPublicRuns(project: Protocol.ProjectContext, graph: AcceptanceGraph, scope: Specs.TestScope,
+  plan: NormalizedPublicAcceptancePlan, executables: ReadonlyMap<string, string>): Protocol.Result<TestRun[]> {
+  const windows = process.platform === "win32";
   const configuredRuns: TestRun[] = [];
   const targets = new Map(scope.targets.map(target => [target.id, target]));
-  for (const run of parsed.data.runs) {
+  for (const run of plan.runs) {
     const target = targets.get(run.testChunkId);
     const required = target?.requiredRuns.find(entry => entry.id === run.id);
     if (target === undefined || required === undefined) return fail("ACCEPTANCE_PLAN_INVALID", `Run ${run.id} has no declared graph identity`);
     if (graph.graphSchema === "ait-specgraph/2" && target.targetFile === undefined)
       return fail("ACCEPTANCE_PLAN_INVALID", `TEST ${target.id} has no bound test file`, scope.pending);
+    const executable = run.argv !== undefined ? executables.get(run.id)
+      : windows ? systemEnvironment("COMSPEC") ?? path.win32.join(systemEnvironment("SYSTEMROOT") ?? "C:\\Windows", "System32", "cmd.exe") : "/bin/sh";
+    if (executable === undefined) return fail("ACCEPTANCE_PLAN_INVALID", "Run " + run.id + " has no resolved executable");
+    if (run.argv === undefined && windows && path.win32.basename(executable).toLowerCase() !== "cmd.exe")
+      return fail("ACCEPTANCE_PLAN_INVALID", "Windows acceptance requires cmd.exe");
+    const args = run.argv !== undefined ? run.argv.slice(1) : windows ? ["/d", "/s", "/c", run.command] : ["-c", run.command];
     configuredRuns.push({ id: run.id, target: run.testChunkId, ...runTestSource(target, required), scenario: required.scenario, after: run.after,
-      command: { executable, cwd: project.cwd, args: windows ? ["/d", "/s", "/c", run.command] : ["-c", run.command], timeoutMs: run.timeoutMs } });
+      command: { executable, cwd: project.cwd, args, timeoutMs: run.timeoutMs } });
   }
   return success(configuredRuns);
 }
@@ -1167,6 +1253,13 @@ async function registerAcceptance(input: ConfigureAcceptanceInput, includeSavedV
     const scope = planningScope(observation.data);
     if (!scope.ok) return scope;
     let proposedPlan = supplied?.ok ? supplied.data : null;
+    const requested = input.publicPlan === undefined ? success(null) : parsePublicPlan(input.publicPlan, version);
+    if (!requested.ok) return requested;
+    if (foreignShellExecutable(input.command))
+      return fail("ACCEPTANCE_PLAN_INVALID", "The acceptance command starts with an absolute executable path for another platform");
+    const executables = requested.data === null ? success(new Map<string, string>())
+      : await resolvePublicExecutables(project.data, requested.data);
+    if (!executables.ok) return executables;
     let runInputs: PlanRunInputs | undefined;
     let observedGeneration: Generation.Records | undefined;
     if (proposedPlan !== null && (proposedPlan.sourceRevision !== graph.data.revision ||
@@ -1174,9 +1267,9 @@ async function registerAcceptance(input: ConfigureAcceptanceInput, includeSavedV
         proposedPlan.sources.runConfigurationFingerprint !== undefined &&
           proposedPlan.sources.runConfigurationFingerprint !== configurationSources(configuration.data).runConfigurationFingerprint))
       return fail("ACCEPTANCE_PLAN_STALE", "Supplied plan does not belong to the selected specification and configuration");
-    if ((input.publicPlan !== undefined && proposedPlan === null) || (direct !== undefined && proposedPlan !== null)) {
+    if ((requested.data !== null && proposedPlan === null) || (direct !== undefined && proposedPlan !== null)) {
       const configuredRuns = proposedPlan !== null ? success(proposedPlan.runs)
-        : normalizedPublicRuns(project.data, graph.data, scope.data, version, input.publicPlan!);
+        : normalizedPublicRuns(project.data, graph.data, scope.data, requested.data!, executables.data);
       if (!configuredRuns.ok) return configuredRuns;
       const generation = direct === undefined
         ? await Generation.readGenerationRecords({ project: project.data, version: reference, observed: { snapshot: snapshot! } })
@@ -1206,7 +1299,7 @@ async function registerAcceptance(input: ConfigureAcceptanceInput, includeSavedV
       ...proposedPlan.sources, ...configurationSources(proposal.data.after),
     }, runInputs);
     const plan = rebound?.plan ?? null;
-    const publicPlan = input.publicPlan === undefined ? null : publicPlanCheck(input.publicPlan, plan, project.data, active.data.version);
+    const publicPlan = requested.data === null ? null : publicPlanCheck(requested.data, plan, project.data, executables.data);
     if (publicPlan !== null && !publicPlan.ok) return publicPlan;
     const stored = await readStoredPlan(project.data, active.data.version); if (!stored.ok) return stored;
     const tracked = await configurationStateWrites(project.data, version, proposal.data.after, metadata.data, direct); if (!tracked.ok) return tracked;

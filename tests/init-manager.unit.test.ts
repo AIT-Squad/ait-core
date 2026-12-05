@@ -234,12 +234,26 @@ describe("unit_init_manager", () => {
     await withNativeInit(async ({ cwd, project, entrypoint }) => {
       const first = initData(await initializeProject({ cwd, name: "empty_demo", entrypoint }), "new baseline initialization");
       expect(first).toMatchObject({ context: project, projectModel: "spec-evolution/1", specificationState: "empty" });
+      const initialMetadata = [
+        ".meta/chunks-index.yaml", ".meta/profile.json", ".meta/spec-retiring/baseline.json", ".meta/specgraph.yaml",
+      ];
+      expect([...first.created].sort()).toEqual([
+        ...initialMetadata.map((file) => `project-docs/${file}`),
+        "project-docs/.git", "project-docs/.gitattributes", "project-docs/.gitignore", CURRENT_REL,
+      ].sort());
       const baseline = initData(await readSpecSnapshot({ project, version: { kind: "baseline" } }), "actual empty baseline");
       expect(loadYaml(path.join(project.metaRoot, "specgraph.yaml"))).toEqual({ schema: "ait-specgraph/2", ...EMPTY_GRAPH_ROWS });
       expect(baseline).toMatchObject({ graphSchema: "ait-specgraph/2", chunks: [], documents: [], edges: [], artifacts: [], testCoverage: [] });
       expect(hashTree(project.docsRoot).size).toBe(0);
       expect(fs.existsSync(path.join(cwd, ".git"))).toBe(false); expect(fs.existsSync(path.join(cwd, ".gitignore"))).toBe(false);
+      expect(fs.existsSync(path.join(cwd, ".gitattributes"))).toBe(false);
       const docs = path.dirname(project.docsRoot), head = gitAt(docs, ["rev-parse", "HEAD"]).trim(), before = snapshotTree(cwd);
+      const defaultAttributes = "docs/** -text\nversions/** -text\n.meta/** -text\n";
+      expect(gitAt(docs, ["cat-file", "blob", `${head}:.gitattributes`])).toBe(defaultAttributes);
+      for (const file of initialMetadata) {
+        expect(gitAt(docs, ["rev-parse", `${head}:${file}`]).trim())
+          .toBe(gitAt(docs, ["hash-object", "--no-filters", file]).trim());
+      }
       expect(path.resolve(gitAt(docs, ["rev-parse", "--show-toplevel"]).trim())).toBe(path.resolve(docs));
       const second = initData(await initializeProject({ cwd, name: "empty_demo", entrypoint }), "ordinary initialized project repeat");
       expect(second.created).toEqual([]); expect(second.context).toEqual(project);
@@ -251,6 +265,45 @@ describe("unit_init_manager", () => {
       expect(initData(await inspectProject({ cwd, entrypoint }), "read actual ready empty project")).toMatchObject({ ready: true, initialized: true,
         projectModel: "spec-evolution/1", specificationState: "empty" });
       expect(snapshotTree(cwd)).toEqual(before);
+
+      const managedFiles = ["docs/prd/bytes.md", "versions/v0.1/fsd/bytes.md", ".meta/versions/bytes.yaml"];
+      const attributes = gitAt(docs, ["check-attr", "--cached", "text", "--", ...managedFiles, "README.md"]);
+      expect(attributes.trim().split(/\r?\n/u)).toEqual([
+        ...managedFiles.map((file) => `${file}: text: unset`),
+        "README.md: text: unspecified",
+      ]);
+      const bytes = Buffer.from("# 规格原件\r\n第二行\n", "utf8");
+      for (const file of managedFiles) writeFile(docs, file, bytes);
+      gitAt(docs, ["-c", "core.autocrlf=true", "add", "--", ...managedFiles]);
+      for (const file of managedFiles) {
+        expect(gitAt(docs, ["rev-parse", `:${file}`]).trim())
+          .toBe(gitAt(docs, ["hash-object", "--no-filters", file]).trim());
+        expect(fs.readFileSync(path.join(docs, file))).toEqual(bytes);
+      }
+    });
+  });
+
+  it("honors existing document and host attributes when initializing a new document repository", { timeout: 120_000 }, async () => {
+    await withNativeInit(async ({ cwd, project, entrypoint }) => {
+      const docs = path.dirname(project.docsRoot);
+      const hostAttributes = "src/** text eol=lf\n";
+      const docsAttributes = "# 项目自定义属性\ndocs/** text eol=lf\n";
+      writeFile(cwd, ".gitattributes", hostAttributes);
+      writeFile(cwd, ".gitignore", "project-docs/\n");
+      gitAt(cwd, ["init", "--template=", "--initial-branch=main", "."]);
+      gitAt(cwd, ["add", "--", ".gitattributes", ".gitignore"]);
+      gitAt(cwd, ["commit", "--no-gpg-sign", "--no-verify", "-m", "existing host baseline"]);
+      const hostHead = gitAt(cwd, ["rev-parse", "HEAD"]).trim();
+      writeFile(docs, ".gitattributes", docsAttributes);
+
+      const result = initData(await initializeProject({ cwd, entrypoint }), "initialize with existing attributes");
+      expect(result.created).not.toContain("project-docs/.gitattributes");
+      expect(result.skipped).toContain("project-docs/.gitattributes");
+      expect(fs.readFileSync(path.join(docs, ".gitattributes"))).toEqual(Buffer.from(docsAttributes));
+      expect(gitAt(docs, ["cat-file", "blob", "HEAD:.gitattributes"])).toBe(docsAttributes);
+      expect(fs.readFileSync(path.join(cwd, ".gitattributes"))).toEqual(Buffer.from(hostAttributes));
+      expect(gitAt(cwd, ["rev-parse", "HEAD"]).trim()).toBe(hostHead);
+      expect(gitAt(cwd, ["status", "--porcelain"])).toBe("");
     });
   });
 
@@ -346,6 +399,7 @@ describe("unit_init_manager", () => {
       expect(snapshotTree(cwd)).toEqual(before);
       expect(gitAt(docs, ["rev-parse", "HEAD"]).trim()).toBe(head);
       expect(fs.readFileSync(path.join(docs, ".git", "HEAD"), "utf8").trim()).toBe(`ref: refs/heads/${branch}`);
+      expect(fs.existsSync(path.join(docs, ".gitattributes"))).toBe(false);
       expect(fs.existsSync(path.join(project.docsRoot, "prd", "[PRD]-different_name.md"))).toBe(false);
     });
   });

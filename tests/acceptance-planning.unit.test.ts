@@ -17,7 +17,7 @@ import { fileURLToPath } from "node:url";
 import { executeOperation } from "../src/api/operations.js";
 import type { AcceptanceConfigResult } from "../src/api/types.js";
 import * as Acceptance from "../src/evidence/acceptance.js";
-import { configurationFromObservation, planFromIndexedObservation, readPlanningConfiguration } from "../src/evidence/acceptance-planning.js";
+import { configurationFromObservation, planFromIndexedObservation, readPlanningConfiguration, readStoredPlan } from "../src/evidence/acceptance-planning.js";
 import { readIndexedAcceptanceFacts } from "../src/evidence/acceptance-results.js";
 
 import { buildInterfaceReviewContext, readInterfaceReviewRecords, type InterfaceReviewSubmission } from "../src/evidence/interface-review.js";
@@ -690,6 +690,74 @@ describe("unit_acceptance_planning | unit_acceptance_engine", () => {
       failure(await Acceptance.readAcceptanceView({ project: fixture.project, version: "v9.0" }));
       failure(await Acceptance.readAcceptanceView({ project: fixture.project, version: VERSION, mode: "historical" }));
       expect(tree(fixture.base)).toEqual(before);
+      expect(events(fixture)).toEqual([]);
+    });
+  });
+
+  it("registers literal argv and reads the saved plan after its local tool disappears", { timeout: 180_000 }, async () => {
+    await withSandbox(async (sandbox) => {
+      const fixture = await makeDirectFixture(sandbox);
+      const { base, project } = fixture;
+      const windows = process.platform === "win32";
+      const foreignExecutable = windows ? "/usr/bin/node" : "C:\\Tools\\node.exe";
+      const tool = "ait-test-acceptance-" + randomUUID() + (windows ? ".exe" : "");
+      const args = [UNIT_ARTIFACT, "中文 参数", "a&b|c;d <e> $(f) %PATH%", foreignExecutable, ""];
+      const unit = { id: "unit_engine", testChunkId: IMPL_TEST, after: [], timeoutMs: 30_000 };
+      const direct = { ...unit, argv: [tool, ...args] };
+      const command = "node --version";
+      const protocol = "spec-evolution/1";
+      const { scope } = data(await withoutSpecBodyReads(project, () => Acceptance.readAcceptanceConfiguration({ project })),
+        "read the real direct TEST scope");
+      const runs = scope.targets.flatMap((target) => target.requiredRuns.map(({ id }) => ({
+        id, testChunkId: target.id, command, after: [], timeoutMs: 30_000,
+      })));
+      const register = (request: object) => executeOperation(project.cwd, "acceptance.set", { command, plan: {
+        protocol, version: "current", runs: runs.map((run) => run.id === unit.id ? request : run),
+      } });
+
+      const before = tree(project.cwd);
+      for (const { request, code, message } of [
+        { request: direct, code: "ACCEPTANCE_PLAN_INVALID", message: "cannot find a local executable for " + tool },
+        { request: { ...direct, command }, code: "USAGE_ERROR", message: "cannot specify both command and argv" },
+        { request: { ...unit, argv: [foreignExecutable] }, code: "ACCEPTANCE_PLAN_INVALID", message: "argv must start with a tool name" },
+        { request: { ...unit, command: '"' + foreignExecutable + '" --version' }, code: "ACCEPTANCE_PLAN_INVALID",
+          message: "starts with an absolute executable path for another platform" },
+      ]) {
+        await expect(register(request)).rejects.toMatchObject({ code, message: expect.stringContaining(message) });
+      }
+      expect(tree(project.cwd)).toEqual(before);
+
+      const toolDirectory = path.join(base, "acceptance tools");
+      fs.mkdirSync(toolDirectory);
+      const executable = path.join(toolDirectory, tool);
+      if (windows) {
+        fs.copyFileSync(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe"), executable);
+      } else {
+        fs.writeFileSync(executable, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      }
+      const pathKey = (windows ? Object.keys(process.env).find((key) => key.toUpperCase() === "PATH") : "PATH") ?? "PATH";
+      const previousPath = process.env[pathKey];
+      let registered: AcceptanceConfigResult;
+      try {
+        process.env[pathKey] = [toolDirectory, previousPath].filter(Boolean).join(path.delimiter);
+        registered = await withoutSpecBodyReads(project, () => register(direct)) as AcceptanceConfigResult;
+      } finally {
+        if (previousPath === undefined) delete process.env[pathKey];
+        else process.env[pathKey] = previousPath;
+      }
+      expect(registered.layered?.version).toBe(VERSION);
+      expect(registered.layered?.plan?.version).toBe(VERSION);
+      expect(registered.layered?.plan?.runs.find(({ id }) => id === unit.id)).toEqual(direct);
+
+      const savedPath = path.join(project.metaRoot, "acceptance", VERSION, "plan.local.json");
+      const savedBytes = fs.readFileSync(savedPath);
+      fs.renameSync(executable, path.join(toolDirectory, "retired-" + tool));
+      const { value } = data(await withoutSpecBodyReads(project, () => readStoredPlan(project, VERSION)), "read the saved plan without its tool");
+      expect(value?.publicPlan).toEqual({ protocol, version: VERSION, runs: runs.map((run) => run.id === unit.id ? direct : run) });
+      expect(value?.plan?.runs.find(({ id }) => id === unit.id)?.command).toEqual({
+        executable, args, cwd: project.cwd, timeoutMs: unit.timeoutMs, env: {},
+      });
+      expect(fs.readFileSync(savedPath)).toEqual(savedBytes);
       expect(events(fixture)).toEqual([]);
     });
   });

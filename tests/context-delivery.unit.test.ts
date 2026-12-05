@@ -465,7 +465,13 @@ describe("unit_context_delivery | ordinary complete delivery", () => {
     const baseline = historical.baseline.semantic;
     const oldArtifact = e3Data(await inspectArtifact({ project: historical.project, target: spec.target }), "old target");
     const oldContext = e3Data(buildGenerationContext({ snapshot: baseline, tdd: spec.file, artifact: oldArtifact }), "complete old text");
-    expect(oldContext.content).toContain(spec.body);
+    const historicalSource = fs.readFileSync(path.join(historical.project.docsRoot, spec.file));
+    expect(historicalSource.toString("utf8")).toContain(spec.body);
+    expect(oldContext.items).toContainEqual(expect.objectContaining({
+      view: "current", projection: "document", source: { file: spec.file, chunk: spec.id,
+        version: baseline.version, sha256: sha256(historicalSource) }, content: historicalSource.toString("utf8"),
+    }));
+    expect(Buffer.from(oldContext.content, "utf8").includes(historicalSource)).toBe(true);
     expect(oldContext.content).toContain(raw.toString("utf8"));
     const oldImage = e3Image(historical);
     expect(await planDelivery({ context: oldContext, snapshot: baseline })).toMatchObject({ ok: false, code: "NO_ACTIVE_VERSION" });
@@ -482,6 +488,11 @@ describe("unit_context_delivery | ordinary complete delivery", () => {
           .toMatchObject({ deliveries: [], receipts: [] });
       },
     });
+    const source = path.join(docs, "versions", version.id, spec.file);
+    const originalSource = fs.readFileSync(source);
+    const acceptedSource = originalSource.toString("utf8");
+    expect(acceptedSource).toContain(spec.body.replaceAll("\r\n", "\n"));
+    expect(acceptedSource).not.toContain("\r");
     e3Artifact(workspace, spec, raw);
     const { delivery: file, input } = await captureOrdinaryDelivery(project, spec, "file");
     if (file.output !== "file") throw new Error("Expected file carrier");
@@ -490,9 +501,13 @@ describe("unit_context_delivery | ordinary complete delivery", () => {
     expect(path.relative(workspace.root, file.path).startsWith(`..${path.sep}`)).toBe(true);
     expect(bytes.byteLength).toBe(file.bytes);
     expect(sha256(bytes)).toBe(file.sha256);
-    expect(bytes.toString("utf8")).toContain(spec.body);
-    expect(bytes.toString("utf8")).toContain(raw.toString("utf8"));
+    expect(bytes.includes(originalSource)).toBe(true);
+    expect(bytes.subarray(-raw.length)).toEqual(raw);
     const context = input.context;
+    expect(context.items).toContainEqual(expect.objectContaining({
+      view: "current", projection: "document", source: { file: spec.file, chunk: spec.id, version,
+        sha256: sha256(originalSource) }, content: acceptedSource,
+    }));
     const keys = context.items.map((item) => JSON.stringify([item.source, item.projection, item.view]));
     expect(new Set(keys).size).toBe(keys.length);
     expect(context.items.some((item) => item.roles.includes("requirement"))).toBe(true);
@@ -584,8 +599,6 @@ describe("unit_context_delivery | ordinary complete delivery", () => {
     expect(await prepareGeneration({ project, owner: spec.id, artifactAction: "delete" }))
       .toMatchObject({ ok: false, code: "SOURCE_MISSING" });
     const pending = e3Data(await planDelivery({ ...input, output: "memory" }), "plan before a source changes");
-    const source = path.join(docs, "versions", version.id, spec.file);
-    const originalSource = fs.readFileSync(source);
     fs.appendFileSync(source, "\nChanged after planning.\n");
     try {
       expect(await prepareDelivery({ prepared: pending })).toMatchObject({ ok: false, code: "SOURCE_INVALID", details: { effect: "none" } });

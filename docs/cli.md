@@ -1314,16 +1314,61 @@ ait acceptance set <command> [--plan-file <path>]
 
 | 参数 | 必填/默认/语义 |
 | --- | --- |
-| `<command>` | 必填，一个shell命令参数；plan每run可覆盖。 |
-| `--plan-file <path>` | 新格式完整分层验收 UTF-8 JSON AcceptancePlan，仅含 protocol、version、runs；runs 非空，绑定真实 TEST。 |
+| `<command>` | 必填。把非空的默认 shell 命令作为一个位置参数传入。某个 run 同时省略 `command` 和 `argv` 时使用此命令。 |
+| `--plan-file <path>` | 可省略。传入新格式完整分层验收的 UTF-8 JSON `AcceptancePlan`，仅含 `protocol:"spec-evolution/1"`、`version` 和非空 `runs`。每项绑定实际 TEST。省略文件时只设置默认命令。 |
+| `plan.version` | 必填。`"current"` 在登记时绑定唯一活动版本。显式传入 `vMAJOR.MINOR` 时须与该活动版本相同。 |
+| `runs[].command` | 可选的显式 shell 命令字符串，与同一项的 `argv` 互斥。既有字符串命令继续适用。 |
+| `runs[].argv` | 可选的非空字符串数组。首项为本机可解析的工具名，例如 `"node"`，须省略路径，且不能包含空白或以 `-` 开头。其余每项原样作为一个参数传给本机可执行程序，允许空格、Unicode 和 shell 特殊字符，禁止 NUL。运行目录为项目根，相对路径参数以此为基准。 |
 
 | 结果与执行 | 规约 |
 | --- | --- |
 | Node映射 | `core.acceptance.set` |
-| 成功data | {command,layered?:AcceptanceStatus}。 |
+| 成功data | `{command,layered?:AcceptanceStatus}`。成功登记计划后，`data.layered.version` 和 `data.layered.plan.version` 返回本次实际活动版本号。每个 `plan.runs` 项保留本次使用的 `argv` 或适用的 shell 命令。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
-| 副作用/错误/重试 | 只写本机有效验收命令与计划，不运行测试；每个 run 的 id/testChunkId 精确对应公开 required_runs，`/2` 的运行以 `test_chunk` 在同版图中定位测试文件及场景，旧图保留测试 TDD 的身份。改变命令/计划使相关旧证据失效。 通用输入错误为 `USAGE_ERROR`；来源损坏保留实际 code 和定位；失败先核对公开业务状态与 details，再决定后续调用。 |
+| 副作用/错误/重试 | 写本机有效验收命令与计划，测试由 `acceptance run` 或 `version confirm` 执行。每个 run 的 `id` 与 `testChunkId` 精确对应公开 `required_runs`。`/2` 用同版图中的 `test_chunk` 定位测试文件及场景，旧图保留测试 TDD 的身份。改变命令或计划可使相关旧证据失效。 |
+| 计划拒绝 | 同一项同时提供 `command` 和 `argv`、空 `argv` 或非法输入形状返回 `USAGE_ERROR`。登记计划时无活动版本返回 `NO_ACTIVE_VERSION`。显式版本不匹配、工具名不合规、无法找到本机工具、命令指定另一平台的绝对程序路径，或计划缺项、重复、目标不存在、依赖成环时返回 `ACCEPTANCE_PLAN_INVALID`。配置或来源损坏沿用其实际诊断。 |
+
+#### 以已合入版本跨平台交接
+
+上一台机器先完成 `version confirm` 和 `version merge`，再用 `ait push` 发布到已配置的双仓远端。接手者使用自己的空项目目录，运行 `ait clone "$docs_url"`（PowerShell 中变量写作 `$DocsUrl`，均填写实际已发布的文档仓地址）。如分支不同，用 `clone` 的原有分支参数选择。两仓 Git 历史、文档标签及绑定的代码提交随项目取得，未合入的工作态和机器特定的 TEST 配置留在原机器。接手机器按项目要求准备本机依赖及工具。
+
+在克隆返回的 `data.directory` 中使用当前平台的 wrapper。`previous_version` / `$PreviousVersion` 取前一台机器成功合入的 `data.version`，`next_version` / `$NextVersion` 由接手者选择。先查看 `version status --inspect` 的原文档和代码绑定，再开版并核对 `version create` 返回的 `data.based_on`。新一轮从 PRD 讨论开始，按[完整调用模板](#完整-powershell-调用模板)完成逐层确认及所需生成回执。若已按下表完成开版，从模板的 PRD 步骤继续。
+
+| 平台 | 核对已合入版 | 开下一版 |
+| --- | --- | --- |
+| Windows PowerShell | `& .\project-docs\.ait\ait-cli.cmd version status $PreviousVersion --inspect` | `& .\project-docs\.ait\ait-cli.cmd version create $NextVersion` |
+| Linux / macOS | `./project-docs/.ait/ait-cli version status "$previous_version" --inspect` | `./project-docs/.ait/ait-cli version create "$next_version"` |
+
+下面是三平台共用的项目根 `acceptance-plan.json` 示例。先从本版 `acceptance show` 的 `data.layered.required_runs` 核对实际 `id` 和 `test_chunk`，并为全部必需项填写计划。只有项目确实声明了对应运行项并包含示例脚本时，才能原样使用示例。`示例 数据/输入 & 输出.json` 是交给验收脚本的一个字面参数。
+
+```json
+{
+  "protocol": "spec-evolution/1",
+  "version": "current",
+  "runs": [
+    {
+      "id": "module_orders",
+      "testChunkId": "[FSD]-orders:TEST",
+      "argv": ["node", "tests/订单 验收.mjs", "示例 数据/输入 & 输出.json"]
+    }
+  ]
+}
+```
+
+Windows PowerShell：
+
+```powershell
+& .\project-docs\.ait\ait-cli.cmd acceptance set "node --test" --plan-file .\acceptance-plan.json
+```
+
+Linux 和 macOS：
+
+```sh
+./project-docs/.ait/ait-cli acceptance set "node --test" --plan-file ./acceptance-plan.json
+```
+
+核对成功输出中 `data.layered.plan.version` 等于新版本的实际 ID，再通过本机入口执行 `version confirm`。本轮所有必需项实际通过后调用 `version merge`。前一版本的计划及证据仍可用 `version status <前版版本> --inspect` 只读查询，按原运行环境解释。
 
 ### `acceptance run`
 
@@ -1495,7 +1540,7 @@ ait repos show
 | GraphChanges | nodes:{set:[{id,file,layer,containing_chunk,role}],remove:[]}；add/remove:[{src,dst,rel}]；artifacts:{set:[ArtifactBinding],remove:[]}；tests:{set:[TestBinding],remove:[]}；interfaces:{set:[InterfaceBinding],remove:[]}；uses:{set:[DependencyUse],remove:[]}。所有集合显式提供，无差异用 `[]`。`nodes.remove` 必须为空。 |
 | TestBinding | `{test_chunk,kind,subjects,child_tests,unit_targets,test_tdd_roots,runs}`。`/2` 使用 `test_tdd_roots:[]`，run 为 `{id,scenario_chunk}`；旧图填写真实根 ID 的 `test_tdd_roots` 和各 run 的 `test_tdd_root`。两版 `scenario_chunk` 均允许 `null`。 |
 | InterfaceBinding | {boundary_chunk,symbol,definition_chunk,implementation_chunk}；DependencyUse:{consumer_chunk,provider_chunk,symbols,boundary_consumer,boundary_provider}。 |
-| AcceptancePlan | {protocol:'spec-evolution/1',version,runs:[{id,testChunkId,command?,after?:string[],timeoutMs?}]}；command缺省命令位置参数，after缺省[]，timeoutMs缺省600000且为1..2147483647整数。id/测试来源必须已在图声明，不能另取任意文件。 |
+| AcceptancePlan | `{protocol:'spec-evolution/1',version,runs:[{id,testChunkId,command?,argv?:string[],after?:string[],timeoutMs?}]}`。`version` 可为 `current` 或实际活动版本。`command` 与 `argv` 互斥，均省略时使用命令位置参数。`after` 缺省 `[]`，`timeoutMs` 缺省 600000 且为 1..2147483647 的整数。`id` 和 `testChunkId` 取当前必需运行项。 |
 | Review | fsd confirm --review-context返回{protocol,version,rule_version,request_fingerprint,targets,sources}；submission:{protocol:'interface-review/1',mutationId,requestFingerprint,reviewer:{kind,identity},items}。每个item匹配targetChunk/sourceFingerprint，完整 checks/scenarios/anchors 见本页后文。 |
 | Migration | version create的baselineFingerprint来自preflight；每层 apply 的 `migration` 只处置本层分析返回的真实旧 `chunks`、`artifacts` 和 `auxiliary_files`。`migration.chunks` 的动作是 `retain`、`replace`、`retire`，均不可用来移除当前有效节点。 |
 | 原制品选择/输出 | `includeArtifactPaths` 仅在当前迁移 TDD 选择单个无属主原文件，analyze/apply 使用同一路径和令牌。旧 Node 转换还会按实际讨论范围选取已有绑定的原文件，可在 FSD 和 TDD 的 `migration.artifact_sources` 取得同样的完整字节载体。候选 `artifacts` 与本次交付的 `artifact_sources` 分属不同用途，未选无属主文件不会形成 pending。 |
@@ -1515,7 +1560,7 @@ FSD和TDD正文提交后，应按公开结果及`version status <version> --insp
 
 ### JSON 的完整字段与结果分支
 
-下列类型说明 JSON 的结构；`?` 表示可省略，JSON 中不能写 `undefined`。除类型明确允许 `null` 外，不用 null 代替缺省值；未知字段一律拒绝。可选布尔缺省 false，可选选择数组缺省 []；GraphChanges 的各集合必须显式给出，空变更写 []。版本输入为 `vMAJOR.MINOR`。规格路径相对当前规格层解析，制品路径相对项目根解析；不能把文件路径当作 chunk ID。以下信息和命令表一起构成 CLI 契约，不需要穿透源码。
+下列类型说明 JSON 的结构；`?` 表示可省略，JSON 中不能写 `undefined`。除类型明确允许 `null` 外，不用 null 代替缺省值；未知字段一律拒绝。可选布尔缺省 false，可选选择数组缺省 []；GraphChanges 的各集合必须显式给出，空变更写 []。版本输入为 `vMAJOR.MINOR`，仅 `acceptance set` 的计划文件允许将 `version` 写为 `current`。规格路径相对当前规格层解析，制品路径相对项目根解析；不能把文件路径当作 chunk ID。以下信息和命令表一起构成 CLI 契约，不需要穿透源码。
 
 ```ts
 type Layer = 'prd'|'fsd'|'tdd';
@@ -1669,7 +1714,7 @@ type ReviewSubmission = {
 type ReviewStatus = {protocol:'interface-review/1';state:'stale'|'missing'|'blocked'|'pending'|'valid';
   request_fingerprint:string;required_targets:string[];valid_targets:string[];
   issues:{code:string;message:string;severity:'block'|'warning';file?:string;chunk?:string;field?:string;line?:number}[]};
-type AcceptanceRun = {id:string;testChunkId:string;command?:string;after?:string[];timeoutMs?:number};
+type AcceptanceRun = {id:string;testChunkId:string;command?:string;argv?:string[];after?:string[];timeoutMs?:number};
 type AcceptancePlan = {protocol:'spec-evolution/1';version:string;runs:AcceptanceRun[]};
 type TestEvidence = {
   evidence_id:string;plan_id:string;test_chunk:string;run_id:string;
@@ -1691,7 +1736,7 @@ type AcceptanceStatus = {
 
 #### 验收结果字段
 
-`AcceptanceRun.id` 使用 1–128 个字母、数字、下划线或连字符。`id` 和 `testChunkId` 精确匹配 `required_runs`。`command` 省略时使用 `acceptance set` 的命令，`after` 缺省 `[]`，`timeoutMs` 缺省 600000 毫秒且为 1..2147483647 的整数。core 根据覆盖绑定自动加入由单元到模块再到父模块的前置关系，消费这些子项的实际通过结果后才启动本模块的独立 run。每个进程对应一个声明的 run，逐项记录实际运行、退出状态及失败或未运行原因。
+`AcceptanceRun.id` 使用 1–128 个字母、数字、下划线或连字符。`id` 和 `testChunkId` 精确匹配 `required_runs`。`command` 与 `argv` 均省略时使用 `acceptance set` 的命令，`after` 缺省 `[]`，`timeoutMs` 缺省 600000 毫秒且为 1..2147483647 的整数。core 根据覆盖绑定自动加入由单元到模块再到父模块的前置关系，消费这些子项的实际通过结果后才启动本模块的独立 run。每个进程对应一个声明的 run，逐项记录实际运行、退出状态及失败或未运行原因。
 
 | 字段 | 含义 |
 | --- | --- |

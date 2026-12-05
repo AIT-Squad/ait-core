@@ -863,7 +863,7 @@ async function openGenerationDesignFixture(
 describe("module_generation_orchestration_tests | file-level reuse after complete analysis", () => {
   const originalVersion = "v1.0", reuseVersion = "v1.1";
   const implementation = { id: "[TDD]-reuse_implementation", target: "src/reuse-value.cjs", marker: "implementation",
-    body: "完整实现设计 雪 🧪 e\u0301  \r\n保留混合换行与末尾空格。  " };
+    body: "完整实现设计 雪 🧪 e\u0301  \r\n新规格统一使用 LF，保留组合字符与行尾空格。  " };
   const tests = { id: "[TDD]-reuse_tests", target: "tests/reuse-check.cjs", marker: "independent TEST" };
   const companion = { id: "[TDD]-reuse_negative_examples", target: "src/reuse-negative.cjs", marker: "negative input examples" };
   const runIds = ["reuse_unit", "reuse_companion_unit", "reuse_quality", "reuse_module"] as const;
@@ -959,7 +959,7 @@ describe("module_generation_orchestration_tests | file-level reuse after complet
 
     const confirmed = await snapshot(originalVersion);
     const sameText = confirmed.semantic.documents.find(({ file }) => file === implFile)!.content;
-    expect(sameText).toContain("雪 🧪 e\u0301  \r\n");
+    expect(sameText).toContain("完整实现设计 雪 🧪 e\u0301  \n新规格统一使用 LF，保留组合字符与行尾空格。  \n");
     fs.writeFileSync(implementationPath, sameText, "utf8");
     const inline = await deliverCurrent(implFile, "memory");
     const referencedMemory = await publishReferences("memory");
@@ -1305,8 +1305,11 @@ describe("module_generation_orchestration_tests | file-level reuse after complet
       fs.chmodSync(testPath, process.platform === "win32" ? testMode & ~0o222 : testMode ^ 0o100);
       expect(fs.statSync(testPath).mode & 0o777).not.toBe(testMode);
       expect(fs.readFileSync(testPath)).toEqual(testProgram);
-      const modeDrift = await reusePlan(analyzed.semantic, "changed-artifact-mode-reuse");
-      expect(modeDrift.records.map(entry => entry.target).sort()).toEqual([implementation.target, companion.target].sort());
+      const afterModeChange = await reusePlan(analyzed.semantic, "changed-artifact-mode-reuse");
+      // Windows chmod changes the read-only flag while POSIX changes the executable bit.
+      const expectedTargets = [implementation.target, companion.target];
+      if (process.platform === "win32") expectedTargets.push(tests.target);
+      expect(afterModeChange.records.map(entry => entry.target).sort()).toEqual(expectedTargets.sort());
     } finally {
       fs.chmodSync(testPath, testMode);
     }

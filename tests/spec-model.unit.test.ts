@@ -3432,6 +3432,137 @@ describe("unit_spec_model | indexed sibling dependency proposals", () => {
   });
 });
 
+describe("unit_spec_model | portable specification and artifact changes", () => {
+  it.each(["LF", "CRLF"] as const)("uses %s source bytes for modify and LF for add in both current proposals", (style) => {
+    const eol = style === "CRLF" ? "\r\n" : "\n";
+    const direct = makeDirectGraphSnapshot();
+    const header = "# 规格文件头  \r\n<!-- 原始 \uFEFF 字节 -->\r\n\r\n";
+    const [root, next, test] = fileInputs(direct, MODEL_TDD) as [FixtureChunkInput, FixtureChunkInput, FixtureChunkInput];
+    const snapshot = rebuildFile(direct, MODEL_TDD,
+      [{ ...root, raw: root.raw.replaceAll("\n", eol) }, next, test], MODEL_TDD, header);
+    const indexed = captureInheritedDelta(snapshot, [MODEL_TDD]);
+    const inline = makeMaterializedMutation(snapshot);
+    const id = MODEL_ROOT + ":portable_helper";
+    const modifiedLines = [`<!-- @id:${MODEL_ROOT} -->`, "## Model file", "Unicode 更新 🧪  "];
+    const addedLines = [`<!-- @id:${id} -->`, "## Portable helper", "", "新增设计  "];
+    const changes = modifyChunkChange(snapshot, MODEL_ROOT, modifiedLines.join(eol === "\n" ? "\r\n" : "\n"));
+    changes.decisions.push({ id, action: "add", content: addedLines.join("\r\n"),
+      placement: { file: MODEL_TDD, after: MODEL_ROOT }, reason: "add an independent Unicode chunk" });
+    changes.graph.nodes.set.push({ id, file: MODEL_TDD, layer: "tdd", role: "responsibility", containingChunk: MODEL_ROOT });
+    const request = cloneFixture(changes);
+    const indexedResult = expectOk(proposeSpecChange({ before: indexed, changes, validation: indexedValidation(indexed) }), "indexed newline proposal");
+    const inlineResult = expectOk(proposeSpecChange({ before: inline, changes,
+      validation: validationFor(snapshot, "tdd", false, [MODEL_ROOT, id]) }), "inline newline proposal");
+    const marker = modifiedLines[0] + eol;
+    const modified = marker + targetDeclarationFixture(MODEL_SOURCE).replaceAll("\n", eol)
+      + modifiedLines.slice(1).join(eol) + eol;
+    const added = addedLines.join("\n") + "\n";
+    const expected = makeDocumentFixture(MODEL_TDD, INDEXED_WORK,
+      [{ ...root, raw: modified }, { ...next, id, title: "Portable helper", raw: added }, next, test], header).document;
+    const stored = indexedResult.after.documents.find(({ file }) => file === MODEL_TDD);
+    expect(indexedResult.report).toMatchObject({ passed: true, issues: [] });
+    expect(inlineResult.report).toMatchObject({ passed: true, issues: [] });
+    expect(stored).toEqual(expected);
+    expect(inlineResult.after.semantic.documents.find(({ file }) => file === MODEL_TDD))
+      .toEqual({ ...expected, version: snapshot.version });
+    const original = snapshot.documents.find(({ file }) => file === MODEL_TDD)!;
+    for (const retained of [next, test]) {
+      const range = expected.chunks.find((item) => item.id === retained.id)!;
+      expect(Buffer.from(stored!.content).subarray(range.startByte, range.endByte)).toEqual(Buffer.from(retained.raw));
+      expect(range.sha256).toBe(original.chunks.find((item) => item.id === retained.id)?.sha256);
+      expect(indexedResult.after.index.chunks.find((item) => item.id === retained.id)?.range).toEqual(range);
+    }
+    const layout = layoutFor(INDEXED_WORK);
+    const target = `${layout.documentsRoot}/${MODEL_TDD}`;
+    expect(indexedResult.writes.changes.map(({ path }) => path)).toEqual([target, layout.indexPath, layout.graphPath, layout.historyPath!].sort());
+    expect(indexedResult.writes.changes).toContainEqual({ path: target, action: "write", before: { state: "absent" },
+      bytes: new Uint8Array(Buffer.from(expected.content)) });
+    for (const batch of [indexedResult.after.history?.batches[0], inlineResult.history.batches[0]]) {
+      expect(batch?.changes.decisions).toEqual([
+        expect.objectContaining({ id: MODEL_ROOT, action: "modify", content: modified, before: sourceRef(snapshot, MODEL_ROOT) }),
+        expect.objectContaining({ id, action: "add", content: added }),
+      ]);
+    }
+    expect(indexedResult.after.history?.batches).toEqual([indexedResult.batch]);
+    expect(changes).toEqual(request);
+  });
+
+  function bindingSnapshot(rootTarget: string, addBinding: boolean): Specs.Snapshot {
+    const direct = makeDirectGraphSnapshot();
+    const parts = fileInputs(direct, MODEL_TDD).map((part) => {
+      if (part.id === MODEL_ROOT) return { ...part, raw: part.raw.replace(MODEL_SOURCE, rootTarget) };
+      if (part.id !== MODEL_TEST || !addBinding) return part;
+      return { ...part, raw: part.raw.replace(targetDeclarationFixture(MODEL_UNIT_FILE), "") };
+    });
+    direct.artifacts.find(({ owner }) => owner === MODEL_ROOT)!.target = rootTarget;
+    if (addBinding) direct.artifacts = direct.artifacts.filter(({ owner }) => owner !== MODEL_TEST);
+    return rebuildFile(direct, MODEL_TDD, parts);
+  }
+
+  it.each([
+    { kind: "case alias", target: "src/Café/MODEL.ts", code: "TARGET_NOT_UNIQUE" },
+    { kind: "NFC alias", target: "src/Cafe\u0301/Model.ts", code: "TARGET_NOT_UNIQUE" },
+    { kind: "aliased parent directory", target: "src/Cafe\u0301/runner.ts", code: "TARGET_NOT_UNIQUE" },
+    { kind: "file used as a directory", target: "src/Café/Model.ts/runner.ts", code: "TARGET_NOT_UNIQUE" },
+    { kind: "directory used as a file", target: "src/Café", code: "TARGET_NOT_UNIQUE" },
+    { kind: "reserved device with extension", target: "tests/CON.test.ts", code: "INVALID_PATH" },
+    { kind: "reserved directory", target: "tests/LPT²/runner.ts", code: "INVALID_PATH" },
+    { kind: "trailing dot", target: "tests/runner.ts.", code: "INVALID_PATH" },
+    { kind: "trailing space in a directory", target: "tests/Runner /run.ts", code: "INVALID_PATH" },
+    { kind: "illegal filename character", target: "tests/run?.ts", code: "INVALID_PATH" },
+  ])("rejects $kind before building a new or changed artifact binding", ({ target, code }) => {
+    for (const addBinding of [true, false]) {
+      const snapshot = bindingSnapshot("src/Café/Model.ts", addBinding);
+      const before = captureInheritedDelta(snapshot, [MODEL_TDD]);
+      const graph = emptyGraphDelta();
+      graph.artifactBindings.set.push({ owner: MODEL_TEST, target });
+      const input = { before, changes: { decisions: [], graph }, validation: indexedValidation(before) };
+      const captured = cloneFixture(input);
+      const failure = expectFailure(proposeSpecChange(input), target);
+      expect(failure).toMatchObject({ code, details: { effect: "none", issues: [expect.objectContaining({
+        file: MODEL_TDD, chunk: MODEL_TEST, field: "changes.graph.artifactBindings",
+      })] } });
+      expect(failure.error).toContain(target);
+      expect(input).toEqual(captured);
+    }
+  });
+
+  it("keeps the accepted path spelling and an inherited binding from an older graph", () => {
+    const oldPath = "src/CON.ts";
+    const target = "tests/MiXeD/Cafe\u0301 目录.test.ts";
+    const snapshot = bindingSnapshot(oldPath, true);
+    const before = captureInheritedDelta(snapshot, [MODEL_TDD]);
+    const graph = emptyGraphDelta();
+    graph.artifactBindings.set.push({ owner: MODEL_TEST, target });
+    const proposal = expectOk(proposeSpecChange({ before, changes: { decisions: [], graph }, validation: indexedValidation(before) }),
+      "accept a safe path without canonicalizing its spelling");
+    expect(proposal.report).toMatchObject({ passed: true, issues: [] });
+    expect(proposal.after.graph.artifacts).toEqual(expect.arrayContaining([{ owner: MODEL_ROOT, target: oldPath }, { owner: MODEL_TEST, target }]));
+    expect(proposal.batch?.changes.graph.artifactBindings.set).toEqual([{ owner: MODEL_TEST, target }]);
+    const updated = proposal.after.documents.find(({ file }) => file === MODEL_TDD)!;
+    expect(updated.content).toContain(targetDeclarationFixture(target));
+    expect(updated.content).toContain(targetDeclarationFixture(oldPath));
+    expect(updated.chunks.find(({ id }) => id === MODEL_ROOT)?.sha256).toBe(sourceRef(snapshot, MODEL_ROOT).range.sha256);
+  });
+
+  it("replays a historical change with its recorded CRLF bytes in an LF document", () => {
+    const snapshot = makeCompleteSnapshot();
+    const before = makeMaterializedMutation(snapshot);
+    const id = MODEL_ROOT + ":legacy_helper";
+    const archived = [`<!-- @id:${id} -->`, "## Legacy helper", "旧批次的 Unicode 字节  ", "", ""].join("\r\n");
+    const changes = modifyChunkChange(snapshot, id, archived);
+    const replay = expectOk(projectHistoryFixture({ before, changes, validation: validationFor(snapshot, "tdd", false, [id]) }),
+      "replay a source-bound archived CRLF modification");
+    expect(replay.report.passed).toBe(true);
+    expect(replay.history.batches[0]?.changes.decisions).toEqual(changes.decisions);
+    const document = replay.after.semantic.documents.find(({ file }) => file === MODEL_TDD)!;
+    const range = document.chunks.find((item) => item.id === id)!;
+    expect(Buffer.from(document.content).subarray(range.startByte, range.endByte)).toEqual(Buffer.from(archived));
+    expect(range.sha256).toBe(rawSha256(archived));
+    expect(document.chunks.find((item) => item.id === MODEL_ROOT)?.sha256).toBe(sourceRef(snapshot, MODEL_ROOT).range.sha256);
+  });
+});
+
 describe("direct graph proposal", () => {
   it("changes a TDD and its TEST in one file without changing either graph binding", () => {
     const snapshot = makeDirectGraphSnapshot();

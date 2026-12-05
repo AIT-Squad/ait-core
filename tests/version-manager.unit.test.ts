@@ -59,6 +59,7 @@ import {
   readVersionSnapshot,
   confirmVersion,
   readFinalConfirmation,
+  readMergedGenerationEvidence,
   saveFinalConfirmation,
   readLayerOrigin as readLayerLifecycleState,
   readLayerConfirmations,
@@ -73,6 +74,7 @@ import {
   prepareFinalConfirmation,
   effectiveVersionBatches,
   versionMetadataLayout,
+  type FinalConfirmationRecord,
 } from "../src/versioning/version-manager.js";
 import { versionMerge, mergeVersion } from "../src/versioning/merge-engine.js";
 import * as E4Acceptance from "../src/evidence/acceptance.js";
@@ -2618,7 +2620,7 @@ function e4ExpectDirectExecutions(plan: E4Acceptance.Plan, records: readonly Evi
 }
 
 describe("unit_version_manager | actual TEST and final binding", () => {
-  it("uses the /2 index for final gates, the first run and the same-round retry", { timeout: 300_000 }, async () => {
+  it("uses the /2 index for final gates, the first run, same-round retry, and merged host handoff", { timeout: 300_000 }, async () => {
     await withVersionWorkspace(async (base) => {
       const { context: project } = e4Data(await initializeProject({ cwd: base, name: "indexed_final_confirmation",
         entrypoint: versioningEntrypoint() }), "initialize the direct TEST project");
@@ -2836,6 +2838,75 @@ describe("unit_version_manager | actual TEST and final binding", () => {
       }
       const historical = e4Data(await E4Acceptance.readAcceptanceView({ ...selection, mode: "historical" }), "actual merged TEST history");
       expect(historical.evidence).toEqual(rechecked.acceptance.evidence);
+
+      // Use the actual merged parent above for all handoff cases.
+      const parentCommit = bindingInCommit.hostCommit;
+      if (parentCommit === null) throw new Error("The merged /2 fixture has no host commit");
+      const finalPath = path.join(project.metaRoot, "spec-confirmations", version.id + ".json");
+      const committedFinal = e3GitBytes(root.root, ["show", bindingInCommit.docsCommit + ":.meta/spec-confirmations/" + version.id + ".json"]);
+      const finalBytes = fs.readFileSync(finalPath);
+      expect(finalBytes).toEqual(committedFinal);
+      const evidence = e4Data(await observe(() => readMergedGenerationEvidence(selection)), "read merged generation evidence without Markdown");
+      expect(evidence).toEqual({ hostCommit: parentCommit, docsCommit: bindingInCommit.docsCommit, artifactPaths });
+      const record = JSON.parse(committedFinal.toString("utf8")) as FinalConfirmationRecord;
+      fs.writeFileSync(finalPath, JSON.stringify({ ...record, request: { ...record.request, artifactPaths: artifactPaths.slice(1) } }));
+      try {
+        e4Failure(await observe(() => readMergedGenerationEvidence(selection)), "SOURCE_INVALID");
+      } finally {
+        fs.writeFileSync(finalPath, finalBytes);
+      }
+
+      const next = { project, version: "v1.1" };
+      expect(git(base, ["rev-parse", "HEAD"])).toBe(parentCommit);
+      expect(e4Data(await openVersion(next), "open on the exact bound parent commit"))
+        .toMatchObject({ basedOn: version.id, phase: "empty", binding: { codeBase: parentCommit } });
+      e4Data(await executeRevert({ project, target: { kind: "discard", version: next.version }, confirm: true }),
+        "discard the exact-HEAD probe");
+      const denied = async (file: string) => {
+        const before = e4RepositoryState(root);
+        const failure = e4Failure(await openVersion(next), "SOURCE_INVALID");
+        expect(failure.details).toMatchObject({ effect: "none", issues: [expect.objectContaining({ file })] });
+        expect(fs.existsSync(metaPathOf(root, next.version))).toBe(false);
+        expect(fs.existsSync(path.join(root.root, "versions", next.version))).toBe(false);
+        e4ExpectRepositoryState(root, before);
+        return failure;
+      };
+
+      const parentTree = git(base, ["rev-parse", parentCommit + "^{tree}"]);
+      const unrelated = git(base, ["commit-tree", parentTree, "-m", "Unrelated history with the same files"]);
+      git(base, ["switch", "-c", "unrelated-history", unrelated]);
+      expect((await denied(base)).error).toContain(parentCommit);
+
+      git(base, ["switch", "-c", "managed-blob-change", parentCommit]);
+      fs.appendFileSync(implementation, "// Different committed managed bytes\n");
+      const changedBlob = gitCommitAll(base, "Change a managed blob after AIT merge");
+      expect(git(base, ["rev-parse", changedBlob + "^"])).toBe(parentCommit);
+      expect((await denied(e4IMPL_ARTIFACT)).error).toContain("managed artifact");
+
+      git(base, ["switch", "-c", "managed-mode-change", parentCommit]);
+      const originalEntry = git(base, ["ls-tree", parentCommit, "--", e4IMPL_ARTIFACT]);
+      const mode = originalEntry.startsWith("100755 ") ? "-x" : "+x";
+      git(base, ["update-index", "--chmod=" + mode, "--", e4IMPL_ARTIFACT]);
+      git(base, ["commit", "-m", "Change only a managed executable bit"]);
+      const modeEntry = git(base, ["ls-tree", "HEAD", "--", e4IMPL_ARTIFACT]);
+      expect(modeEntry.slice(7)).toBe(originalEntry.slice(7));
+      expect(modeEntry.slice(0, 6)).not.toBe(originalEntry.slice(0, 6));
+      expect((await denied(e4IMPL_ARTIFACT)).error).toContain("managed artifact");
+
+      git(base, ["switch", "-c", "unrelated-descendant", parentCommit]);
+      const unrelatedFile = "unrelated notes.txt";
+      writeFile(base, unrelatedFile, "Unrelated committed notes.\n");
+      const descendant = gitCommitAll(base, "Add an unrelated tracked file");
+      expect(git(base, ["rev-parse", descendant + "^"])).toBe(parentCommit);
+      writeFile(base, unrelatedFile, "Unrelated staged notes.\n");
+      git(base, ["add", "--", unrelatedFile]);
+      writeFile(base, unrelatedFile, "Unrelated unstaged notes.\n");
+      const staged = e3GitBytes(base, ["show", ":" + unrelatedFile]);
+      expect(e4Data(await openVersion(next), "open on a descendant with only unrelated changes"))
+        .toMatchObject({ basedOn: version.id, phase: "empty", binding: { codeBase: parentCommit } });
+      expect(git(base, ["rev-parse", "HEAD"])).toBe(descendant);
+      expect(e3GitBytes(base, ["show", ":" + unrelatedFile])).toEqual(staged);
+      expect(fs.readFileSync(path.join(base, unrelatedFile), "utf8")).toBe("Unrelated unstaged notes.\n");
     });
   });
 

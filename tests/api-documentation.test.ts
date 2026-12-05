@@ -603,6 +603,32 @@ describe("unit_api_docs", () => {
     expect(documentedMethodRow(NODE_REFERENCE, "core.graph.export", "调用与缺省语义")).toMatch(/正式基线.*完整有效图.*空增量.*继承/u);
     expect(documentedMethodRow(NODE_REFERENCE, "core.delivery.prepare", "input.contentMode")).toMatch(/默认.*inline.*references/u);
 
+    const acceptanceSet = "core.acceptance.set";
+    expect(documentedMethodRow(NODE_REFERENCE, acceptanceSet, "参数与默认")).toMatch(/plan\.version.*"current".*唯一活动版本/u);
+    expect(documentedMethodRow(NODE_REFERENCE, acceptanceSet, "run.command")).toMatch(/argv.*互斥/u);
+    expect(documentedMethodRow(NODE_REFERENCE, acceptanceSet, "run.argv")).toMatch(/string\[\].*工具名.*逐项原样传递.*项目根/u);
+    expect(documentedMethodRow(NODE_REFERENCE, acceptanceSet, "返回分支")).toMatch(/layered\.plan\.version.*实际版本号/u);
+
+    const documentedTypes = ts.createSourceFile(NODE_REFERENCE, referenceTypes(NODE_REFERENCE), ts.ScriptTarget.Latest, true);
+    const publicTypes = ast("src/api/types.ts");
+    for (const name of ["AcceptanceRun", "AcceptancePlan"]) {
+      const declaration = (tree: ts.SourceFile) => tree.statements
+        .find((node) => ts.isInterfaceDeclaration(node) && node.name.text === name)?.getText(tree).replace(/\s+/gu, " ");
+      const expected = declaration(publicTypes);
+      expect(expected, "public declaration for " + name).toBeDefined();
+      expect(declaration(documentedTypes), "documented declaration for " + name).toBe(expected);
+    }
+
+    const portablePlan = fences(text).filter(({ language, text: body }) =>
+      language === "json" && /"version"\s*:\s*"current"/u.test(body));
+    expect(portablePlan).toHaveLength(1);
+    const plan: unknown = JSON.parse(portablePlan[0]!.text);
+    expect(plan).toMatchObject({ protocol: "spec-evolution/1", version: "current", runs: [{
+      id: "module_orders", testChunkId: "[FSD]-orders:TEST",
+      argv: ["node", "tests/订单 验收.mjs", "示例 数据/输入 & 输出.json"],
+    }] });
+    expect(plan).not.toHaveProperty("runs.0.command");
+
     const artifact = documentedMethodRow(NODE_REFERENCE, "core.graph.export", "data.specs[].metadata.artifact_binding");
     expect(artifact).toMatch(/owner[^。]*chunk_id/u);
     expect(artifact).toMatch(/target[^。]*项目根[^。]*文件路径/u);

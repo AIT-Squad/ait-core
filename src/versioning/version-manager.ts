@@ -313,7 +313,7 @@ export interface MigrationPreflight extends MigrationIdentity {
 }
 
 
-export interface FinalAcceptanceSources { version: Protocol.VersionId; instanceId: string;
+export interface FinalAcceptanceSources { version: Protocol.VersionId; instanceId: string; hostCommit?: string | null;
   snapshot: Specs.MutationSnapshot; acceptance: Acceptance.Outcome; }
 type Lifecycle = NonNullable<VersionMeta["lifecycle"]>;
 interface VersionMetaState { path: Protocol.ProjectPath; bytes: Uint8Array; sha256: Protocol.Sha256; meta: VersionMeta; }
@@ -6704,9 +6704,53 @@ export async function backfillTags(input: { project: Protocol.ProjectContext }):
 }
 
 
+/** Read the path list from the parent tag, independently of the working confirmation file. */
+function committedFinalRecord(cwd: string, docsCommit: string, version: string): Protocol.Result<FinalConfirmationRecord | null> {
+  const file = finalPath(version).slice("project-docs/".length);
+  const tree = runGitSync(cwd, ["--literal-pathspecs", "ls-tree", "-z", docsCommit, "--", file]);
+  if (tree.error !== undefined || tree.status !== 0) return failure("GIT_FAILED", "Cannot inspect the committed confirmation", { file });
+  if (tree.stdout === "") return success(null);
+  const entry = /^(?:100644|100755) blob ([0-9a-f]{40}|[0-9a-f]{64})\t([^\0]+)\0$/.exec(tree.stdout);
+  if (entry === null || entry[2] !== file) return failure("SOURCE_INVALID", "The committed confirmation is not an ordinary file", { file });
+  const oid = entry[1]!;
+  const blob = runGitSync(cwd, ["cat-file", "blob", oid]);
+  if (blob.error !== undefined || blob.status !== 0) return failure("GIT_FAILED", "Cannot read the committed confirmation", { file });
+  const bytes = Buffer.from(blob.stdout, "utf8");
+  const exact = createHash(oid.length === 40 ? "sha1" : "sha256").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+  if (exact !== oid) return failure("SOURCE_INVALID", "The committed confirmation differs from its exact Git blob", { file });
+  return parseFinalRecord(bytes, version, file);
+}
+
+function checkOpeningHost(project: Protocol.ProjectContext, version: string, parentCommit: string,
+  artifactPaths: readonly Protocol.ProjectPath[]): Protocol.Result<null> {
+  const observed = repositoryObservation(project.cwd);
+  if (!observed.ok) return observed;
+  const { head } = observed.data;
+  if (head === null) return failure("SOURCE_MISSING", "The host repository has no HEAD for the bound parent " + version, { file: project.cwd });
+  if (head === parentCommit) return success(null);
+  const ancestry = runGitSync(project.cwd, ["merge-base", "--is-ancestor", parentCommit, head]);
+  if (ancestry.error !== undefined || ancestry.status !== 0 && ancestry.status !== 1) {
+    return failure("GIT_FAILED", "Cannot compare host HEAD with the bound parent commit " + parentCommit, { file: project.cwd });
+  }
+  if (ancestry.status === 1) {
+    return failure("SOURCE_INVALID", "Host HEAD does not contain the code commit bound to " + version + ": " + parentCommit, { file: project.cwd });
+  }
+  if (artifactPaths.length === 0) return success(null);
+  // Compare tree entries in one invocation, with no pathspec size limit or working-tree dependence.
+  const changed = runGitSync(project.cwd, ["diff-tree", "-r", "--no-commit-id", "--name-only", "-z", "--no-renames",
+    "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", parentCommit, head]);
+  if (changed.error !== undefined || changed.status !== 0) {
+    return failure("GIT_FAILED", "Cannot compare the committed host artifacts for " + version, { file: project.cwd });
+  }
+  const artifacts = new Set(artifactPaths);
+  const artifact = changed.stdout.split("\0").find(file => artifacts.has(file));
+  return artifact === undefined ? success(null)
+    : failure("SOURCE_INVALID", "A managed artifact differs from its bound parent commit " + parentCommit, { file: artifact });
+}
+
 /** Resolve the live document baseline at the version operation boundary. */
 async function openingBaseline(project: Protocol.ProjectContext, version: string,
-  emptyBaseline: boolean, versions: readonly string[], observedHead?: string):
+  emptyBaseline: boolean, versions: readonly string[], checkHost: boolean, observedHead?: string):
 Protocol.AsyncResult<{ version: string; hostCommit: string | null } | null> {
   const cwd = path.dirname(project.docsRoot);
   const observed = observedHead === undefined ? repositoryObservation(cwd) : success({ head: observedHead });
@@ -6780,6 +6824,17 @@ Protocol.AsyncResult<{ version: string; hostCommit: string | null } | null> {
       const host = runGitSync(project.cwd, ["cat-file", "-e", hostCommit + "^{commit}"]);
       if (host.error !== undefined) return failure("GIT_FAILED", "Cannot inspect the baseline code commit: " + id);
       if (host.status !== 0) return failure("SOURCE_MISSING", "Baseline code commit is unavailable: " + id);
+      if (checkHost && !legacy) {
+        const final = committedFinalRecord(cwd, boundDocs, id);
+        if (!final.ok) return final;
+        if (final.data !== null && final.data.schema === FINAL_SCHEMA) {
+          if (final.data.result.binding.hostCommit !== hostCommit || final.data.result.binding.docsAnchor !== anchor) {
+            return failure("SOURCE_INVALID", "The committed confirmation differs from the baseline binding", { file: finalPath(id) });
+          }
+          const hostState = checkOpeningHost(project, id, hostCommit, final.data.request.artifactPaths);
+          if (!hostState.ok) return hostState;
+        }
+      }
     }
     return success({ version: id, hostCommit });
   }
@@ -6820,7 +6875,8 @@ export async function openVersion(input:{project:Protocol.ProjectContext;version
     const emptyBaseline = baseline === undefined
       ? migrated!.data.baseline.semantic.documents.length === 0
       : baseline.data.index.documents.length === 0;
-    const parent = await openingBaseline(project.data, version.data, emptyBaseline, versions.data, migration?.result.docsCommit);
+    const parent = await openingBaseline(project.data, version.data, emptyBaseline, versions.data,
+      baseline?.data.graph.graphSchema === "ait-specgraph/2", migration?.result.docsCommit);
     if (!parent.ok) return parent;
     if (migration?.result.sourceGraphSchema === "ait-specgraph/1") {
       if (parent.data === null) return failure("MIGRATION_UNSUPPORTED", "Graph conversion requires the actual merged Node baseline version");
@@ -7002,11 +7058,16 @@ async function readFinalRecord(project:Protocol.ProjectContext,version:string):P
   const file=finalPath(version),raw=await readBytes({scope:{root:project.cwd},path:file});if(!raw.ok)return raw;
   if(raw.data.state==="absent")return success({record:null,before:{state:"absent"}});
   if(raw.data.state==="unreadable")return failure("READ_FAILED",raw.data.issue.message,{file,issues:[raw.data.issue]});
-  const decoded=decodeRecord({format:"json",bytes:raw.data.bytes});if(!decoded.ok)return decoded;
+  const record = parseFinalRecord(raw.data.bytes, version, file);
+  return record.ok ? success({ record: record.data, before: { state: "loaded", sha256: raw.data.sha256 } }) : record;
+}
+
+function parseFinalRecord(bytes: Uint8Array, version: string, file: string): Protocol.Result<FinalConfirmationRecord> {
+  const decoded=decodeRecord({format:"json",bytes});if(!decoded.ok)return decoded;
   const parsed=finalRecordSchema.safeParse(decoded.data.value);
   if(!parsed.success){
     const historical=historicalFinalRecord(decoded.data.value,version);
-    if(historical.ok)return success({record:historical.data,before:{state:"loaded",sha256:raw.data.sha256}});
+    if(historical.ok)return historical;
     const issue=parsed.error.issues[0];
     return failure("SOURCE_INVALID","final confirmation record is invalid",{file,...(issue===undefined?{}:{field:issue.path.map(String).join(".")})});
   }
@@ -7017,7 +7078,7 @@ async function readFinalRecord(project:Protocol.ProjectContext,version:string):P
       new Set(record.request.artifactPaths).size!==record.request.artifactPaths.length||
       record.request.artifactPaths.some((entry,index)=>index>0&&compareStr(record.request.artifactPaths[index-1]!,entry)>=0))
     return failure("SOURCE_INVALID","final confirmation has inconsistent business fields",{file});
-  return success({record,before:{state:"loaded",sha256:raw.data.sha256}});
+  return success(record);
 }
 interface FinalGateFacts {
   meta: VersionMetaState;
@@ -8098,21 +8159,92 @@ export async function readFinalConfirmation(input:{project:Protocol.ProjectConte
     return failure("CONFIRMATION_STALE", "Confirmed artifact bytes or test input correction evidence changed");
   }catch(error){return caughtFailure(error,"readFinalConfirmation failed");}
 }
-export async function readFinalAcceptanceSources(input:{project:Protocol.ProjectContext;version:Protocol.VersionId}):Protocol.AsyncResult<FinalAcceptanceSources>{
-  try{if(!exactJson(input,["project","version"]))return failure("USAGE_ERROR","historical acceptance requires project and version");
-    const project=validateProjectContext(input.project);if(!project.ok)return project;const version=validateVersionId(input.version);if(!version.ok)return version;
-    const metadata=await readVersionMetaState(project.data,version.data);if(!metadata.ok)return metadata;
-    if(!isMerged(metadata.data.meta))return failure("PHASE_NOT_OPEN","historical acceptance requires a merged version");
-    const saved=await readFinalRecord(project.data,version.data);if(!saved.ok)return saved;
-    if(saved.data.record===null)return failure("SOURCE_MISSING","historical confirmation record is missing");
-    const record=saved.data.record;
-    if(metadata.data.meta.code_result!==record.result.binding.hostCommit||metadata.data.meta.revert_anchor?.docs_ref!==record.result.binding.docsAnchor)
-      return failure("SOURCE_INVALID","historical confirmation binding differs from metadata");
-    const snapshot=await readMutationSnapshot({project:project.data,version:{kind:"version",id:version.data}});if(!snapshot.ok)return snapshot;
-    if(snapshot.data.semantic.revision!==record.confirmation.semanticRevision)
-      return failure("SOURCE_INVALID","historical specification differs from its normal confirmation");
-    return success({version:version.data,instanceId:record.request.instanceId,snapshot:snapshot.data,acceptance:record.result.acceptance});
-  }catch(error){return caughtFailure(error,"readFinalAcceptanceSources failed");}
+async function readHistoricalFinalEvidence(project: Protocol.ProjectContext, version: Protocol.VersionId, requireCommitted: boolean):
+Protocol.AsyncResult<{ record: FinalConfirmationRecord; docsCommit: string | null }> {
+  const metadata = await readVersionMetaState(project, version);
+  if (!metadata.ok) return metadata;
+  const { meta } = metadata.data;
+  if (!isMerged(meta)) return failure("PHASE_NOT_OPEN", "historical evidence requires a merged version");
+  const saved = await readFinalRecord(project, version);
+  if (!saved.ok) return saved;
+  const { record } = saved.data;
+  const file = finalPath(version);
+  if (record === null) return failure("SOURCE_MISSING", "historical confirmation record is missing", { file });
+  const { hostCommit, docsAnchor } = record.result.binding;
+  if (meta.code_result !== hostCommit || meta.revert_anchor?.docs_ref !== docsAnchor) {
+    return failure("SOURCE_INVALID", "historical confirmation binding differs from metadata", { file });
+  }
+  if (record.schema !== FINAL_SCHEMA && !requireCommitted) return success({ record, docsCommit: null });
+  if (meta.revert_anchor?.code_result !== hostCommit || (hostCommit !== null && !GIT_COMMIT_PATTERN.test(hostCommit))) {
+    return failure("SOURCE_INVALID", "historical confirmation has an invalid or inconsistent host commit", { file });
+  }
+  const cwd = path.dirname(project.docsRoot);
+  if (!requireCommitted) {
+    // A copied history can be queried without its own document Git repository.
+    try {
+      await fs.promises.lstat(path.join(cwd, ".git"));
+    } catch (error) {
+      if (isEnoent(error)) return success({ record, docsCommit: null });
+      return failure("READ_FAILED", "Cannot inspect the historical document repository: " + errorMessage(error), {
+        file: "project-docs/.git",
+      });
+    }
+  }
+  let docsCommit: string | null;
+  if (record.schema !== FINAL_SCHEMA && docsAnchor !== null && GIT_COMMIT_PATTERN.test(docsAnchor)) {
+    const bound = committedVersionMetadata(cwd, docsAnchor, version);
+    if (!bound.ok) return bound;
+    if (canonicalJson(bound.data.meta) !== canonicalJson(meta)) {
+      return failure("SOURCE_INVALID", "historical metadata differs from its saved document commit", { file: metadata.data.path });
+    }
+    docsCommit = docsAnchor;
+  } else {
+    const binding = await historicalVersionBinding(project, meta);
+    if (!binding.ok) return binding;
+    docsCommit = binding.data.docsCommit;
+  }
+  if (docsCommit === null || !GIT_COMMIT_PATTERN.test(docsCommit)) {
+    return failure("SOURCE_INVALID", "historical confirmation has no exact document commit", { file });
+  }
+  const committed = committedFinalRecord(cwd, docsCommit, version);
+  if (!committed.ok) return committed;
+  if (committed.data === null) return failure("SOURCE_MISSING", "historical confirmation is missing from its document commit", { file });
+  if (canonicalJson(committed.data) !== canonicalJson(record)) {
+    return failure("SOURCE_INVALID", "historical confirmation differs from its saved document commit", { file });
+  }
+  return success({ record: committed.data, docsCommit });
+}
+
+/** Read the merged version's authenticated generation scope without loading specification bodies. */
+export async function readMergedGenerationEvidence(input: { project: Protocol.ProjectContext; version: Protocol.VersionId }):
+Protocol.AsyncResult<{ hostCommit: string | null; docsCommit: string | null; artifactPaths: readonly Protocol.ProjectPath[] }> {
+  try {
+    if (!exactJson(input, ["project", "version"])) return failure("USAGE_ERROR", "merged generation evidence requires project and version");
+    const project = validateProjectContext(input.project); if (!project.ok) return project;
+    const version = validateVersionId(input.version); if (!version.ok) return version;
+    const final = await readHistoricalFinalEvidence(project.data, version.data, true);
+    if (!final.ok) return final;
+    const { record, docsCommit } = final.data;
+    return success({ hostCommit: record.result.binding.hostCommit, docsCommit, artifactPaths: record.request.artifactPaths });
+  } catch (error) { return caughtFailure(error, "readMergedGenerationEvidence failed"); }
+}
+
+export async function readFinalAcceptanceSources(input: { project: Protocol.ProjectContext; version: Protocol.VersionId }):
+Protocol.AsyncResult<FinalAcceptanceSources> {
+  try {
+    if (!exactJson(input, ["project", "version"])) return failure("USAGE_ERROR", "historical acceptance requires project and version");
+    const project = validateProjectContext(input.project); if (!project.ok) return project;
+    const version = validateVersionId(input.version); if (!version.ok) return version;
+    const final = await readHistoricalFinalEvidence(project.data, version.data, false);
+    if (!final.ok) return final;
+    const { record } = final.data;
+    const snapshot = await readMutationSnapshot({ project: project.data, version: { kind: "version", id: version.data } });
+    if (!snapshot.ok) return snapshot;
+    if (snapshot.data.semantic.revision !== record.confirmation.semanticRevision)
+      return failure("SOURCE_INVALID", "historical specification differs from its normal confirmation");
+    return success({ version: version.data, instanceId: record.request.instanceId, hostCommit: record.result.binding.hostCommit,
+      snapshot: snapshot.data, acceptance: record.result.acceptance });
+  } catch (error) { return caughtFailure(error, "readFinalAcceptanceSources failed"); }
 }
 async function projectFinalVersionState(project:Protocol.ProjectContext,meta:VersionMeta,state:VersionState):Protocol.AsyncResult<VersionState>{
   if(meta.phase!=="version-confirmed")return success(state);

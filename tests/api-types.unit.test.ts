@@ -54,6 +54,21 @@ const upstreamChange = {
 type Equal<Actual, Expected> = (<Value>() => Value extends Actual ? 1 : 2) extends
   (<Value>() => Value extends Expected ? 1 : 2) ? true : false;
 type Assert<Condition extends true> = Condition;
+const acceptanceRunFields: [
+  Assert<Equal<T.AcceptanceRun['argv'], string[] | undefined>>,
+  Assert<Equal<T.AcceptanceRun['command'], string | undefined>>,
+] = [true, true];
+const acceptancePlan: T.AcceptancePlan = {
+  protocol: 'spec-evolution/1', version: 'current', runs: [
+    { id: 'portable', testChunkId: '[TDD]-consumer:TEST', argv: ['node', 'tests/验 收.mjs', 'a&b'] },
+    { id: 'legacy', testChunkId: '[TDD]-consumer:TEST', command: 'node tests/legacy.mjs' },
+    { id: 'default', testChunkId: '[TDD]-consumer:TEST' },
+  ],
+};
+const configuredAcceptance: T.R<T.AcceptanceConfigResult> = api.acceptance.set({
+  command: 'node tests/default.mjs', plan: acceptancePlan,
+});
+void acceptanceRunFields; void configuredAcceptance;
 const publicRuntimeExports: Assert<Equal<keyof typeof import('ait-core'), 'createCoreApi' | 'dispatch'>> = true;
 void publicRuntimeExports;
 type DiscussionReturns<Document extends object, Decompose extends object> = readonly [
@@ -545,6 +560,12 @@ describe("unit_api_types", () => {
   });
   it("rejects illegal control branches and unsupported public inputs", () => {
     const result = consumer(`${positive}
+const runIdentity = { id: 'invalid', testChunkId: '[TDD]-consumer:TEST' };
+// @ts-expect-error argv is an array of arguments, not a shell command string
+const scalarArgv: T.AcceptanceRun = { ...runIdentity, argv: 'node tests/portable.mjs' };
+// @ts-expect-error every argv element must be a string
+const numericArgv: T.AcceptanceRun = { ...runIdentity, argv: ['node', 42] };
+void scalarArgv; void numericArgv;
 const id = '[PRD]-consumer';
 const apply = { protocol: 'spec-evolution/1', kind: 'apply', decisions: [], graph } satisfies T.EvolutionApply;
 // @ts-expect-error even explicit inline is restricted to analysis

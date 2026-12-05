@@ -1380,7 +1380,9 @@ describe("populated full baseline", () => {
     await verifyOriginalHistory();
 
     const ordinary = "v1.1";
-    expect(unwrap(await client.version.create({ version: ordinary }))).toMatchObject({ based_on: POPULATED_CLONE_VERSION });
+    expect(runProjectCli(cwd, ["version", "create", ordinary], "version.create")).toMatchObject({
+      status: 0, payload: { ok: true, data: { version: ordinary, based_on: POPULATED_CLONE_VERSION, graph_schema: "ait-specgraph/1" } },
+    });
     const ordinarySnapshot = cloneOwnerData(await readSpecSnapshot({ project, version: { kind: "version", id: ordinary } }), "ordinary working version in the clone");
     expect(ordinarySnapshot.graphSchema).toBeUndefined();
     expect(ordinarySnapshot.edges).toEqual(snapshot.semantic.edges);
@@ -1645,7 +1647,10 @@ async function buildManagedPublication(fixture: NewPublicationFixture) {
   git(docsDirectory, ["add", "--", ".meta/repositories.yaml"]);
   git(docsDirectory, ["commit", "--quiet", "-m", "actual publication association before managed version"]);
   git(cwd, ["rm", "--", HOST_PATH]);
-  git(cwd, ["commit", "--quiet", "-m", "remove fixture infrastructure source before managed version"]);
+  // The destination checkout can change the implementation's text line endings independently of the documentation bytes.
+  writeFile(cwd, ".gitattributes", "* -text\nsrc/native-init.mjs text\n");
+  git(cwd, ["add", "--", ".gitattributes"]);
+  git(cwd, ["commit", "--quiet", "-m", "prepare portable host checkout before managed version"]);
   const initialized = data(await readMutationSnapshot({ project, version: { kind: "baseline" } }), "actual empty publication source");
   expect(initialized.semantic.graphSchema).toBe("ait-specgraph/2");
   expect(initialized.semantic.chunks).toEqual([]);
@@ -1937,7 +1942,7 @@ describe("custom branches and restored version", () => {
     }, { hostBranch: "code-main", docsBranch: "docs-main" });
   });
 
-  it("publishes real C/D bindings in order, retries the short tag, and restores the version in a fresh clone", { timeout: 1_200_000 }, async () => {
+  it("publishes real C/D bindings in order, retries the short tag, and continues the merged version in another local checkout", { timeout: 1_200_000 }, async () => {
     await withNewPublication(async (fixture) => {
       const hostRemote = fixture.hostRemote;
       if (hostRemote === null) throw new Error("Bound publication requires the host remote");
@@ -1986,7 +1991,7 @@ describe("custom branches and restored version", () => {
         const target = managed.targets[run.test_chunk];
         if (target === undefined) throw new Error("Run selects an unowned TEST");
         return { id: run.id, testChunkId: run.test_chunk,
-          command: '"' + process.execPath + '" --test --test-name-pattern="^' + run.id + '$" "' + target + '"',
+          argv: ["node", "--test", "--test-name-pattern=^" + run.id + "$", target],
           timeoutMs: 20_000, after: run.id === "module_native_init_root" ? ["module_native_init_leaf"] : [] };
       });
       publicData(await client.acceptance.set({ command: "node --test", plan: { protocol: "spec-evolution/1", version: managed.version, runs } }), "five independent run plan");
@@ -2139,7 +2144,16 @@ describe("custom branches and restored version", () => {
       checkHost();
       checkDocs();
 
-      const cloneRoot = temporaryRoot("ait-publication-bound-fresh-clone-");
+      // A different local user and Git checkout configuration model the handoff on this machine.
+      const sourceImage = hashTree(fixture.root);
+      const sourceSession = publicData(await client.session.get(), "source merged session");
+      expect(sourceSession).toMatchObject({ active_version: null, project_root: fixture.root });
+      expect(fs.existsSync(path.join(fixture.project.metaRoot, "config.local.yaml"))).toBe(true);
+      const cloneRoot = temporaryRoot("ait-publication-bound-fresh-clone-中文 space-");
+      const cloneHome = temporaryRoot("ait-pub-h-handoff-");
+      isolateProcess(cloneHome);
+      expect(cloneHome).not.toBe(fixture.home);
+      git(cloneHome, ["config", "--global", "core.autocrlf", "true"]);
       const cloneClient = projectClient(cloneRoot);
       const cloned = publicData(await cloneClient.project.clone({ docsUrl: fixture.docsRemote }), "docs-first clone of published version");
       expect(cloned).toMatchObject({ resumed: false,
@@ -2149,7 +2163,29 @@ describe("custom branches and restored version", () => {
       expect(git(path.join(cloneRoot, "project-docs"), ["tag", "--list"])).toBe(managed.version);
       expect(git(cloneRoot, ["rev-parse", "--abbrev-ref", "@{upstream}"])).toBe("origin/main");
       expect(git(path.join(cloneRoot, "project-docs"), ["rev-parse", "--abbrev-ref", "@{upstream}"])).toBe("origin/main");
-      for (const [target, bytes] of expectedArtifacts) expect(fs.readFileSync(path.resolve(cloneRoot, target))).toEqual(bytes);
+      const cloneDocs = path.join(cloneRoot, "project-docs");
+      expect(git(cloneDocs, ["config", "--get", "core.autocrlf"])).toBe("false");
+      expect(git(cloneRoot, ["config", "--get", "core.autocrlf"])).toBe("true");
+      expect(git(cloneDocs, ["rev-parse", "refs/tags/" + managed.version + "^{commit}"])).toBe(docsCommit);
+      const committedDocs = gitBuffer(docs, ["ls-tree", "-r", "--name-only", "-z", docsCommit]).toString("utf8").split("\0").filter(Boolean);
+      expect(committedDocs).toContain(promotedPrd);
+      for (const relative of committedDocs) {
+        const actual = fs.readFileSync(path.resolve(cloneDocs, relative));
+        expect(actual, relative).toEqual(gitBuffer(docs, ["show", docsCommit + ":" + relative]));
+      }
+      expect(fs.existsSync(path.join(cloneDocs, ".meta", "config.local.yaml"))).toBe(false);
+      expect(fs.existsSync(path.join(cloneDocs, ".meta", "acceptance", managed.version, "plan.local.json"))).toBe(false);
+      expect(cloned.wrapper).toBe(currentWrapperPath(cloneRoot));
+      expect(runProjectCli(cloneRoot, ["init", "--check"], "project.init")).toMatchObject({
+        status: 0, payload: { ok: true, data: { ok: true, missing: [] } },
+      });
+      expect(publicData(await cloneClient.session.get(), "destination initially has no work session"))
+        .toMatchObject({ active_version: null, project_root: cloneRoot, baseline_empty: false });
+      const implementation = "src/native-init.mjs";
+      const checkedOutArtifacts = new Map(expectedArtifacts);
+      checkedOutArtifacts.set(implementation, Buffer.from(expectedArtifacts.get(implementation)!.toString("utf8").replace(/\n/g, "\r\n")));
+      expect(checkedOutArtifacts.get(implementation)).not.toEqual(expectedArtifacts.get(implementation));
+      for (const [target, bytes] of checkedOutArtifacts) expect(fs.readFileSync(path.resolve(cloneRoot, target))).toEqual(bytes);
       expect(fs.statSync(cloned.wrapper).isFile()).toBe(true);
       expect(data(await inspectProject({ cwd: cloneRoot }), "cloned project inspection"))
         .toMatchObject({ ready: true, projectModel: "spec-evolution/1", specificationState: "populated" });
@@ -2178,9 +2214,10 @@ describe("custom branches and restored version", () => {
       expect(publicData(await cloneClient.project.clone({ docsUrl: fixture.docsRemote }), "repeat completed clone").resumed).toBe(true);
       expect(git(cloneRoot, ["rev-parse", "HEAD"])).toBe(codeCommit);
       expect(git(path.join(cloneRoot, "project-docs"), ["rev-parse", "HEAD"])).toBe(docsCommit);
-      for (const [target, bytes] of expectedArtifacts) expect(fs.readFileSync(path.resolve(cloneRoot, target))).toEqual(bytes);
+      for (const [target, bytes] of checkedOutArtifacts) expect(fs.readFileSync(path.resolve(cloneRoot, target))).toEqual(bytes);
 
       const historical = publicData(await cloneClient.version.inspect({ version: managed.version }), "cloned historical TEST evidence");
+      expect(historical).toMatchObject({ phase: "merged", bindings: { docs_ref: managed.version, code_result: codeCommit } });
       expect(historical.acceptance?.complete).toBe(true);
       expect(historical.acceptance?.required_runs).toHaveLength(runs.length);
       expect(historical.acceptance?.required_runs).toEqual(expect.arrayContaining(inspection.acceptance.required_runs));
@@ -2189,9 +2226,10 @@ describe("custom branches and restored version", () => {
         expect(expected).toBeDefined();
         expect(historical.acceptance?.evidence.filter((entry) => entry.run_id === run.id).at(-1)).toEqual(expected);
       }
-      const cloneDocs = path.dirname(cloneProject.docsRoot);
+      expect(path.dirname(cloneProject.docsRoot)).toBe(cloneDocs);
       configureRepository(cloneRoot);
       configureRepository(cloneDocs);
+      git(cloneRoot, ["config", "core.autocrlf", "true"]);
       const hostExtra = "extra-host.txt", docsExtra = "extra-docs.txt";
       writeFile(cloneRoot, hostExtra, "local code repository work after clone\n");
       const laterHost = commitAll(cloneRoot, "local code change beyond the published binding");
@@ -2219,7 +2257,102 @@ describe("custom branches and restored version", () => {
       expect(git(hostRemote, ["rev-parse", "refs/heads/main"])).toBe(codeCommit);
       expect(git(fixture.docsRemote, ["rev-parse", "refs/heads/main"])).toBe(docsCommit);
       expect(git(fixture.docsRemote, ["tag", "--list"])).toBe(managed.version);
-      for (const [target, bytes] of expectedArtifacts) expect(fs.readFileSync(path.resolve(cloneRoot, target))).toEqual(bytes);
+      for (const [target, bytes] of checkedOutArtifacts) expect(fs.readFileSync(path.resolve(cloneRoot, target))).toEqual(bytes);
+
+      // Continue the handed-off baseline within the destination's own work session.
+      const next = "v1.1";
+      expect(runProjectCli(cloneRoot, ["version", "create", next], "version.create")).toMatchObject({
+        status: 0, payload: { ok: true, data: { version: next, based_on: managed.version, graph_schema: "ait-specgraph/2" } },
+      });
+      expect(publicData(await cloneClient.session.get(), "new destination session")).toMatchObject({
+        project_root: cloneRoot, active_version: next, baseline_empty: false,
+      });
+      const opened = publicData(await cloneClient.version.inspect({ version: next }), "new version binding");
+      expect(opened).toMatchObject({ based_on: managed.version, bindings: { code_base: codeCommit } });
+      const inherited = data(await readSpecSnapshot({ project: cloneProject, version: { kind: "version", id: next } }), "the handed-off baseline");
+      expect(inherited.graphSchema).toBe("ait-specgraph/2");
+      expect(inherited.documents).toEqual(cloneSemantic.documents.map((document) => ({
+        ...document, version: { kind: "version", id: next },
+      })));
+      expect(inherited.edges).toEqual(cloneSemantic.edges);
+      expect(inherited.artifacts).toEqual(cloneSemantic.artifacts);
+      expect(inherited.testCoverage).toEqual(cloneSemantic.testCoverage);
+
+      const request = "在另一个本地工作环境重新核对已有版本，保留当前需求和接口，使用本机工具实际运行各级测试。";
+      const graph = (): GraphChanges => ({ nodes: { set: [], remove: [] }, add: [], remove: [],
+        artifacts: { set: [], remove: [] }, tests: { set: [], remove: [] },
+        interfaces: { set: [], remove: [] }, uses: { set: [], remove: [] } });
+      const prdIntent = { id: managed.prd, file: "prd/" + managed.prd + ".md" };
+      const prdContext = publicData(await cloneClient.prd.create({ ...prdIntent,
+        evolution: { protocol: "spec-evolution/1", kind: "analyze", userRequest: request } }), "new destination PRD discussion");
+      if (prdContext.mode !== "discussion-context" || prdContext.evolution === undefined) throw new Error("Missing destination PRD context");
+      expect(prdContext.version).toBe(next);
+      const priorRequirement = inherited.chunks.find((chunk) => chunk.id === managed.prd + ":start");
+      expect(priorRequirement).toBeDefined();
+      expect(prdContext.evolution.sources.some((source) => source.content.includes(priorRequirement!.content))).toBe(true);
+      publicData(await cloneClient.prd.create({ ...prdIntent, contextToken: prdContext.context_token,
+        evolution: { protocol: "spec-evolution/1", kind: "apply", userRequest: request, decisions: [], graph: graph() } }), "apply actual retained requirements");
+      publicData(await cloneClient.prd.confirm(), "destination PRD confirmation");
+      const root = managed.rootTests.slice(0, -":TEST".length), leaf = managed.leafTests.slice(0, -":TEST".length);
+      type Scope = { kind: "fsd" | "decompose" | "tdd"; id: string; parent: string };
+      async function reviewRetained({ kind, id, parent }: Scope) {
+        const file = (kind === "tdd" ? "tdd/" : "fsd/") + id + ".md";
+        function call(contextToken?: string) {
+          const protocol = "spec-evolution/1" as const;
+          const input = contextToken === undefined
+            ? { file, evolution: { protocol, kind: "analyze" as const } }
+            : { file, contextToken, evolution: { protocol, kind: "apply" as const, decisions: [] as Decision[], graph: graph() } };
+          if (kind === "decompose") return cloneClient.fsd.decompose({ ...input, parentSplit: parent, childRootId: id });
+          if (kind === "fsd") return cloneClient.fsd.create({ ...input, id, parent });
+          return cloneClient.tdd.create({ ...input, id, parent });
+        }
+        const context = publicData<DocumentResult | DecomposeResult>(await call(), "destination " + kind + " discussion");
+        if (context.mode !== "discussion-context" || context.evolution === undefined) throw new Error("Missing retained specification context: " + id);
+        expect(context.version).toBe(next);
+        expect(context.evolution.sources.some((source) => source.file === file && source.content.includes("<!-- @id:" + id + " -->"))).toBe(true);
+        publicData<DocumentResult | DecomposeResult>(await call(context.context_token), "apply retained " + kind);
+      }
+      await reviewRetained({ kind: "fsd", id: root, parent: managed.prd });
+      await reviewRetained({ kind: "decompose", id: leaf, parent: root + ":engine" });
+      const review = publicData(await cloneClient.fsd.confirm({ reviewContext: true }), "destination interface review");
+      publicData(await cloneClient.fsd.confirm({ review: initializedModuleReview(review, "handoff-interface-review") }), "destination FSD confirmation");
+      const implementationOwner = managed.owners.find((owner) => owner.kind === "tdd-root")!;
+      await reviewRetained({ kind: "tdd", id: implementationOwner.id, parent: leaf + ":identity" });
+      publicData(await cloneClient.tdd.confirm(), "destination TDD confirmation");
+      expect(publicData(await cloneClient.generation.verifyReceipts({ version: next }), "verify inherited artifacts in the current checkout"))
+        .toMatchObject({ passed: true, findings: [] });
+
+      // Register the same project-relative literal arguments against the new active version.
+      const registered = publicData(await cloneClient.acceptance.set({ command: "node --test",
+        plan: { protocol: "spec-evolution/1", version: "current", runs } }), "register destination portable run plan");
+      expect(registered.layered).toMatchObject({ version: next, plan: { version: next }, evidence: [], complete: false });
+      expect(registered.layered?.plan?.runs.map(({ id, argv }) => ({ id, argv }))).toEqual(runs.map(({ id, argv }) => ({ id, argv })));
+      const localConfirmation = publicData(await cloneClient.version.confirm({ version: next }), "destination real independent confirmation");
+      expect(localConfirmation).toMatchObject({ passed: true, code_result: codeCommit,
+        acceptance: { ran: true, passed: true, layered: { version: next, complete: true, uncovered_runs: [] } } });
+      const destinationResults = localConfirmation.acceptance.layered?.evidence ?? [];
+      const sourceResultIds = new Set(confirmedEvidence.map(({ evidence_id }) => evidence_id));
+      for (const run of runs) {
+        const evidence = destinationResults.filter(({ run_id }) => run_id === run.id);
+        expect(evidence).toHaveLength(1);
+        expect(evidence[0]).toMatchObject({ status: "passed", exit_code: 0 });
+        expect(sourceResultIds.has(evidence[0]!.evidence_id)).toBe(false);
+      }
+      const mergedNext = publicData(await cloneClient.version.merge({ version: next }), "destination merged continuation");
+      expect(mergedNext).toMatchObject({ version: next, git: "committed" });
+      const nextDocsCommit = git(cloneDocs, ["rev-parse", "HEAD"]);
+      expect(nextDocsCommit).not.toBe(docsCommit);
+      expect(git(cloneDocs, ["rev-parse", "refs/tags/" + next])).toBe(nextDocsCommit);
+      expect(git(cloneDocs, ["rev-parse", "refs/tags/" + managed.version])).toBe(docsCommit);
+      expect(git(cloneRoot, ["rev-parse", "HEAD"])).toBe(codeCommit);
+      expect(publicData(await cloneClient.version.inspect({ version: managed.version }), "retained historical results after handoff").acceptance)
+        .toEqual(historical.acceptance);
+      expect(publicData(await cloneClient.session.get(), "destination now merged").active_version).toBeNull();
+      for (const [target, bytes] of checkedOutArtifacts) expect(fs.readFileSync(path.resolve(cloneRoot, target))).toEqual(bytes);
+      expect(publicData(await client.session.get(), "source session is still merged")).toEqual(sourceSession);
+      expect(hashTree(fixture.root)).toEqual(sourceImage);
+      expect(git(fixture.root, ["rev-parse", "HEAD"])).toBe(codeCommit);
+      expect(git(docs, ["rev-parse", "HEAD"])).toBe(docsCommit);
     });
   });
 });

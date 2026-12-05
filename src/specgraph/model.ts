@@ -434,6 +434,21 @@ function sourceRefMatches(
     && chunk.source.sha256 === source.range.sha256;
 }
 
+function migrationContentTargets(changes: Specs.ChangeSet): Set<Protocol.ChunkId> {
+  // An explicit source disposition binds the submitted target bytes. The
+  // migration checks below verify the original source and the disposition.
+  return new Set(changes.migration?.chunks.flatMap((item) => item.target_ids));
+}
+
+function acceptedChunkContent(content: string, previous?: string, document?: string): string {
+  // Use the target chunk's first line break. A new chunk has no prior style.
+  const lineEnding = previous === undefined ? "\n" :
+    previous.match(/\r?\n/)?.[0] ?? document?.match(/\r?\n/)?.[0] ?? "\n";
+  const body = content.replace(/\r?\n/g, lineEnding);
+  const prefix = previous?.startsWith("\uFEFF") && !body.startsWith("\uFEFF") ? "\uFEFF" : "";
+  return prefix + (body.endsWith("\n") ? body : body + lineEnding);
+}
+
 function validateDecisionContent(
   decision: Extract<Specs.Decision, { action: "add" | "modify" }>,
   file: Protocol.SpecFile,
@@ -3691,9 +3706,63 @@ function projectArtifactTarget(input: {
   return success(content.slice(0, firstLine) + fenced + content.slice(firstLine));
 }
 
+function portablePathSegmentKey(segment: string): string {
+  return segment.normalize("NFC").toLowerCase().normalize("NFC");
+}
+
+function checkPortableArtifactBindings(
+  project: Protocol.ProjectContext,
+  before: readonly Specs.ArtifactBinding[],
+  candidate: readonly Specs.ArtifactBinding[],
+  requested: readonly Specs.ArtifactBinding[],
+  nodes: readonly Specs.NodeFact[],
+  nodeChanges: readonly Specs.NodeFact[],
+): Protocol.Result<null> {
+  const previous = new Map(before.map((binding) => [binding.owner, binding]));
+  const changed = new Set(requested.filter((binding) => !deepEqual(previous.get(binding.owner), binding))
+    .map((binding) => binding.owner));
+  if (changed.size === 0) return success(null);
+
+  const scope = { root: project.cwd };
+  const field = "changes.graph.artifactBindings";
+  const files = new Map([...nodes, ...nodeChanges].map((node) => [node.id, node.file]));
+  const invalidSegment = /[<>:"\\|?*\x00-\x1F]|[. ]$/u;
+  const reservedDevice = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³]) *(?:\.|$)/iu;
+  const paths = candidate.map((binding, position) => {
+    const segments = binding.target.split("/");
+    return { binding, position, segments, keys: segments.map(portablePathSegmentKey) };
+  });
+  for (const { binding, position, segments, keys } of paths) {
+    if (!changed.has(binding.owner)) continue;
+    const location = { file: files.get(binding.owner) ?? binding.target, chunk: binding.owner, field };
+    const normalized = normalizePath({ scope, path: binding.target });
+    if (!normalized.ok || normalized.data.relative !== binding.target ||
+        segments.some((segment) => segment === "" || invalidSegment.test(segment) || reservedDevice.test(segment) ||
+          /[\uD800-\uDFFF]/u.test(segment))) {
+      return failure("INVALID_PATH", `Artifact target ${binding.target} is not a portable project-relative file path.`, location);
+    }
+    for (const other of paths) {
+      // Exact duplicates use the existing graph validator's owner and diagnostic.
+      if (other.binding.target === binding.target || (other.position > position && changed.has(other.binding.owner))) continue;
+      const shared = Math.min(segments.length, other.segments.length);
+      let index = 0;
+      while (index < shared && keys[index] === other.keys[index]) {
+        if (segments[index] !== other.segments[index] || index === shared - 1) {
+          return failure("TARGET_NOT_UNIQUE", `Artifact target ${binding.target} conflicts with ${other.binding.target} owned by ${other.binding.owner} on a supported platform.`, location);
+        }
+        index += 1;
+      }
+    }
+  }
+  return success(null);
+}
+
 function projectFullDirectChange(snapshot: Specs.Snapshot, changes: Specs.ChangeSet): Protocol.Result<Specs.ChangeSet> {
   const artifacts = applyArtifacts(snapshot.artifacts, changes.graph, new Set());
   if (!artifacts.ok) return artifacts;
+  const paths = checkPortableArtifactBindings(snapshot.project, snapshot.artifacts, artifacts.data,
+    changes.graph.artifactBindings.set, snapshot.chunks, changes.graph.nodes.set);
+  if (!paths.ok) return paths;
   const chunks = chunkById(snapshot);
   const documents = documentByFile(snapshot);
   const facts = new Map(changes.graph.nodes.set.map((node) => [node.id, node]));
@@ -3767,6 +3836,7 @@ function prepareIndexedEdits(
   const edits = new Map<Protocol.SpecFile, ContentDecision[]>();
   const projected: ContentDecision[] = [];
   const bytesByFile = new Map<Protocol.SpecFile, Buffer>();
+  const migrationTargets = migrationContentTargets(changes);
   for (const decision of changes.decisions) {
     const { id } = decision;
     if (decision.action !== "add" && decision.action !== "modify") {
@@ -3790,20 +3860,23 @@ function prepareIndexedEdits(
         return failure("STALE_INPUT", `Decision source for ${id} no longer matches its indexed range.`, { file, chunk: id, field: "changes.decisions.before" });
       }
     }
-    const projection = projectArtifactTarget({ graphSchema: before.graph.graphSchema, project: before.project, node, content: decision.content, artifacts });
-    if (!projection.ok) return projection;
-    if (!projection.data.endsWith("\n") || /[\uD800-\uDFFF]/u.test(projection.data)) {
-      return failure("SOURCE_INVALID", `Decision content for ${id} must be lossless UTF-8 and end with a newline.`, { file, chunk: id, field: "changes.decisions.content" });
-    }
+    let previous: string | undefined;
     if (old !== undefined && document !== undefined) {
       let bytes = bytesByFile.get(file);
       if (bytes === undefined) {
         bytes = Buffer.from(document.content, "utf8");
         bytesByFile.set(file, bytes);
       }
-      if (projection.data === bytes.subarray(old.range.startByte, old.range.endByte).toString("utf8")) {
-        return failure("MUTATION_CONFLICT", `Modified chunk ${id} must have changed content.`, { file, chunk: id, field: "changes.decisions.content" });
-      }
+      previous = bytes.subarray(old.range.startByte, old.range.endByte).toString("utf8");
+    }
+    const content = migrationTargets.has(id) ? decision.content : acceptedChunkContent(decision.content, previous, document?.content);
+    if (!content.endsWith("\n") || /[\uD800-\uDFFF]/u.test(content)) {
+      return failure("SOURCE_INVALID", `Decision content for ${id} must be lossless UTF-8 and end with a newline.`, { file, chunk: id, field: "changes.decisions.content" });
+    }
+    const projection = projectArtifactTarget({ graphSchema: before.graph.graphSchema, project: before.project, node, content, artifacts });
+    if (!projection.ok) return projection;
+    if (projection.data === previous) {
+      return failure("MUTATION_CONFLICT", `Modified chunk ${id} must have changed content.`, { file, chunk: id, field: "changes.decisions.content" });
     }
     const final = { ...decision, content: projection.data };
     const list = edits.get(file) ?? [];
@@ -4204,6 +4277,11 @@ function buildIndexedCandidate(input: {
   if (!edges.ok) return edges;
   const artifacts = applyArtifacts(before.graph.artifacts, changes.graph, touched);
   if (!artifacts.ok) return artifacts;
+  if (before.graph.graphSchema === "ait-specgraph/2") {
+    const paths = checkPortableArtifactBindings(before.project, before.graph.artifacts, artifacts.data,
+      changes.graph.artifactBindings.set, before.graph.nodes, changes.graph.nodes.set);
+    if (!paths.ok) return paths;
+  }
   const coverage = applyCoverage(before.graph.testCoverage, changes.graph, touched);
   if (!coverage.ok) return coverage;
   const uses = applyDependencyUses(before.graph.dependencyUses, changes.graph, touched);
@@ -4516,8 +4594,14 @@ export function proposeSpecChange(input: {
     });
   }
   const active = chunkById(before.data.semantic);
+  const documents = documentByFile(before.data.semantic);
+  const accepted: Specs.Decision[] = [];
+  const migrationTargets = migrationContentTargets(changes.data);
   for (const decision of changes.data.decisions) {
-    if (decision.action === "add") continue;
+    if (decision.action === "add") {
+      accepted.push(migrationTargets.has(decision.id) ? decision : { ...decision, content: acceptedChunkContent(decision.content) });
+      continue;
+    }
     if (decision.action !== "modify") {
       return failure("MUTATION_CONFLICT", "Current proposals accept only add and modify decisions.", {
         chunk: decision.id,
@@ -4531,17 +4615,21 @@ export function proposeSpecChange(input: {
         field: "changes.decisions.before",
       });
     }
-    if (decision.content === previous.content) {
+    const content = migrationTargets.has(decision.id) ? decision.content : acceptedChunkContent(decision.content, previous.content,
+      documents.get(decision.placement?.file ?? previous.file)?.content);
+    if (content === previous.content) {
       return failure("MUTATION_CONFLICT", `Modified chunk ${decision.id} must have changed content.`, {
         file: previous.file,
         chunk: decision.id,
         field: "changes.decisions.content",
       });
     }
+    accepted.push({ ...decision, content });
   }
+  const acceptedChanges = { ...changes.data, decisions: accepted };
   const proposed = before.data.semantic.graphSchema === "ait-specgraph/2"
-    ? projectFullDirectChange(before.data.semantic, changes.data)
-    : success(changes.data);
+    ? projectFullDirectChange(before.data.semantic, acceptedChanges)
+    : success(acceptedChanges);
   if (!proposed.ok) return proposed;
   const candidate = applySemanticChanges(before.data, proposed.data, validation.data, "current");
   if (!candidate.ok) return candidate;

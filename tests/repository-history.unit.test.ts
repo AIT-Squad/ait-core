@@ -351,6 +351,110 @@ async function commitObservedDocumentTree(input: Project.CommitSpecificationChec
 }
 
 describe("unit_repository_history", () => {
+  it("proves baseline checkout against the bound Git blob and actual working-tree line endings", { timeout: 180_000 }, () => {
+    const { root, project } = createFixture();
+    const target = "src/雪 [release note].txt";
+    const file = path.join(root, target);
+    const originalText = "\ufefffirst line  \n雪 second line\n";
+    const lf = Buffer.from(originalText);
+    const crlf = Buffer.from(originalText.replaceAll("\n", "\r\n"));
+    writeFile(root, ".gitattributes", "*.txt text\n");
+    git(root, ["config", "core.eol", "lf"]);
+    writeFile(root, target, lf);
+    const commit = commitAll(root, "bind the original artifact");
+    const blob = git(root, ["rev-parse", commit + ":" + target]);
+    expect(gitBuffer(root, ["cat-file", "blob", blob])).toEqual(lf);
+    const readCheckout = () => Project.readBaselineArtifactCheckout({
+      project, commit, target, bytes: fs.readFileSync(file), mode: fs.lstatSync(file).mode & 0o777,
+    });
+    const exactMatch = { matches: true, blob, executable: false };
+    const differentBytes = { ...exactMatch, matches: false };
+    expect(data(readCheckout(), "original LF artifact")).toEqual(exactMatch);
+
+    writeFile(root, target, "later artifact\n");
+    const later = commitAll(root, "advance host HEAD beyond the bound artifact");
+    expect(git(root, ["rev-parse", later + ":" + target])).not.toBe(blob);
+    const checkUserChanges = preserveUserChanges(root, "checkout verification");
+    git(root, ["config", "core.eol", "crlf"]);
+    git(root, ["restore", "--source=" + commit, "--worktree", "--", target]);
+    expect(fs.readFileSync(file)).toEqual(crlf);
+    const indexFile = path.join(root, ".git", "index");
+    const originalIndex = fs.readFileSync(indexFile);
+    expect(data(readCheckout(), "Git materialized CRLF artifact from the original commit")).toEqual(exactMatch);
+
+    const materialized = crlf.toString("utf8");
+    for (const edited of [
+      materialized.replace("second", "edited"),
+      materialized.replace("line  ", "line "),
+      materialized.slice(0, -2),
+      materialized.slice(1),
+      materialized.replace("\r\n", "\n"),
+    ]) {
+      writeFile(root, target, edited);
+      expect(data(readCheckout(), "changed checkout bytes")).toEqual(differentBytes);
+    }
+    writeFile(root, target, crlf);
+    git(root, ["config", "core.eol", "lf"]);
+    expect(data(readCheckout(), "CRLF contrary to effective Git policy")).toEqual(differentBytes);
+    expect(fs.readFileSync(indexFile)).toEqual(originalIndex);
+    expect(git(root, ["rev-parse", "HEAD"])).toBe(later);
+    checkUserChanges();
+
+    const input = { project, commit, target, bytes: lf, mode: 0o644 };
+    expect(Project.readBaselineArtifactCheckout({ ...input, commit: later.slice(0, 12) })).toMatchObject({
+      ok: false, code: "USAGE_ERROR", details: { effect: "none" },
+    });
+    for (const outsidePath of ["../outside.txt", "src/../" + HOST_PATH, PROJECT_DOCS_SPEC_PATH, ".git/index"]) {
+      expect(Project.readBaselineArtifactCheckout({ ...input, target: outsidePath })).toMatchObject({
+        ok: false, code: "INVALID_PATH", details: { effect: "none" },
+      });
+    }
+  });
+
+  it("proves baseline checkout modes and keeps binary and protected artifact bytes exact", { timeout: 180_000 }, () => {
+    const { root, project } = createFixture();
+    const executable = "src/run.sh";
+    const binary = "src/raw.bin";
+    const protectedText = "src/retain.txt";
+    const filtered = "src/filtered.txt";
+    const linked = "src/link.txt";
+    const text = Buffer.from("payload\n");
+    const binaryLf = Buffer.from([0, 0xff, 0x0a, 0x41, 0x0a]);
+    writeFile(root, ".gitattributes", "*.txt text eol=crlf\nretain.txt -text\nfiltered.txt filter=custom\n*.bin -text\n");
+    for (const target of [executable, protectedText, filtered, linked]) writeFile(root, target, text);
+    writeFile(root, binary, binaryLf);
+    git(root, ["add", "--all"]);
+    git(root, ["update-index", "--chmod=+x", "--", executable]);
+    const linkBlob = git(root, ["rev-parse", ":" + linked]);
+    git(root, ["update-index", "--cacheinfo", "120000," + linkBlob + "," + linked]);
+    git(root, ["commit", "--quiet", "-m", "bind modes and byte-protected artifacts"]);
+    const commit = git(root, ["rev-parse", "HEAD"]);
+    const blob = (target: string) => git(root, ["rev-parse", commit + ":" + target]);
+    const observe = (target: string, mode = fs.lstatSync(path.join(root, target)).mode & 0o777) =>
+      data(Project.readBaselineArtifactCheckout({ project, commit, target, mode, bytes: fs.readFileSync(path.join(root, target)) }), target);
+
+    git(root, ["config", "core.filemode", "false"]);
+    expect(observe(executable, 0o644)).toEqual({ matches: true, blob: blob(executable), executable: true });
+    expect(observe(protectedText, 0o755)).toEqual({ matches: true, blob: blob(protectedText), executable: false });
+    git(root, ["update-index", "--chmod=-x", "--", executable]);
+    expect(observe(executable, 0o644)).toEqual({ matches: false, blob: blob(executable), executable: true });
+    git(root, ["update-index", "--chmod=+x", "--", executable]);
+    git(root, ["config", "core.filemode", "true"]);
+    expect(observe(executable, 0o644)).toEqual({ matches: false, blob: blob(executable), executable: true });
+    expect(observe(executable, 0o755)).toEqual({ matches: true, blob: blob(executable), executable: true });
+    expect(observe(protectedText, 0o755)).toEqual({ matches: false, blob: blob(protectedText), executable: false });
+    git(root, ["config", "core.filemode", "false"]);
+
+    expect(observe(binary)).toEqual({ matches: true, blob: blob(binary), executable: false });
+    writeFile(root, binary, Buffer.from([0, 0xff, 0x0d, 0x0a, 0x41, 0x0d, 0x0a]));
+    expect(observe(binary)).toEqual({ matches: false, blob: blob(binary), executable: false });
+    writeFile(root, protectedText, "payload\r\n");
+    expect(observe(protectedText)).toEqual({ matches: false, blob: blob(protectedText), executable: false });
+    writeFile(root, filtered, "payload\r\n");
+    expect(observe(filtered)).toEqual({ matches: false, blob: blob(filtered), executable: false });
+    expect(observe(linked)).toEqual({ matches: false, blob: null, executable: null });
+  });
+
   it("commits only selected host files, preserves user work and staging, and returns an actual clean no-op", { timeout: 180_000 }, async () => {
     const fixture = createFixture();
     const managed = Buffer.from("host-b-雪\n");

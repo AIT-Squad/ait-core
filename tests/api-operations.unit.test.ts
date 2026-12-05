@@ -588,7 +588,7 @@ describe("unit_api_operations", () => {
     await expect(executeOperation(root, "version.create", { version: "v2.0", migration: { protocol: "spec-migration/1", baselineFingerprint: "0".repeat(64) } })).rejects.toMatchObject({ code: "ACTIVE_VERSION_EXISTS" });
     expect(bytes(root)).toEqual(before);
   }, 120_000);
-  it("projects inherited graph and source extensions from a real empty working delta without writes", () => withDispatchRepositories(async ({ fixture: { root }, project, client, git }) => {
+  it("reads an inherited graph without writes and registers current argv plans through Node and CLI", () => withDispatchRepositories(async ({ fixture: { root }, project, client, git }) => {
     copyOrdinaryProjectFiles(root, [
       "project-docs/.meta/chunks-index.yaml", "project-docs/.meta/specgraph.yaml",
       "project-docs/.meta/spec-retiring/baseline.json", "project-docs/.meta/versions/v0.1.yaml",
@@ -597,6 +597,7 @@ describe("unit_api_operations", () => {
       "project-docs/docs/prd/[PRD]-greeting.md", "project-docs/docs/fsd/[FSD]-greeting.md",
       "project-docs/docs/tdd/[TDD]-greeting.md", "project-docs/versions/v0.1/prd/[PRD]-greeting.md",
       "project-docs/versions/v0.1/fsd/[FSD]-greeting.md", "project-docs/versions/v0.1/tdd/[TDD]-greeting.md",
+      "src/main.mjs", "tests/main.test.mjs", "tests/cli.test.mjs",
     ]);
     const docsRepo = path.dirname(project.docsRoot);
     git(docsRepo, ["add", "--all"]);
@@ -624,6 +625,53 @@ describe("unit_api_operations", () => {
       { src: "[FSD]-greeting:format", dst: "[TDD]-greeting", rel: "details" },
     ], pending_origins: [], origin_edges: [] } });
     expect(bytes(root)).toEqual(before);
+
+    const command = "node --test";
+    const argv = ["node", "--test", "tests/main.test.mjs", '空 格 & | % ^ "quoted"', ""];
+    const unit = { id: "greeting-unit", testChunkId: "[TDD]-greeting:TEST", argv };
+    const module = { id: "greeting-cli", testChunkId: "[FSD]-greeting:TEST" };
+    const plan: T.AcceptancePlan = { protocol: "spec-evolution/1", version: "current", runs: [unit, module] };
+    const planFile = path.join(directory(), "portable acceptance plan.json");
+    const registerViaCli = async (plan: T.AcceptancePlan) => {
+      fs.writeFileSync(planFile, JSON.stringify(plan), "utf8");
+      const previous = process.cwd();
+      process.chdir(root);
+      try {
+        return await dispatch(["acceptance", "set", command, "--plan-file", planFile]);
+      } finally {
+        process.chdir(previous);
+      }
+    };
+    const invalidPlans = [
+      { plan: { ...plan, version: "v0.1" }, code: "ACCEPTANCE_PLAN_INVALID" },
+      { plan: { ...plan, runs: [{ ...unit, command }, module] }, code: "USAGE_ERROR" },
+    ];
+    for (const { plan: invalid, code } of invalidPlans) {
+      const rejected = { ok: false, code, details: { effect: "none" } };
+      expect(await client.acceptance.set({ command, plan: invalid })).toMatchObject(rejected);
+      expect(bytes(root)).toEqual(before);
+      expect(await registerViaCli(invalid)).toMatchObject(rejected);
+      expect(bytes(root)).toEqual(before);
+    }
+
+    const expected = (args: string[]) => ({ command, layered: { version, plan: {
+      protocol: "spec-evolution/1", version, runs: [
+        { ...unit, argv: args, after: [], timeoutMs: 600_000 },
+        { ...module, command, after: [unit.id], timeoutMs: 600_000 },
+      ],
+    } } });
+    const registered = publicData(await client.acceptance.set({ command, plan }), "register the portable Node acceptance plan");
+    expect(registered).toMatchObject(expected(argv));
+    expect(registered.layered?.plan?.runs[0]).not.toHaveProperty("command");
+    expect(publicData(await client.acceptance.show(), "read the plan registered through Node")).toEqual(registered);
+
+    const cliArgv = [...argv, "different CLI argument ; > 雪"];
+    const cliPlan = { ...plan, runs: [{ ...unit, argv: cliArgv }, module] };
+    const cli = publicData(await registerViaCli(cliPlan), "register the portable CLI acceptance plan");
+    expect(cli).toMatchObject(expected(cliArgv));
+    const saved = publicData(await client.acceptance.show(), "read the plan registered through CLI");
+    expect(saved).toEqual(cli);
+    expect(saved.layered?.plan?.runs[0]).not.toHaveProperty("command");
   }), 60_000);
 
   it("projects direct owner delivery, input correction, acceptance evidence and a single observed merge", () => withDispatchRepositories(async ({ fixture: { root }, project, client, git }) => {
