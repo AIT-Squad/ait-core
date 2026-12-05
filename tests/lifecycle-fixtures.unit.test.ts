@@ -1,7 +1,8 @@
 // [TDD]-lifecycle_test_fixtures:TEST
 
+import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
-import { join, relative, sep } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Script } from "node:vm";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -135,6 +136,45 @@ describe("unit-lifecycle_test_fixtures", () => {
     } finally {
       vi.doUnmock("node:fs");
       vi.resetModules();
+    }
+  });
+
+  it("runs the fixed project entrypoint and its bundled tests without changing fixture bytes", async () => {
+    const { ordinaryProjectRoot } = await import("./fixtures/lifecycle.js");
+    const cwd = ordinaryProjectRoot();
+    const root = realpathSync(cwd);
+    const seedFile = join(cwd, "seed.json");
+    const seedBefore = readFileSync(seedFile);
+    const seed = JSON.parse(seedBefore.toString("utf8")) as { files: string[] };
+
+    expect(Object.keys(seed)).toEqual(["files"]);
+    expect(Array.isArray(seed.files)).toBe(true);
+    expect(seed.files).toHaveLength(19);
+    expect(new Set(seed.files).size).toBe(19);
+
+    const bytesBefore = new Map<string, Buffer>();
+    for (const member of seed.files) {
+      expect(typeof member).toBe("string");
+      expect(isAbsolute(member), member).toBe(false);
+      expect(member).not.toMatch(/[\\:\0]/u);
+      expect(member.split("/").some((part) => part === "" || part === "." || part === ".."), member).toBe(false);
+      const file = join(cwd, member);
+      expect(statSync(file).isFile(), member).toBe(true);
+      const resolved = relative(root, realpathSync(file));
+      expect(resolved === ".." || resolved.startsWith(".." + sep) || isAbsolute(resolved), member).toBe(false);
+      bytesBefore.set(member, readFileSync(file));
+    }
+
+    const manifest = JSON.parse(readFileSync(join(cwd, "package.json"), "utf8")) as { main: string };
+    const options = { cwd, encoding: "utf8", timeout: 10_000, windowsHide: true } as const;
+    expect(manifest.main).toBe("src/main.mjs");
+    expect(execFileSync(process.execPath, [manifest.main], options)).toBe("Hello, world!\n");
+    expect(execFileSync(process.execPath, [manifest.main, "Ada"], options)).toBe("Hello, Ada!\n");
+    execFileSync(process.execPath, ["--test", "tests/main.test.mjs", "tests/cli.test.mjs"], options);
+
+    expect(readFileSync(seedFile)).toEqual(seedBefore);
+    for (const [member, before] of bytesBefore) {
+      expect(readFileSync(join(cwd, member)), member).toEqual(before);
     }
   });
 

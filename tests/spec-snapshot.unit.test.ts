@@ -60,6 +60,7 @@ import { validateSpec } from "../src/new-model/validator.js";
 import { proposeConfirmedPromotion, readTestScope } from "../src/specgraph/model.js";
 import { confirmLayer, reopenLayer } from "../src/new-model/model-manager.js";
 import { makeCompleteSnapshot } from "./fixtures/model-snapshot.js";
+import { copyOrdinaryProjectFiles, ordinaryProjectRoot } from "./fixtures/lifecycle.js";
 
 let tmpDirs: string[] = [];
 
@@ -2605,4 +2606,133 @@ describe("confirmed indexed snapshots and a baseline switch", () => {
     });
   });
 
+});
+
+describe("ordinary project snapshot sources", () => {
+  const baseline = { kind: "baseline" } as const;
+  const merged = { kind: "version", id: "v0.1" } as const;
+  const baselineLayout = layoutFor(baseline);
+  const mergedLayout = layoutFor(merged);
+  const prd = "[PRD]-greeting";
+  const fsd = "[FSD]-greeting";
+  const tdd = "[TDD]-greeting";
+  const roots = [
+    { id: prd, file: `prd/${prd}.md`, heading: "Greeting program" },
+    { id: fsd, file: `fsd/${fsd}.md`, heading: "Greeting module" },
+    { id: tdd, file: `tdd/${tdd}.md`, heading: "Node greeting entrypoint" },
+  ];
+  const scope = { ids: roots.map(({ id }) => id), files: [] };
+  const fsdFile = `fsd/${fsd}.md`;
+
+  function projectAt(cwd: string): Protocol.ProjectContext {
+    return { cwd, docsRoot: join(cwd, "project-docs", "docs"), metaRoot: join(cwd, "project-docs", ".meta") };
+  }
+
+  it.each([baselineLayout, mergedLayout])("reads and repeats the fixed $documentsRoot snapshot", async (layout) => {
+    const { version, documentsRoot } = layout;
+    const project = projectAt(resolve(ordinaryProjectRoot()));
+    const manifestPath = join(project.cwd, "seed.json");
+    const manifestBefore = readFileSync(manifestPath);
+    const { files } = JSON.parse(manifestBefore.toString("utf8")) as { files: string[] };
+    const memberBytes = () => files.map((file) => readFileSync(safeDiskPath(project.cwd, file)));
+    const before = memberBytes();
+    const readIndexed = () => readMutationSnapshot({ project, version, scope });
+    const observed = await e1ObserveIndexedRead(project, async () => ({
+      indexed: expectOk(await readIndexed(), `read ${documentsRoot} index`),
+      snapshot: expectOk(await readSpecSnapshot({ project, version }), `read ${documentsRoot} snapshot`),
+      repeated: expectOk(await readIndexed(), `repeat ${documentsRoot} index read`),
+    }));
+    const { indexed, snapshot, repeated } = observed.value;
+
+    expect(indexed).toMatchObject({ project, version, projection: "indexed/1" });
+    expect(snapshot).toMatchObject({ project, version, revision: indexed.revision });
+    if (version.kind === "version") {
+      expect(expectOk(await readVersionIdentity({ project, version: version.id }), "read the merged version identity"))
+        .toEqual({ version: "v0.1", phase: "merged", merged: true, basedOn: null });
+      const metadata = VersionMetaSchema.parse(parseYaml(readFileSync(join(project.metaRoot, "versions", `${version.id}.yaml`), "utf8")));
+      expect(metadata).toMatchObject({ projection: indexed.projection, lifecycle: { mutationRevision: indexed.mutationRevision } });
+    }
+
+    expect(new Map(indexed.index.chunks.map(({ id, file }) => [id, file])))
+      .toEqual(new Map(indexed.graph.nodes.map(({ id, file }) => [id, file])));
+    expect(indexed.graph.edges).toEqual([
+      { src: prd, dst: fsd, rel: "derives" },
+      { src: `${fsd}:format`, dst: tdd, rel: "details" },
+    ]);
+    expect(indexed.graph.artifacts).toEqual([
+      { owner: `${fsd}:TEST`, target: "tests/cli.test.mjs" },
+      { owner: tdd, target: "src/main.mjs" },
+      { owner: `${tdd}:TEST`, target: "tests/main.test.mjs" },
+    ]);
+    expect(snapshot.edges).toEqual(indexed.graph.edges);
+    expect(snapshot.artifacts).toEqual(indexed.graph.artifacts);
+
+    for (const { id, file, heading } of roots) {
+      const sourcePath = `${documentsRoot}/${file}`;
+      const original = readFileSync(safeDiskPath(project.cwd, sourcePath));
+      const chunk = expectOk(readChunk({ snapshot, chunk: id, projection: "full" }), `read ${id}`);
+      const row = indexed.index.chunks.find((candidate) => candidate.id === id);
+      if (!row) throw new Error(`Missing indexed root ${id}`);
+      const { startByte, endByte, sha256 } = row.range;
+      const section = original.subarray(startByte, endByte);
+
+      expect(indexed.graph.nodes.find((node) => node.id === id)).toMatchObject({ file, role: "root", containingChunk: null });
+      expect(row.file).toBe(file);
+      expect(indexed.origins).toContainEqual({ file, path: sourcePath });
+      expect(indexed.documents.find((document) => document.file === file))
+        .toMatchObject({ version, content: original.toString("utf8"), sha256: rawSha256(original) });
+      expect(indexed.index.documents).toContainEqual({ file, sha256: rawSha256(original) });
+      expect(chunk.source).toEqual({ file, chunk: id, version, sha256 });
+      expect(section).toHaveLength(endByte - startByte);
+      expect(section).toEqual(Buffer.from(chunk.content, "utf8"));
+      expect(chunk.content).toContain(`## ${heading}`);
+    }
+
+    expect(repeated.index).toEqual(indexed.index);
+    expect(repeated.graph).toEqual(indexed.graph);
+    expect(repeated.revision).toBe(indexed.revision);
+    expect(repeated.mutationRevision).toBe(indexed.mutationRevision);
+    expect(memberBytes()).toEqual(before);
+    expect(readFileSync(manifestPath)).toEqual(manifestBefore);
+  });
+
+  it.each([
+    {
+      version: baseline,
+      missing: `${baselineLayout.documentsRoot}/${fsdFile}`,
+      members: [baselineLayout.indexPath, baselineLayout.graphPath],
+      issue: { file: fsdFile, chunk: fsd },
+    },
+    {
+      version: baseline,
+      missing: baselineLayout.indexPath,
+      members: [baselineLayout.graphPath],
+      issue: { file: baselineLayout.indexPath },
+    },
+    {
+      version: baseline,
+      missing: baselineLayout.graphPath,
+      members: [baselineLayout.indexPath],
+      issue: { file: baselineLayout.graphPath },
+    },
+    {
+      version: merged,
+      missing: mergedLayout.indexPath,
+      members: [mergedLayout.graphPath, `project-docs/.meta/versions/${merged.id}.yaml`],
+      issue: { file: mergedLayout.indexPath },
+    },
+  ])("reports the exact missing source $missing", async ({ version, missing, members, issue }) => {
+    const project = projectAt(mkTmp());
+    mkdirSync(project.docsRoot, { recursive: true });
+    copyOrdinaryProjectFiles(project.cwd, [E1_PROFILE_PATH, ...members]);
+
+    const observed = await e1ObserveIndexedRead(project, () => readMutationSnapshot({
+      project, version, scope: { ids: [fsd], files: [] },
+    }));
+    const failure = expectFailure(observed.value, `read without ${missing}`);
+    expect(failure.code).toBe("SOURCE_MISSING");
+    expect(failure.details?.issues).toEqual([expect.objectContaining({ code: "SOURCE_MISSING", ...issue })]);
+    expect(observed.requests).toContainEqual({ path: missing, range: undefined });
+    expect(existsSync(safeDiskPath(project.cwd, missing))).toBe(false);
+  });
 });
