@@ -19,7 +19,7 @@ import {
 } from "../doc-model/chunk-parser.js";
 import type { Scope } from "../new-model/codegen.js";
 import type * as Protocol from "../protocol/types.js";
-import { resolveArtifact } from "../specgraph/model.js";
+import { namedContractTypeAlias, resolveArtifact } from "../specgraph/model.js";
 import { artifactOwnerKind, directArtifactFacts } from "../specgraph/model-queries.js";
 import {
   queryConfirmedImpact,
@@ -2098,14 +2098,17 @@ function namedClauseDeclaresSymbol(clause: string, symbol: string): boolean {
     const header = rows[i];
     const separator = rows[i + 1];
     if (header === undefined || separator?.length !== header.length || !separator.every((cell) => /^:?-+:?$/u.test(cell))) continue;
-    const table: { label: string; declaration: string }[] = [];
+    const dataRows: string[][] = [];
     for (i += 2; i < rows.length; i += 1) {
       const row = rows[i];
       if (row === undefined) break;
-      if (row.length !== header.length) continue;
-      const label = row[0]!.replace(/^\*\*([^*]+)\*\*$/, "$1").replace(/^`([^`]+)`$/, "$1").trim().toLowerCase();
-      table.push({ label, declaration: row[1]! });
+      if (row.length === header.length) dataRows.push(row);
     }
+    if (namedContractTypeAlias(symbol, dataRows) !== undefined) return true;
+    const table = dataRows.map(([label, declaration]) => ({
+      label: label!.replace(/^\*\*([^*]+)\*\*$/, "$1").replace(/^`([^`]+)`$/, "$1").trim().toLowerCase(),
+      declaration: declaration!,
+    }));
     for (const { label, declaration } of table) {
       if (!CONTRACT_SIGNATURE_ROWS.has(label)) continue;
       // A generic call row also needs the input and result rows that distinguish it from usage or an example.
@@ -2121,12 +2124,8 @@ function namedClauseDeclaresSymbol(clause: string, symbol: string): boolean {
 
 function compatibleBoundaryDeclaration(projected: Exclude<Specs.InterfaceText, { state: "missing" }> | undefined,
   record: InterfaceExport, hash: Protocol.Sha256 | undefined): boolean {
-  if (projected?.state !== "present" || record.contractSha256 !== hash) return false;
-  const sections = readNamedContractSections(projected.content);
-  if (sections.ok && sections.data.some(({ symbol }) => symbol === record.symbol || symbol.split("<", 1)[0] === record.symbol)) return true;
-  const escaped = record.symbol.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`\\b(?:function|type|interface|class|enum|namespace|const|let|var)[\\t ]+${escaped}(?![$\\p{ID_Continue}.])`, "u")
-    .test(projected.content);
+  const declaration = testedBoundaryDeclaresSymbol(projected, record, hash);
+  return declaration.ok && declaration.data;
 }
 
 function testedBoundaryDeclaresSymbol(projected: Exclude<Specs.InterfaceText, { state: "missing" }> | undefined,

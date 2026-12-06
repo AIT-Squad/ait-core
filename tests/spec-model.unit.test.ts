@@ -3749,6 +3749,91 @@ ${legacyCopy}`, reason: "copy the complete provider contract into a new consumer
     expect(afterExport.dependencyUses).toEqual(fixture.parent.dependencyUses);
   });
 
+
+  const namedTypeContract = (identity: string, type: string, binding?: string): string => [
+    "#### `" + identity + "`",
+    "| 项目 | 契约 |",
+    "| --- | --- |",
+    "| 完整声明 | `export type " + type + " = (value: string) => void;` |",
+    ...(binding === undefined ? [] : ["| 入口取得与运行环境 | " + binding + " |"]),
+    "| 错误与行为 | 按原值通知调用方。 |",
+    "",
+  ].join("\n");
+
+  const typeAliases = [
+    { identity: "Public.Alias", type: "ActualType", binding: "项目内部 类型 `ActualType`，供提供方内部 ESM 引用。" },
+    { identity: "Public.onEvent", type: "HandlerName",
+      binding: "通过 `createCoreApi({onEvent:handler})` 注入回调，handler为本区段完整HandlerName。" },
+  ];
+
+  it.each(typeAliases)("enforces the registered $identity definition for its bound TypeScript alias", ({ identity, type, binding }) => {
+    const contract = namedTypeContract(identity, type, binding);
+    const fixture = inheritedFixture(contract, identity);
+    const { working } = fixture;
+    const newType = contract.replace("value: string", "value: number");
+    const newBehavior = contract.replace("按原值通知调用方。", "以归一化后的值通知调用方。");
+    for (const { id, file, stage } of [
+      { id: providerBoundary, file: boundaryFile, stage: "fsd" },
+      { id: consumer, file: MODEL_TDD, stage: "tdd" },
+    ] as const) {
+      for (const [label, replacement] of [["change the complete declaration", newType], ["change the contract behavior", newBehavior]] as const) {
+        const content = chunkContent(working, id).replace(contract, replacement);
+        const change = modifyChunkChange(working, id, content);
+        expectRejected(proposeBoth(fixture, change, stage, [file]), file, id, label, identity);
+      }
+    }
+    const content = chunkContent(working, providerDefinition).replace(contract,
+      newType.replace("按原值通知调用方。", "以归一化后的值通知调用方。"));
+    const change = modifyChunkChange(working, providerDefinition, content);
+    const accepted = expectAccepted(proposeBoth(fixture, change, "fsd", [providerFile]),
+      { [providerDefinition]: content }, "revise the bound alias at its registered definition");
+    expect(accepted.interfaceExports).toEqual(working.interfaceExports);
+    expect(accepted.dependencyUses).toEqual(working.dependencyUses);
+  });
+
+  it("enforces aliases in an explicit type identity table", () => {
+    const { identity, type, binding } = typeAliases[0]!;
+    const fixture = inheritedFixture(namedTypeContract(identity, type, binding), identity);
+    const { working } = fixture;
+    const types = [
+      "### 本区段完整类型定义",
+      "| 类型身份 | 完整声明 |",
+      "| --- | --- |",
+      "| `public_contracts.ActualType`（Public.Alias） | `export type ActualType = (value: number) => void;` |",
+      "",
+    ].join("\n");
+    const content = chunkContent(working, MODEL_ROOT) + types;
+    const change = modifyChunkChange(working, MODEL_ROOT, content);
+    expectRejected(proposeBoth(fixture, change, "tdd", [MODEL_TDD]),
+      MODEL_TDD, MODEL_ROOT, "declare an explicit alias in a type identity table", identity);
+  });
+
+  it("checks a same-version declaration through the bound option and accepts unbound or independently qualified declarations", () => {
+    const { identity, type, binding } = typeAliases[1]!;
+    const contract = namedTypeContract(identity, type, binding);
+    const fixture = inheritedFixture(contract, identity);
+    const { working } = fixture;
+    const source = chunkContent(working, consumer);
+    const declarations = [
+      "### 同版本完整声明",
+      "```ts",
+      "export type HandlerName = (value: number) => void;",
+      "```",
+      "",
+    ].join("\n");
+    const foreign = modifyChunkChange(working, consumer, source + declarations);
+    expectRejected(proposeBoth(fixture, foreign, "tdd", [MODEL_TDD]),
+      MODEL_TDD, consumer, "restate the bound option in the same-version declarations", identity);
+
+    const independent = source.replace(contract, namedTypeContract(identity, type)
+      + namedTypeContract("Local.onEvent", type, binding)) + declarations.replace("### 同版本完整声明",
+      "### 同版本完整声明\n\nThe following local declaration is only bound to the internal option.");
+    const change = modifyChunkChange(working, consumer, independent);
+    const accepted = expectAccepted(proposeBoth(fixture, change, "tdd", [MODEL_TDD]),
+      { [consumer]: independent }, "keep unbound and independently qualified declarations separate");
+    expect(accepted.interfaceExports).toEqual(working.interfaceExports);
+    expect(accepted.dependencyUses).toEqual(working.dependencyUses);
+  });
 });
 
 describe("unit_spec_model | portable specification and artifact changes", () => {

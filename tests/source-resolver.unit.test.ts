@@ -3529,6 +3529,98 @@ describe("unit_source_resolver | direct TEST owner sources", () => {
     }
   });
 
+  it.each([
+    {
+      symbol: "Project.InitResult", typeName: "ProjectInitResult",
+      declaration: (type: string, detail: string) => "export interface " + type + " { result: ProcessingResult; " + detail + " }",
+      beforeType: "created: boolean;", currentType: "created: boolean; skipped: string[];",
+      entry: "项目内部 类型 `ProjectInitResult`，由 `src/processing.ts` 导出；使用 type 导入。",
+      wrongEntry: "项目内部 类型 `DifferentResult`，由 `src/processing.ts` 导出；使用 type 导入。",
+    },
+    {
+      symbol: "Public.onNotice", typeName: "ProcessingNoticeHandler",
+      declaration: (type: string, detail: string) => "export type " + type + " = (result: ProcessingResult, " + detail + ") => void;",
+      beforeType: "created: boolean", currentType: "created: boolean, skipped: string[]",
+      entry: "通过包根 `createCoreApi({onNotice:handler})` 提供回调；handler为本区段完整ProcessingNoticeHandler，不另设同名运行时导出。",
+      wrongEntry: "通过包根 `createCoreApi({onOther:handler})` 提供回调；handler为本区段完整ProcessingNoticeHandler。",
+    },
+  ])("resolves explicitly bound TypeScript names through their public identity ($symbol)", ({
+    symbol, typeName, declaration, beforeType, currentType, entry, wrongEntry,
+  }) => {
+    const heading = "#### `" + symbol + "`";
+    const exposure = [heading, "| 项目 | 规约 |", "| --- | --- |",
+      "| 说明 | 本模块向调用方公开 `" + symbol + "`；完整契约由提供方负责。 |",
+      "| 示例 | `export type " + typeName + " = string;` |",
+      "", "\u0060\u0060\u0060ts", "export type " + typeName + " = string;", "\u0060\u0060\u0060", ""].join("\n");
+    const clause = (definition: string, binding = entry) => [
+      heading, "| 项目 | 规约 |", "| --- | --- |",
+      "| 完整声明 | `" + definition + "` |",
+      "| 入口取得与运行环境 | " + binding + " |",
+      "| 数据语义 | 提供实际操作结果并保留完整 ProcessingResult。 |",
+      "",
+    ].join("\n");
+    const previousClause = clause(declaration(typeName, beforeType));
+    const currentClause = clause(declaration(typeName, currentType));
+    const unrelated = "#### `Private.CacheRecord`\nexport type CacheRecord = { privateKey: string };\n";
+    const internal = "### 私有实现\nInternal provider cache strategy.\n";
+    const fixture = (definition: string) => directContextFixture(PRIVATE_CHILD_TEST_BODY, {
+      publicContract: { symbol, exposure, definition: definition + unrelated + internal },
+    }).current;
+    const before = fixture(previousClause);
+    const current = fixture(currentClause);
+    const target = "fsd/" + DIRECT_MIDDLE + ".md";
+    const request = { profile: "generation" as const, target, owner: DIRECT_PARENT_TEST, prdChanges: [] };
+    const capture = (snapshot: Specs.Snapshot) => {
+      const selection = expectOk(resolveSources({ mode: "generation-selection", view: captureDirectSources(snapshot).view,
+        owner: request.owner, target, prdChanges: request.prdChanges }), "select the registered public definition and required type");
+      expect(selection).toEqual({ files: [], chunks: [DIRECT_MIDDLE, DIRECT_PARENT_TEST, DIRECT_TOP_PARENT,
+        DIRECT_PUBLIC_TYPES, DIRECT_WORK].sort() });
+      return captureDirectSources(snapshot, selection);
+    };
+    const selected = (snapshot: Specs.Snapshot, previous?: Specs.Snapshot) => {
+      const resolver = expectOk(createSourceResolver({ selected: capture(snapshot),
+        ...(previous === undefined ? {} : { beforeSelected: capture(previous) }) }), "bind selected type-contract sources");
+      return resolver.resolve(request);
+    };
+    const indexed = expectOk(selected(current, before), "resolve both versions of the registered public type");
+    const full = expectOk(resolveSources({ ...request, before, current }), "resolve the same type from the complete original snapshots");
+    expect(indexed.items).toEqual(full.items);
+    expect(indexed.edges).toEqual(full.edges);
+    for (const [view, snapshot, expected] of [["before", before, previousClause], ["current", current, currentClause]] as const) {
+      expect(indexed.items.filter((item) => item.view === view && item.source.chunk === DIRECT_WORK)).toEqual([
+        expect.objectContaining({ projection: "public-interface", source: snapshot.chunks.find(({ id }) => id === DIRECT_WORK)!.source,
+          text: expected, roles: ["dependency", "test"] }),
+      ]);
+      expect(indexed.items).toContainEqual(expect.objectContaining({ view, projection: "public-interface", text: exposure,
+        source: snapshot.chunks.find(({ id }) => id === DIRECT_TOP_PARENT)!.source }));
+      expect(indexed.items).toContainEqual(expect.objectContaining({ view, projection: "public-interface", text: DIRECT_TYPE_DECLARATION,
+        roles: ["type", "test"], source: snapshot.chunks.find(({ id }) => id === DIRECT_PUBLIC_TYPES)!.source }));
+    }
+    const materialized = expectOk(materializeSources({ bundle: indexed }), "render exact public contracts");
+    expect(materialized.content).toContain(previousClause);
+    expect(materialized.content).toContain(currentClause);
+    for (const privateText of [unrelated, internal, PRIVATE_LEAF_IMPLEMENTATION, PRIVATE_CHILD_TEST_BODY, "Leaf FSD tested root body."]) {
+      expect(materialized.content).not.toContain(privateText);
+    }
+
+    const invalidDefinitions = [
+      ["ordinary heading", currentClause.replace(heading, "#### " + symbol)],
+      ["example declaration", currentClause.replace("| 完整声明 |", "| 示例 |")],
+      ["reference binding", currentClause.replace("| 入口取得与运行环境 |", "| 参考 |")],
+      ["different entry binding", clause(declaration(typeName, currentType), wrongEntry)],
+      ["unbound type declaration", clause(declaration("UnboundType", currentType))],
+    ] as const;
+    for (const [reason, definition] of invalidDefinitions) {
+      const invalid = fixture(definition);
+      const fullFailure = expectFailure(resolveSources({ ...request, current: invalid }), reason);
+      const indexedFailure = expectFailure(selected(invalid), "indexed " + reason);
+      expect(fullFailure).toMatchObject({ code: "SOURCE_INVALID", details: { issues: [expect.objectContaining({
+        file: "fsd/" + DIRECT_LEAF + ".md", chunk: DIRECT_WORK,
+      })] } });
+      expect(indexedFailure).toEqual(fullFailure);
+    }
+  });
+
   it("reads the required module or TDD root once while traversing higher FSD roots by identity", () => {
     const fixture = directContextFixture();
     const originalParse = chunkReaders.parseSpecDocument;

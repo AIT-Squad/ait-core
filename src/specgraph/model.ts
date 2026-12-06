@@ -1334,7 +1334,7 @@ function contractNameMatches(left: string, right: string): boolean {
   return !a.includes(".") ? b.endsWith(`.${a}`) : !b.includes(".") && a.endsWith(`.${b}`);
 }
 
-type ContractDeclaration = { symbol: string; body: string };
+type ContractDeclaration = { symbol: string; body: string; declaredAs?: string };
 
 const CONTRACT_DECLARATION_LABEL = /^(?:完整声明|接口声明|包内声明|调用签名|完整签名|函数签名|声明|签名|调用|Declaration|Signature)$/iu;
 const CONTRACT_EXAMPLE_LABEL = /^(?:(?:Node|CLI) 用法|[^|]*(?:示例|样例)|Example|Usage)$/iu;
@@ -1352,7 +1352,11 @@ const EXPLICIT_VARIABLE = new RegExp(
   `^(?:export[ \\t]+)?declare[ \\t]+(?:const|let|var)[ \\t]+(${CONTRACT_IDENTIFIER})[ \\t]*:`, "u",
 );
 const CALL_SIGNATURE = new RegExp(`^(${CONTRACT_PATH})\\s*(?:<[^>]+>\\s*)?\\(.*\\)\\s*:\\s*\\S`, "su");
-const TABLE_TYPE_IDENTITY = new RegExp(`^\x60(${CONTRACT_PATH})\x60(?:[ \\t]*[（(](${CONTRACT_PATH})[）)])?$`, "u");
+const TABLE_TYPE_IDENTITY = new RegExp(`^\\x60(${CONTRACT_PATH})\\x60(?:[ \\t]*[（(]([^）()]+)[）)])?$`, "u");
+const TABLE_TYPE_ALIAS = `${CONTRACT_PATH}(?:<[^<>]+>)?`;
+const TABLE_TYPE_ALIAS_LIST = new RegExp(`^${TABLE_TYPE_ALIAS}(?:[ \\t]*[、,，][ \\t]*${TABLE_TYPE_ALIAS})*$`, "u");
+const CONTRACT_TYPE_DECLARATION_LABEL = /^(?:完整声明|完整类型声明|接口声明|类型声明|包内声明|声明|Declaration)$/iu;
+const CONTRACT_TYPE_BINDING_LABEL = /^(?:入口取得与运行环境|类型说明|类型|Entrypoint|Type description|Type)$/iu;
 
 function markdownContractRow(line: string): string[] | null {
   if (!/^ {0,3}\|/.test(line) || !line.trimEnd().endsWith("|")) return null;
@@ -1377,6 +1381,60 @@ function signatureDeclares(symbol: string, cell: string): boolean {
   return name !== undefined && contractNameMatches(symbol, name);
 }
 
+function contractRowLabel(cell: string): string {
+  return cell.trim().replace(/^\*\*([^*]+)\*\*$|^\x60([^\x60]+)\x60$/u, "$1$2").trim();
+}
+
+/** Resolve the distinct TypeScript name explicitly bound in a single named contract table. */
+export function namedContractTypeAlias(symbol: string, rows: readonly (readonly string[])[]): string | undefined {
+  const names = new Set<string>();
+  const bindings: string[] = [];
+  for (const [label, value] of rows) {
+    if (label === undefined || value === undefined) continue;
+    const key = contractRowLabel(label);
+    if (CONTRACT_TYPE_DECLARATION_LABEL.test(key)) {
+      const type = TYPE_DECLARATION.exec(contractSignatureValue(value))?.[1];
+      if (type !== undefined) names.add(type);
+    }
+    if (CONTRACT_TYPE_BINDING_LABEL.test(key)) bindings.push(value.trim());
+  }
+  if (names.size !== 1) return undefined;
+  const [name] = names;
+  if (name === undefined || contractNameMatches(symbol, name)) return undefined;
+
+  const escape = (value: string): string => value.replace(/\$/g, "\\$&");
+  const typeName = escape(name);
+  const typeReference = `(?:\\x60${typeName}\\x60|${typeName}(?![$.\\p{ID_Continue}]))`;
+  const typeIntroduction = new RegExp(
+    `^(?:(?:项目内部|包内|包根|公开)[ \\t]*)?(?:类型(?:说明)?[ \\t]*(?:为|是|[:：])?[ \\t]*|[Tt]ype[ \\t]+)${typeReference}`, "u",
+  );
+  if (bindings.some((text) => typeIntroduction.test(text))) return name;
+
+  const option = contractName(symbol).split(".").at(-1);
+  if (option === undefined || !new RegExp(`^${CONTRACT_IDENTIFIER}$`, "u").test(option)) return undefined;
+  const field = escape(option);
+  // A factory option needs both its property assignment and a type binding for the assigned argument.
+  const optionAssignment = new RegExp(
+    `(?:^|,)\\s*(?:${field}|"${field}"|'${field}')\\s*:\\s*(${CONTRACT_IDENTIFIER})(?=\\s*(?:,|$))`, "u",
+  );
+  const factoryCall = new RegExp(`^${CONTRACT_PATH}\\s*\\(\\s*\\{([^{}]*)\\}\\s*\\)$`, "u");
+  for (const text of bindings) {
+    const entry = /^(?:通过|由|在|使用)[^\x60；;。]*\x60([^\x60]+)\x60/u.exec(text)?.[1];
+    if (entry === undefined) continue;
+    const options = factoryCall.exec(entry)?.[1];
+    if (options === undefined) continue;
+    const argument = optionAssignment.exec(options)?.[1];
+    if (argument === undefined) continue;
+    const parameter = escape(argument);
+    const assignment = new RegExp(
+      `(?:^|[；;。,:：，\\s])(?:\\x60${parameter}\\x60|${parameter})[ \\t]*(?:的类型[ \\t]*)?(?:为|是|[:：])` +
+      `[ \\t]*(?:本区段(?:的)?(?:完整)?|完整)?[ \\t]*(?:类型[ \\t]*)?${typeReference}`, "u",
+    );
+    if (bindings.some((binding) => assignment.test(binding))) return name;
+  }
+  return undefined;
+}
+
 function declarationTable(rows: readonly string[][], named: string | undefined): ContractDeclaration[] {
   const [header, separator, ...data] = rows;
   if (header?.length !== 2 || separator?.length !== 2 || !separator.every((cell) => /^:?-{3,}:?$/.test(cell))) return [];
@@ -1384,19 +1442,33 @@ function declarationTable(rows: readonly string[][], named: string | undefined):
     return data.flatMap(([label, value]) => {
       const identity = label === undefined ? null : TABLE_TYPE_IDENTITY.exec(label);
       if (identity === null || value === undefined) return [];
+      const local = identity[1]!;
+      const aliases = identity[2]?.trim();
+      if (aliases !== undefined) {
+        if (!signatureDeclares(local, value) || !TABLE_TYPE_ALIAS_LIST.test(aliases)) return [];
+        const declaredAs = TYPE_DECLARATION.exec(contractSignatureValue(value))?.[1];
+        return (aliases.match(new RegExp(TABLE_TYPE_ALIAS, "gu")) ?? []).map((symbol) => ({ symbol, body: value,
+          ...(declaredAs === undefined ? {} : { declaredAs }) }));
+      }
       // A generated table can qualify the same namespace with its source module.
-      const symbol = identity[2] ?? identity[1]!.replace(/^[a-z][a-z0-9]*(?:_[a-z0-9]+)+[.](?=[^.]+[.])/u, "");
+      const symbol = local.replace(/^[a-z][a-z0-9]*(?:_[a-z0-9]+)+[.](?=[^.]+[.])/u, "");
       return signatureDeclares(symbol, value) ? [{ symbol, body: value }] : [];
     });
   }
   if (named === undefined) return [];
-  const contractRows = data.filter(([label]) => label !== undefined && !CONTRACT_EXAMPLE_LABEL.test(label) &&
-    !CONTRACT_REFERENCE_LABEL.test(label));
-  const definition = contractRows.findIndex(([label, value]) => label !== undefined && value !== undefined &&
-    (CONTRACT_DECLARATION_LABEL.test(label.replace(/^\*\*|\*\*$/g, "")) || /^(?:项目|项目项|Item)$/iu.test(header[0]!)) &&
-    signatureDeclares(named, value));
+  const contractRows = data.filter(([label]) => label !== undefined && !CONTRACT_EXAMPLE_LABEL.test(contractRowLabel(label)) &&
+    !CONTRACT_REFERENCE_LABEL.test(contractRowLabel(label)));
+  const declaredAs = namedContractTypeAlias(named, contractRows);
+  const definition = contractRows.findIndex(([label, value]) => {
+    if (label === undefined || value === undefined) return false;
+    const key = contractRowLabel(label);
+    return ((CONTRACT_DECLARATION_LABEL.test(key) || /^(?:项目|项目项|Item)$/iu.test(header[0]!)) &&
+      signatureDeclares(named, value)) || (declaredAs !== undefined && CONTRACT_TYPE_DECLARATION_LABEL.test(key) &&
+      TYPE_DECLARATION.exec(contractSignatureValue(value))?.[1] === declaredAs);
+  });
   if (definition < 0) return [];
-  return [{ symbol: named, body: JSON.stringify(contractRows.map((row, index) => index === definition ? row.slice(1) : row)) }];
+  return [{ symbol: named, body: JSON.stringify(contractRows.map((row, index) => index === definition ? row.slice(1) : row)),
+    ...(declaredAs === undefined ? {} : { declaredAs }) }];
 }
 
 function explicitContractList(lines: readonly string[], named: string | undefined): ContractDeclaration[] {
@@ -1440,7 +1512,9 @@ function declaredContracts(content: string): Protocol.Result<ContractDeclaration
   const named = new Map(parsed.data.map((section) => [section.startByte, section]));
   const sections: (typeof parsed.data)[number][] = [];
   const headings: { level: number; title: string }[] = [];
-  let fence: { marker: string; width: number; declarations: boolean; symbol: string | undefined; lines: string[] } | undefined;
+  const sameVersionDeclarations: ContractDeclaration[] = [];
+  let fence: { marker: string; width: number; declarations: boolean; sameVersion: boolean;
+    symbol: string | undefined; lines: string[] } | undefined;
   let rowTable: string[][] = [];
   let rowSymbol: string | undefined;
   const flushTable = (): void => {
@@ -1455,7 +1529,11 @@ function declaredContracts(content: string): Protocol.Result<ContractDeclaration
     if (fence !== undefined) {
       const closing = /^ {0,3}(`+|~+)[ \t]*$/.exec(line)?.[1];
       if (closing?.[0] === fence.marker && closing.length >= fence.width) {
-        if (fence.declarations) declarations.push(...explicitContractList(fence.lines, fence.symbol));
+        if (fence.declarations) {
+          const contracts = explicitContractList(fence.lines, fence.symbol);
+          if (fence.sameVersion) sameVersionDeclarations.push(...contracts);
+          else declarations.push(...contracts);
+        }
         fence = undefined;
       } else if (fence.declarations) fence.lines.push(line);
       continue;
@@ -1475,8 +1553,9 @@ function declaredContracts(content: string): Protocol.Result<ContractDeclaration
     if (opening !== null && !(opening[1]![0] === "`" && opening[2]!.includes("`"))) {
       const ts = /^(?:ts|typescript)$/i.test(opening[2]!.trim());
       const listing = headings.some(({ title }) => CONTRACT_DECLARATION_HEADING.test(title));
+      const sameVersion = headings.some(({ title }) => title === "同版本完整声明");
       fence = { marker: opening[1]![0]!, width: opening[1]!.length,
-        declarations: !example && ts && listing, symbol, lines: [] };
+        declarations: !example && ts && (listing || sameVersion), sameVersion, symbol, lines: [] };
       flushTable();
       continue;
     }
@@ -1493,6 +1572,24 @@ function declaredContracts(content: string): Protocol.Result<ContractDeclaration
     }
   }
   flushTable();
+  if (sameVersionDeclarations.length > 0) {
+    const namedSymbols = new Set(parsed.data.map(({ symbol }) => contractName(symbol)));
+    const namedDefinitions = declarations.filter(({ symbol }) => namedSymbols.has(contractName(symbol)));
+    for (const declaration of sameVersionDeclarations) {
+      const name = contractName(declaration.symbol);
+      if (namedSymbols.has(name)) {
+        declarations.push(declaration);
+        continue;
+      }
+      // The shared list includes unrelated types. Use an unqualified name only
+      // when another declaration in this chunk binds it to one named contract.
+      if (name.includes(".")) continue;
+      const matching = new Set(namedDefinitions.filter((item) => contractNameMatches(item.declaredAs ?? item.symbol, name))
+        .map((item) => contractName(item.symbol)));
+      const [symbol] = matching;
+      if (matching.size === 1 && symbol !== undefined) declarations.push({ ...declaration, symbol });
+    }
+  }
   return success(declarations);
 }
 
