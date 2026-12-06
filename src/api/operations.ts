@@ -18,11 +18,13 @@ import * as Lifecycle from "../versioning/version-manager.js";
 import * as Layers from "../new-model/model-manager.js";
 import * as Acceptance from "../evidence/acceptance.js";
 import { configureAcceptanceWithObservation } from "../evidence/acceptance-planning.js";
+import { modelInterfaceReviewContext } from "../evidence/interface-review-context.js";
 import * as Generation from "../orchestration/generation-receipts.js";
 import { readSpecSnapshot, readMutationSnapshot, readSpecRoutingFact } from "../specgraph/snapshot.js";
 import { readMigrationArtifactSelection } from "../specgraph/model.js";
 import { artifactOwnerKind, directArtifactFacts } from "../specgraph/model-queries.js";
 import type { ProjectInitResult } from "../init/init-manager.js";
+import { buildModelInput, type ModelInputSource } from "../context/sources.js";
 
 class UsageError extends Error {
   readonly code = "USAGE_ERROR";
@@ -36,7 +38,8 @@ class UsageError extends Error {
 const nonemptyString = z.string().refine((value) => value.trim().length > 0, "字符串不能为空");
 const versionName = z.string().regex(/^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/, "版本名须为vMAJOR.MINOR");
 const selectedVersionName = z.union([versionName, z.literal("baseline")]);
-const contentMode = z.enum(["inline", "references"]);
+const inlineContentMode = z.enum(["inline", "references"]);
+const contentMode = z.enum(["inline", "references", "model"]);
 const noInput = z.object({}).strict();
 const versionInput = z.object({ version: versionName }).strict();
 const optionalVersionInput = z.object({ version: versionName.optional() }).strict();
@@ -78,7 +81,7 @@ const prepareInput = z.object({
   tddRootId: nonemptyString,
   version: selectedVersionName.optional(),
   output: z.enum(["memory", "file"]).optional(),
-  contentMode: contentMode.optional(),
+  contentMode: inlineContentMode.optional(),
 }).strict();
 const graphInput = z.object({
   target: nonemptyString,
@@ -194,7 +197,7 @@ const layerRevertInput = noInput;
 const versionMutationInput = versionInput;
 const versionCreateInput = versionInput.extend({ migration: z.object({ protocol: z.literal("spec-migration/1"), baselineFingerprint: digest }).strict().optional() });
 const versionInspectInput = versionInput.extend({ includeReviewContext: z.boolean().optional() });
-const fsdConfirmInput = z.object({ reviewContext: z.boolean().optional(), review: z.unknown().optional() }).strict();
+const fsdConfirmInput = z.object({ reviewContext: z.boolean().optional(), contentMode: z.literal("model").optional(), review: z.unknown().optional() }).strict();
 const rollbackIds = z.array(nonemptyString).min(1).refine((ids) => new Set(ids).size === ids.length, "回退属主ID须唯一");
 const rollback = z.union([
   z.object({ kind: z.literal("version") }).strict(),
@@ -215,7 +218,7 @@ const acceptancePlan = z.object({ protocol: z.literal("spec-evolution/1"),
   version: z.union([versionName, z.literal("current")]), runs: z.array(acceptanceRun).min(1),
 }).strict();
 const acceptanceInput = commandInput.extend({ plan: acceptancePlan.optional() });
-const controlledPrepareFields = { ...prepareInput.omit({ tddRootId: true }).shape, artifactAction: z.literal("delete").optional() };
+const controlledPrepareFields = { ...prepareInput.omit({ tddRootId: true }).shape, contentMode: contentMode.optional(), artifactAction: z.literal("delete").optional() };
 const controlledPrepareInput = z.union([
   z.object({ ...controlledPrepareFields, tddRootId: nonemptyString }).strict(),
   z.object({ ...controlledPrepareFields, ownerChunkId: nonemptyString }).strict(),
@@ -1319,6 +1322,58 @@ function referencedDiscussion(identity: Omit<Public.ReferencedDiscussion, "mode"
   return { ...identity, mode: "discussion-context-references", texts, background_refs, evolution };
 }
 
+function modelCarrier(sources: readonly ModelInputSource[]) {
+  for (const source of sources) {
+    if (source.text !== null && Buffer.from(source.text, "utf8").toString("utf8") !== source.text) {
+      return rejected("SOURCE_INVALID", "Model source contains invalid UTF-8: " + source.id);
+    }
+  }
+  return buildModelInput(sources);
+}
+
+function modelDiscussion(identity: Omit<Public.ReferencedDiscussion, "mode" | "texts" | "background_refs" | "evolution">,
+  context: Public.EvolutionContext, testArtifact: Layers.Discussion["input"]["testArtifact"]) {
+  const inputs: ModelInputSource[] = [];
+  const add = (source: ModelInputSource): number => inputs.push(source) - 1;
+  const { sources, upstream_changes, migration, ...facts } = context;
+  add({ id: "original-request", view: "current", roles: ["user-request"], text: context.original_request, preserveWhole: true });
+  const projectedSources = sources.map(({ content, ...source }) => ({ ...source,
+    content_ref: add({ id: source.id, view: source.view, roles: source.roles, text: content,
+      preserveWhole: source.view === "current" && source.roles.includes("target") && source.projection === "document" }),
+  }));
+  const upstream = upstream_changes?.map(({ before, after, ...change }) => ({ ...change,
+    before_ref: before === null ? null : add({ id: change.source_id, view: "before", roles: ["upstream-change"], text: before }),
+    after_ref: after === null ? null : add({ id: change.source_id, view: "current", roles: ["upstream-change"], text: after }),
+  }));
+  const migrationProjection = migration === undefined ? undefined : (() => {
+    const { sources, artifact_sources, ...rest } = migration;
+    return { ...rest,
+      sources: sources.map(({ content, ...source }) => ({ ...source,
+        content_ref: add({ id: source.id, view: "before", roles: ["migration-source"], text: content }),
+      })),
+      ...(artifact_sources === undefined ? {} : { artifact_sources: artifact_sources.map(({ content, ...artifact }) => ({ ...artifact,
+        content_ref: add({ id: artifact.path, view: "before", roles: ["migration-artifact"], text: content, preserveWhole: true }),
+      })) }),
+    };
+  })();
+  const test = testArtifact === undefined ? undefined : (() => {
+    if (testArtifact.state === "unreadable") return rejected("READ_FAILED", testArtifact.issue.message);
+    const { target, state } = testArtifact;
+    if (state === "absent") {
+      add({ id: target, view: "current", roles: ["current-test-artifact"], text: null });
+      return { target, state };
+    }
+    return { target, state, sha256: testArtifact.sha256,
+      content_ref: add({ id: target, view: "current", roles: ["current-test-artifact"], text: testArtifact.content, preserveWhole: true }) };
+  })();
+  const model_input = modelCarrier(inputs);
+  return { ...identity, mode: "discussion-context-model" as const, model_input, evolution: { ...facts,
+    sources: projectedSources, ...(upstream === undefined ? {} : { upstream_changes: upstream }),
+    ...(migrationProjection === undefined ? {} : { migration: migrationProjection }),
+    ...(test === undefined ? {} : { test_artifact: test }),
+  } };
+}
+
 async function projectInitProjection(result: ProjectInitResult, status: "fresh" | "existing"): Promise<Public.InitResult> {
   const snapshot = take(await readSpecSnapshot({ project: result.context, version: { kind: "baseline" } }));
   const files: Record<string, string> = {};
@@ -1435,6 +1490,10 @@ async function runControlledOperation(cwd: string, operation: string, input: unk
     }
   }
   if (!controlled) {
+    if (operation === "delivery.prepare" && (parsed as z.output<typeof controlledPrepareInput>).contentMode === "model") {
+      legacyGenerationVersion(root, (parsed as z.output<typeof controlledPrepareInput>).version);
+      return rejected("USAGE_ERROR", "The model delivery mode requires a Node specification graph");
+    }
     if ((operation === "delivery.prepare" || operation === "generation.status") && "ownerChunkId" in parsed) {
       if (operation === "delivery.prepare") legacyGenerationVersion(root, (parsed as Public.DeliveryPrepareInput).version);
       return rejected("USAGE_ERROR", "ownerChunkId requires a Node specification graph");
@@ -1525,12 +1584,15 @@ async function runControlledOperation(cwd: string, operation: string, input: unk
         : context.working.state.pending.filter((issue) => issue.code === "IMPACT_PENDING");
       const evolutionContext = discussionProjection(context, discussion, pending, id,
         evolving.includeChunkIds ?? [], evolving.includeArtifactPaths);
+      const identity = { version: context.header.version, layer, id, parent: "parent" in scope ? scope.parent ?? null : null,
+        context_token: discussion.contextToken };
+      const testArtifact = discussion.input.testArtifact;
+      if (evolving.contentMode === "model") return modelDiscussion(identity, evolutionContext, testArtifact);
       const background: string[] = [];
       for (const item of discussion.input.items) {
         if (background.length > 0) background.push("\n\n");
         background.push(item.content);
       }
-      const testArtifact = discussion.input.testArtifact;
       if (testArtifact?.state === "loaded") {
         background.push("\n\n## 现行测试文件\n\n", testArtifact.target, "\n\n", testArtifact.content);
       }
@@ -1538,8 +1600,6 @@ async function runControlledOperation(cwd: string, operation: string, input: unk
       if (artifactSources !== undefined) {
         background.push("\n\n## 原制品来源\n\n", JSON.stringify(artifactSources, null, 2));
       }
-      const identity = { version: context.header.version, layer, id, parent: "parent" in scope ? scope.parent ?? null : null,
-        context_token: discussion.contextToken };
       if (evolving.contentMode === "references") return referencedDiscussion(identity, background, evolutionContext);
       return { ...identity, mode: "discussion-context", background: background.join(""),
         evolution: evolutionContext } satisfies Public.EvolutionDiscussionResult;
@@ -1637,6 +1697,9 @@ function controlledInput(operation: string, input: unknown): object {
     case "fsd.confirm": {
       const value = parseInput(fsdConfirmInput, input, true);
       if (value.reviewContext === true && Object.hasOwn(value, "review")) throw new UsageError("reviewContext与review互斥");
+      if (Object.hasOwn(value, "contentMode") && (value.contentMode !== "model" || value.reviewContext !== true)) {
+        throw new UsageError("contentMode:model仅允许读取FSD审阅上下文");
+      }
       return value;
     }
     case "prd.revert": case "fsd.revert": case "tdd.revert": return parseInput(layerRevertInput, input, true);
@@ -1842,7 +1905,7 @@ async function runControlledDomainOperation(project: Protocol.ProjectContext, ac
     if (layer === "fsd" && value.reviewContext === true) {
       const state = take(await Lifecycle.readVersionSnapshot({ project, includeReviewContext: true }));
       if (state.interfaceReviewContext === undefined) return rejected("SOURCE_MISSING", "Owner has no complete interface-review context");
-      return state.interfaceReviewContext;
+      return value.contentMode === "model" ? modelInterfaceReviewContext(state.interfaceReviewContext) : state.interfaceReviewContext;
     }
     execution.effectsPossible = true;
     const result = take(await Layers.confirmLayer({ project, layer,
@@ -1867,9 +1930,9 @@ async function runControlledDomainOperation(project: Protocol.ProjectContext, ac
   if (operation === "delivery.prepare" || operation === "generation.registerReceipt") {
     const owner = await import("../versioning/generation.js");
     if (operation === "delivery.prepare") {
-      const value = parsed as Public.DeliveryPrepareInput;
-      const requestedOwner = value.tddRootId ?? value.ownerChunkId;
-      if (value.tddRootId !== undefined && isLegalChunkId(value.tddRootId) &&
+      const value = parsed as z.output<typeof controlledPrepareInput>;
+      const requestedOwner = "tddRootId" in value ? value.tddRootId : value.ownerChunkId;
+      if ("tddRootId" in value && isLegalChunkId(value.tddRootId) &&
           (!value.tddRootId.startsWith("[TDD]-") || value.tddRootId.includes(":"))) {
         throw new UsageError("tddRootId须选择真实TDD根");
       }
@@ -1884,7 +1947,7 @@ async function runControlledDomainOperation(project: Protocol.ProjectContext, ac
           if (value.artifactAction !== "delete" && await hasStagedGenerationDeletion(project, value.version, requestedOwner)) {
             return rejected("ARTIFACT_ACTION_REQUIRED", "Retiring artifact requires the delete action: " + requestedOwner);
           }
-          if (value.tddRootId !== undefined) return rejected("TDD_NOT_FOUND", prepared.error);
+          if ("tddRootId" in value) return rejected("TDD_NOT_FOUND", prepared.error);
           return rejected("MISSING_ENDPOINT", prepared.error);
         }
       }
@@ -1898,9 +1961,23 @@ async function runControlledDomainOperation(project: Protocol.ProjectContext, ac
         target_file: delivery.record.target, source_file: sourceFile, generation_token: delivery.token,
         ...(delivery.record.artifactAction === "delete" ? { artifact_action: "delete", before_artifact_sha256: delivery.record.beforeArtifactSha256 } : {}) };
       if (delivery.output === "file") return { ...metadata, bundle_path: delivery.path };
+      const target_state = delivery.record.beforeArtifactSha256 === null ? "absent" : "loaded";
+      if (value.contentMode === "model") {
+        let carrier: unknown = delivery.content;
+        if (typeof carrier === "string") {
+          try { carrier = JSON.parse(carrier); }
+          catch { return rejected("SOURCE_INVALID", "Generation model carrier is not valid JSON"); }
+        }
+        if (carrier === null || typeof carrier !== "object" || !("mode" in carrier) || carrier.mode !== "model-input") {
+          return rejected("SOURCE_INVALID", "Generation owner did not return the requested model carrier");
+        }
+        return { ...metadata, model_input: carrier, target_state };
+      }
+      if (typeof delivery.content !== "string" && delivery.content.mode !== "generation-content-references") {
+        return rejected("SOURCE_INVALID", "Generation owner returned an unexpected content representation");
+      }
       const content = typeof delivery.content === "string" ? delivery.content
         : (await import("../new-model/codegen.js")).encodeGenerationContentReferences(delivery.content).toString("utf8");
-      const target_state = delivery.record.beforeArtifactSha256 === null ? "absent" : "loaded";
       return { ...metadata, content, target_state } satisfies Public.MemoryDelivery;
     }
     const value = parsed as Public.GenerationReceiptInput;

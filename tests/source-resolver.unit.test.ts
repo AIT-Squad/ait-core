@@ -3176,7 +3176,16 @@ const DIRECT_UNCHANGED = `${PRD_ROOT}:unchanged`;
 
 const DIRECT_ADDED = `${PRD_ROOT}:added`;
 
-function directContextFixture(childTestBody = PRIVATE_CHILD_TEST_BODY) {
+const DIRECT_PROVIDER_MODULE = `${DIRECT_LEAF}-provider`;
+
+const DIRECT_PROVIDER_WORK = `${DIRECT_PROVIDER_MODULE}:work`;
+
+const DIRECT_PROVIDER_VALUE = "#### `ProviderValue`\nexport type ProviderValue = { value: string };\n";
+
+function directContextFixture(childTestBody = PRIVATE_CHILD_TEST_BODY, options: {
+  mixed?: boolean;
+  publicContract?: { exposure: string; definition: string; symbol: string };
+} = {}) {
   const version = DIRECT_CONTEXT_VERSION;
   const project = defaultProject();
   const suppliedChunk = (id: string, layer: Protocol.Layer, containingChunk: string | null,
@@ -3196,8 +3205,11 @@ function directContextFixture(childTestBody = PRIVATE_CHILD_TEST_BODY) {
       ...responsibilities.map(([id, body]) => suppliedChunk(id, "fsd", root, "responsibility", body)),
       suppliedChunk(`${root}:TEST`, "fsd", root, "test", testBody),
     ]);
+  const publicExposure = options.publicContract?.exposure ?? DIRECT_PUBLIC_DECLARATION;
+  const providerInterface = options.mixed ? "export function provideValue(): ProviderValue;\n" : DIRECT_PROVIDER_DECLARATION;
+  const providerParent = options.mixed ? DIRECT_PROVIDER_WORK : DIRECT_PROVIDER;
   const top = moduleFile(FSD_ROOT, "Top FSD navigation root body.\n", [
-    [DIRECT_TOP_PARENT, `Top concrete processing responsibility.\n### 对外接口\n${DIRECT_PUBLIC_DECLARATION}`],
+    [DIRECT_TOP_PARENT, `Top concrete processing responsibility.\n### 对外接口\n${publicExposure}`],
     [DIRECT_PUBLIC_TYPES, `Internal notes for the shared type.\n### 对外接口\n${DIRECT_TYPE_DECLARATION}`],
     [DIRECT_PEER, `Sibling provider implementation details.\n### 对外接口\n${DIRECT_PEER_DECLARATION}`],
   ]);
@@ -3205,9 +3217,13 @@ function directContextFixture(childTestBody = PRIVATE_CHILD_TEST_BODY) {
     [DIRECT_MIDDLE_PARENT, `Middle concrete boundary responsibility.\n### 对外接口\n${DIRECT_LEAF_DECLARATION}`],
   ]);
   const leaf = moduleFile(DIRECT_LEAF, "Leaf FSD tested root body.\n", [
-    [DIRECT_WORK, `${PRIVATE_LEAF_IMPLEMENTATION}\n### 对外接口\nexport function consumeValue(): string;\n`],
-    [DIRECT_PROVIDER, `Leaf provider responsibility.\n### 对外接口\n${DIRECT_PROVIDER_DECLARATION}`],
+    [DIRECT_WORK, `${PRIVATE_LEAF_IMPLEMENTATION}\n### 对外接口\n${options.publicContract?.definition ?? "export function consumeValue(): string;\n"}`],
+    [DIRECT_PROVIDER, `Leaf provider responsibility.\n### 对外接口\n${providerInterface}`],
   ], childTestBody);
+  const providerModule = options.mixed ? moduleFile(DIRECT_PROVIDER_MODULE, "Provider child navigation root body.\n", [
+    [DIRECT_PROVIDER_WORK, `Provider private implementation.\n### 对外接口\n${DIRECT_PROVIDER_VALUE}`],
+  ]) : undefined;
+  const providerModuleTest = `${DIRECT_PROVIDER_MODULE}:TEST`;
   const implementation = fixtureDocument(CONSUMER_TDD_FILE, version, "# File design 完整\r\n", [
     suppliedChunk(CONSUMER_TDD, "tdd", null, "root", "File implementation design root body.\n"),
     suppliedChunk(`${CONSUMER_TDD}:internal`, "tdd", CONSUMER_TDD, "responsibility", "Consume the declared provider.\n"),
@@ -3230,7 +3246,8 @@ function directContextFixture(childTestBody = PRIVATE_CHILD_TEST_BODY) {
     { src: DIRECT_MIDDLE_PARENT, dst: DIRECT_LEAF, rel: "decomposes" },
     { src: DIRECT_TOP_PARENT, dst: DIRECT_PEER, rel: "depends_on" },
     details,
-    { src: DIRECT_PROVIDER, dst: providerRoot, rel: "details" },
+    { src: providerParent, dst: providerRoot, rel: "details" },
+    ...(providerModule === undefined ? [] : [{ src: DIRECT_PROVIDER, dst: DIRECT_PROVIDER_MODULE, rel: "decomposes" as const }]),
     uses,
   ];
   const moduleCoverage = (test: string, subjects: string[], childTests: string[], unitTargets: string[] = []): Specs.TestCoverage =>
@@ -3239,7 +3256,7 @@ function directContextFixture(childTestBody = PRIVATE_CHILD_TEST_BODY) {
     ({ test, kind: "unit", subjects: [subject], childTests: [], unitTargets: [], testTdds: [], requiredRuns: [{ id: `${test}_run`, scenario: null }] });
   const makeSnapshot = (requirements: FixtureDocument) => snapshotFromParts({
     graphSchema: "ait-specgraph/2", project, version, edges,
-    documents: [requirements, top, middle, leaf, implementation, provider],
+    documents: [requirements, top, middle, leaf, implementation, provider, ...(providerModule === undefined ? [] : [providerModule])],
     artifacts: [
       { owner: ROOT_TEST, target: "tests/direct-product.test.ts" },
       { owner: DIRECT_PARENT_TEST, target: "tests/direct-processing.test.ts" },
@@ -3248,27 +3265,33 @@ function directContextFixture(childTestBody = PRIVATE_CHILD_TEST_BODY) {
       { owner: DIRECT_UNIT_TEST, target: unitPath },
       { owner: providerRoot, target: "src/direct-provider.ts" },
       { owner: providerTest, target: "tests/direct-provider.test.ts" },
+      ...(providerModule === undefined ? [] : [{ owner: providerModuleTest, target: "tests/direct-provider-module.test.ts" }]),
     ],
     testCoverage: [
       moduleCoverage(ROOT_TEST, [DIRECT_TOP_PARENT, DIRECT_PUBLIC_TYPES, DIRECT_PEER], [DIRECT_PARENT_TEST]),
       moduleCoverage(DIRECT_PARENT_TEST, [DIRECT_MIDDLE_PARENT], [DIRECT_MODULE_TEST]),
-      moduleCoverage(DIRECT_MODULE_TEST, [DIRECT_WORK, DIRECT_PROVIDER], [], [DIRECT_UNIT_TEST, providerTest]),
+      moduleCoverage(DIRECT_MODULE_TEST, [DIRECT_WORK, DIRECT_PROVIDER],
+        providerModule === undefined ? [] : [providerModuleTest],
+        providerModule === undefined ? [DIRECT_UNIT_TEST, providerTest] : [DIRECT_UNIT_TEST]),
+      ...(providerModule === undefined ? [] : [moduleCoverage(providerModuleTest, [DIRECT_PROVIDER_WORK], [], [providerTest])]),
       unitCoverage(DIRECT_UNIT_TEST, CONSUMER_TDD),
       unitCoverage(providerTest, providerRoot),
     ],
     interfaceExports: [
-      { boundary: DIRECT_PROVIDER, definition: DIRECT_PROVIDER, implementation: DIRECT_PROVIDER,
-        symbol: "provideValue", contractSha256: sha256(DIRECT_PROVIDER_DECLARATION) },
+      { boundary: DIRECT_PROVIDER, definition: DIRECT_PROVIDER, implementation: providerParent,
+        symbol: "provideValue", contractSha256: sha256(providerInterface) },
+      ...(providerModule === undefined ? [] : [{ boundary: DIRECT_PROVIDER, definition: DIRECT_PROVIDER_WORK,
+        implementation: DIRECT_PROVIDER_WORK, symbol: "ProviderValue", contractSha256: sha256(providerInterface) }]),
       { boundary: DIRECT_PEER, definition: DIRECT_PEER, implementation: DIRECT_PEER,
         symbol: "readPeer", contractSha256: sha256(DIRECT_PEER_DECLARATION) },
       { boundary: DIRECT_TOP_PARENT, definition: DIRECT_PUBLIC_TYPES, implementation: DIRECT_PUBLIC_TYPES,
-        symbol: "ProcessingResult", contractSha256: sha256(DIRECT_PUBLIC_DECLARATION) },
+        symbol: "ProcessingResult", contractSha256: sha256(publicExposure) },
       { boundary: DIRECT_TOP_PARENT, definition: DIRECT_WORK, implementation: DIRECT_WORK,
-        symbol: "processValue", contractSha256: sha256(DIRECT_PUBLIC_DECLARATION) },
+        symbol: options.publicContract?.symbol ?? "processValue", contractSha256: sha256(publicExposure) },
     ],
     dependencyUses: [
       { consumer: DIRECT_WORK, provider: DIRECT_PROVIDER, boundaryConsumer: DIRECT_WORK,
-        boundaryProvider: DIRECT_PROVIDER, symbols: ["provideValue"] },
+        boundaryProvider: DIRECT_PROVIDER, symbols: providerModule === undefined ? ["provideValue"] : ["provideValue", "ProviderValue"] },
       { consumer: DIRECT_MIDDLE_PARENT, provider: DIRECT_PEER, boundaryConsumer: DIRECT_TOP_PARENT,
         boundaryProvider: DIRECT_PEER, symbols: ["readPeer"] },
     ],
@@ -3321,6 +3344,191 @@ function captureDirectSources(snapshot: Specs.Snapshot,
 }
 
 describe("unit_source_resolver | direct TEST owner sources", () => {
+  it("reconstructs complete UTF-8 model sources while sharing identical text and retaining changed public clauses", () => {
+    const sharedLine = "共同说明：保留字节 📘  \r\n";
+    const sharedContract = "#### `Processing.Result`\r\n| 公共返回 | 字符串结果 Ω |\r\n";
+    const previousContract = "#### `Processing.processValue`\r\n| 调用条件 | 旧版模式：宽松 |\r\n";
+    const currentContract = "#### `Processing.processValue`\r\n| 调用条件 | 当前模式：严格 |\r\n";
+    const target = "# 当前设计 🧪\r\n" + sharedLine + sharedContract + currentContract;
+    const sources: discussionSources.ModelInputSource[] = [
+      { id: "processing-design", view: "before", roles: ["ancestor"],
+        text: "# 旧版设计\r\n" + sharedLine + sharedContract + previousContract },
+      { id: "processing-design", view: "current", roles: ["target", "test"], text: target },
+      { id: "shared-provider", view: "current", roles: ["dependency", "type"],
+        text: "# 提供方\r\n" + sharedContract + "### 适用范围\r\n只供当前调用。\r\n" },
+      { id: "current-excerpt", view: "current", roles: ["dependency"], text: currentContract },
+      { id: "identical-source", view: "before", roles: ["dependency"], text: sharedContract },
+      { id: "empty", view: "current", roles: ["test"], text: "" },
+      { id: "absent", view: "before", roles: ["test"], text: null },
+    ];
+
+    const model = discussionSources.buildModelInput(sources);
+    const bytes = Buffer.from(model.text, "utf8");
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    expect(model.mode).toBe("model-input");
+    expect(model.sources.map(({ ranges: _ranges, ...source }) => source))
+      .toEqual(sources.map(({ text: _text, ...source }) => source));
+    for (const [index, source] of model.sources.entries()) {
+      const excerpts = source.ranges.map(([start, end]) => {
+        expect(Number.isSafeInteger(start) && Number.isSafeInteger(end)).toBe(true);
+        expect(start).toBeGreaterThanOrEqual(0);
+        expect(end).toBeGreaterThanOrEqual(start);
+        expect(end).toBeLessThanOrEqual(bytes.length);
+        const excerpt = bytes.subarray(start, end);
+        expect(() => decoder.decode(excerpt)).not.toThrow();
+        return excerpt;
+      });
+      expect(Buffer.concat(excerpts), source.id).toEqual(Buffer.from(sources[index]!.text ?? "", "utf8"));
+    }
+    expect(model.sources[1]!.ranges).toHaveLength(1);
+    expect(model.sources[5]!.ranges).toEqual([[expect.any(Number), expect.any(Number)]]);
+    expect(model.sources[5]!.ranges[0]![0]).toBe(model.sources[5]!.ranges[0]![1]);
+    expect(model.sources[6]!.ranges).toEqual([]);
+    expect(model.text).toContain(target);
+    for (const text of [sharedLine, sharedContract, previousContract, currentContract]) {
+      expect(model.text.split(text)).toHaveLength(2);
+    }
+    expect(discussionSources.buildModelInput(sources)).toEqual(model);
+  });
+
+  it("selects direct file design and child module design for different responsibilities in the same FSD", () => {
+    const { current, leaf, provider, uses, details } = directContextFixture(PRIVATE_CHILD_TEST_BODY, { mixed: true });
+    const providerModuleFile = "fsd/" + DIRECT_PROVIDER_MODULE + ".md";
+    const fileScope = { kind: "tdd" as const, file: CONSUMER_TDD_FILE, parent: DIRECT_WORK };
+    const childScope = { kind: "decompose" as const, file: providerModuleFile, parent: DIRECT_PROVIDER, childRoot: DIRECT_PROVIDER_MODULE };
+    const childEdge = { src: DIRECT_PROVIDER, dst: DIRECT_PROVIDER_MODULE, rel: "decomposes" };
+    const confirmed = [
+      { source: DIRECT_WORK, batchId: "work-confirmation", reason: "Direct responsibility confirmed" },
+      { source: DIRECT_PROVIDER, batchId: "provider-confirmation", reason: "Child boundary confirmed" },
+    ];
+    const parser = vi.spyOn(chunkReaders, "parseSpecDocument");
+    try {
+      const tdd = expectOk(discussionSources.selectDiscussionTargets({ snapshot: current, scope: fileScope, confirmed }), "select direct file design");
+      expect(tdd.targets).toEqual([expect.objectContaining({ source: DIRECT_WORK, batchId: "work-confirmation",
+        file: CONSUMER_TDD_FILE, targetChunks: [CONSUMER_TDD], relations: [details],
+        reasons: expect.arrayContaining(["Direct responsibility confirmed", "Confirmed FSD responsibility or TEST details this TDD."]) })]);
+      const child = expectOk(discussionSources.selectDiscussionTargets({ snapshot: current, scope: childScope, confirmed }), "select the sibling's child design");
+      expect(child.targets).toEqual([expect.objectContaining({ source: DIRECT_PROVIDER, batchId: "provider-confirmation",
+        file: providerModuleFile, targetChunks: [DIRECT_PROVIDER_MODULE], relations: [childEdge],
+        reasons: expect.arrayContaining(["Child boundary confirmed", "The selected parent responsibility decomposes into this child FSD."]) })]);
+      expect(discussionSources.selectDiscussionTargets({ snapshot: current, confirmed,
+        scope: { ...fileScope, file: provider.document.file, parent: DIRECT_PROVIDER } }))
+        .toMatchObject({ ok: false, code: "DEPENDENCY_INVALID" });
+      const parent = expectOk(discussionSources.selectDiscussionTargets({ snapshot: current,
+        scope: { kind: "decompose", file: "fsd/" + DIRECT_MIDDLE + ".md", parent: DIRECT_TOP_PARENT, childRoot: DIRECT_MIDDLE },
+        confirmed: [
+          { source: DIRECT_TOP_PARENT, batchId: "processing-confirmation", reason: "Parent responsibility confirmed" },
+          { source: DIRECT_PEER, batchId: "peer-confirmation", reason: "Consumed peer contract confirmed" },
+        ],
+      }), "select the same child from its parent decision and the consumed sibling contract");
+      expect(parent.targets).toHaveLength(2);
+      expect(parent.targets).toEqual(expect.arrayContaining([
+        expect.objectContaining({ source: DIRECT_TOP_PARENT, batchId: "processing-confirmation", targetChunks: [DIRECT_MIDDLE],
+          reasons: expect.arrayContaining(["The selected parent responsibility decomposes into this child FSD."]) }),
+        expect.objectContaining({ source: DIRECT_PEER, batchId: "peer-confirmation", targetChunks: [DIRECT_MIDDLE],
+          reasons: expect.arrayContaining(["The selected parent consumes this confirmed provider in the same FSD file."]) }),
+      ]));
+      const discussionFiles = expectOk(discussionSources.selectDiscussionSourceFiles({ snapshot: current, scope: fileScope,
+        targetChunks: [CONSUMER_TDD] }), "locate source files for the confirmed direct file design");
+      expect(discussionFiles).toEqual([CONSUMER_TDD_FILE, ROOT_FSD_FILE, leaf.document.file, providerModuleFile,
+        "fsd/" + DIRECT_MIDDLE + ".md"].sort());
+
+      const request = { profile: "generation" as const, target: CONSUMER_TDD_FILE, owner: CONSUMER_TDD, prdChanges: [] };
+      const selection = expectOk(resolveSources({ mode: "generation-selection", view: captureDirectSources(current).view,
+        target: request.target, owner: request.owner, prdChanges: request.prdChanges }), "locate generation sections by graph identity");
+      expect(parser).not.toHaveBeenCalled();
+      expect(selection).toEqual({ files: [CONSUMER_TDD_FILE], chunks: [DIRECT_WORK, DIRECT_PROVIDER, DIRECT_PROVIDER_WORK,
+        DIRECT_MIDDLE_PARENT, DIRECT_TOP_PARENT, DIRECT_PEER].sort() });
+      const selected = captureDirectSources(current, selection);
+      const resolver = expectOk(createSourceResolver({ selected }), "bind direct file design and its cross-file type");
+      const indexed = expectOk(resolver.resolve(request), "resolve the selected direct file design");
+      const readText = parser.mock.calls.map(([parsed]) => parsed.content).join("\n");
+      for (const body of ["Top FSD navigation root body.", "Middle FSD tested root body.", "Leaf FSD tested root body.",
+        "Provider child navigation root body."]) {
+        expect(readText).not.toContain(body);
+      }
+      expect(parser.mock.calls.some(([parsed]) => parsed.file === provider.document.file)).toBe(false);
+      const full = expectOk(resolveSources({ ...request, current }), "resolve direct file design from the complete snapshot");
+      expect(indexed.items).toEqual(full.items);
+      expect(indexed.edges).toEqual(full.edges);
+      expectFullSelectedTdd(indexed, current, CONSUMER_TDD_FILE);
+      const type = current.chunks.find(({ id }) => id === DIRECT_PROVIDER_WORK)!;
+      expect(indexed.items).toContainEqual(expect.objectContaining({ view: "current", projection: "public-interface",
+        text: DIRECT_PROVIDER_VALUE, source: type.source, roles: ["type"] }));
+      expect(indexed.edges).toContainEqual({ view: "current", edge: uses });
+      expect(indexed.items.map(({ source }) => source.chunk)).not.toContain(DIRECT_PROVIDER_MODULE);
+      expect(indexed.items.map(({ text }) => text).join("\n")).not.toContain("Provider private implementation.");
+    } finally {
+      parser.mockRestore();
+    }
+  });
+
+  it.each([
+    { signatureRow: "Declaration", symbol: "processValue", title: "Processing.processValue",
+      callable: "export function processValue", parametersRow: "Parameters", resultRow: "Return value", errorsRow: "Errors", behaviorRow: "Behavior" },
+    { signatureRow: "调用签名", symbol: "core.processing.processValue", title: "core.processing.processValue",
+      callable: "core.processing.processValue", parametersRow: "调用与缺省语义", resultRow: "返回语义", errorsRow: "错误与前置条件", behaviorRow: "行为" },
+  ])("resolves the complete public contract at its provider before and after a change to a named clause ($signatureRow)", ({
+    signatureRow, symbol, title, callable, parametersRow, resultRow, errorsRow, behaviorRow,
+  }) => {
+    const heading = "#### `" + title + "`";
+    const shortExposure = "Exposes `" + symbol + "` to callers of this module.\n";
+    const exposure = signatureRow === "调用签名" ? heading + "\n" + shortExposure : shortExposure;
+    const contract = (mode: "trim" | "uppercase", error: string, behavior: string) => [
+      heading,
+      "| Item | Contract |",
+      "| --- | --- |",
+      "| " + signatureRow + " | `" + callable + '(input: string, mode?: "' + mode + '"): ProcessingResult' +
+        (signatureRow === "Declaration" ? ";" : "") + "` |",
+      "| " + parametersRow + ' | `input` is required and must contain text. `mode` defaults to "' + mode + '". |',
+      "| " + resultRow + " | Success returns a `ProcessingResult` with the transformed text in `value`. |",
+      "| " + errorsRow + " | " + error + " |",
+      "| " + behaviorRow + " | " + behavior + " |",
+      "",
+    ].join("\n");
+    const previous = contract("trim", "EMPTY_INPUT means the input contains only whitespace.",
+      "Returns the text with surrounding whitespace removed.");
+    const changed = contract("uppercase", "INVALID_INPUT means the input contains a line break.",
+      "Returns the text converted to uppercase.");
+    const unrelated = "#### `Processing.readStatus`\nStatus-only contract for a different caller.\n";
+    const internal = "### Internal implementation\nInternal cache preparation and retry limits.\n";
+    const snapshotWithContract = (definition: string) => directContextFixture(PRIVATE_CHILD_TEST_BODY, {
+      publicContract: { exposure, definition: definition + unrelated + internal, symbol },
+    }).current;
+    const before = snapshotWithContract(previous);
+    const current = snapshotWithContract(changed);
+    const target = "fsd/" + DIRECT_MIDDLE + ".md";
+    const request = { profile: "generation" as const, target, owner: DIRECT_PARENT_TEST, prdChanges: [] };
+    const capture = (snapshot: Specs.Snapshot) => {
+      const selection = expectOk(resolveSources({ mode: "generation-selection", view: captureDirectSources(snapshot).view,
+        target, owner: request.owner, prdChanges: request.prdChanges }), "select the real provider contract and its type");
+      expect(selection).toEqual({ files: [], chunks: [DIRECT_MIDDLE, DIRECT_PARENT_TEST, DIRECT_TOP_PARENT,
+        DIRECT_PUBLIC_TYPES, DIRECT_WORK].sort() });
+      return captureDirectSources(snapshot, selection);
+    };
+    const resolver = expectOk(createSourceResolver({ selected: capture(current), beforeSelected: capture(before) }), "bind both versions of the selected evidence");
+    const indexed = expectOk(resolver.resolve(request), "resolve the actual provider contract from selected sections");
+    const full = expectOk(resolveSources({ ...request, current, before }), "resolve the actual provider contract from full snapshots");
+    expect(indexed.items).toEqual(full.items);
+    expect(indexed.edges).toEqual(full.edges);
+    for (const [view, snapshot, expected] of [["before", before, previous], ["current", current, changed]] as const) {
+      const provider = snapshot.chunks.find(({ id }) => id === DIRECT_WORK)!;
+      expect(indexed.items.filter((item) => item.view === view && item.source.chunk === DIRECT_WORK)).toEqual([
+        expect.objectContaining({ projection: "public-interface", source: provider.source, roles: ["dependency", "test"], text: expected }),
+      ]);
+      expect(indexed.items).toContainEqual(expect.objectContaining({ view, projection: "public-interface",
+        source: expect.objectContaining({ chunk: DIRECT_TOP_PARENT }), text: exposure }));
+      expect(indexed.items).toContainEqual(expect.objectContaining({ view, projection: "public-interface",
+        source: expect.objectContaining({ chunk: DIRECT_PUBLIC_TYPES }), text: DIRECT_TYPE_DECLARATION, roles: ["type", "test"] }));
+    }
+    const material = expectOk(materializeSources({ bundle: indexed }), "render the public clauses without private sources");
+    expect(material.content).toContain(previous);
+    expect(material.content).toContain(changed);
+    for (const text of [unrelated, internal, PRIVATE_CHILD_TEST_BODY, PRIVATE_LEAF_IMPLEMENTATION, "Leaf FSD tested root body."]) {
+      expect(material.content).not.toContain(text);
+    }
+  });
+
   it("reads the required module or TDD root once while traversing higher FSD roots by identity", () => {
     const fixture = directContextFixture();
     const originalParse = chunkReaders.parseSpecDocument;
@@ -3544,7 +3752,8 @@ describe("unit_source_resolver | direct TEST owner sources", () => {
       view: captureDirectSources(snapshot).view, target: request.target, owner: request.owner, prdChanges: request.prdChanges }),
     "select only the parent module's generation sources");
     const selection = select(fixture.current);
-    expect(selection).toEqual({ files: [], chunks: [DIRECT_MIDDLE, DIRECT_PARENT_TEST, DIRECT_TOP_PARENT, DIRECT_PUBLIC_TYPES].sort() });
+    const expectedItems = [DIRECT_MIDDLE, DIRECT_PARENT_TEST, DIRECT_TOP_PARENT, DIRECT_PUBLIC_TYPES];
+    expect(selection).toEqual({ files: [], chunks: [...expectedItems, DIRECT_WORK].sort() });
     expect(select(changed.current)).toEqual(selection);
 
     const resolve = (snapshot: Specs.Snapshot) => {
@@ -3555,8 +3764,8 @@ describe("unit_source_resolver | direct TEST owner sources", () => {
     const original = resolve(fixture.current);
     const updated = resolve(changed.current);
     const byChunk = new Map(original.items.map((item) => [item.source.chunk, item]));
-    expect([...byChunk.keys()].sort()).toEqual(selection.chunks);
-    expect(original.items).toHaveLength(selection.chunks.length);
+    expect([...byChunk.keys()].sort()).toEqual(expectedItems.sort());
+    expect(original.items).toHaveLength(expectedItems.length);
     for (const id of [DIRECT_MIDDLE, DIRECT_PARENT_TEST]) {
       const chunk = fixture.middle.chunks.find((entry) => entry.id === id)!;
       expect(byChunk.get(id)).toMatchObject({ view: "current", projection: "content", source: chunk.source, text: chunk.content });

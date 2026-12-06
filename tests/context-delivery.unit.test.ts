@@ -13,7 +13,7 @@ import type * as Foundation from "../src/foundation/types.js";
 import type * as Protocol from "../src/protocol/types.js";
 import { buildInterfaceReviewContext, readInterfaceReviewRecords, type InterfaceReviewSubmission } from "../src/evidence/interface-review.js";
 import { applyLayerDecision, confirmLayer, reopenLayer, reviewLayer } from "../src/new-model/model-manager.js";
-import { buildGenerationContext, encodeGenerationContentReferences, type GenerationContentReferences } from "../src/new-model/codegen.js";
+import { buildGenerationContext, encodeGenerationContentReferences, type GenerationContentReferences, type GenerationModelInput } from "../src/new-model/codegen.js";
 import { emptySpecState } from "../src/specgraph/graph-model.js";
 import * as SnapshotReads from "../src/specgraph/snapshot.js";
 import { readMutationSnapshot } from "../src/specgraph/snapshot.js";
@@ -880,6 +880,112 @@ async function confirmedDeliveryFixture({ spec, beforeTddConfirm, includeRepeate
 }
 
 describe("unit_context_delivery | direct TEST generation", () => {
+  it("delivers deterministic model bytes for a real file TEST and distinguishes absent and empty targets", async () => {
+    const { cwd, project, version, snapshot, root, tdd, implementation, unit, providers } =
+      await confirmedDeliveryFixture({ includeRepeatedProviders: true });
+    for (const artifact of [implementation, unit]) {
+      fs.mkdirSync(path.dirname(path.join(cwd, artifact.target)), { recursive: true });
+    }
+    const testedPath = path.join(cwd, implementation.target);
+    const unitPath = path.join(cwd, unit.target);
+    fs.writeFileSync(testedPath, implementation.before, "utf8");
+    const selection = { project, version: version.id, owner: unit.owner };
+    const publishModel = async (output: "memory" | "file" = "memory") => {
+      const result = e3Data(await prepareGeneration({ ...selection, contentMode: "model", output }), "prepare file TEST model input");
+      if (result.mode !== "prepare") throw new Error("Expected model delivery");
+      if (result.delivery.output === "file") trackDirectory(path.dirname(result.delivery.path));
+      return result.delivery;
+    };
+    const targetSource = (carrier: GenerationModelInput) => {
+      const source = carrier.sources.find(({ id }) => id === "Current target artifact: " + unit.target);
+      if (source === undefined) throw new Error("Missing model source for the current TEST target");
+      expect(source).toMatchObject({ view: "current", roles: ["target"] });
+      return source;
+    };
+
+    const absent = await publishModel();
+    if (absent.output !== "memory") throw new Error("Expected memory model delivery");
+    expect(targetSource(absent.content).ranges).toEqual([]);
+    expect(absent.record.beforeArtifactSha256).toBeNull();
+    fs.writeFileSync(unitPath, "", "utf8");
+    const empty = await publishModel();
+    if (empty.output !== "memory") throw new Error("Expected memory model delivery");
+    const emptyRanges = targetSource(empty.content).ranges;
+    expect(emptyRanges).toHaveLength(1);
+    expect(emptyRanges[0]?.[0]).toBe(emptyRanges[0]?.[1]);
+    expect(empty.record.beforeArtifactSha256).toBe(sha256(""));
+    expect(empty.sha256).not.toBe(absent.sha256);
+
+    fs.writeFileSync(unitPath, unit.before, "utf8");
+    const inline = e3Data(await prepareGeneration(selection), "prepare default inline file TEST input");
+    const references = e3Data(await prepareGeneration({ ...selection, contentMode: "references" }), "prepare reference file TEST input");
+    if (inline.mode !== "prepare" || inline.delivery.output !== "memory" ||
+        references.mode !== "prepare" || references.delivery.output !== "memory") throw new Error("Expected both legacy memory forms");
+    expect(inline.delivery.content).toContain(implementation.before);
+    expect(inline.delivery.content).toContain(unit.before);
+    expect(reconstructDeliveryReferences(references.delivery.content)).toEqual(Buffer.from(inline.delivery.content, "utf8"));
+
+    const memory = await publishModel();
+    const file = await publishModel("file");
+    if (memory.output !== "memory" || file.output !== "file") throw new Error("Expected matching memory and file model delivery");
+    const carrier = memory.content;
+    const bytes = fs.readFileSync(file.path);
+    const contextSha256 = sha256(bytes);
+    const identity = { version, owner: unit.owner, ownerFile: tdd, target: unit.target };
+    expect(carrier.mode).toBe("model-input");
+    expect(bytes).toEqual(Buffer.from(JSON.stringify(carrier), "utf8"));
+    expect(path.relative(cwd, file.path).startsWith(".." + path.sep)).toBe(true);
+    for (const delivery of [memory, file]) {
+      expect(delivery).toMatchObject({ bytes: bytes.length, sha256: contextSha256,
+        record: { ...identity, contextSha256, beforeArtifactSha256: sha256(unit.before) } });
+    }
+
+    const text = Buffer.from(carrier.text, "utf8");
+    const restored = carrier.sources.map(({ id, ranges }) => Buffer.concat(ranges.map(([start, end]) => {
+      expect([start, end].every((offset) => Number.isSafeInteger(offset) && offset >= 0 && offset <= text.length &&
+        (offset === text.length || (text[offset]! & 0xc0) !== 0x80)), id).toBe(true);
+      expect(end).toBeGreaterThanOrEqual(start);
+      return text.subarray(start, end);
+    })));
+    const index = JSON.parse(restored[0]!.toString("utf8")) as {
+      items: { sourceNumber: number; source: { chunk: string }; projection: string; textBytes: number; textSha256: string }[];
+    };
+    expect(carrier.sources[0]).toMatchObject({ id: "Generation context", view: "current", roles: ["context"] });
+    expect(index).toMatchObject(identity);
+    for (const { sourceNumber, textBytes, textSha256 } of index.items) {
+      const source = restored[sourceNumber - 1]!;
+      expect(source.length).toBe(textBytes);
+      expect(sha256(source)).toBe(textSha256);
+    }
+    const design = index.items.find(({ source, projection }) => source.chunk === root && projection === "document");
+    const designContent = snapshot.documents.find(({ file }) => file === tdd)?.content;
+    if (design === undefined || designContent === undefined) throw new Error("Missing the complete tested TDD");
+    expect(restored[design.sourceNumber - 1]).toEqual(Buffer.from(designContent, "utf8"));
+    const tested = carrier.sources.findIndex(({ id }) => id === "Current tested artifact: " + implementation.target);
+    expect(carrier.sources[tested]).toMatchObject({ view: "current", roles: ["test"] });
+    expect(restored[tested]).toEqual(fs.readFileSync(testedPath));
+    expect(restored[carrier.sources.indexOf(targetSource(carrier))]).toEqual(fs.readFileSync(unitPath));
+    const providerSources = index.items.filter(({ source, projection }) =>
+      providers.includes(source.chunk) && projection === "public-interface");
+    expect(providerSources.map(({ source }) => source.chunk).sort()).toEqual([...providers].sort());
+    const [firstProvider, secondProvider] = providerSources.map(({ sourceNumber }) => restored[sourceNumber - 1]!);
+    expect(firstProvider?.toString("utf8")).toContain(repeatedProviderContract);
+    expect(firstProvider).toEqual(secondProvider);
+    expect(carrier.text.split(repeatedProviderContract)).toHaveLength(2);
+
+    expect(memory.token).not.toBe(file.token);
+    expect(await resolveGenerationToken({ project, generationToken: memory.token })).toMatchObject({ ok: false, code: "STALE_INPUT" });
+    expect(e3Data(await resolveGenerationToken({ project, generationToken: file.token }), "resolve published model token"))
+      .toMatchObject({ ...identity, deliveryId: file.record.id, contextSha256 });
+    fs.writeFileSync(unitPath, unit.result, "utf8");
+    const registered = e3Data(await completeGeneration({ project, generationToken: file.token, changedFiles: [unit.target] }),
+      "register the actual generated unit TEST");
+    if (registered.mode !== "result") throw new Error("Expected a real generation receipt");
+    expect(registered.receipt).toMatchObject({ ...identity, deliveryId: file.record.id, artifactSha256: sha256(unit.result) });
+    expect(e3Data(await readGenerationRecords({ project, version }), "read the registered model delivery receipt").receipts)
+      .toContainEqual(registered.receipt);
+  }, 120_000);
+
   it("delivers matching memory and file references for the three independent owners", async () => {
     const { cwd, docs, project, version, snapshot, root, tdd, implementation, unit, moduleTest, artifacts,
       criterion, moduleBody, moduleContract, moduleCriterion, implementationResponsibility,

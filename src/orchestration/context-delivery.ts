@@ -16,13 +16,17 @@ import type * as Foundation from "../foundation/types.js";
 import {
   buildGenerationContext,
   buildGenerationContentReferences,
+  buildGenerationModelInput,
   codegenPrepare,
   encodeGenerationContentReferences,
+  encodeGenerationModelInput,
   type ArtifactText,
   type CodegenBundle,
   type ContextRole,
   type GenerationContentReferences,
   type GenerationContext,
+  type GenerationModelInput,
+  type ModelGenerationContext,
   type ReferencedGenerationContext,
 } from "../new-model/codegen.js";
 import type * as Protocol from "../protocol/types.js";
@@ -134,7 +138,7 @@ function renderBundle(root: ProjectRoot, bundle: CodegenBundle): string {
 
 export interface PreparedDelivery {
   schema: "ait-prepared-delivery/2";
-  contentMode?: "references";
+  contentMode?: "references" | "model";
   context: GenerationContext;
   registration: PreparedDeliveryRegistration;
   carrier:
@@ -147,15 +151,20 @@ export interface PreparedDelivery {
   fingerprint: Protocol.Sha256;
 }
 
-type InlinePreparedDelivery = PreparedDelivery & { contentMode?: undefined };
+export type InlinePreparedDelivery = PreparedDelivery & { contentMode?: undefined };
+export type ReferencedPreparedDelivery = PreparedDelivery & { contentMode: "references" };
+export type ModelPreparedDelivery = PreparedDelivery & { contentMode: "model" };
 
-export type ContextDelivery = Exclude<Delivery, { output: "memory" }> |
-  (Omit<Extract<Delivery, { output: "memory" }>, "content"> & { content: string | GenerationContentReferences });
+type DeliveryContent = string | GenerationContentReferences | GenerationModelInput;
+export type ContextDelivery<Content extends DeliveryContent = DeliveryContent> = Exclude<Delivery, { output: "memory" }> |
+  (Omit<Extract<Delivery, { output: "memory" }>, "content"> & { content: Content });
+export type ReferencedContextDelivery = ContextDelivery<GenerationContentReferences>;
+export type ModelContextDelivery = ContextDelivery<GenerationModelInput>;
 
 interface DeliveryPlanOptions {
   output?: "memory" | "file";
   artifactAction?: "write" | "delete";
-  contentMode?: "inline" | "references" | undefined;
+  contentMode?: "inline" | "references" | "model" | undefined;
 }
 
 interface NewPlanInput extends DeliveryPlanOptions {
@@ -362,6 +371,10 @@ function checkedSnapshotContext(input: NewPlanInput, snapshot: Specs.Snapshot,
       ...(specFile === undefined ? {} : { file: specFile }),
     });
   }
+  if (input.contentMode === "model") {
+    const model = buildGenerationModelInput(source);
+    return model.ok ? success(modelRegistrationContext(model.data)) : model;
+  }
   if (input.contentMode !== "references") return built;
   const referenced = buildGenerationContentReferences(source);
   return referenced.ok ? success(referenceRegistrationContext(referenced.data)) : referenced;
@@ -404,6 +417,10 @@ function checkedSelectedContext(input: SelectedPlanInput,
   if (!built.ok) return built;
   if (canonical(built.data) !== canonical(context)) {
     return failure("SOURCE_INVALID", "GenerationContext differs from the selected owner, sources, or target", { file: ownerFile });
+  }
+  if (input.contentMode === "model") {
+    const model = buildGenerationModelInput(source);
+    return model.ok ? success(modelRegistrationContext(model.data)) : model;
   }
   if (input.contentMode !== "references") return built;
   const referenced = buildGenerationContentReferences(source);
@@ -450,6 +467,10 @@ async function readTestedArtifact(
 
 function referenceRegistrationContext(context: ReferencedGenerationContext): GenerationContext {
   return { ...context, content: encodeGenerationContentReferences(context.content).toString("utf8") };
+}
+
+function modelRegistrationContext(context: ModelGenerationContext): GenerationContext {
+  return { ...context, content: encodeGenerationModelInput(context.content).toString("utf8") };
 }
 
 function fileCarrier(
@@ -500,7 +521,8 @@ function preparedFingerprint(value: Omit<PreparedDelivery, "fingerprint">): Prot
 }
 
 function validDeliveryOptions(input: Record<string, unknown>): boolean {
-  return (input.contentMode === undefined || input.contentMode === "inline" || input.contentMode === "references") &&
+  return (input.contentMode === undefined || input.contentMode === "inline" ||
+      input.contentMode === "references" || input.contentMode === "model") &&
     (input.output === undefined || input.output === "memory" || input.output === "file") &&
     (input.artifactAction === undefined || input.artifactAction === "write" || input.artifactAction === "delete");
 }
@@ -516,7 +538,8 @@ async function planPreparedContext(context: GenerationContext, source: { snapsho
   if (!carrier.ok) return carrier;
   const prepared: Omit<PreparedDelivery, "fingerprint"> = {
     schema: "ait-prepared-delivery/2",
-    ...(options.contentMode === "references" ? { contentMode: options.contentMode } : {}),
+    ...(options.contentMode === "references" || options.contentMode === "model"
+      ? { contentMode: options.contentMode } : {}),
     context,
     registration: registration.data,
     carrier: carrier.data,
@@ -525,6 +548,10 @@ async function planPreparedContext(context: GenerationContext, source: { snapsho
 }
 
 /** Assemble one carrier from the confirmed artifact and the current source selection. */
+export function planDeliveryFromArtifact(input: ArtifactDeliveryPlanInput & { contentMode?: "inline" | undefined }): Protocol.AsyncResult<InlinePreparedDelivery>;
+export function planDeliveryFromArtifact(input: ArtifactDeliveryPlanInput & { contentMode: "references" }): Protocol.AsyncResult<ReferencedPreparedDelivery>;
+export function planDeliveryFromArtifact(input: ArtifactDeliveryPlanInput & { contentMode: "model" }): Protocol.AsyncResult<ModelPreparedDelivery>;
+export function planDeliveryFromArtifact(input: ArtifactDeliveryPlanInput): Protocol.AsyncResult<PreparedDelivery>;
 export async function planDeliveryFromArtifact(input: ArtifactDeliveryPlanInput): Protocol.AsyncResult<PreparedDelivery> {
   try {
     const object = plainRecord(input);
@@ -558,6 +585,10 @@ export async function planDeliveryFromArtifact(input: ArtifactDeliveryPlanInput)
       ...(prdChanges === undefined ? {} : { prdChanges }),
       ...(selectedSources === undefined ? {} : { selectedSources }),
     };
+    if (input.contentMode === "model") {
+      const model = buildGenerationModelInput(source);
+      return model.ok ? await planPreparedContext(modelRegistrationContext(model.data), { snapshot: snapshot.data }, input) : model;
+    }
     if (input.contentMode !== "references") {
       const context = buildGenerationContext(source);
       return context.ok ? await planPreparedContext(context.data, { snapshot: snapshot.data }, input) : context;
@@ -571,6 +602,8 @@ export async function planDeliveryFromArtifact(input: ArtifactDeliveryPlanInput)
 }
 
 export function planDelivery(input: (NewPlanInput | SelectedPlanInput) & { contentMode?: "inline" | undefined }): Protocol.AsyncResult<InlinePreparedDelivery>;
+export function planDelivery(input: (NewPlanInput | SelectedPlanInput) & { contentMode: "references" }): Protocol.AsyncResult<ReferencedPreparedDelivery>;
+export function planDelivery(input: (NewPlanInput | SelectedPlanInput) & { contentMode: "model" }): Protocol.AsyncResult<ModelPreparedDelivery>;
 export function planDelivery(input: NewPlanInput | SelectedPlanInput): Protocol.AsyncResult<PreparedDelivery>;
 export async function planDelivery(input: NewPlanInput | SelectedPlanInput): Protocol.AsyncResult<PreparedDelivery> {
   try {
@@ -614,7 +647,7 @@ function checkedPrepared(value: unknown): Protocol.Result<PreparedDelivery> {
   const object = plainRecord(value);
   if (object === null ||
       !exactKeys(object, ["schema", "context", "registration", "carrier", "fingerprint"], ["contentMode"]) ||
-      (object.contentMode !== undefined && object.contentMode !== "references") ||
+      (object.contentMode !== undefined && object.contentMode !== "references" && object.contentMode !== "model") ||
       object.schema !== "ait-prepared-delivery/2" || typeof object.fingerprint !== "string" ||
       plainRecord(object.context) === null || plainRecord(object.registration) === null ||
       plainRecord(object.carrier) === null) {
@@ -685,6 +718,37 @@ function checkedPrepared(value: unknown): Protocol.Result<PreparedDelivery> {
     return failure("SOURCE_INVALID", "PreparedDelivery is invalid: " + String(error));
   }
   return success(prepared);
+}
+
+function checkedModelContent(encoded: string): Protocol.Result<GenerationModelInput> {
+  const model = plainRecord(JSON.parse(encoded));
+  if (model === null || !exactKeys(model, ["mode", "text", "sources"]) ||
+      model.mode !== "model-input" || typeof model.text !== "string" || !Array.isArray(model.sources)) {
+    return failure("SOURCE_INVALID", "Prepared model carrier is invalid");
+  }
+  const text = Buffer.from(model.text, "utf8");
+  const isBoundary = (offset: number): boolean => offset === text.length || (text[offset]! & 0xc0) !== 0x80;
+  const roles = new Set(["requirement", "ancestor", "target", "dependency", "type", "test", "context"]);
+  for (const value of model.sources) {
+    const source = plainRecord(value);
+    if (source === null || !exactKeys(source, ["id", "view", "roles", "ranges"]) ||
+        typeof source.id !== "string" || source.id.length === 0 ||
+        (source.view !== "before" && source.view !== "current") ||
+        !Array.isArray(source.roles) || !source.roles.every((role) => roles.has(role)) ||
+        !Array.isArray(source.ranges) || !source.ranges.every((range) => {
+          if (!Array.isArray(range) || range.length !== 2) return false;
+          const [start, end] = range;
+          return Number.isSafeInteger(start) && Number.isSafeInteger(end) &&
+            0 <= start && start <= end && end <= text.length && isBoundary(start) && isBoundary(end);
+        })) {
+      return failure("SOURCE_INVALID", "Prepared model source ranges or identity are invalid");
+    }
+  }
+  const content = model as unknown as GenerationModelInput;
+  if (encodeGenerationModelInput(content).toString("utf8") !== encoded) {
+    return failure("SOURCE_INVALID", "Prepared model carrier differs from its exact UTF-8 JSON");
+  }
+  return success(content);
 }
 
 type FileDeliveryCarrier = Extract<PreparedDelivery["carrier"], { output: "file" }>;
@@ -809,7 +873,7 @@ async function executePreparedDelivery(input: NewPrepareInput): Protocol.AsyncRe
   const parsed = checkedPrepared(object.prepared);
   if (!parsed.ok) return parsed;
   const prepared = parsed.data;
-  let memoryContent: string | GenerationContentReferences = prepared.context.content;
+  let memoryContent: string | GenerationContentReferences | GenerationModelInput = prepared.context.content;
   try {
     const registration = prepared.registration;
     if (registration.version.kind === "version") {
@@ -825,7 +889,11 @@ async function executePreparedDelivery(input: NewPrepareInput): Protocol.AsyncRe
     }
     const valid = await revalidatePreparedDelivery(prepared);
     if (!valid.ok) return valid;
-    if (prepared.contentMode === "references" && prepared.carrier.output === "memory") {
+    if (prepared.contentMode === "model") {
+      const model = checkedModelContent(prepared.context.content);
+      if (!model.ok) return model;
+      memoryContent = model.data;
+    } else if (prepared.contentMode === "references" && prepared.carrier.output === "memory") {
       const content = JSON.parse(prepared.context.content) as GenerationContentReferences;
       if (content.mode !== "generation-content-references" || !Array.isArray(content.texts) || !Array.isArray(content.content_refs)) {
         return failure("SOURCE_INVALID", "Prepared reference carrier is invalid");
@@ -946,6 +1014,8 @@ function legacyPrepareDelivery(
 }
 
 export function prepareDelivery(input: { prepared: InlinePreparedDelivery }): Protocol.AsyncResult<Delivery>;
+export function prepareDelivery(input: { prepared: ReferencedPreparedDelivery }): Protocol.AsyncResult<ReferencedContextDelivery>;
+export function prepareDelivery(input: { prepared: ModelPreparedDelivery }): Protocol.AsyncResult<ModelContextDelivery>;
 export function prepareDelivery(input: NewPrepareInput): Protocol.AsyncResult<ContextDelivery>;
 export function prepareDelivery(
   root: ProjectRoot,

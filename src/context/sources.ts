@@ -14,6 +14,7 @@ import type { GenerationReadSelection, IndexedView, RetirementSource, SelectedGe
 import {
   createChunkReader,
   parseSpecDocument,
+  readNamedContractSections,
   type ChunkReader,
 } from "../doc-model/chunk-parser.js";
 import type { Scope } from "../new-model/codegen.js";
@@ -133,6 +134,249 @@ export interface Materialized {
   content: string;
   bytes: number;
   sha256: Protocol.Sha256;
+}
+
+export interface ModelInputSource<Role extends string = string> {
+  id: string;
+  view: SourceView;
+  roles: readonly Role[];
+  text: string | null;
+  preserveWhole?: boolean;
+}
+
+export interface ModelInput<Role extends string = string> {
+  mode: "model-input";
+  text: string;
+  sources: { id: string; view: SourceView; roles: Role[]; ranges: [startByte: number, endByte: number][] }[];
+}
+
+interface ModelInputPiece {
+  source: number;
+  sourceStart: number;
+  content: Buffer;
+  outputStart: number;
+}
+
+type ModelInputPieceRange = { piece: ModelInputPiece; start: number; end: number };
+
+interface ModelInputPlan {
+  index: number;
+  content: Buffer;
+  parts: { sourceStart: number; range: ModelInputPieceRange }[];
+  emptyAt: number;
+}
+
+/** Locate an exact interval in a source whose lines may already be shared. */
+function modelInputSlice(plan: ModelInputPlan, start: number, end: number): ModelInputPieceRange[] {
+  const parts = plan.parts;
+  let low = 0;
+  let high = parts.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    const { sourceStart, range } = parts[mid]!;
+    if (sourceStart + range.end - range.start <= start) low = mid + 1;
+    else high = mid;
+  }
+  const ranges: ModelInputPieceRange[] = [];
+  for (let i = low; i < parts.length; i += 1) {
+    const { sourceStart, range } = parts[i]!;
+    if (sourceStart >= end) break;
+    ranges.push({ piece: range.piece, start: range.start + Math.max(0, start - sourceStart),
+      end: Math.min(range.end, range.start + end - sourceStart) });
+  }
+  return ranges;
+}
+
+function appendModelInputParts(plan: ModelInputPlan, sourceStart: number, ranges: readonly ModelInputPieceRange[]): void {
+  for (const range of ranges) {
+    const previous = plan.parts.at(-1);
+    if (previous?.range.piece === range.piece && previous.range.end === range.start) {
+      previous.range.end = range.end;
+    } else {
+      plan.parts.push({ sourceStart, range: { ...range } });
+    }
+    sourceStart += range.end - range.start;
+  }
+}
+
+function* modelInputLines(content: Buffer): Iterable<{ start: number; end: number; text: string }> {
+  let start = 0;
+  for (let i = 0; i < content.length; i += 1) {
+    const byte = content[i];
+    if (byte !== 10 && byte !== 13) continue;
+    if (byte === 13 && content[i + 1] === 10) i += 1;
+    const end = i + 1;
+    yield { start, end, text: content.toString("utf8", start, end) };
+    start = end;
+  }
+  if (start < content.length) yield { start, end: content.length, text: content.toString("utf8", start) };
+}
+
+/** Construct the model text once and retain ordered, byte-exact provenance for each input. */
+export function buildModelInput<Role extends string>(input: readonly ModelInputSource<Role>[]): ModelInput<Role> {
+  const plans = input.map((source, index): ModelInputPlan => {
+    if (source.text !== null && hasUnpairedSurrogate(source.text)) {
+      throw new TypeError(`Model source ${source.id} is not valid UTF-8 text.`);
+    }
+    return { index, content: Buffer.from(source.text ?? "", "utf8"), parts: [], emptyAt: 0 };
+  });
+  const presentationPriority = (plan: ModelInputPlan): number => {
+    const source = input[plan.index]!;
+    if (source.preserveWhole === false || (source.preserveWhole !== true &&
+      (source.view !== "current" || !source.roles.some((role) => role === "target")))) return 2;
+    return source.view === "current" ? 0 : 1;
+  };
+  const planned: ModelInputPlan[] = [];
+  const whole = new Map<string, ModelInputPlan>();
+  const clauses = new Map<string, ModelInputPieceRange[]>();
+  const linesByView = { before: new Map<string, Map<string, ModelInputPieceRange[]>>(),
+    current: new Map<string, Map<string, ModelInputPieceRange[]>>() };
+  const opposite = { before: "current", current: "before" } as const;
+  const order = [...plans].sort((a, b) => presentationPriority(a) - presentationPriority(b) ||
+    b.content.length - a.content.length || Number(input[b.index]!.view === "current") - Number(input[a.index]!.view === "current"));
+  const hasOppositeView = new Set(input.map(({ id, view }) => JSON.stringify([id, view])));
+  for (const plan of order) {
+    const { id, view, text } = input[plan.index]!;
+    const preserveWhole = presentationPriority(plan) < 2;
+    if (text === null || text.length === 0) continue;
+    const earlier = whole.get(text);
+    if (earlier !== undefined) {
+      appendModelInputParts(plan, 0, modelInputSlice(earlier, 0, plan.content.length));
+      continue;
+    }
+    let contained = false;
+    for (const candidate of planned) {
+      if (candidate.content.length <= plan.content.length) continue;
+      const start = candidate.content.indexOf(plan.content);
+      if (start < 0) continue;
+      const ranges = modelInputSlice(candidate, start, start + plan.content.length);
+      if (preserveWhole && ranges.length !== 1) continue;
+      appendModelInputParts(plan, 0, ranges);
+      contained = true;
+      break;
+    }
+
+    const parsed = readNamedContractSections(text);
+    if (!parsed.ok) throw new TypeError(parsed.error);
+    const sections = parsed.data;
+    const sectionKeys = sections.map(({ symbol, startByte, endByte }) =>
+      `${symbol}\u0000${plan.content.toString("utf8", startByte, endByte)}`);
+    const otherLines = linesByView[opposite[view]].get(id);
+    if (!contained) {
+      let sourcePosition = 0;
+      const appendOwn = (end: number): void => {
+        if (sourcePosition >= end) return;
+        const piece = { source: plan.index, sourceStart: sourcePosition,
+          content: plan.content.subarray(sourcePosition, end), outputStart: 0 };
+        appendModelInputParts(plan, sourcePosition, [{ piece, start: 0, end: piece.content.length }]);
+      };
+      const matches: ({ start: number; end: number } &
+        ({ ranges: ModelInputPieceRange[] } | { priorStart: number; priorEnd: number }))[] = [];
+      if (!preserveWhole) {
+        let previousEnd = 0;
+        const firstInSource = new Map<string, (typeof sections)[number]>();
+        for (const [i, section] of sections.entries()) {
+          if (section.startByte < previousEnd) continue;
+          const key = sectionKeys[i]!;
+          const start = section.startByte;
+          const end = section.endByte;
+          const shared = clauses.get(key);
+          const prior = firstInSource.get(key);
+          if (shared !== undefined) {
+            matches.push({ start, end, ranges: shared });
+          } else if (prior !== undefined && prior.endByte <= start) {
+            matches.push({ start, end, priorStart: prior.startByte, priorEnd: prior.endByte });
+          } else {
+            firstInSource.set(key, section);
+            continue;
+          }
+          previousEnd = end;
+        }
+        if (otherLines !== undefined) {
+          let sectionIndex = 0;
+          let sectionEnd = 0;
+          for (const line of modelInputLines(plan.content)) {
+            while (sectionIndex < sections.length && sections[sectionIndex]!.startByte < line.end) {
+              sectionEnd = Math.max(sectionEnd, sections[sectionIndex++]!.endByte);
+            }
+            if (line.start < sectionEnd) continue;
+            const shared = otherLines.get(line.text);
+            if (shared !== undefined) matches.push({ start: line.start, end: line.end, ranges: shared });
+          }
+          matches.sort((a, b) => a.start - b.start);
+        }
+      }
+      for (const match of matches) {
+        appendOwn(match.start);
+        const shared = "ranges" in match ? match.ranges : modelInputSlice(plan, match.priorStart, match.priorEnd);
+        appendModelInputParts(plan, match.start, shared);
+        sourcePosition = match.end;
+      }
+      appendOwn(plan.content.length);
+    }
+
+    whole.set(text, plan);
+    planned.push(plan);
+    for (const [i, section] of sections.entries()) {
+      const key = sectionKeys[i]!;
+      const ranges = modelInputSlice(plan, section.startByte, section.endByte);
+      if (ranges.length === 1 && !clauses.has(key)) clauses.set(key, ranges);
+    }
+    if (!hasOppositeView.has(JSON.stringify([id, opposite[view]]))) continue;
+    let ownLines = linesByView[view].get(id);
+    if (ownLines === undefined) {
+      ownLines = new Map();
+      linesByView[view].set(id, ownLines);
+    }
+    for (const line of modelInputLines(plan.content)) {
+      if (!ownLines.has(line.text)) ownLines.set(line.text, modelInputSlice(plan, line.start, line.end));
+    }
+  }
+
+  const parts: string[] = [];
+  let offset = 0;
+  const append = (text: string): void => {
+    parts.push(text);
+    offset += Buffer.byteLength(text, "utf8");
+  };
+  append("# AIT model input\n\nShared excerpts are printed at their named source. The source index gives their ranges in this text.\n");
+  const sourceLabel = (index: number): string => {
+    const { id, view } = input[index]!;
+    return `${JSON.stringify(id)} (${view}, source ${index + 1})`;
+  };
+  for (const plan of [...plans].sort((a, b) => presentationPriority(a) - presentationPriority(b))) {
+    const { roles, text } = input[plan.index]!;
+    append(`
+## ${sourceLabel(plan.index)}
+
+Roles: ${roles.join(", ") || "none"}
+
+`);
+    plan.emptyAt = offset;
+    if (text === null) append("Source absent.\n");
+    else if (text === "") append("Source text is empty.\n");
+    for (const { sourceStart, range: { piece, start, end } } of plan.parts) {
+      if (piece.source === plan.index && piece.sourceStart + start === sourceStart) {
+        piece.outputStart = offset;
+        append(piece.content.toString("utf8", start, end));
+      } else {
+        append(`
+
+> Shared excerpt from ${sourceLabel(piece.source)}, bytes [${piece.sourceStart + start}, ${piece.sourceStart + end}).
+
+`);
+      }
+    }
+    append("\n");
+  }
+  const sources = input.map(({ id, view, roles, text }, index) => {
+    const plan = plans[index]!;
+    const ranges: ModelInput<Role>["sources"][number]["ranges"] = plan.parts.map(({ range: { piece, start, end } }) =>
+      [piece.outputStart + start, piece.outputStart + end]);
+    if (text === "") ranges.push([plan.emptyAt, plan.emptyAt]);
+    return { id, view, roles: [...roles], ranges };
+  });
+  return { mode: "model-input", text: parts.join(""), sources };
 }
 
 export interface ImpactInput {
@@ -497,7 +741,7 @@ export function selectDiscussionTargets(input: {
     if (edge.rel === "decomposes") {
       const parent = nodes.get(edge.src);
       const child = nodes.get(edge.dst);
-      if (parent?.layer === "fsd" && parent.role === "responsibility") nonLeafFiles.add(parent.file);
+      if (!direct && parent?.layer === "fsd" && parent.role === "responsibility") nonLeafFiles.add(parent.file);
       if (child?.layer === "fsd" && child.role === "root") childFiles.add(child.file);
     }
   }
@@ -528,7 +772,9 @@ export function selectDiscussionTargets(input: {
       });
     }
   }
-  if (scope.kind === "tdd" && parent?.role === "responsibility" && nonLeafFiles.has(parent.file)) {
+  const cannotDetail = (node: Specs.NodeFact): boolean => direct
+    ? hasDecomposition(outgoing, node.id) : nonLeafFiles.has(node.file);
+  if (scope.kind === "tdd" && parent?.role === "responsibility" && cannotDetail(parent)) {
     return failure("DEPENDENCY_INVALID", `Non-leaf responsibility ${parent.id} cannot detail a TDD.`, {
       file: scope.file, chunk: parent.id,
     });
@@ -627,7 +873,7 @@ export function selectDiscussionTargets(input: {
         }
         continue;
       }
-      if (node.role === "responsibility" && nonLeafFiles.has(node.file)) continue;
+      if (node.role === "responsibility" && cannotDetail(node)) continue;
       if (impact === undefined) for (const edge of targetDetails.get(node.id) ?? []) {
         add(source, ["Confirmed FSD responsibility or TEST details this TDD."], edge);
       }
@@ -635,7 +881,13 @@ export function selectDiscussionTargets(input: {
   }
 
   if (scope.kind === "decompose" && parent !== undefined) {
-    const decomposes = (outgoing.get(parent.id) ?? []).filter((edge) => edge.rel === "decomposes");
+    const parentEdges = outgoing.get(parent.id) ?? [];
+    if (direct && parentEdges.some(({ rel }) => rel === "details")) {
+      return failure("DEPENDENCY_INVALID", `Responsibility ${parent.id} already details a TDD.`, {
+        file: scope.file, chunk: parent.id,
+      });
+    }
+    const decomposes = parentEdges.filter((edge) => edge.rel === "decomposes");
     const children = decomposes.filter((edge) => edge.dst === scope.childRoot && existing.has(edge.dst) &&
       nodes.get(edge.dst)?.role === "root");
     const newChild = decomposes.length === 0 && existing.size === 0 && !nodes.has(scope.childRoot);
@@ -816,6 +1068,11 @@ export function selectDiscussionSourceFiles(input: {
     if (seeds.size === 0) addRole(seeds, roots[0]!.id, "ancestor");
   }
   const parent = scope.parent === undefined ? undefined : nodes.get(scope.parent);
+  if (isDirectGraph(snapshot) && scope.kind === "tdd" && parent !== undefined && hasDecomposition(outgoing, parent.id)) {
+    return failure("DEPENDENCY_INVALID", `Responsibility ${parent.id} already decomposes into a child module.`, {
+      file: scope.file, chunk: parent.id,
+    });
+  }
   if (parent !== undefined && (!isDirectGraph(snapshot) || targetNodes.length === 0 || parent.layer === "prd")) {
     addRole(seeds, parent.id, "ancestor");
   }
@@ -832,7 +1089,7 @@ export function selectDiscussionSourceFiles(input: {
     const node = nodes.get(id)!;
     if (!isDirectGraph(snapshot) || node.layer !== "prd" || fullPrd) files.add(node.file);
   }
-  const projected = walkDependencyFiles({ snapshot, nodes, outgoing, closure, files });
+  const projected = walkDependencyFiles({ snapshot, nodes, outgoing, closure, selected: upstream.data.selected, files });
   if (!projected.ok) return projected;
   return success(sortedUnique(files));
 }
@@ -842,22 +1099,19 @@ function walkDependencyFiles(input: {
   nodes: ReadonlyMap<Protocol.ChunkId, Specs.NodeFact>;
   outgoing: ReadonlyMap<Protocol.ChunkId, readonly Specs.Edge[]>;
   closure: ReadonlySet<Protocol.ChunkId>;
+  selected: { has(chunk: Protocol.ChunkId): boolean };
   files: Set<Protocol.SpecFile>;
 }): Protocol.Result<null> {
-  const exportsByBoundary = new Map<Protocol.ChunkId, Specs.Snapshot["interfaceExports"][number][]>();
-  for (const exported of input.snapshot.interfaceExports ?? []) addMapValue(exportsByBoundary, exported.boundary, exported);
   const seeds = [...input.closure].filter((id) => input.nodes.get(id)?.layer === "fsd").map((boundary) => ({ boundary, origin: "" }));
   return visitDependencyProviders({ nodes: input.nodes, outgoing: input.outgoing, uses: input.snapshot.dependencyUses ?? [],
-    selected: input.closure, seeds, visit({ provider, uses, origin, queue }) {
+    selected: input.selected, seeds, visit({ provider, uses, origin, queue }) {
       input.files.add(provider.file);
-      const symbols = new Set(uses.flatMap((use) => use.symbols));
-      for (const entry of exportsByBoundary.get(provider.id) ?? []) {
-        if (symbols.size > 0 && !symbols.has(entry.symbol)) continue;
-        const definition = input.nodes.get(entry.definition);
-        if (definition === undefined) {
-          return failure("SOURCE_MISSING", `Exported type definition ${entry.definition} is missing.`, { chunk: entry.definition });
-        }
-        input.files.add(definition.file);
+      const exports = selectedContractExports(input.snapshot.interfaceExports ?? [], provider.id, dependencySymbols(uses));
+      if (!exports.ok) return exports;
+      for (const entry of exports.data) {
+        const definition = contractDefinition(input.nodes, entry);
+        if (!definition.ok) return definition;
+        input.files.add(definition.data.file);
       }
       queue.push({ boundary: provider.id, origin });
       return success(null);
@@ -1605,6 +1859,10 @@ function addLink(
   else children.add(child);
 }
 
+function hasDecomposition(outgoing: ReadonlyMap<Protocol.ChunkId, readonly Specs.Edge[]>, id: Protocol.ChunkId): boolean {
+  return (outgoing.get(id) ?? []).some(({ rel }) => rel === "decomposes");
+}
+
 function isDirectStructuralParent(child: Specs.NodeFact, parent: Specs.NodeFact | undefined, relation: Protocol.Relation): boolean {
   if (relation === "derives") {
     return child.layer === "fsd" && parent?.layer === "prd" && parent.role === "root" && parent.containingChunk === null;
@@ -1719,7 +1977,7 @@ function walkUpstream(
   return success({ selected, navigation, origins, edges: [...traversed.values()] });
 }
 
-/** An exported symbol stays on the caller's boundary even when its definition lives below the tested module. */
+/** Identify definitions inside the tested module so only the exported public clause can be read. */
 function isInternalModuleDefinition(index: SnapshotIndex, definition: Protocol.ChunkId, moduleRoot: Protocol.ChunkId): boolean {
   const nodes = index.navigation?.nodes ?? index.chunks;
   const members = index.navigation?.nodesByFile ?? index.chunksByFile;
@@ -1736,7 +1994,287 @@ function isInternalModuleDefinition(index: SnapshotIndex, definition: Protocol.C
   return false;
 }
 
-function interfaceWithTypes(input: {
+type InterfaceExport = Specs.Snapshot["interfaceExports"][number];
+type ContractRequest = Parameters<typeof collectLegacyInterface>[0];
+
+function selectedContractExports(records: readonly InterfaceExport[], boundary: Protocol.ChunkId,
+  symbols?: ReadonlySet<string>): Protocol.Result<InterfaceExport[]> {
+  const selected = records.filter((record) => record.boundary === boundary && (symbols === undefined || symbols.has(record.symbol)))
+    .sort((left, right) => compareText(left.symbol, right.symbol));
+  if (selected.some((record, index) => selected[index - 1]?.symbol === record.symbol)) {
+    return failure("SOURCE_INVALID", `Duplicate interface export on ${boundary}.`, { chunk: boundary, field: "interfaceExports" });
+  }
+  return success(selected);
+}
+
+function contractDefinition(nodes: ReadonlyMap<Protocol.ChunkId, Specs.NodeFact>, record: InterfaceExport): Protocol.Result<Specs.NodeFact> {
+  const definition = nodes.get(record.definition);
+  return definition === undefined
+    ? failure("SOURCE_MISSING", `Exported definition ${record.definition} is missing.`, {
+      chunk: record.definition, field: "interfaceExports.definition",
+    })
+    : success(definition);
+}
+
+function dependencySymbols(uses: readonly Specs.Snapshot["dependencyUses"][number][]): ReadonlySet<string> | undefined {
+  const symbols = new Set(uses.flatMap((use) => use.symbols));
+  return symbols.size === 0 ? undefined : symbols;
+}
+
+function contractSymbolPresent(text: string, symbol: string): boolean {
+  const escaped = symbol.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(^|[^$\\p{ID_Continue}.])${escaped}(?![$\\p{ID_Continue}.])`, "u").test(text);
+}
+
+type PresentInterface = Extract<Specs.InterfaceText, { state: "present" }>;
+
+function contractTitleMatches(title: string, symbol: string): boolean {
+  const name = title.split("<", 1)[0]!;
+  return title === symbol || name === symbol || (!symbol.includes(".") && name.endsWith(`.${symbol}`));
+}
+
+const CONTRACT_SIGNATURE_ROWS = new Set([
+  "完整声明", "接口声明", "完整签名", "函数签名", "声明", "签名", "declaration", "signature", "调用签名", "包内声明", "调用",
+]);
+const CONTRACT_ARGUMENT_ROWS = /^(?:输入|参数|调用条件|(?:input|parameters?|arguments?)\b)/iu;
+const CONTRACT_RESULT_ROWS = /(?:返回|结果|成功|失败|行为|副作用|\b(?:returns?|results?|outputs?|success|errors?|behavio[u]?r)\b)/iu;
+
+function* contractProseLines(text: string): Iterable<string> {
+  let fence: string | undefined;
+  for (const line of text.split(/\r\n|\n|\r/)) {
+    if (fence !== undefined) {
+      const close = /^ {0,3}(`+|~+)[ \t]*$/.exec(line)?.[1];
+      if (close !== undefined && close[0] === fence[0] && close.length >= fence.length) fence = undefined;
+      yield "";
+      continue;
+    }
+    const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (open !== null && (open[1]![0] === "~" || !open[2]!.includes("`"))) {
+      fence = open[1];
+      yield "";
+      continue;
+    }
+    yield /^(?: {4}| {0,3}\t| {0,3}>)/.test(line) ? "" : line;
+  }
+}
+
+function contractDeclarationSyntax(symbol: string): { type: RegExp; signature: RegExp } {
+  const qualified = symbol.split("<", 1)[0]!;
+  const name = qualified.split(".").at(-1)!;
+  const escape = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const modifiers = String.raw`(?:export[ \t]+)?(?:declare[ \t]+)?(?:async[ \t]+)?`;
+  const identifiers = `(?:${escape(qualified)}|${escape(name)})`;
+  return {
+    type: new RegExp(`^${modifiers}(?:type|interface|class|enum|namespace|const|let|var)[ \\t]+${escape(name)}(?![$\\p{ID_Continue}])(?:[ \\t]*[<={:]|[ \\t]+(?:extends|implements)\\b)`, "u"),
+    signature: new RegExp(`^${modifiers}(?:function[ \\t]+)?${identifiers}(?:[ \\t]*<[^>]*>)?[ \\t]*\\([^\r\n]*\\)[ \\t]*:[ \\t]*[^ \\t=]`, "u"),
+  };
+}
+
+function contractDeclaresSymbol(lines: Iterable<string>, symbol: string): boolean {
+  const syntax = contractDeclarationSyntax(symbol);
+  for (const line of lines) {
+    const declaration = line.trim().replace(/^[-*][ \t]+/, "").replace(/^`([^`]+)`$/, "$1");
+    if (syntax.type.test(declaration) || (declaration.endsWith(";") && /^(?:export\s+)?(?:declare\s+)?(?:async\s+)?function\s/.test(declaration) &&
+      syntax.signature.test(declaration))) return true;
+  }
+  return false;
+}
+
+function contractTableCells(line: string): string[] | undefined {
+  const row = line.trim();
+  if (!row.startsWith("|") || !row.endsWith("|")) return undefined;
+  const cells = row.slice(1, -1).split(/(?<!\\)\|/u).map((cell) => cell.trim().replaceAll("\\|", "|"));
+  return cells.length < 2 ? undefined : cells;
+}
+
+/** Recognize a declaration in one named public clause, including the established API table formats. */
+function namedClauseDeclaresSymbol(clause: string, symbol: string): boolean {
+  const body = clause.replace(/^[^\r\n]*(?:\r\n|\n|\r|$)/, "");
+  const lines = [...contractProseLines(body)];
+  if (contractDeclaresSymbol(lines, symbol)) return true;
+  const syntax = contractDeclarationSyntax(symbol);
+  const rows = lines.map(contractTableCells);
+  for (let i = 0; i < rows.length - 1; i += 1) {
+    const header = rows[i];
+    const separator = rows[i + 1];
+    if (header === undefined || separator?.length !== header.length || !separator.every((cell) => /^:?-+:?$/u.test(cell))) continue;
+    const table: { label: string; declaration: string }[] = [];
+    for (i += 2; i < rows.length; i += 1) {
+      const row = rows[i];
+      if (row === undefined) break;
+      if (row.length !== header.length) continue;
+      const label = row[0]!.replace(/^\*\*([^*]+)\*\*$/, "$1").replace(/^`([^`]+)`$/, "$1").trim().toLowerCase();
+      table.push({ label, declaration: row[1]! });
+    }
+    for (const { label, declaration } of table) {
+      if (!CONTRACT_SIGNATURE_ROWS.has(label)) continue;
+      // A generic call row also needs the input and result rows that distinguish it from usage or an example.
+      if (label === "调用" && (!table.some((row) => CONTRACT_ARGUMENT_ROWS.test(row.label)) ||
+        !table.some((row) => CONTRACT_RESULT_ROWS.test(row.label)))) continue;
+      const leadingCodeSpan = /^`([^`]+)`/.exec(declaration)?.[1];
+      const code = leadingCodeSpan ?? declaration;
+      if (syntax.type.test(code) || syntax.signature.test(code)) return true;
+    }
+  }
+  return false;
+}
+
+function compatibleBoundaryDeclaration(projected: Exclude<Specs.InterfaceText, { state: "missing" }> | undefined,
+  record: InterfaceExport, hash: Protocol.Sha256 | undefined): boolean {
+  if (projected?.state !== "present" || record.contractSha256 !== hash) return false;
+  const sections = readNamedContractSections(projected.content);
+  if (sections.ok && sections.data.some(({ symbol }) => symbol === record.symbol || symbol.split("<", 1)[0] === record.symbol)) return true;
+  const escaped = record.symbol.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`\\b(?:function|type|interface|class|enum|namespace|const|let|var)[\\t ]+${escaped}(?![$\\p{ID_Continue}.])`, "u")
+    .test(projected.content);
+}
+
+function testedBoundaryDeclaresSymbol(projected: Exclude<Specs.InterfaceText, { state: "missing" }> | undefined,
+  record: InterfaceExport, hash: Protocol.Sha256 | undefined): Protocol.Result<boolean> {
+  if (projected?.state !== "present" || record.contractSha256 !== hash) return success(false);
+  const clause = namedContractText(projected, record.symbol);
+  if (!clause.ok) return clause;
+  return success(clause.data === undefined
+    ? contractDeclaresSymbol(contractProseLines(projected.content), record.symbol)
+    : namedClauseDeclaresSymbol(clause.data, record.symbol));
+}
+
+function namedContractText(projected: PresentInterface, symbol: string): Protocol.Result<string | undefined> {
+  const sections = readNamedContractSections(projected.content);
+  if (!sections.ok) return sections;
+  const matches = sections.data.filter((section) => contractTitleMatches(section.symbol, symbol));
+  if (matches.length > 1) {
+    return failure("SOURCE_INVALID", `Public contract ${symbol} has more than one clause in its owning chunk.`, {
+      chunk: projected.source.chunk, file: projected.source.file, field: "interfaceExports.symbol",
+    });
+  }
+  const match = matches[0];
+  return success(match === undefined ? undefined : Buffer.from(projected.content, "utf8").toString("utf8", match.startByte, match.endByte));
+}
+
+function interfaceWithTypes(input: ContractRequest): Protocol.Result<boolean> {
+  const { index, collector, boundary, symbols, origins, roles } = input;
+  if (!isDirectGraph(index.snapshot) || index.originalModuleEvidence) return collectLegacyInterface(input);
+  const selected = selectedContractExports(index.snapshot.interfaceExports, boundary, symbols);
+  if (!selected.ok) return selected;
+  let projected: Exclude<Specs.InterfaceText, { state: "missing" }> | undefined;
+  if (collector.selection !== undefined) {
+    const required = collector.selectChunk(index, boundary);
+    if (!required.ok) return required;
+  } else {
+    const section = publicInterface(index, boundary);
+    if (!section.ok) return section;
+    if (section.data.state === "missing" || (section.data.state === "empty" && (input.requireNonEmpty || selected.data.length > 0))) {
+      return failure("INTERFACE_MISSING", `Interface boundary ${boundary} has no required public contract.`, {
+        chunk: boundary, file: section.data.source.file,
+      });
+    }
+    projected = section.data;
+  }
+
+  const nodes = index.navigation?.nodes ?? index.chunks;
+  const definitions = new Map<Protocol.ChunkId, { projection: PresentInterface; whole: boolean; clauses: Set<string>;
+    testedDefinition: boolean }>();
+  const exposed = new Set<string>();
+  const contractHash = projected?.state === "present" ? sha256(projected.content) : undefined;
+  const typeRoles: SourceRole[] = input.publicModule === undefined ? ["type"] : ["type", "test"];
+  let boundaryDefinesType = false;
+  for (const record of selected.data) {
+    input.state.evidence.add(canonical({ view: index.view, interfaceExport: record }));
+    exposed.add(record.symbol);
+    const actual = contractDefinition(nodes, record);
+    if (!actual.ok) return actual;
+    const definition = actual.data;
+    const atBoundary = definition.id === boundary;
+    const onTestedModule = input.publicModule !== undefined && isInternalModuleDefinition(index, definition.id, input.publicModule);
+    const testedBoundary = onTestedModule ? testedBoundaryDeclaresSymbol(projected, record, contractHash) : success(false);
+    if (!testedBoundary.ok) return testedBoundary;
+    const boundaryIsDefinition = atBoundary || testedBoundary.data;
+    if (projected?.state === "present") {
+      if (record.contractSha256 !== contractHash && boundaryIsDefinition) {
+        const clause = namedContractText(projected, record.symbol);
+        if (!clause.ok) return clause;
+        if (clause.data === undefined || record.contractSha256 !== sha256(clause.data)) {
+          return failure("SOURCE_INVALID", `Interface export ${boundary}:${record.symbol} has a stale contract hash.`, {
+            chunk: boundary, file: projected.source.file, field: `${index.view}.interfaceExports.contractSha256`,
+          });
+        }
+      }
+    }
+    if (boundaryIsDefinition) {
+      if (projected?.state === "present" && !contractSymbolPresent(projected.content, record.symbol)) {
+        return failure("SOURCE_INVALID", `Exported symbol ${record.symbol} is absent from ${boundary}'s public contract.`, {
+          chunk: boundary, file: projected.source.file,
+        });
+      }
+      boundaryDefinesType ||= atBoundary;
+      continue;
+    }
+    if (input.publicModule !== undefined && definition.role === "test") {
+      // The metadata cannot tell whether a historical boundary already declares this symbol.
+      // TEST bodies must never be read as a fallback contract source.
+      if (collector.selection !== undefined) continue;
+      return failure("SOURCE_INVALID", `Public contract ${record.symbol} resolves to a TEST.`, {
+        file: definition.file, chunk: definition.id,
+      });
+    }
+    if (collector.selection !== undefined) {
+      // Request the candidate definition while the boundary bytes are still unknown.
+      // The material phase only exposes it when a complete boundary declaration is absent.
+      const required = collector.selectChunk(index, definition.id);
+      if (!required.ok) return required;
+      continue;
+    }
+    const source = publicInterface(index, definition.id);
+    if (!source.ok) return source;
+    if (source.data.state !== "present") {
+      if (source.data.state === "missing" && input.publicModule === undefined && compatibleBoundaryDeclaration(projected, record, contractHash)) continue;
+      return failure("INTERFACE_MISSING", `Exported symbol ${record.symbol} has no public definition.`, {
+        file: definition.file, chunk: definition.id,
+      });
+    }
+    const clause = namedContractText(source.data, record.symbol);
+    if (!clause.ok) return clause;
+    const hasDeclaration = clause.data === undefined
+      ? !onTestedModule && contractSymbolPresent(source.data.content, record.symbol)
+      : !onTestedModule || namedClauseDeclaresSymbol(clause.data, record.symbol);
+    if (!hasDeclaration) {
+      if (input.publicModule === undefined && compatibleBoundaryDeclaration(projected, record, contractHash)) continue;
+      return failure("SOURCE_INVALID", `Exported symbol ${record.symbol} is absent from its owning chunk's public interface.`, {
+        file: definition.file, chunk: definition.id,
+      });
+    }
+    if (record.contractSha256 !== contractHash && record.contractSha256 !== sha256(clause.data ?? source.data.content)) {
+      return failure("SOURCE_INVALID", `Interface export ${boundary}:${record.symbol} has a stale contract hash.`, {
+        file: definition.file, chunk: definition.id, field: `${index.view}.interfaceExports.contractSha256`,
+      });
+    }
+    const picked = definitions.get(definition.id) ?? { projection: source.data, whole: false, clauses: new Set<string>(),
+      testedDefinition: onTestedModule };
+    if (clause.data === undefined) picked.whole = true;
+    else picked.clauses.add(clause.data);
+    definitions.set(definition.id, picked);
+  }
+  if (projected?.state === "present" && symbols !== undefined) {
+    for (const symbol of symbols) {
+      if (exposed.has(symbol) || contractSymbolPresent(projected.content, symbol)) continue;
+      return failure("DEPENDENCY_INVALID", `Dependency symbol ${symbol} is not exposed by ${boundary}.`, {
+        chunk: boundary, file: projected.source.file, field: `${index.view}.dependencyUses.symbols`,
+      });
+    }
+  }
+  if (projected !== undefined && !input.boundaryInFull) {
+    collector.addInterface(index, projected, origins, boundaryDefinesType ? [...roles, "type"] : roles);
+  }
+  for (const { projection, whole, clauses, testedDefinition } of definitions.values()) {
+    if (testedDefinition) collector.addInterface(index, { ...projection, content: [...clauses].join("") }, origins, ["dependency", "test"]);
+    else if (whole) collector.addInterface(index, projection, origins, typeRoles);
+    else for (const clause of clauses) collector.addInterface(index, { ...projection, content: clause }, origins, typeRoles);
+  }
+  return success(projected?.state !== "empty");
+}
+
+function collectLegacyInterface(input: {
   index: SnapshotIndex;
   collector: SourceCollector;
   state: SelectionState;
@@ -1921,16 +2459,13 @@ function expandDependencies(input: {
       }
       input.collector.addEdge(input.index.view, edge);
       input.state.evidence.add(canonical({ view: input.index.view, dependencyEdge: edge }));
-      const symbols = new Set<string>();
-      for (const use of uses) {
-        input.state.evidence.add(canonical({ view: input.index.view, dependencyUse: use }));
-        for (const symbol of use.symbols) symbols.add(symbol);
-      }
+      const symbols = dependencySymbols(uses);
+      for (const use of uses) input.state.evidence.add(canonical({ view: input.index.view, dependencyUse: use }));
       if (input.collector.selection === undefined &&
           (input.index === input.state.migrationDiscussion || input.index === input.state.legacyRetirement)) {
         const historical = publicInterface(input.index, provider.id);
         if (!historical.ok) return historical;
-        if (historical.data.state === "missing" && symbols.size === 0 &&
+        if (historical.data.state === "missing" && symbols === undefined &&
             !input.index.snapshot.interfaceExports.some((record) => record.boundary === provider.id)) {
           // This unmodeled old dependency is historical evidence, not a
           // public-interface projection or a fulfilled typed/symbol contract.
@@ -1963,7 +2498,7 @@ function expandDependencies(input: {
         boundary: provider.id,
         origins: [origin],
         roles: ["dependency"],
-        ...(symbols.size === 0 ? {} : { symbols }),
+        ...(symbols === undefined ? {} : { symbols }),
         requireNonEmpty: true,
       });
       if (!projected.ok) return projected;
@@ -2407,7 +2942,7 @@ function collectExistingTarget(input: {
     prdProjection: input.prdProjection ?? (input.profile === "generation" ? "content" : "document"),
     ...(suppressContent === undefined ? {} : { suppressContent }),
     childBoundaries,
-    ...(input.discussionTargets === undefined ? {} : { restrictUses: true }),
+    ...(direct || input.discussionTargets !== undefined ? { restrictUses: true } : {}),
   });
   if (!closure.ok) return closure;
   if (input.profile === "interface-review") {
@@ -2522,8 +3057,9 @@ function validateScope(
         field: "input.scope.parent",
       });
     }
-    if (index.navigation !== undefined && (parentNode.layer !== "fsd" || parentNode.role !== "responsibility" || parentNode.file === target)) {
-      return failure("DEPENDENCY_INVALID", "Direct decomposition requires an owning FSD responsibility.", { file: target, chunk: parent });
+    if (isDirectGraph(index.snapshot) && (parentNode.layer !== "fsd" || parentNode.role !== "responsibility" ||
+        parentNode.file === target || (index.outgoing.get(parent) ?? []).some(({ rel }) => rel === "details"))) {
+      return failure("DEPENDENCY_INVALID", "Direct decomposition requires an FSD responsibility without a TDD.", { file: target, chunk: parent });
     }
     if (!targetExists && nodes.has(childRoot)) {
       return failure("USAGE_ERROR", `scope childRoot ${childRoot} already exists.`, {
@@ -2556,8 +3092,9 @@ function validateScope(
       field: "input.scope.parent",
     });
   }
-  if (isDirectGraph(index.snapshot) && (parentNode.layer !== "fsd" || parentNode.role !== "responsibility")) {
-    return failure("DEPENDENCY_INVALID", "A direct TDD requires a leaf FSD responsibility as its parent.", { file: target, chunk: parent });
+  if (isDirectGraph(index.snapshot) && (parentNode.layer !== "fsd" || parentNode.role !== "responsibility" ||
+      hasDecomposition(index.outgoing, parent))) {
+    return failure("DEPENDENCY_INVALID", "A direct TDD requires an FSD responsibility without a child module.", { file: target, chunk: parent });
   }
   if (targetExists) {
     const targetIds = new Set(nodesByFile.get(target)?.map((chunk) => chunk.id) ?? []);
@@ -2616,6 +3153,7 @@ function collectMissingTarget(input: {
     seeds: seeds.data,
     fullDocuments: new Set(),
     prdProjection: input.prdProjection ?? "document",
+    restrictUses: isDirectGraph(input.index.snapshot),
   });
 }
 
@@ -3203,6 +3741,7 @@ function collectIncludeChunks(input: {
       seeds: activeSeeds,
       fullDocuments: new Set(),
       prdProjection: input.prdProjection,
+      restrictUses: isDirectGraph(input.index.snapshot),
     });
     if (!active.ok) return active;
   }

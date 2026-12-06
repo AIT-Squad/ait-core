@@ -110,7 +110,7 @@ const ORIGINAL_BEFORE = originalState();
 afterAll(() => { expect(originalState()).toEqual(ORIGINAL_BEFORE); });
 
 interface Module {
-  root: string; file: string; responsibility: string; test: string;
+  root: string; file: string; responsibility: string; localResponsibility?: string; test: string;
   testRoot: string; testFile: string; artifact: string; quality: string; runs: string[];
 }
 interface Sandbox { base: string; home: string; project: Protocol.ProjectContext; }
@@ -232,15 +232,22 @@ async function initialize(sandbox: Sandbox, format: FixtureGraph = "ait-specgrap
   expect(baseline.semantic.graphSchema ?? "ait-specgraph/1").toBe(format);
   return baseline;
 }
-function moduleDefinitions(depth: 1 | 3, rootRuns: string[]): Module[] {
+function moduleDefinitions(depth: 1 | 3, rootRuns: string[], format: FixtureGraph): Module[] {
   const names = depth === 1 ? ["root"] : ["root", "parent", "leaf"];
   return names.map((name, index) => {
     const root = `[FSD]-acceptance_fixture${index === 0 ? "" : index === 1 ? "-parent" : "-parent-leaf"}`;
     const responsibility = `${root}:${index === names.length - 1 ? "engine" : index === 0 ? "parent" : "leaf"}`;
     const testRoot = `[TDD]-acceptance_fixture_${name}_test`;
-    return { root, file: `fsd/${root}.md`, responsibility, test: `${root}:TEST`, testRoot, testFile: `tdd/${testRoot}.md`,
+    return { root, file: `fsd/${root}.md`, responsibility,
+      ...(format === "ait-specgraph/2" && name === "parent" ? { localResponsibility: `${root}:local_label` } : {}),
+      test: `${root}:TEST`, testRoot, testFile: `tdd/${testRoot}.md`,
       artifact: `tests/${name}.test.cjs`, quality: `quality_${name}`, runs: index === 0 ? rootRuns : [`module_${name}`] };
   });
+}
+function directCoverage(module: Module, childTests: string[] = [], unitTargets: string[] = []): Specs.TestCoverage {
+  const coverage = directModuleCoverage(module, childTests, unitTargets);
+  if (module.localResponsibility !== undefined) coverage.subjects.push(module.localResponsibility);
+  return coverage;
 }
 function reviewSubmission(context: ReturnType<typeof buildInterfaceReviewContext> extends Protocol.Result<infer T> ? T : never): InterfaceReviewSubmission {
   return { protocol: "interface-review/1", mutationId: id("acceptance-review"), requestFingerprint: context.request_fingerprint,
@@ -343,7 +350,7 @@ else process.stdout.write('scenario=' + runId + ' assertions=passed\n');
 
 async function openFixtureDesign(sandbox: Sandbox, depth: 1 | 3, rootRuns: string[], format: FixtureGraph): Promise<Fixture> {
   const baseline = await initialize(sandbox, format);
-  const modules = moduleDefinitions(depth, rootRuns);
+  const modules = moduleDefinitions(depth, rootRuns, format);
   if (format === "ait-specgraph/2") modules.at(-1)!.runs.push("module_leaf_contract");
   const fixture = { ...sandbox, baseline, modules };
   expect(data(await openVersion({ project: fixture.project, version: VERSION }), "open actual version").phase).toBe("empty");
@@ -365,14 +372,20 @@ async function openFixtureDesign(sandbox: Sandbox, depth: 1 | 3, rootRuns: strin
     }
     if (format === "ait-specgraph/2") {
       change.artifactBindings.set.push({ owner: current.test, target: current.artifact });
-      change.testCoverage.set.push(directModuleCoverage(current));
-      if (parent !== undefined) change.testCoverage.set.push(directModuleCoverage(parent, [current.test]));
+      change.testCoverage.set.push(directCoverage(current));
+      if (parent !== undefined) change.testCoverage.set.push(directCoverage(parent, [current.test]));
     }
     const api = `export function layer${index}(input: string): Promise<string>;`;
+    const decisions = [add(current.root, current.file, fsdChunk(current.root, "实际模块根"), null),
+      add(current.responsibility, current.file, fsdChunk(current.responsibility, "实际组合职责", api), current.root)];
+    if (current.localResponsibility !== undefined) {
+      const local = current.localResponsibility;
+      change.nodes.set.push(node(local, current.file, "fsd", current.root, "responsibility"));
+      decisions.push(add(local, current.file, fsdChunk(local, "直属标签格式化"), current.responsibility));
+    }
+    decisions.push(add(current.test, current.file, fsdChunk(current.test, "TEST 独立模块场景"), current.localResponsibility ?? current.responsibility));
     await apply(fixture, "fsd", parent === undefined ? { kind: "fsd", file: current.file, parent: prdRoot } : { kind: "decompose", file: current.file, parent: parent.responsibility, childRoot: current.root }, {
-      graph: change, decisions: [add(current.root, current.file, fsdChunk(current.root, "实际模块根"), null),
-        add(current.responsibility, current.file, fsdChunk(current.responsibility, "实际组合职责", api), current.root),
-        add(current.test, current.file, fsdChunk(current.test, "TEST 独立模块场景"), current.responsibility)] });
+      graph: change, decisions });
   }
   const fsd = data(await readMutationSnapshot({ project: fixture.project, version: { kind: "version", id: VERSION } }), "actual FSD source");
   const reviews = data(await readInterfaceReviewRecords({ project: fixture.project, version: VERSION }), "actual review ledger");
@@ -430,25 +443,34 @@ const DIRECT_IMPLEMENTATIONS = [
   { owner: "[TDD]-acceptance_fixture_normalizer", file: "tdd/[TDD]-acceptance_fixture_normalizer.md", target: "src/normalizer.cjs",
     run: "unit_normalizer", test: "tests/unit-normalizer.test.cjs", program: "module.exports = (value) => value.trim();\n",
     assertion: "const normalize = require('../src/normalizer.cjs'); assert.equal(normalize('  label  '), 'label'); assert.throws(() => normalize(42), TypeError);" },
+  { owner: "[TDD]-acceptance_fixture_parent_label", file: "tdd/[TDD]-acceptance_fixture_parent_label.md", target: "src/parent-label.cjs",
+    run: "unit_parent_label", test: "tests/unit-parent-label.test.cjs",
+    program: "module.exports = (value) => '[' + value.trim() + ']';\n",
+    assertion: "const label = require('../src/parent-label.cjs'); assert.equal(label('  parent  '), '[parent]'); assert.throws(() => label(42), TypeError);" },
 ];
 
 async function makeDirectFixture(sandbox: Sandbox): Promise<Fixture> {
   const fixture = await openFixtureDesign(sandbox, 3, ["root_dogfood", "root_system_contract"], "ait-specgraph/2");
   const [root, parent, leaf] = fixture.modules as [Module, Module, Module];
-  const unitTargets: string[] = [];
+  const parentResponsibility = parent.localResponsibility;
+  if (parentResponsibility === undefined) throw new Error("Parent fixture has no direct responsibility");
+  const leafUnits: string[] = [];
   const tddScopes: Parameters<typeof reviewLayer>[0]["scope"][] = [];
   const products: { owner: string; file: string; target: string; content: string }[] = [];
   for (const { owner, file, target, run, test, program, assertion } of DIRECT_IMPLEMENTATIONS) {
     const unit = owner + ":TEST";
-    const scope = { kind: "tdd", file, parent: leaf.responsibility } as const;
+    const ownsParentUnit = run === "unit_parent_label";
+    const responsibility = ownsParentUnit ? parentResponsibility : leaf.responsibility;
+    const scope = { kind: "tdd", file, parent: responsibility } as const;
     tddScopes.push(scope);
-    unitTargets.push(unit);
+    if (!ownsParentUnit) leafUnits.push(unit);
+    const coverage = ownsParentUnit ? directCoverage(parent, [leaf.test], [unit]) : directCoverage(leaf, [], leafUnits);
     const change = graph();
     change.nodes.set.push(node(owner, file, "tdd", null, "root"), node(unit, file, "tdd", owner, "test"));
-    change.add.push({ src: leaf.responsibility, dst: owner, rel: "details" });
+    change.add.push({ src: responsibility, dst: owner, rel: "details" });
     change.artifactBindings.set.push({ owner, target }, { owner: unit, target: test });
     change.testCoverage.set.push({ test: unit, kind: "unit", subjects: [owner], testTdds: [], childTests: [], unitTargets: [],
-      requiredRuns: [{ id: run, scenario: null }] }, directModuleCoverage(leaf, [], [...unitTargets]));
+      requiredRuns: [{ id: run, scenario: null }] }, coverage);
     await apply(fixture, "tdd", scope, { graph: change, decisions: [
       add(owner, file, tddChunk(owner, target, "普通制品完整设计"), null),
       add(unit, file, tddChunk(unit, test, "TEST 文件级单元验证"), owner),
@@ -456,8 +478,8 @@ async function makeDirectFixture(sandbox: Sandbox): Promise<Fixture> {
     products.push({ owner, file, target, content: program });
   }
 
-  // The effective FSD confirmation must cover the leaf's actual TDD TESTs.
-  data(await reopenLayer({ project: fixture.project, layer: "fsd" }), "reopen for the actual leaf coverage");
+  // Confirm the effective FSD coverage after attaching the actual TDD TESTs.
+  data(await reopenLayer({ project: fixture.project, layer: "fsd" }), "reopen for the actual direct unit coverage");
   const retainedDesign = { graph: graph(), decisions: [] };
   await apply(fixture, "fsd", { kind: "fsd", file: root.file, parent: "[PRD]-acceptance_fixture" }, retainedDesign);
   await apply(fixture, "fsd", { kind: "decompose", file: parent.file, parent: root.responsibility, childRoot: parent.root }, retainedDesign);
@@ -479,7 +501,7 @@ async function makeDirectFixture(sandbox: Sandbox): Promise<Fixture> {
       module_leaf_contract: "const { layer2 } = require('../src/engine.cjs'); assert.equal(await layer2('input'), 'ok'); await assert.rejects(layer2(42), { code: 'USAGE_ERROR' });",
     }) },
     { owner: parent.test, file: parent.file, target: parent.artifact, content: directTestProgram({
-      module_parent: "const { sum, layer1 } = require('../src/engine.cjs'); assert.equal(await layer1('input'), 'ok'); assert.equal(sum(sum(1, 2), 4), 7); await assert.rejects(layer1(42), { code: 'USAGE_ERROR' });",
+      module_parent: "const { sum, layer1 } = require('../src/engine.cjs'); const label = require('../src/parent-label.cjs'); assert.equal(await layer1('input'), 'ok'); assert.equal(label('  total ' + sum(sum(1, 2), 4) + ' '), '[total 7]'); await assert.rejects(layer1(42), { code: 'USAGE_ERROR' });",
     }) },
     { owner: root.test, file: root.file, target: root.artifact, content: directTestProgram({
       root_dogfood: "const { sum, layer0 } = require('../src/engine.cjs'); assert.deepEqual([await layer0('input'), sum(3, 4)], ['ok', 7]);",
@@ -1140,11 +1162,11 @@ describe("module_acceptance_acceptance_tests", () => {
         })),
         { id: "module_leaf", target: leaf.test, targetFile: leaf.artifact, scenario: leaf.responsibility, prerequisites: ["unit_engine", "unit_normalizer"] },
         { id: "module_leaf_contract", target: leaf.test, targetFile: leaf.artifact, scenario: leaf.responsibility, prerequisites: ["unit_engine", "unit_normalizer"] },
-        { id: "module_parent", target: parent.test, targetFile: parent.artifact, scenario: parent.responsibility, prerequisites: ["module_leaf", "module_leaf_contract"] },
+        { id: "module_parent", target: parent.test, targetFile: parent.artifact, scenario: parent.responsibility, prerequisites: ["module_leaf", "module_leaf_contract", "unit_parent_label"] },
         { id: "root_dogfood", target: root.test, targetFile: root.artifact, scenario: root.responsibility, prerequisites: ["module_parent"] },
         { id: "root_system_contract", target: root.test, targetFile: root.artifact, scenario: root.responsibility, prerequisites: ["module_parent"] },
       ];
-      const orderedIds = expected.map(({ id }) => id);
+      const blocked = ["module_parent", "root_dogfood", "root_system_contract"];
       const publicShow = await executeOperation(fixture.project.cwd, "acceptance.show", {}) as { layered: AcceptanceStatus };
       expect(publicShow.layered).toMatchObject({ complete: false, plan: null, evidence: [] });
       expect(publicShow.layered.required_runs).toHaveLength(expected.length);
@@ -1194,13 +1216,42 @@ describe("module_acceptance_acceptance_tests", () => {
         fs.writeFileSync(leafFile, leafBytes);
       }
 
-      const publicRun = await executeOperation(fixture.project.cwd, "acceptance.run", {}) as AcceptanceResult;
+      const unitFailure = path.join(fixture.project.cwd, "fail-unit_parent_label");
+      fs.writeFileSync(unitFailure, "temporarily fail the parent's direct unit\n");
+      const runIndependent = async () => await executeOperation(fixture.project.cwd, "acceptance.run", {}) as AcceptanceResult;
+      const unitBlocked = await runIndependent();
+      expect(unitBlocked).toMatchObject({ ran: true, passed: false, layered: { complete: false } });
+      expect([...(unitBlocked.layered?.uncovered_runs ?? [])].sort()).toEqual([...blocked, "unit_parent_label"].sort());
+      assertRunEvents(fixture, plan, [], ["unit_engine", "unit_normalizer", "unit_parent_label", "module_leaf", "module_leaf_contract"]);
+      const unitFailed = data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION }), "failed parent unit and blocked module runs");
+      expect(unitFailed.check).toMatchObject({ passed: false, issues: expect.arrayContaining([
+        expect.objectContaining({ code: "ACCEPTANCE_FAILED", field: "runs.unit_parent_label" }),
+        expect.objectContaining({ code: "ACCEPTANCE_NOT_RUN", field: "runs.module_parent" }),
+      ]) });
+      assertRunResults(unitFailed.evidence, [
+        { runId: "unit_engine", status: "passed", exitCode: 0 },
+        { runId: "unit_normalizer", status: "passed", exitCode: 0 },
+        { runId: "unit_parent_label", status: "failed", exitCode: 23 },
+        { runId: "module_leaf", status: "passed", exitCode: 0 },
+        { runId: "module_leaf_contract", status: "passed", exitCode: 0 },
+        ...blocked.map((runId) => ({ runId, status: "not-run" as const, exitCode: null })),
+      ], plan);
+      const independentRound = await assertRecordedRuns(fixture, plan, unitFailed, "acceptance.run", unitFailed.ledger);
+
+      fs.unlinkSync(unitFailure);
+      const beforeRepair = events(fixture);
+      const publicRun = await runIndependent();
       expect(publicRun).toMatchObject({ ran: true, passed: true, exitCode: 0, layered: { complete: true, uncovered_runs: [] } });
-      assertRunEvents(fixture, plan, []);
-      const independent = data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION }), "public independent direct TEST round");
+      const repairRuns = ["unit_parent_label", ...blocked];
+      assertRunEvents(fixture, plan, beforeRepair, repairRuns);
+      const independent = data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION }), "repaired independent direct TEST round");
       expect(independent.check.passed).toBe(true);
-      const independentlyRun = await assertRecordedRuns(fixture, plan, independent, "acceptance.run", independent.ledger);
-      expect(publicRun.layered?.evidence.map(({ evidence_id }) => evidence_id).sort()).toEqual(independent.evidence.map(({ id }) => id).sort());
+      const currentIds = new Set(publicRun.layered?.evidence.map(({ evidence_id }) => evidence_id));
+      const currentEvidence = independent.evidence.filter(({ id }) => currentIds.has(id));
+      assertRunResults(currentEvidence, expected.map(({ id: runId }) => ({ runId, status: "passed", exitCode: 0 })), plan);
+      expect(evidenceByRun(currentEvidence.filter(({ runId }) => !repairRuns.includes(runId))))
+        .toEqual(evidenceByRun(unitFailed.evidence.filter(({ status }) => status === "passed")));
+      expect(await assertRecordedRuns(fixture, plan, { evidence: currentEvidence }, "acceptance.run", independent.ledger)).toEqual(independentRound);
       const beforeConfirmation = events(fixture);
 
       const skip = path.join(fixture.project.cwd, "skip-unit_normalizer");
@@ -1211,8 +1262,8 @@ describe("module_acceptance_acceptance_tests", () => {
         await expect(publicConfirm(fixture)).rejects.toMatchObject({ code: "ACCEPTANCE_FAILED", details: { issues: expect.arrayContaining([
           expect.objectContaining({ code: "ACCEPTANCE_SKIPPED" }),
         ]) } });
-      }, { runs: configuredRuns, expectedFirst: ["unit_engine", "unit_normalizer"] });
-      assertRunEvents(fixture, plan, beforeConfirmation, ["unit_engine", "unit_normalizer"], "parallel");
+      }, { runs: configuredRuns, expectedFirst: ["unit_engine", "unit_normalizer", "unit_parent_label"] });
+      assertRunEvents(fixture, plan, beforeConfirmation, ["unit_engine", "unit_normalizer", "unit_parent_label"], "parallel");
       const skipped = data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION }), "direct skip and blocked successors");
       expect(skipped.check.passed).toBe(false);
       const explicitIds = new Set(independent.evidence.map(({ id }) => id));
@@ -1220,12 +1271,13 @@ describe("module_acceptance_acceptance_tests", () => {
       assertRunResults(skippedEvidence, [
         { runId: "unit_engine", status: "passed", exitCode: 0 },
         { runId: "unit_normalizer", status: "skipped", exitCode: 0 },
-        ...orderedIds.slice(2).map((runId) => ({ runId, status: "not-run" as const, exitCode: null })),
+        { runId: "unit_parent_label", status: "passed", exitCode: 0 },
+        ...["module_leaf", "module_leaf_contract", ...blocked].map((runId) => ({ runId, status: "not-run" as const, exitCode: null })),
       ], plan);
       const unitAttempt = childIntervals(fixture, events(fixture).slice(beforeConfirmation.length));
       const skippedRound = await assertRecordedRuns(fixture, plan, { evidence: skippedEvidence }, "version.confirm", skipped.ledger);
-      expect(skippedRound.roundId).not.toBe(independentlyRun.roundId);
-      expect(skippedRound.codeFingerprint).toBe(independentlyRun.codeFingerprint);
+      expect(skippedRound.roundId).not.toBe(independentRound.roundId);
+      expect(skippedRound.codeFingerprint).toBe(independentRound.codeFingerprint);
 
       fs.unlinkSync(skip);
       const beforeLeaf = events(fixture);
@@ -1238,12 +1290,15 @@ describe("module_acceptance_acceptance_tests", () => {
       const failed = data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION }), "direct leaf failure and blocked parent");
       const priorIds = new Set(skipped.evidence.map(({ id }) => id));
       const retryEvidence = failed.evidence.filter(({ id }) => !priorIds.has(id));
-      expect(failed.check.passed).toBe(false);
+      expect(failed.check).toMatchObject({ passed: false, issues: expect.arrayContaining([
+        expect.objectContaining({ code: "ACCEPTANCE_FAILED", field: "runs.module_leaf" }),
+        expect.objectContaining({ code: "ACCEPTANCE_NOT_RUN", field: "runs.module_parent" }),
+      ]) });
       assertRunResults(retryEvidence, [
         { runId: "unit_normalizer", status: "passed", exitCode: 0 },
         { runId: "module_leaf", status: "failed", exitCode: 23 },
         { runId: "module_leaf_contract", status: "passed", exitCode: 0 },
-        ...orderedIds.slice(4).map((runId) => ({ runId, status: "not-run" as const, exitCode: null })),
+        ...blocked.map((runId) => ({ runId, status: "not-run" as const, exitCode: null })),
       ], plan);
       const leafAttempt = childIntervals(fixture, events(fixture).slice(beforeLeaf.length));
       for (const runId of ["module_leaf", "module_leaf_contract"]) {
@@ -1259,12 +1314,12 @@ describe("module_acceptance_acceptance_tests", () => {
       const result = await withoutSpecBodyReads(fixture, "version.confirm retry after repair", () => publicConfirm(fixture),
         { runs: configuredRuns, expectedFirst: ["module_leaf"] });
       const confirmed = await assertPublicConfirmation(fixture, plan, result, retained);
-      assertRunEvents(fixture, plan, beforeParent, ["module_leaf", "module_parent", "root_dogfood", "root_system_contract"], "parallel");
+      assertRunEvents(fixture, plan, beforeParent, ["module_leaf", ...blocked], "parallel");
       for (const event of events(fixture)) {
         expect(event.cwd).toBe(fixture.project.cwd);
         expect(event.testFile).toBe(expected.find(({ id }) => id === event.runId)?.targetFile);
       }
-      expect(new Set(events(fixture).map(({ testFile }) => testFile)).size).toBe(5);
+      expect(new Set(events(fixture).map(({ testFile }) => testFile)).size).toBe(6);
       const finalAttempt = childIntervals(fixture, events(fixture).slice(beforeParent.length));
       const intervals = new Map([...unitAttempt, ...leafAttempt, ...finalAttempt]);
       expect(intervals.size).toBe(expected.length);

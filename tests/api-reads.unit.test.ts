@@ -393,10 +393,15 @@ describe("unit_api_reads", () => {
     }
   }, 120_000);
   it("exposes capability promises and real package metadata without claiming a migration", async () => {
-    const root = await initialized(), before = bytes(root), result = await executeOperation(root, "governance.getPolicy", undefined);
-    expect(result).toMatchObject({ capabilities: { spec_evolution: 1, structured_graph: 1, layered_acceptance: 1, scoped_revert: 1,
+    const root = await initialized(), before = bytes(root);
+    const result = await publicClient(root).governance.getPolicy();
+    expect(result).toMatchObject({ ok: true, data: { capabilities: {
+      spec_evolution: 1, structured_graph: 1, layered_acceptance: 1, scoped_revert: 1,
       failure_details: 1, interface_review: 1, publication_details: 1, legacy_migration: 1,
-      chunk_readiness: 1, context_references: 1, direct_test_artifacts: 1, package_version: expect.any(String) } });
+      chunk_readiness: 1, context_references: 1, model_input: 1, direct_test_artifacts: 1,
+      package_version: expect.any(String),
+    } } });
+    expect(result).not.toHaveProperty("data.migration");
     expect(bytes(root)).toEqual(before);
   }, 120_000);
   it("reports an unreadable stored graph through public export without replacing its bytes", async () => {

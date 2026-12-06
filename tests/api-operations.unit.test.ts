@@ -306,6 +306,24 @@ function completePrd(discussion: T.EvolutionDiscussionResult, prdFile: string, e
   return chunks;
 }
 
+function modelSourceBytes(input: T.ModelInput, index: number): Buffer {
+  expect(input.mode).toBe("model-input");
+  expect(Number.isSafeInteger(index)).toBe(true);
+  const source = input.sources[index];
+  if (source === undefined) throw new Error("Model content reference has no source at index " + index);
+  const text = Buffer.from(input.text, "utf8");
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  return Buffer.concat(source.ranges.map(([start, end]) => {
+    expect(Number.isSafeInteger(start) && Number.isSafeInteger(end)).toBe(true);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThanOrEqual(start);
+    expect(end).toBeLessThanOrEqual(text.length);
+    const bytes = text.subarray(start, end);
+    decoder.decode(bytes);
+    return bytes;
+  }));
+}
+
 function exportedRelations(graph: Pick<T.GraphExportResult, "specs" | "edges">) {
   const ids = new Map(graph.specs.map(({ uri, chunk_id }) => [uri, chunk_id]));
   expect(ids.size).toBe(graph.specs.length);
@@ -673,6 +691,220 @@ describe("unit_api_operations", () => {
     expect(saved).toEqual(cli);
     expect(saved.layered?.plan?.runs[0]).not.toHaveProperty("command");
   }), 60_000);
+
+  it("delivers model discussion, interface review and generation through the public Node client", async () => {
+    const root = await active(), client = publicClient(root);
+    const userRequest = "核对雪🌨️的原始字节和完整接口材料。";
+    const sharedClause = "Use 雪🌨️ as the exact value for the documented key.";
+    const contract = "#### \x60readValue\x60\n\nexport declare function readValue(key: string): string;\n\n" +
+      sharedClause + "\n\nReject an unknown key with RangeError.\n\n";
+    const sha256 = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
+    expect(publicData(await client.governance.getPolicy(), "discover model input support").capabilities)
+      .toMatchObject({ model_input: 1, context_references: 1, chunk_readiness: 1 });
+    await firstPrd(root, userRequest);
+    const requirement = prd + ":manage";
+    const prdAnalyze = { protocol: "spec-evolution/1", kind: "analyze", userRequest } as const;
+    const prdInline = publicDiscussion(publicData(await client.prd.create({ id: prd,
+      evolution: { ...prdAnalyze, contentMode: "inline" },
+    }), "read explicit inline PRD"));
+    const currentPrd = fs.readFileSync(path.join(root, "project-docs", "versions", version, file), "utf8");
+    const original = completePrd(prdInline, file, currentPrd, [prd, requirement]).get(requirement)!;
+    const requirementText = original + "\n### Expected interface behavior\n\n" + contract + "### Scope\n\nThe caller receives the documented value.\n";
+    const prdModel = publicData(await client.prd.create({ id: prd,
+      evolution: { ...prdAnalyze, contentMode: "model" },
+    }), "read model PRD");
+    expect(prdModel).toMatchObject({ mode: "discussion-context-model", context_token: prdInline.context_token });
+    const prdSource = prdModel.evolution.sources.find(({ view, projection }) => view === "current" && projection === "document");
+    if (prdSource === undefined) throw new Error("Missing the complete current PRD in the model discussion");
+    expect(modelSourceBytes(prdModel.model_input, prdSource.content_ref)).toEqual(Buffer.from(currentPrd));
+    publicWritten(publicData(await client.prd.create({ id: prd, contextToken: prdModel.context_token, evolution: {
+      ...prdAnalyze, kind: "apply", graph: emptyGraph(), decisions: [{ id: requirement, action: "modify",
+        reason: "Record the exact behavior the caller expects", content: requirementText }],
+    } }), "write the requirement from the model discussion"));
+    publicData(await client.prd.confirm(), "confirm the model fixture requirements");
+
+    const fsd = "[FSD]-consumer", responsibility = fsd + ":value", moduleTest = fsd + ":TEST";
+    const tdd = "[TDD]-consumer_value", unitTest = tdd + ":TEST";
+    const fsdIntent = { id: fsd, parent: prd, file: "fsd/" + fsd + ".md" };
+    const tddIntent = { id: tdd, parent: responsibility, file: "tdd/" + tdd + ".md" };
+    const testedPath = "src/consumer_value.mjs", unitPath = "tests/consumer_value.unit.mjs";
+    const analyze = { protocol: "spec-evolution/1", kind: "analyze" } as const;
+    const model = { ...analyze, contentMode: "model" } as const;
+    const readModelSource = (input: T.ModelInput, ref: number, facts: Partial<T.ModelInput["sources"][number]>) => {
+      const bytes = modelSourceBytes(input, ref);
+      expect(input.sources[ref]).toMatchObject(facts);
+      return bytes;
+    };
+    const assertDiscussion = (actual: T.ModelDiscussion, inline: T.EvolutionDiscussionResult) => {
+      const { sources, upstream_changes, ...facts } = inline.evolution;
+      const { background: _background, mode: _mode, evolution: _evolution, ...identity } = inline;
+      expect(actual).toMatchObject({ ...identity, mode: "discussion-context-model", evolution: facts });
+      expect(actual).not.toHaveProperty("background");
+      const requestIndex = actual.model_input.sources.findIndex(({ id }) => id === "original-request");
+      expect(readModelSource(actual.model_input, requestIndex, { view: "current", roles: ["user-request"] }))
+        .toEqual(Buffer.from(userRequest));
+      expect(actual.evolution.sources.map(({ content_ref, ...source }) => ({ ...source,
+        content: readModelSource(actual.model_input, content_ref, { id: source.id, view: source.view, roles: source.roles }).toString("utf8"),
+      }))).toEqual(sources);
+      expect(actual.evolution.upstream_changes?.map(({ before_ref, after_ref, ...change }) => ({ ...change,
+        before: before_ref === null ? null : readModelSource(actual.model_input, before_ref,
+          { id: change.source_id, view: "before", roles: ["upstream-change"] }).toString("utf8"),
+        after: after_ref === null ? null : readModelSource(actual.model_input, after_ref,
+          { id: change.source_id, view: "current", roles: ["upstream-change"] }).toString("utf8"),
+      }))).toEqual(upstream_changes);
+    };
+    const addDesign = async (layer: "fsd" | "tdd", intent: typeof fsdIntent, contextToken: string, graph: T.GraphChanges,
+      chunks: { id: string; role: T.NodeInput["role"]; body: string }[]) => {
+      const decisions = chunks.map(({ id, role, body }, index): T.Decision => {
+        graph.nodes.set.push({ id, file: intent.file, layer, role, containing_chunk: role === "root" ? null : intent.id });
+        return { id, action: "add", content: "<!-- @id:" + id + " -->\n" + body,
+          reason: "Bind the documented responsibility and its independent test", placement: { file: intent.file, after_chunk: chunks[index - 1]?.id ?? null } };
+      });
+      return publicWritten(publicData(await client[layer].create({ ...intent, contextToken,
+        evolution: { protocol: "spec-evolution/1", kind: "apply", graph, decisions },
+      }), "apply " + intent.id));
+    };
+    const beforeDiscussion = bytes(root);
+    const inline = publicDiscussion(publicData(await client.fsd.create({ ...fsdIntent,
+      evolution: { ...analyze, contentMode: "inline" },
+    }), "read explicit inline FSD"));
+    const referenced = publicData(await client.fsd.create({ ...fsdIntent,
+      evolution: { ...analyze, contentMode: "references" },
+    }), "read explicit referenced FSD");
+    const reconstructed = Buffer.concat(referenced.background_refs.map(({ text_index, start_byte, end_byte }) =>
+      Buffer.from(referenced.texts[text_index]!, "utf8").subarray(start_byte, end_byte)));
+    expect(referenced.mode).toBe("discussion-context-references");
+    expect(reconstructed).toEqual(Buffer.from(inline.background));
+    const discussed = publicData(await client.fsd.create({ ...fsdIntent, evolution: model }), "read model FSD discussion");
+    assertDiscussion(discussed, inline);
+    expect(discussed.evolution.upstream_changes).toContainEqual(expect.objectContaining({ source_id: requirement, before_ref: null,
+      after_ref: expect.any(Number) }));
+    expect(discussed.model_input.text.split(sharedClause)).toHaveLength(2);
+    expect(inline.evolution.sources.some(({ content }) => content.includes(sharedClause))).toBe(true);
+    expect(inline.evolution.upstream_changes?.some(({ after }) => after?.includes(sharedClause))).toBe(true);
+    const rejected = { ok: false, code: "USAGE_ERROR", details: { effect: "none" } };
+    expect(await client.fsd.create({ ...fsdIntent, contextToken: discussed.context_token, evolution: {
+      protocol: "spec-evolution/1", kind: "apply", contentMode: "model", decisions: [], graph: emptyGraph(),
+    } } as unknown as T.DocumentInput)).toMatchObject(rejected);
+    expect(bytes(root)).toEqual(beforeDiscussion);
+
+    const moduleCoverage: T.TestBinding = { test_chunk: moduleTest, kind: "module", subjects: [responsibility],
+      test_tdd_roots: [], child_tests: [], unit_targets: [], runs: [{ id: "value_module", scenario_chunk: null }] };
+    const moduleGraph = emptyGraph();
+    moduleGraph.add.push({ src: prd, dst: fsd, rel: "derives" });
+    moduleGraph.artifacts.set.push({ owner_chunk: moduleTest, target_file: "tests/consumer_value.module.mjs" });
+    moduleGraph.tests.set.push(moduleCoverage);
+    moduleGraph.interfaces.set.push({ boundary_chunk: responsibility, definition_chunk: responsibility,
+      implementation_chunk: responsibility, symbol: "readValue" });
+    await addDesign("fsd", fsdIntent, discussed.context_token, moduleGraph, [
+      { id: fsd, role: "root", body: "## Value module\n\nOwn the callable value lookup.\n\n### 对外接口\n" },
+      { id: responsibility, role: "responsibility", body: "## Lookup\n\n### 对外接口\n\n" + contract +
+        "### Implementation\n\nThe query has no side effects.\n" },
+      { id: moduleTest, role: "test", body: "## TEST lookup\n\n1. Call the real lookup and verify its exact returned value.\n\n### 对外接口\n" },
+    ]);
+    const beforeReview = bytes(root);
+    const reviewInline = publicData(await client.fsd.confirm({ reviewContext: true }), "read inline interface review");
+    const review = publicData(await client.fsd.confirm({ reviewContext: true, contentMode: "model" }), "read model interface review");
+    const reviewSources = review.sources.map(({ content_ref, ...source }) => {
+      const bytes = readModelSource(review.model_input, content_ref, { id: source.source_id, view: "current", roles: ["review-source"] });
+      expect(sha256(bytes)).toBe(source.hash);
+      return { ...source, content: bytes.toString("utf8") };
+    });
+    expect(reviewSources).toEqual(reviewInline.sources);
+    expect(review).toMatchObject({ version, protocol: reviewInline.protocol, rule_version: reviewInline.rule_version,
+      request_fingerprint: reviewInline.request_fingerprint, targets: reviewInline.targets });
+    expect(review.targets.map(({ target_chunk }) => target_chunk)).toEqual([responsibility]);
+    expect(reviewSources.filter(({ content }) => content.includes(sharedClause)).length).toBeGreaterThanOrEqual(2);
+    expect(review.model_input.text.split(sharedClause)).toHaveLength(2);
+    const source = reviewSources.find(({ chunk_id, content }) => chunk_id === responsibility && content.includes(sharedClause))!;
+    const line = source.content.split("\n").findIndex((text) => text.includes("function readValue")) + 1;
+    const anchor = { sourceId: source.source_id, startLine: line, endLine: line };
+    const submission: T.InterfaceReviewSubmission = { protocol: review.protocol, mutationId: "model-input-review",
+      requestFingerprint: review.request_fingerprint, reviewer: { kind: "model", identity: "model-input-test" },
+      items: review.targets.map((target) => ({ targetChunk: target.target_chunk, sourceFingerprint: target.source_fingerprint,
+        checks: target.criteria.map((criterion) => ({ criterion, verdict: "supported",
+          rationale: "The value lookup contract defines the key argument, exact Unicode result, and error for unknown keys.", anchors: [anchor] })),
+        scenarios: target.required_scenario_kinds.map((kind) => ({ id: kind, kind, api: "readValue",
+          inputJson: JSON.stringify({ key: kind === "invalid_input" ? "unknown" : "weather" }),
+          expectedResultJson: JSON.stringify(kind === "invalid_input" ? { error: "RangeError" } : "雪🌨️"),
+          continuation: "Use the value returned for the documented key or handle RangeError.", basis: [anchor] })),
+      })) };
+    expect(await client.fsd.confirm({ review: submission, contentMode: "model" } as unknown as T.FsdConfirmInput)).toMatchObject(rejected);
+    expect(await client.fsd.confirm({ reviewContext: true, review: submission, contentMode: "model" } as unknown as T.FsdConfirmInput))
+      .toMatchObject(rejected);
+    expect(bytes(root)).toEqual(beforeReview);
+    expect(publicData(await client.fsd.confirm({ review: submission }), "submit the review located in model source bytes"))
+      .toMatchObject({ phase: "fsd-confirm", interface_review: { state: "valid", valid_targets: [responsibility] } });
+
+    const tddContext = publicData(await client.tdd.create({ ...tddIntent, evolution: model }), "read the file-design model discussion");
+    const fileGraph = emptyGraph();
+    fileGraph.add.push({ src: responsibility, dst: tdd, rel: "details" });
+    fileGraph.artifacts.set.push({ owner_chunk: tdd, target_file: testedPath }, { owner_chunk: unitTest, target_file: unitPath });
+    fileGraph.tests.set.push({ test_chunk: unitTest, kind: "unit", subjects: [tdd], test_tdd_roots: [], child_tests: [], unit_targets: [],
+      runs: [{ id: "value_unit", scenario_chunk: null }] }, { ...moduleCoverage, unit_targets: [unitTest] });
+    await addDesign("tdd", tddIntent, tddContext.context_token, fileGraph, [
+      { id: tdd, role: "root", body: "## Value lookup implementation\n\nReturn the configured value for weather.\n" },
+      { id: unitTest, role: "test", body: "## TEST lookup file\n\n1. Check the exact bytes of the value returned by the implementation.\n" },
+    ]);
+    const tested = Buffer.from('export function readValue(key) {\r\n  if (key !== "weather") throw new RangeError(key);\r\n  return "雪🌨️";\r\n}\r\n');
+    writeFile(root, testedPath, tested);
+    const beforeAbsent = bytes(root);
+    const absent = publicData(await client.tdd.create({ ...tddIntent, evolution: model }), "read the missing TEST in a model discussion");
+    expect(absent.evolution.test_artifact).toEqual({ target: unitPath, state: "absent" });
+    expect(absent.model_input.sources).toContainEqual(expect.objectContaining({ id: unitPath, view: "current",
+      roles: ["current-test-artifact"], ranges: [] }));
+    expect(bytes(root)).toEqual(beforeAbsent);
+    writeFile(root, unitPath, "");
+    const beforeExisting = bytes(root);
+    const existing = publicData(await client.tdd.create({ ...tddIntent, evolution: model }), "read the empty existing TEST in a model discussion");
+    const artifact = existing.evolution.test_artifact;
+    expect(artifact).toMatchObject({ target: unitPath, state: "loaded", sha256: sha256("") });
+    if (artifact?.state !== "loaded") throw new Error("Expected the existing empty TEST file");
+    expect(readModelSource(existing.model_input, artifact.content_ref, { id: unitPath, view: "current", roles: ["current-test-artifact"] }))
+      .toEqual(Buffer.alloc(0));
+    expect(existing.model_input.sources[artifact.content_ref]?.ranges).toHaveLength(1);
+    expect(bytes(root)).toEqual(beforeExisting);
+    publicData(await client.tdd.confirm(), "confirm the ordinary file and its TEST");
+
+    const selection = { version, ownerChunkId: unitTest, contentMode: "model" } as const;
+    const beforeInvalidPrepare = bytes(root);
+    expect(await client.delivery.prepare({ ...selection, tddRootId: tdd } as unknown as T.DeliveryPrepareInput))
+      .toMatchObject(rejected);
+    expect(bytes(root)).toEqual(beforeInvalidPrepare);
+    const memory = publicData(await client.delivery.prepare(selection), "prepare model data for the actual unit TEST");
+    expect(memory).toMatchObject({ version, owner_kind: "tdd-test", owner_chunk_id: unitTest, owner_file: tddIntent.file,
+      target_file: unitPath, target_state: "loaded", generation_token: expect.any(String) });
+    expect(memory).not.toHaveProperty("tdd_root");
+    expect(memory).not.toHaveProperty("content");
+    const carrier = memory.model_input;
+    const designBytes = fs.readFileSync(path.join(root, "project-docs", "versions", version, tddIntent.file));
+    const design = carrier.sources.findIndex(({ view, id }) => view === "current" && id.includes(tddIntent.file) && id.includes("document"));
+    expect(readModelSource(carrier, design, { view: "current", roles: expect.arrayContaining(["target", "test"]) })).toEqual(designBytes);
+    const testedSource = carrier.sources.findIndex(({ id }) => id.endsWith(": " + testedPath));
+    expect(readModelSource(carrier, testedSource, { view: "current", roles: ["test"] })).toEqual(tested);
+    const targetSource = carrier.sources.findIndex(({ id }) => id.endsWith(": " + unitPath));
+    expect(readModelSource(carrier, targetSource, { view: "current", roles: ["target"] })).toEqual(Buffer.alloc(0));
+    expect(carrier.sources[targetSource]?.ranges).toHaveLength(1);
+    expect(carrier.text.split(sharedClause)).toHaveLength(2);
+    const delivery = publicData(await client.delivery.prepare({ ...selection, output: "file" }), "prepare the same model data as a file");
+    try {
+      const material = fs.readFileSync(delivery.bundle_path);
+      expect(JSON.parse(material.toString("utf8"))).toEqual(carrier);
+      expect(delivery.bytes).toBe(material.length);
+      expect(delivery.sha256).toBe(sha256(material));
+      expect(memory).toMatchObject({ bytes: delivery.bytes, sha256: delivery.sha256 });
+      expect(delivery.generation_token).not.toBe(memory.generation_token);
+      const unit = 'import assert from "node:assert/strict";\nimport { readValue } from "../src/consumer_value.mjs";\n' +
+        'assert.equal(readValue("weather"), "雪🌨️");\n';
+      writeFile(root, unitPath, unit);
+      const receipt = publicData(await client.generation.registerReceipt({ generationToken: delivery.generation_token }), "register the model delivery result");
+      expect(receipt).toMatchObject({ version, owner_chunk_id: unitTest, target_file: unitPath,
+        bundle_sha256: delivery.sha256, artifact_sha256: sha256(unit) });
+    } finally {
+      fs.unlinkSync(delivery.bundle_path);
+      fs.rmdirSync(path.dirname(delivery.bundle_path));
+    }
+  }, 180_000);
 
   it("projects direct owner delivery, input correction, acceptance evidence and a single observed merge", () => withDispatchRepositories(async ({ fixture: { root }, project, client, git }) => {
     const fsd = "[FSD]-consumer", responsibility = fsd + ":value", moduleTest = fsd + ":TEST";

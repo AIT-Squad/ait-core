@@ -454,6 +454,140 @@ function readFullSnapshotTestScope(snapshot: Specs.Snapshot): Specs.TestScope {
   };
 }
 
+const PRODUCT_FSD = "fsd/[FSD]-product.md";
+const PRODUCT_TEST = "[FSD]-product:TEST";
+const RUNTIME_RESPONSIBILITY = "[FSD]-product:runtime";
+const RUNTIME_TDD = "tdd/[TDD]-runtime.md";
+const RUNTIME_ROOT = "[TDD]-runtime";
+const RUNTIME_TEST = "[TDD]-runtime:TEST";
+const RUNTIME_FILE = "src/runtime.ts";
+const RUNTIME_UNIT_FILE = "tests/runtime-unit.test.ts";
+
+function makeMixedDirectGraphSnapshot(): Specs.Snapshot {
+  const base = makeDirectGraphSnapshot();
+  const snapshot = rebuildFile(base, PRODUCT_FSD, [...fileInputs(base, PRODUCT_FSD), {
+    id: RUNTIME_RESPONSIBILITY,
+    layer: "fsd",
+    role: "responsibility",
+    containingChunk: "[FSD]-product",
+    title: "本模块运行逻辑",
+    raw: `<!-- @id:${RUNTIME_RESPONSIBILITY} -->\n## 本模块运行逻辑\n\n### 对外接口\n\n`,
+  }]);
+  const runtime = makeDocumentFixture(RUNTIME_TDD, snapshot.version, [{
+    id: RUNTIME_ROOT,
+    layer: "tdd",
+    role: "root",
+    containingChunk: null,
+    title: "运行逻辑文件设计",
+    raw: `<!-- @id:${RUNTIME_ROOT} -->\n${targetDeclarationFixture(RUNTIME_FILE)}## 运行逻辑文件设计\n`,
+  }, {
+    id: RUNTIME_TEST,
+    layer: "tdd",
+    role: "test",
+    containingChunk: RUNTIME_ROOT,
+    title: "运行逻辑单测",
+    raw: `<!-- @id:${RUNTIME_TEST} -->\n${targetDeclarationFixture(RUNTIME_UNIT_FILE)}## 运行逻辑单测\n`,
+  }]);
+  const moduleCoverage = snapshot.testCoverage.find(({ test }) => test === PRODUCT_TEST)!;
+  moduleCoverage.subjects.push(RUNTIME_RESPONSIBILITY);
+  moduleCoverage.unitTargets.push(RUNTIME_TEST);
+  return rehashSnapshot({
+    ...snapshot,
+    projection: "indexed/1",
+    chunks: [...snapshot.chunks, ...runtime.chunks],
+    documents: [...snapshot.documents, runtime.document],
+    edges: [...snapshot.edges, { src: RUNTIME_RESPONSIBILITY, dst: RUNTIME_ROOT, rel: "details" }],
+    artifacts: [...snapshot.artifacts, { owner: RUNTIME_ROOT, target: RUNTIME_FILE },
+      { owner: RUNTIME_TEST, target: RUNTIME_UNIT_FILE }],
+    testCoverage: [...snapshot.testCoverage, {
+      test: RUNTIME_TEST, kind: "unit", subjects: [RUNTIME_ROOT], testTdds: [], childTests: [], unitTargets: [],
+      requiredRuns: [{ id: "unit_runtime", scenario: null }],
+    }],
+  });
+}
+
+describe("直接 TEST 图按同一模块内的具体职责定位制品", () => {
+  it("分别保留兄弟职责的分解与细化、文件属主和两类直属前置", () => {
+    const snapshot = makeMixedDirectGraphSnapshot();
+    const branch = "[FSD]-product:model";
+    const rels: Protocol.Relation[] = ["decomposes", "details"];
+    expect(queryRelations({ snapshot, target: branch, direction: "out", rels })).toEqual({
+      ok: true, data: { found: true, edges: [{ src: branch, dst: "[FSD]-product-model", rel: "decomposes" }] },
+    });
+    expect(queryRelations({ snapshot, target: RUNTIME_RESPONSIBILITY, direction: "out", rels })).toEqual({
+      ok: true, data: { found: true, edges: [{ src: RUNTIME_RESPONSIBILITY, dst: RUNTIME_ROOT, rel: "details" }] },
+    });
+    const shared = { ownerFile: RUNTIME_TDD, fsd: PRODUCT_FSD, revision: snapshot.revision };
+    expect(expectOk(resolveArtifact({ snapshot, owner: RUNTIME_ROOT }), "普通制品")).toEqual({
+      ...shared, tdd: RUNTIME_TDD, owner: RUNTIME_ROOT, ownerKind: "tdd-root", target: RUNTIME_FILE,
+    });
+    expect(expectOk(resolveArtifact({ snapshot, owner: RUNTIME_TEST }), "单测制品")).toEqual({
+      ...shared, owner: RUNTIME_TEST, ownerKind: "tdd-test", target: RUNTIME_UNIT_FILE,
+    });
+
+    const moduleScope = expectOk(readTestScope({ snapshot, target: PRODUCT_TEST }), "模块前置");
+    expect(moduleScope).toMatchObject({ pending: [], targets: [{
+      id: PRODUCT_TEST, childTests: [MODEL_MODULE_TEST, "[FSD]-product-storage:TEST"], unitTargets: [RUNTIME_TEST],
+    }] });
+    const indexScope = expectOk(readIndexedTestScope(makeIndexedTestScopeView(snapshot)), "整版索引 TEST 范围");
+    expect(indexScope).toEqual(readFullSnapshotTestScope(snapshot));
+    expect(indexScope.targets.find(({ id }) => id === RUNTIME_TEST)).toMatchObject({
+      ownerFile: RUNTIME_TDD, targetFile: RUNTIME_UNIT_FILE, subjectChunks: [RUNTIME_ROOT],
+      requiredRuns: [{ id: "unit_runtime", scenario: null }],
+    });
+  });
+
+  it("拒绝同一具体职责同时分解与细化并定位该职责", () => {
+    const valid = makeMixedDirectGraphSnapshot();
+    const branch = "[FSD]-product:model";
+    const edges = valid.edges.map((edge) => edge.dst === RUNTIME_ROOT ? { ...edge, src: branch } : edge);
+    const snapshot = rehashSnapshot({ ...valid, edges });
+    const view = makeIndexedTestScopeView(valid);
+    view.graph.edges = edges;
+    const failure = {
+      ok: false,
+      code: "SPEC_INVALID",
+      details: { issues: [expect.objectContaining({ file: PRODUCT_FSD, chunk: branch, field: "changes.graph" })] },
+    };
+    expect(queryRelations({ snapshot, target: branch })).toMatchObject(failure);
+    expect(resolveArtifact({ snapshot, owner: RUNTIME_ROOT })).toMatchObject(failure);
+    expect(resolveArtifact({ snapshot, owner: RUNTIME_TEST })).toMatchObject(failure);
+    expect(readTestScope({ snapshot, target: RUNTIME_TEST })).toMatchObject(failure);
+    expect(readIndexedTestScope(view)).toMatchObject(failure);
+  });
+
+  it("继续拒绝普通 TDD 根的第二条 details 父边", () => {
+    const valid = makeMixedDirectGraphSnapshot();
+    const edges: Specs.Edge[] = [...valid.edges, { src: "[FSD]-product-model:worker", dst: RUNTIME_ROOT, rel: "details" }];
+    const snapshot = rehashSnapshot({ ...valid, edges });
+    const view = makeIndexedTestScopeView(valid);
+    view.graph.edges = edges;
+    expect(resolveArtifact({ snapshot, owner: RUNTIME_ROOT })).toMatchObject({
+      ok: false, code: "TARGET_NOT_UNIQUE",
+      details: { issues: [expect.objectContaining({ file: RUNTIME_TDD, chunk: RUNTIME_ROOT })] },
+    });
+    expect(readIndexedTestScope(view)).toMatchObject({
+      ok: false, code: "SPEC_INVALID",
+      details: { issues: [expect.objectContaining({ file: RUNTIME_TDD, chunk: RUNTIME_ROOT, field: "changes.graph" })] },
+    });
+  });
+
+  it("旧图继续聚合同一 FSD 通往 TDD 文件的细化并读取旧测试 TDD", () => {
+    const legacy = makeCompleteSnapshot();
+    const snapshot = rehashSnapshot({ ...legacy, edges: [...legacy.edges, {
+      src: "[FSD]-product-model:worker", dst: "[TDD]-model:legacy_helper", rel: "details",
+    }] });
+    expect(expectOk(resolveArtifact({ snapshot, tdd: MODEL_TDD }), "旧图普通制品")).toEqual({
+      tdd: MODEL_TDD, fsd: "fsd/[FSD]-product-model.md", owner: MODEL_ROOT, target: MODEL_SOURCE,
+      revision: snapshot.revision,
+    });
+    expect(expectOk(readTestScope({ snapshot, target: MODEL_TEST }), "旧图单测范围")).toMatchObject({
+      pending: [], targets: [{ id: MODEL_TEST, testTdds: [OLD_MODEL_TEST_TDD],
+        requiredRuns: [{ id: "unit_model", testTdd: OLD_MODEL_TEST_TDD, scenario: null }] }],
+    });
+  });
+});
+
 describe("unit_spec_model | 整版索引 TEST 范围", () => {
   it("从无正文的索引视图取得与同版完整快照一致的修订、目标、运行项和前置", () => {
     const direct = makeDirectGraphSnapshot();

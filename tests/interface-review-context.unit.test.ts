@@ -21,7 +21,7 @@ import {
   type ReviewAnchor,
   type ReviewScenario,
 } from "../src/evidence/interface-review.js";
-import { buildInterfaceReviewContext } from "../src/evidence/interface-review-context.js";
+import { buildInterfaceReviewContext, modelInterfaceReviewContext } from "../src/evidence/interface-review-context.js";
 import { bindSources, proposeRecord, readRecords } from "../src/evidence/registry.js";
 import { commitWriteSet } from "../src/foundation/io.js";
 import type * as Protocol from "../src/protocol/types.js";
@@ -923,6 +923,88 @@ describe("unit_interface_review", () => {
       valid_targets: [CHILD_CONSUMER, CONSUMER, PROVIDER],
       issues: [],
     });
+  });
+
+  it("shares a complete model contract while preserving distinct sources and classic review anchors", () => {
+    const original = makeReviewSnapshot();
+    const document = original.documents.find(({ file }) => file === FSD_FILE)!;
+    const sharedClause = "调用方须保留标签 🧪，并原样传递 value。";
+    const sharedContract = [
+      "#### `ProviderInput`",
+      "",
+      "export interface ProviderInput { value: string }",
+      sharedClause,
+      "",
+      "",
+    ].join("\n");
+    let snapshot = replaceFixtureDocument(original, FSD_FILE, document.content
+      .replace("export interface ProviderInput { value: string }\n", () =>
+        "Provider input rules follow.\n\n" + sharedContract + "#### `publicCall`\n")
+      .replace("export function consumerCall", () =>
+        "Consumer input rules follow.\nAn omitted input is invalid.\n\n" + sharedContract + "#### `consumerCall`\nexport function consumerCall"));
+    const provider = expectOk(readChunk({ snapshot, chunk: PROVIDER, projection: "public-interface" }), "read provider review source");
+    if (provider.state !== "present") throw new Error("Provider review fixture is missing its contract");
+    snapshot = rehashSnapshot({
+      ...snapshot,
+      interfaceExports: snapshot.interfaceExports.map((entry) => ({ ...entry, contractSha256: sha256(provider.content) })),
+    });
+    const classic = buildContext(snapshot);
+    const { model_input: model, sources: projected, ...review } = modelInterfaceReviewContext(classic);
+    const { sources: classicSources, ...classicReview } = classic;
+    expect(review).toEqual(classicReview);
+    expect(review.targets.map(({ target_chunk }) => target_chunk)).toEqual([CONSUMER, PROVIDER]);
+    expect(model.mode).toBe("model-input");
+    expect(model.text.split(sharedContract)).toHaveLength(2);
+    expect(model.text.split(sharedClause)).toHaveLength(2);
+    expect(model.sources).toHaveLength(classicSources.length);
+
+    const modelBytes = Buffer.from(model.text, "utf8");
+    const sharedStart = modelBytes.indexOf(sharedContract);
+    const sharedEnd = sharedStart + Buffer.byteLength(sharedContract, "utf8");
+    const decode = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+    const restored: InterfaceReviewContext = {
+      ...review,
+      sources: projected.map(({ content_ref, ...source }) => {
+        const mapping = model.sources[content_ref]!;
+        expect(mapping).toMatchObject({ id: source.source_id, view: "current", roles: ["review-source"] });
+        const content = mapping.ranges.map(([start, end]) => {
+          expect(Number.isSafeInteger(start) && Number.isSafeInteger(end)).toBe(true);
+          expect(start).toBeGreaterThanOrEqual(0);
+          expect(end).toBeGreaterThanOrEqual(start);
+          expect(end).toBeLessThanOrEqual(modelBytes.length);
+          return decode.decode(modelBytes.subarray(start, end));
+        }).join("");
+        expect(sha256(content)).toBe(source.hash);
+        return { ...source, content };
+      }),
+    };
+    expect(restored).toEqual(classic);
+
+    const anchors = [CONSUMER, PROVIDER].map((chunk): ReviewAnchor => {
+      const sourceIndex = classicSources.findIndex((source) => source.chunk_id === chunk && source.content.includes(sharedContract));
+      expect(sourceIndex).toBeGreaterThanOrEqual(0);
+      const source = classicSources[sourceIndex]!;
+      const contract = expectOk(readChunk({ snapshot, chunk, projection: "public-interface" }), "read the original interface");
+      expect(contract).toMatchObject({ state: "present", content: source.content });
+      const { ranges } = model.sources[projected[sourceIndex]!.content_ref]!;
+      expect(ranges.some(([start, end]) =>
+        start <= sharedStart && sharedEnd <= end,
+      )).toBe(true);
+      const line = source.content.split("\n").indexOf(sharedClause) + 1;
+      expect(line).toBeGreaterThan(0);
+      expect(restored.sources[sourceIndex]!.content.split("\n")[line - 1]).toBe(sharedClause);
+      return { sourceId: source.source_id, startLine: line, endLine: line };
+    });
+    expect(anchors[0]!.sourceId).not.toBe(anchors[1]!.sourceId);
+    expect(anchors[0]!.startLine).not.toBe(anchors[1]!.startLine);
+    const submission = makeSubmission(classic);
+    for (const [index, item] of submission.items.entries()) {
+      item.checks.find(({ criterion }) => criterion === "D19.03")!.anchors = [anchors[index]!];
+      item.scenarios[0]!.basis = [anchors[index]!];
+    }
+    const classicResult = expectOk(evaluateInterfaceReview({ context: classic, existing: [], submission }), "accept the classic review");
+    expect(classicResult.status.state).toBe("valid");
+    expect(evaluateInterfaceReview({ context: restored, existing: [], submission })).toEqual({ ok: true, data: classicResult });
   });
 
   it("distinguishes a missing interface heading from a legal empty section after other reader calls", () => {

@@ -30,7 +30,7 @@ npm install --global ait-core
 
 ## 参数、输出与退出码
 
-语法中的 `<值>` 必填，`[选项]` 可省略，`a|b` 表示二选一。含空格的查询、命令正文和路径应按所用 shell 引号规则传成一个参数。带值选项支持 `--name value` 和 `--name=value`；布尔选项只写名称，例如 `--check`，不接受 `--check=true`。普通路由重复带值选项采用最后一次值；`version status` 的全部选项、图查询和导出的 `--include-pending-origins`、`codegen prepare` 的 `--content-mode` 均拒绝重复。
+语法中的 `<值>` 必填，`[选项]` 可省略，`a|b` 表示二选一。含空格的查询、命令正文和路径应按所用 shell 引号规则传成一个参数。带值选项支持 `--name value` 和 `--name=value`；布尔选项只写名称，例如 `--check`，不接受 `--check=true`。普通路由重复带值选项采用最后一次值；`version status` 的全部选项、图查询和导出的 `--include-pending-origins`、`codegen prepare` 和 `fsd confirm` 的 `--content-mode` 均拒绝重复。
 
 未知命令、未知选项、多余位置参数、缺少必填参数和非法枚举返回 `USAGE_ERROR`。没有通用 `--help`、短选项、`--root` 或取消选项。各命令仅接受本页列出的参数。按项目以单写者顺序执行命令。普通规格读写、图和索引、生成与回执、状态读取及 TEST 验收直接使用当前业务来源。AIT 自身只在明确的版本或仓库操作中调用 Git。
 
@@ -249,7 +249,7 @@ ait version status --capabilities
 | 领取设计待办 | 使用 `--inspect` 的 `data.evolution.pending[]`，按 `layer`、`root_id` 和 `file` 选定讨论范围。`causes` 和 `reason` 继续用于概览。读同版图确认父职责、子模块或模块 TEST，再用对应的 `create` 或 `fsd decompose` 取得完整来源。 |
 | `pending[].targets` | 可选。每项 `{id,state:"ready"\|"blocked",blocked_by:string[],sources:{source_id:string,confirmation_id:string\|null,batch_id:string}[]}`。同文件不同目标分别判断。`ready` 可受理，`blocked_by` 列实际提供方。按 `source_id` 和 `batch_id` 对照讨论的 `upstream_changes`，按 `confirmation_id` 区分确认。旧结果、历史、迁移及独立原来源待办可省略 `targets`。旧文件身份另见 `pending_origins`。 |
 | `graph_schema` | 普通状态在适用的 Node 版本返回 `ait-specgraph/1` 或 `ait-specgraph/2`，对应查询的工作版或历史已合入版。 |
-| `--capabilities` 的能力位 | `chunk_readiness?:1` 表示支持逐目标就绪，`context_references?:1` 表示可选择引用正文，`direct_test_artifacts?:1` 表示安装包支持直接 TEST 属主。用版本普通状态的 `graph_schema` 判断所选版本是否已采用此格式。`data.capabilities.package_version` 是实际安装包版本。 |
+| `--capabilities` 的能力位 | `chunk_readiness?:1` 表示支持逐目标就绪，`context_references?:1` 表示可选择引用正文，`model_input?:1` 表示可在讨论、只读接口审阅和生成交付中选择模型正文，`direct_test_artifacts?:1` 表示安装包支持直接 TEST 属主。用版本普通状态的 `graph_schema` 判断所选版本是否已采用此格式。`data.capabilities.package_version` 是实际安装包版本。 |
 | `--capabilities` 的迁移预检 | `data.migration` 若有，包含 `source_profile:"legacy-v019"\|"spec-evolution/1"`、`target_profile:"spec-evolution/1"`、`baseline_fingerprint:string`、`eligible:boolean`、`blockers:{code:string,message:string}[]`。已合入原 Node 图的转换候选还返回 `source_graph_schema:"ait-specgraph/1"`、`target_graph_schema:"ait-specgraph/2"`。已有活动版本时读取 `blockers`，预检不改变原基线指纹。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
@@ -271,7 +271,7 @@ ait version confirm <version>
 | --- | --- |
 | Node映射 | `core.version.confirm` |
 | 成功data | {version,passed:true,plan_fingerprint,planned_operations,conflict_policy,acceptance,generation_receipts,warnings,code_result}。 |
-| 最终确认调度 | 运行前读取执行机器的物理 CPU 核心总数，并以该数限制同时运行的 TEST。各 run 的图自动前置和计划 `after` 全部有效通过后才就绪。叶模块的关联文件单测、父模块的关联直接子模块 TEST 均须先实际通过，再执行本模块自己的 TEST。每项结束即将空位分配给就绪项。失败或超时只阻断其依赖分支，受阻项在 `acceptance.layered.evidence` 中记 `not_run` 及原因，其他就绪分支继续。 |
+| 最终确认调度 | 运行前读取执行机器的物理 CPU 核心总数，并以该数限制同时运行的 TEST。各 run 的图自动前置和计划 `after` 全部有效通过后才就绪。本模块的直属 TDD 单测和直接子模块 TEST 均须先实际通过，再执行本模块自己的 TEST。同一个模块可以同时拥有这两类前置。每项结束即将空位分配给就绪项。失败或超时只阻断其依赖分支，受阻项在 `acceptance.layered.evidence` 中记 `not_run` 及原因，其他就绪分支继续。 |
 | 逐项结果 | 以 `run_id` 对应原计划，`acceptance.layered.evidence` 按计划顺序返回。`ran` 表示本次调用有启动项，`passed` 与 `layered.complete` 判断整轮覆盖。失败用 `version status <version> --inspect` 的 `data.acceptance.evidence` 读取该轮的失败和受阻状态。 |
 | 旧版确定验收失败 | legacy-v019 的验收进程正常正整数退出、无启动错误且无信号时，返回 `{ok:false,code:"ACCEPTANCE_FAILED",error}`，CLI退出1且省略details，不生成有效新确认。实际命令可能已改文件；不能据此自动重试或推断无效果。其它不确定终态和执行后的失败仍按权威原结果／TRANSPORT_RESULT_UNKNOWN处理，spec-evolution/1不变。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
@@ -359,7 +359,7 @@ ait prd create <id> [--evolution-file <path>] [--context-token <token>] [--file 
 | `<id>` | 必填，定位唯一现行 PRD 的根 chunk。空基线首次建立时使用计划新建的 PRD 根 ID。同一个根参数用于本次 analyze 和 apply。 |
 | `--evolution-file <path>` | 新格式必用，传 UTF-8 JSON。analyze 提供 `protocol`、`kind` 和非空的原始自然语言 `userRequest`。apply 保留同一 `userRequest`，提交实际 `add`、`modify` 和完整 `graph` 差异。已有条款足够时 `decisions` 可为空。 |
 | `--context-token <token>` | analyze不提供；apply必填，取同意图公开context_token。 |
-| analyze JSON 的 `contentMode` | 可省略，默认 `"inline"`。显式 `"inline"` 保留原响应。`"references"` 需要 `data.capabilities.context_references === 1`。仅在 `--evolution-file` 的 `kind:"analyze"` 对象中提供。apply 携带该字段、传 `null` 或未知值均为 `USAGE_ERROR`。 |
+| analyze JSON 的 `contentMode` | 可省略，默认 `"inline"`。显式 `"inline"` 保留原响应。`"references"` 需要 `data.capabilities.context_references === 1`。`"model"` 需要 `data.capabilities.model_input === 1`，返回模型可直接阅读的正文。仅在 `--evolution-file` 的 `kind:"analyze"` 对象中提供。apply 携带该字段、传 `null` 或未知值均为 `USAGE_ERROR`。 |
 | `--file <path>` | 缺省按根ID选当前层文件；模块名内部用_，父子名字连接用-，不允许绝对路径/..。 |
 | `--content <text>` | 仅legacy；显式空串仍是写请求。 |
 | `--content-file <path>` | 仅legacy；UTF-8正文，和--content互斥。 |
@@ -372,6 +372,7 @@ ait prd create <id> [--evolution-file <path>] [--context-token <token>] [--file 
 | Node映射 | `core.prd.create` |
 | 成功data | 省略 `contentMode` 或选择 `"inline"` 的 analyze 返回 `{mode:"discussion-context",version,layer,id,parent,background,context_token,evolution}`。apply 返回 `{mode:"written",layer,id,file,chunks,edges,phase,audit?,evolution}`。旧调用的 `evolution` 可省略。 |
 | references 成功结果 | `mode:"discussion-context-references"`，保留 `version`、`layer`、`id`、`parent` 和 `context_token`。完整背景由 `texts` 与有序 `background_refs` 还原，`evolution.sources[].content_ref` 和上游可空的 `before_ref`、`after_ref` 使用同一 UTF-8 字节表。还原方法见 [fsd create](#fsd-create)。 |
+| model 成功结果 | `mode:"discussion-context-model"`，保留 `version`、`layer`、`id`、`parent`、`context_token` 和 `evolution`。直接将 `model_input.text` 交给模型。`content_ref` 及非空的 `before_ref`、`after_ref` 指向该次 `model_input.sources` 中从零起算的索引。字段和调用示例见 [模型阅读载体](#模型阅读载体)。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
 | 副作用/错误/重试 | 仅活动版本；PRD原诉求userRequest必填，分析完整唯一PRD。 analyze 只读，apply 只提交实际增改或空差异。新格式 `--evolution-file` 与旧正文及 `--skip-context` 等选项互斥。 通用输入错误为 `USAGE_ERROR`；来源损坏保留实际 code 和定位；失败先核对公开业务状态与 details，再决定后续调用。 |
@@ -436,7 +437,7 @@ ait fsd create <id> [--parent <chunk>] [--evolution-file <path>] [--context-toke
 | `--parent <chunk>` | 首个根FSD指PRD根；既有归属可由图确定。 |
 | `--evolution-file <path>` | 新格式必用；UTF-8 JSON EvolutionInput。analyze可带originId；origin apply须同originId及originResolution:{action:"retain"\|"modify"\|"delete"}，analyze/current禁止resolution。无新origin命令行flag。 |
 | `--context-token <token>` | analyze不提供；apply必填，取同意图公开context_token。 |
-| analyze JSON 的 `contentMode` | 可省略，默认 `"inline"`。显式 `"inline"` 保留原响应。`"references"` 需要 `data.capabilities.context_references === 1`。仅在 `--evolution-file` 的 `kind:"analyze"` 对象中提供。apply 携带该字段、传 `null` 或未知值均为 `USAGE_ERROR`。 |
+| analyze JSON 的 `contentMode` | 可省略，默认 `"inline"`。显式 `"inline"` 保留原响应。`"references"` 需要 `data.capabilities.context_references === 1`。`"model"` 需要 `data.capabilities.model_input === 1`，返回模型可直接阅读的正文。仅在 `--evolution-file` 的 `kind:"analyze"` 对象中提供。apply 携带该字段、传 `null` 或未知值均为 `USAGE_ERROR`。 |
 | `--file <path>` | 缺省按根ID选当前层文件；模块名内部用_，父子名字连接用-，不允许绝对路径/..。 |
 | `--content <text>` | 仅legacy；显式空串仍是写请求。 |
 | `--content-file <path>` | 仅legacy；UTF-8正文，和--content互斥。 |
@@ -449,13 +450,14 @@ ait fsd create <id> [--parent <chunk>] [--evolution-file <path>] [--context-toke
 | Node映射 | `core.fsd.create` |
 | 成功data | 省略 `contentMode` 或选择 `"inline"` 的 analyze 返回 `{mode:"discussion-context",version,layer,id,parent,background,context_token,evolution}`。apply 返回 `{mode:"written",layer,id,file,chunks,edges,phase,audit?,evolution}`。旧调用的 `evolution` 可省略。 |
 | references 成功结果 | `mode:"discussion-context-references"`，保留 `version`、`layer`、`id`、`parent` 和 `context_token`。完整背景由 `texts` 与有序 `background_refs` 还原，`evolution.sources[].content_ref` 和上游可空的 `before_ref`、`after_ref` 使用同一 UTF-8 字节表。还原方法见 [fsd create](#fsd-create)。 |
+| model 成功结果 | `mode:"discussion-context-model"`，保留 `version`、`layer`、`id`、`parent`、`context_token` 和 `evolution`。直接将 `model_input.text` 交给模型。`content_ref` 及非空的 `before_ref`、`after_ref` 指向该次 `model_input.sources` 中从零起算的索引。字段和调用示例见 [模型阅读载体](#模型阅读载体)。 |
 | /2 模块 TEST 绑定 | `graph.artifacts.set` 的 `{owner_chunk,target_file}` 将该 FSD 的实际 TEST 绑定到模块验收文件，`graph.tests.set` 声明覆盖及 runs。转换讨论返回所选旧测试文件的 `evolution.migration.artifact_sources`，逐文件按原 `source_path` 和 `before_sha256` 写入实际新 `target_owner_chunk`。 |
 | 目标就绪 | 普通讨论从 `data.evolution.pending[].targets` 读取每个目标的 `id`、`state`、`blocked_by` 和 `sources`。`required_decisions` 列本次可受理的已有目标。完整正文还包含只读依据。越序提交 `blocked` 目标返回 `SPEC_INVALID`，其 `details.effect` 为 `none`。 |
 | 普通 analyze 的上游来源 | `data.evolution.upstream_changes` 必有。根据已确认 PRD 的变更、根规划和图关系选择当前文件需要承接的来源。同一批次的同一来源通过多条路径影响当前文件时，去重合并责任与原因。不同确认保留各自条目。确无相关已确认变化返回 `[]`。PRD、历史兼容及迁移原来源讨论允许省略该字段。 |
 | `batch_id` / `source_id` | 均为 `string`。`batch_id` 是上层实际确认的批次 ID，可与上层确认返回的 `confirmed_batches` 对照。`source_id` 是上层变更 chunk 的稳定 ID。 |
 | `source_revision` / `revision` | 均为 `string`，分别是该批次确认变化前后的来源修订。 |
 | `target_ids` / `reasons` | 均为 `string[]`。`target_ids` 是当前文件受影响的责任 ID，`reasons` 是去重的实际关联原因。 |
-| `before` / `after` | 内联讨论中为 `string \| null`，提供该次修订的完整源 chunk 正文。引用分支改用 `before_ref` 和 `after_ref`，类型为 `TextRef \| null`。`null` 表示该侧对象不存在，零长度引用还原为空字符串。 |
+| `before` / `after` | 内联讨论中为 `string \| null`，提供该次修订的完整源 chunk 正文。引用分支改用 `before_ref` 和 `after_ref`，类型为 `TextRef \| null`。模型分支的这两个字段是 `ModelContentRef \| null`，按模型来源区间还原。`null` 表示该侧对象不存在，零长度区间还原为空字符串。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
 | 副作用/错误/重试 | 活动版本须已确认 PRD。analyze 只读，继承该版原始诉求。`/2` 的顶层 FSD 获得整份现行 PRD，递归模块获得本版有效 PRD 变化、实际父职责、目标原文、必要公开接口及类型。apply 只提交实际增改或空差异。未确认时报 `PRD_NOT_CONFIRMED`。缺失或损坏按实际来源报告；`--evolution-file` 与旧正文及 `--skip-context` 等选项互斥。 |
@@ -566,21 +568,22 @@ $written
 ### `fsd confirm`
 
 ~~~text
-ait fsd confirm [--review-context | --review-file <path>]
+ait fsd confirm [--review-context [--content-mode model] | --review-file <path>]
 ~~~
 
 | 参数 | 必填/默认/语义 |
 | --- | --- |
-| `--review-context` | 只读取得完整InterfaceReviewContext，和--review-file互斥。 |
+| `--review-context` | 缺省 false。显式提供时只读取得审阅上下文，与 `--review-file` 互斥。 |
+| `--content-mode model` | 仅与 `--review-context` 同用，需 `data.capabilities.model_input === 1`。省略时返回原内联审阅上下文。缺值、空值、重复、传 `inline` 或 `references`、或用于实际确认和提交审阅，均在读取前返回 `USAGE_ERROR`。 |
 | `--review-file <path>` | UTF-8 JSON InterfaceReviewSubmission；指纹/所有判据与上下文匹配。 |
 
 | 结果与执行 | 规约 |
 | --- | --- |
 | Node映射 | `core.fsd.confirm` |
-| 成功data | 上下文分支 `{protocol,version,rule_version,request_fingerprint,targets,sources}`。确认分支 `{version,confirmed:string[],phase,confirmed_batches?:string[],interface_review?}`。普通规格实际确认必返 `confirmed_batches`，按生效顺序列出本次确认的实际变更批次 ID，确无新增变更时为 `[]`。历史兼容结果可省略。`--review-context` 只提供审阅来源，无批次字段。 |
+| 成功data | 内联上下文分支 `{protocol,version,rule_version,request_fingerprint,targets,sources}`。`model` 保留相同审阅指纹、目标、判据及场景，另有 `model_input`，每项 `sources` 保留身份和摘要，以 `content_ref` 指向本次 `model_input.sources` 的从零起算索引。见[模型阅读载体](#模型阅读载体)。确认分支 `{version,confirmed:string[],phase,confirmed_batches?:string[],interface_review?}`。普通规格实际确认必返 `confirmed_batches`，按生效顺序列出本次确认的实际变更批次 ID，确无新增变更时为 `[]`。历史兼容结果可省略。`--review-context` 只提供审阅来源，无批次字段。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
-| 副作用/错误/重试 | 确认根 FSD 和所有递归模块的现行设计、模块 TEST 与接口审阅。完成实际 FSD 待办后，可用 `--review-context` 取得完整审阅来源。必需审阅记录缺失或失效时，通过 `--review-file` 提交本次审阅结果。实际确认成功后进入 `fsd-confirm`，再用 `tdd create` 按普通叶职责细化。`/2` 的模块验收设计及文件绑定由所属 FSD 管理。旧图保留模块 TEST 到实际测试 TDD 的 `details`。待办、审阅失效或来源错误会阻断确认，保留具体定位。 |
+| 副作用/错误/重试 | 确认根 FSD 和所有递归模块的现行设计、模块 TEST 与接口审阅。完成实际 FSD 待办后，可用 `--review-context` 取得完整审阅来源。必需审阅记录缺失或失效时，通过 `--review-file` 提交本次审阅结果。实际确认成功后进入 `fsd-confirm`，再用 `tdd create` 由本层直接实现的普通职责细化。`/2` 的模块验收设计及文件绑定由所属 FSD 管理。旧图保留模块 TEST 到实际测试 TDD 的 `details`。待办、审阅失效或来源错误会阻断确认，保留具体定位。 |
 
 ### `fsd revert`
 
@@ -609,10 +612,10 @@ ait tdd create <id> [--parent <chunk>] [--evolution-file <path>] [--context-toke
 | 参数 | 必填/默认/语义 |
 | --- | --- |
 | `<id>` | 必填真实根chunk ID。 |
-| `--parent <chunk>` | `/2` 的新 TDD 选择唯一叶 FSD 具体功能 chunk，由 `details` 关联。已有合法父关系可省略。旧图中的测试 TDD 可归属模块 TEST，跨父重入须明确指定本轮已确认的新父 TEST。 |
+| `--parent <chunk>` | `/2` 的新 TDD 选择由所在模块直接实现的唯一 FSD 普通具体功能 chunk，由 `details` 关联。该职责不得已经分解子模块。同文件其他职责可以各自分解或直接实现。已有合法父关系可省略。旧图中的测试 TDD 可归属模块 TEST，跨父重入须明确指定本轮已确认的新父 TEST。 |
 | `--evolution-file <path>` | 新格式必用；UTF-8 JSON EvolutionInput。analyze可带originId；origin apply须同originId及originResolution:{action:"retain"\|"modify"\|"delete"}，analyze/current禁止resolution。无新origin命令行flag。 |
 | `--context-token <token>` | analyze不提供；apply必填，取同意图公开context_token。 |
-| analyze JSON 的 `contentMode` | 可省略，默认 `"inline"`。显式 `"inline"` 保留原响应。`"references"` 需要 `data.capabilities.context_references === 1`。仅在 `--evolution-file` 的 `kind:"analyze"` 对象中提供。apply 携带该字段、传 `null` 或未知值均为 `USAGE_ERROR`。 |
+| analyze JSON 的 `contentMode` | 可省略，默认 `"inline"`。显式 `"inline"` 保留原响应。`"references"` 需要 `data.capabilities.context_references === 1`。`"model"` 需要 `data.capabilities.model_input === 1`，返回模型可直接阅读的正文。仅在 `--evolution-file` 的 `kind:"analyze"` 对象中提供。apply 携带该字段、传 `null` 或未知值均为 `USAGE_ERROR`。 |
 | `--file <path>` | 缺省按根ID选当前层文件；模块名内部用_，父子名字连接用-，不允许绝对路径/..。 |
 | `--content <text>` | 仅legacy；显式空串仍是写请求。 |
 | `--content-file <path>` | 仅legacy；UTF-8正文，和--content互斥。 |
@@ -627,10 +630,11 @@ ait tdd create <id> [--parent <chunk>] [--evolution-file <path>] [--context-toke
 | Node映射 | `core.tdd.create` |
 | 成功data | 省略 `contentMode` 或选择 `"inline"` 的 analyze 返回 `{mode:"discussion-context",version,layer,id,parent,background,context_token,evolution}`。apply 返回 `{mode:"written",layer,id,file,chunks,edges,phase,audit?,evolution}`。旧调用的 `evolution` 可省略。 |
 | references 成功结果 | `mode:"discussion-context-references"`，保留 `version`、`layer`、`id`、`parent` 和 `context_token`。完整背景由 `texts` 与有序 `background_refs` 还原，`evolution.sources[].content_ref` 和上游可空的 `before_ref`、`after_ref` 使用同一 UTF-8 字节表。还原方法见 [fsd create](#fsd-create)。 |
+| model 成功结果 | `mode:"discussion-context-model"`，保留 `version`、`layer`、`id`、`parent`、`context_token` 和 `evolution`。直接将 `model_input.text` 交给模型。`content_ref` 及非空的 `before_ref`、`after_ref` 指向该次 `model_input.sources` 中从零起算的索引。字段和调用示例见 [模型阅读载体](#模型阅读载体)。 |
 | 目标就绪 | 普通讨论从 `data.evolution.pending[].targets` 读取每个目标的 `id`、`state`、`blocked_by` 和 `sources`。`required_decisions` 列本次可受理的已有目标。完整正文还包含只读依据。越序提交 `blocked` 目标返回 `SPEC_INVALID`，其 `details.effect` 为 `none`。 |
 | /2 文件属主 | 同一 TDD 的普通根绑定普通制品，`role:"test"` 的 TEST 绑定单测文件。分别在 `graph.artifacts.set` 提交自己的 `owner_chunk` 和 `target_file`。兼容 `tdd_root` 仅指实际普通根。单测覆盖通过 `graph.tests.set` 声明。 |
 | 转换的旧制品处置 | `migration.artifacts` 给出原路径、原摘要和 `old_tdd_root`。`migration.artifact_sources` 提供本次选择的完整旧字节。向 `/2` 转换的处置使用 `target_owner_chunk`；`reuse` 和 `regenerate` 写实际新属主，`retire` 写 `null`。与旧 `target_tdd_root` 互斥。 |
-| 普通 analyze 的上游来源 | `data.evolution.upstream_changes` 必有，字段和空值规则同 [fsd create](#fsd-create)。`/1` 的测试 TDD 沿 `details` 从已确认 FSD 的模块 TEST 取得本文件所需的确认变化；普通 TDD 从已确认的叶职责取得。`/2` 只有叶 FSD 的普通具体功能 chunk 才通过 `details` 细化普通 TDD。模块 TEST 直接拥有验收文件，无须创建测试 TDD。讨论上溯需求和祖先，并提供完整目标设计、依赖公开接口与类型。原图的测试 TDD 还可取得已绑定测试制品的实际路径和正文。引用分支还原 `background_refs` 后可读同一段。确无相关确认变化为 `[]`。 |
+| 普通 analyze 的上游来源 | `data.evolution.upstream_changes` 必有，字段和空值规则同 [fsd create](#fsd-create)。`/1` 的测试 TDD 沿 `details` 从已确认 FSD 的模块 TEST 取得本文件所需的确认变化；普通 TDD 从已确认的实际实现职责取得。`/2` 按每个具体功能 chunk 分别判断去向。同一个职责不能同时分解子 FSD 并细化普通 TDD。模块 TEST 直接拥有验收文件，无须创建测试 TDD。讨论上溯需求和祖先，并提供完整目标设计、依赖公开接口与类型。原图的测试 TDD 还可取得已绑定测试制品的实际路径和正文。引用分支还原 `background_refs` 后可读同一段。确无相关确认变化为 `[]`。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
 | 副作用/错误/重试 | 仅活动版本，且 FSD 已确认。继承 PRD 原始诉求，禁止另传 userRequest。analyze 只读，apply 只提交实际增改或空差异。未确认时报 `FSD_NOT_CONFIRMED`。来源或目标绑定缺坏按实际诊断拒绝。新格式 `--evolution-file` 与旧正文及 `--skip-context` 等选项互斥。 通用输入错误为 `USAGE_ERROR`；来源损坏保留实际 code 和定位；失败先核对公开业务状态与 details，再决定后续调用。 |
@@ -864,7 +868,7 @@ ait fsd decompose <parentSplit> <childRootId> [--evolution-file <path>] [--conte
 | `<childRootId>` | 必填。按同版图选择已有子模块的真实根，或在新增模块时填写本轮新根 ID。 |
 | `--evolution-file <path>` | 新格式必用；UTF-8 JSON EvolutionInput。analyze可带originId；origin apply须同originId及originResolution:{action:"retain"\|"modify"\|"delete"}，analyze/current禁止resolution。无新origin命令行flag。 |
 | `--context-token <token>` | analyze不提供；apply必填，取同意图公开context_token。 |
-| analyze JSON 的 `contentMode` | 可省略，默认 `"inline"`。显式 `"inline"` 保留原响应。`"references"` 需要 `data.capabilities.context_references === 1`。仅在 `--evolution-file` 的 `kind:"analyze"` 对象中提供。apply 携带该字段、传 `null` 或未知值均为 `USAGE_ERROR`。 |
+| analyze JSON 的 `contentMode` | 可省略，默认 `"inline"`。显式 `"inline"` 保留原响应。`"references"` 需要 `data.capabilities.context_references === 1`。`"model"` 需要 `data.capabilities.model_input === 1`，返回模型可直接阅读的正文。仅在 `--evolution-file` 的 `kind:"analyze"` 对象中提供。apply 携带该字段、传 `null` 或未知值均为 `USAGE_ERROR`。 |
 | `--file <path>` | 缺省按根ID选当前层文件；模块名内部用_，父子名字连接用-，不允许绝对路径/..。 |
 | `--content <text>` | 仅legacy；显式空串仍是写请求。 |
 | `--content-file <path>` | 仅legacy；UTF-8正文，和--content互斥。 |
@@ -877,6 +881,7 @@ ait fsd decompose <parentSplit> <childRootId> [--evolution-file <path>] [--conte
 | Node映射 | `core.fsd.decompose` |
 | 成功data | 省略 `contentMode` 或选择 `"inline"` 的 analyze 返回 `{mode:"discussion-context",version,layer,id,parent,background,context_token,evolution}`。apply 返回 `{mode:"written",src,dst,rel:"decomposes",file,phase,audit?,evolution}`。旧调用的 `evolution` 可省略。 |
 | references 成功结果 | `mode:"discussion-context-references"`，保留 `version`、`layer`、`id`、`parent` 和 `context_token`。完整背景由 `texts` 与有序 `background_refs` 还原，`evolution.sources[].content_ref` 和上游可空的 `before_ref`、`after_ref` 使用同一 UTF-8 字节表。还原方法见 [fsd create](#fsd-create)。 |
+| model 成功结果 | `mode:"discussion-context-model"`，保留 `version`、`layer`、`id`、`parent`、`context_token` 和 `evolution`。直接将 `model_input.text` 交给模型。`content_ref` 及非空的 `before_ref`、`after_ref` 指向该次 `model_input.sources` 中从零起算的索引。字段和调用示例见 [模型阅读载体](#模型阅读载体)。 |
 | 目标就绪 | 普通讨论从 `data.evolution.pending[].targets` 读取每个目标的 `id`、`state`、`blocked_by` 和 `sources`。`required_decisions` 列本次可受理的已有目标。完整正文还包含只读依据。越序提交 `blocked` 目标返回 `SPEC_INVALID`，其 `details.effect` 为 `none`。 |
 | 普通 analyze 的上游来源 | `data.evolution.upstream_changes` 必有，字段和空值规则同 [fsd create](#fsd-create)。从本次父职责、模块树和同父依赖定位子模块，提供本文件相关的已确认 PRD 变化、父级现行设计及目标原文。确无相关已确认变化为 `[]`。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
@@ -885,12 +890,12 @@ ait fsd decompose <parentSplit> <childRootId> [--evolution-file <path>] [--conte
 
 originId取同版本公开pending_origins[].id。分析包含整份原文件、`required_decisions`、原 PRD 链、依赖、TEST 与当前 PRD。提交使用 `originResolution` 显式处置该原来源，并仅在 `decisions` 中填写实际增改。原父已delete可用于原闭包讨论；retain/modify恢复current须有真正current父。context_token 绑定本次完整来源和意图；跨调用来源改变须重新分析。来源缺坏或歧义拒绝，不解析私有 token 或替换 hash。
 
-上层条款已足以判断偏差时，先用同版导出图定位第一处不符合父职责的子模块或 TDD。已有子模块使用真实 `decomposes` 的父职责和子根运行 `fsd decompose` 的 analyze，文件设计使用 `details` 的叶职责与 TDD 根运行 `tdd create` 的 analyze。完整读取父职责、目标原文及必要契约后，在开放的对应设计层用本次令牌提交实际修改。若该层已冻结，先用对应层 `revert` 重开。使用已明确的上层条款作为纠错依据，附加只读来源的作用域保持为只读。
+上层条款已足以判断偏差时，先用同版导出图定位第一处不符合父职责的子模块或 TDD。已有子模块使用真实 `decomposes` 的父职责和子根运行 `fsd decompose` 的 analyze，文件设计使用 `details` 的本层实现职责与 TDD 根运行 `tdd create` 的 analyze。完整读取父职责、目标原文及必要契约后，在开放的对应设计层用本次令牌提交实际修改。若该层已冻结，先用对应层 `revert` 重开。使用已明确的上层条款作为纠错依据，附加只读来源的作用域保持为只读。
 
 ### `codegen prepare`
 
 ~~~text
-ait codegen prepare <ownerChunkId> [--version <v>] [--artifact-action delete] [--content-mode <inline|references>]
+ait codegen prepare <ownerChunkId> [--version <v>] [--artifact-action delete] [--content-mode <inline|references|model>]
 ~~~
 
 | 参数 | 必填/默认/语义 |
@@ -898,7 +903,7 @@ ait codegen prepare <ownerChunkId> [--version <v>] [--artifact-action delete] [-
 | `<ownerChunkId>` | 必填。由同版 `specgraph export --version <v>` 取得文件绑定节点的 `chunk_id`。`/2` 接受普通 TDD 根、FSD 模块 TEST 或 TDD 单测 TEST。可生成的原图工作版本仍传普通或测试 TDD 的真实根 ID。退役传该次已批准的实际旧属主。 |
 | `--version <v>` | 可省略，默认项目唯一活动版本。显式提供时须为同一个活动版本。 |
 | `--artifact-action delete` | 省略时准备普通写入交付。唯一可显式传入的值为 `delete`，用于已批准退役的原文件绑定。测试输入纠正使用 `tdd create` 成功返回的 `data.evolution.staged_deletions` 中的外层 TEST ID。保留的输入文件只参加原件字节核对。 |
-| `--content-mode <inline\|references>` | 可省略，默认 `inline`，交付原完整正文。具备 `context_references:1` 时可选 `references`，交付文件改用 UTF-8 JSON。缺值、空值、未知值或重复该选项均为 `USAGE_ERROR`。 |
+| `--content-mode <inline\|references\|model>` | 可省略，默认 `inline`，交付原完整正文。具备 `context_references:1` 时可选 `references`，具备 `model_input:1` 时可选 `model`，两项均交付 UTF-8 JSON。缺值、空值、未知值或重复该选项均为 `USAGE_ERROR`。模型交付要求受管 Node 规格图，旧 legacy 流程在版本和阶段检查通过后拒绝该模式。 |
 
 | 结果与执行 | 规约 |
 | --- | --- |
@@ -907,13 +912,13 @@ ait codegen prepare <ownerChunkId> [--version <v>] [--artifact-action delete] [-
 | /2 普通 TDD 根 | `owner_chunk_id:string`、`owner_file:string`、`owner_kind:"tdd-root"` 与 `tdd_root:string` 均有。两个 ID 都是真实普通根。 |
 | /2 直接 TEST | `owner_chunk_id:string` 为 TEST ID，`owner_file:string` 为所属 FSD 或 TDD 的规格相对路径，`owner_kind:"fsd-test"\|"tdd-test"`。省略 `tdd_root`。 |
 | 原图 TDD | `tdd_root:string` 为原版实际文件属主，省略三项 `owner_*` 字段。退役交付按不可变旧绑定的真实身份返回。 |
-| 文件载体 | `inline` 使用原完整生成文档。`references` 使用 `{mode:"generation-content-references",texts:string[],content_refs:TextRef[]}`，按 `content_refs` 顺序取 UTF-8 半开字节区间并连接，还原同一份完整正文。指针的 `bytes`、`sha256` 和令牌绑定本次实际文件字节。 |
+| 文件载体 | `inline` 使用原完整生成文档。`references` 使用 `{mode:"generation-content-references",texts:string[],content_refs:TextRef[]}`，按 `content_refs` 顺序取 UTF-8 半开字节区间并连接，还原同一份完整正文。`model` 的 `bundle_path` 文件保存 `{mode:"model-input",text,sources}`。直接将 `text` 交给模型，用 `sources` 核对各原文。指针的 `bytes`、`sha256` 和令牌绑定本次实际文件字节。 |
 | 交付准入 | 普通写入和已批准退役均要求唯一活动版本，且该版本的 TDD 层已有效确认。允许该版本中仍有效的继承设计。上游再次确认使目标待分析时，返回未承接的来源和位置。 |
 | 版本和阶段错误 | 有效输入下，无活动版本返回 `NO_ACTIVE_VERSION`，多个活动版本返回 `ACTIVE_VERSION_CONFLICT`。已有唯一活动版本时，显式指定基线（`--version baseline`）或已合入版本返回 `PHASE_NOT_OPEN`，指定不存在的版本返回 `VERSION_NOT_FOUND`。活动版本的 TDD 层未有效确认时返回 `TDD_NOT_CONFIRMED`。这些错误在读取生成正文前返回，交付文件和记录均未写入，也无令牌。 |
 | 交付正文与写入范围 | 普通制品取得完整目标 TDD。单测取得完整所属 TDD、只读被测普通文件和测试目标现状，以及必要接口；模块验收取得所属 FSD 根、自己的 TEST 判据、模块公开能力的调用契约、必要类型及验收文件现状。仅用于执行前置的子模块 TEST 和文件单测按 ID 参与调度，其正文不作为本模块的生成依据。`/2` 下层取本版有效 PRD 变化和真实父职责。纯导航根只使用 ID。完整相关接口、类型及实际来源按用途保留，重复正文共享。只处理 `target_file`。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
-| 副作用/错误/重试 | 输出固定为文件。命令组装并登记交付。宿主核对指针的实际 `bytes`、`sha256` 后完整读取载体，引用模式先还原正文，再核对 `Current target artifact` 中的 `target_file` 和 `state`。`loaded` 包含原文，`absent` 允许新建，`unreadable` 停止生成。非法输入为 `USAGE_ERROR`。不存在的 `/2` 属主为 `MISSING_ENDPOINT`，旧根未命中为 `TDD_NOT_FOUND`。非法属主角色、缺绑定、目标设计失效分别检查 `SPEC_INVALID`、`TARGET_FILE_MISSING`、`TDD_NOT_CONFIRMED`。同一目标再次成功交付后，旧令牌失效。 |
+| 副作用/错误/重试 | 输出固定为文件。命令组装并登记交付。宿主核对指针的实际 `bytes`、`sha256` 后完整读取载体，引用模式先还原正文，再核对 `Current target artifact` 中的 `target_file` 和 `state`。模型模式从 `Generation context` 来源核对同一目标和状态，见[模型阅读载体](#模型阅读载体)。`loaded` 包含原文，`absent` 允许新建，`unreadable` 停止生成。非法输入为 `USAGE_ERROR`。不存在的 `/2` 属主为 `MISSING_ENDPOINT`，旧根未命中为 `TDD_NOT_FOUND`。非法属主角色、缺绑定、目标设计失效分别检查 `SPEC_INVALID`、`TARGET_FILE_MISSING`、`TDD_NOT_CONFIRMED`。同一目标再次成功交付后，旧令牌失效。 |
 
 待处置的 `pending-origin` 在决定获批前无法取得写入或删除令牌。批准的旧来源处置、迁移退役和测试输入归属纠正，都以本版有效 TDD 确认为删除交付前提。删除包包含真实旧设计、必要上游和依赖契约、批准决定及唯一目标现状。所需原来源缺失时报 `SOURCE_MISSING`。
 
@@ -1190,7 +1195,7 @@ if ($modules.Count -gt 0) {
 $graph.pending_origins | Select-Object id,root_id,file,version
 ```
 
-FSD 开放后，使用返回的 `parentSplit`、`childRootId` 和 `file` 调用 `fsd decompose`。同版 `details` 边也可用相同的 URI 映射定位 TDD 根及叶职责，实际交付对象以图中的唯一绑定为准。省略版本的 `ait specgraph export` 始终读取正式基线。
+FSD 开放后，使用返回的 `parentSplit`、`childRootId` 和 `file` 调用 `fsd decompose`。同版 `details` 边也可用相同的 URI 映射定位 TDD 根及实际实现职责，实际交付对象以图中的唯一绑定为准。省略版本的 `ait specgraph export` 始终读取正式基线。
 
 #### 读取已合入旧图的原文件属主
 
@@ -1368,7 +1373,7 @@ Linux 和 macOS：
 ./project-docs/.ait/ait-cli acceptance set "node --test" --plan-file ./acceptance-plan.json
 ```
 
-核对成功输出中 `data.layered.plan.version` 等于新版本的实际 ID，再通过本机入口执行 `version confirm`。本轮所有必需项实际通过后调用 `version merge`。前一版本的计划及证据仍可用 `version status <前版版本> --inspect` 只读查询，按原运行环境解释。
+核对成功输出中 `data.layered.plan.version` 等于新版本的实际 ID，再通过本机入口执行 `version confirm`。本轮所有必需项实际通过后调用 `version merge`。前一版本的计划及证据仍可用 `version status <前版版本> --inspect` 只读查询，按原运行环境解释。跨机器交接以已完整合入并发布的版本为边界。
 
 ### `acceptance run`
 
@@ -1527,11 +1532,11 @@ ait repos show
 
 ## 完整演进、图与验收约束
 
-先 ait version status --capabilities，逐项确认所需的 `capabilities` 为 `1`。根据运行时报告选择可用的正文模式和就绪字段。新增能力的同版公开JSON完整字段见[Node API参考](node-api.md)，CLI 只使用本页公开 JSON 字段，不要求解析私有 .meta。
+先运行 `ait version status --capabilities`，逐项确认所需的 `capabilities` 为 `1`。根据运行时报告选择可用的正文模式和就绪字段。新增能力的同版公开JSON完整字段见[Node API参考](node-api.md)，CLI 只使用本页公开 JSON 字段，不要求解析私有 .meta。
 
 | JSON载体 | 字段/默认与约束 |
 | --- | --- |
-| Evolution analyze | {protocol:'spec-evolution/1',kind:'analyze',contentMode?,userRequest?,includeChunkIds?,includeArtifactPaths?,originId?}。`contentMode` 可取 `inline` 或 `references`，默认 `inline`。PRD 的 `userRequest` 为必填原始自由文本，无需提供待修改的条目 ID。FSD/TDD/decompose 继承原诉求，输入中禁止 `userRequest`。analyze 只读，禁止 graph、decisions、migration 及 `--context-token`。 |
+| Evolution analyze | {protocol:'spec-evolution/1',kind:'analyze',contentMode?,userRequest?,includeChunkIds?,includeArtifactPaths?,originId?}。`contentMode` 可取 `inline`、`references` 或 `model`，默认 `inline`。PRD 的 `userRequest` 为必填原始自由文本，无需提供待修改的条目 ID。FSD/TDD/decompose 继承原诉求，输入中禁止 `userRequest`。analyze 只读，禁止 graph、decisions、migration 及 `--context-token`。 |
 | Evolution apply | {protocol:'spec-evolution/1',kind:'apply',userRequest?,includeChunkIds?,includeArtifactPaths?,decisions,graph,migration?,originId?,originResolution?}；顶层命令传同次讨论的 `context_token`。apply 对象省略 `contentMode`。已有块只提交真实 `modify`，新增块才用 `add`。其余块继承最新已接受正文、身份和关联，可提交 `decisions:[]`。 |
 | 测试输入纠正 apply | 普通 `/2` 活动版仅 `tdd create` 受理。apply JSON 包含 `testInputCorrection:{inputFile,testFile,reason}`、`decisions:[]` 及所有数组为空的 `graph`，随同一讨论的 `--context-token` 提交。省略 `userRequest`、`migration`、`originId`、`originResolution` 和 `contentMode`。`includeArtifactPaths` 省略或为 `[]`。 |
 | 原来源配对 | originId为同版本真实po-身份；仅下层analyze/apply。originResolution={action:"retain"\|"modify"\|"delete"}只在origin apply必填；无缺省动作，普通current/analyze/PRD禁止。 |
@@ -1541,7 +1546,7 @@ ait repos show
 | TestBinding | `{test_chunk,kind,subjects,child_tests,unit_targets,test_tdd_roots,runs}`。`/2` 使用 `test_tdd_roots:[]`，run 为 `{id,scenario_chunk}`；旧图填写真实根 ID 的 `test_tdd_roots` 和各 run 的 `test_tdd_root`。两版 `scenario_chunk` 均允许 `null`。 |
 | InterfaceBinding | {boundary_chunk,symbol,definition_chunk,implementation_chunk}；DependencyUse:{consumer_chunk,provider_chunk,symbols,boundary_consumer,boundary_provider}。 |
 | AcceptancePlan | `{protocol:'spec-evolution/1',version,runs:[{id,testChunkId,command?,argv?:string[],after?:string[],timeoutMs?}]}`。`version` 可为 `current` 或实际活动版本。`command` 与 `argv` 互斥，均省略时使用命令位置参数。`after` 缺省 `[]`，`timeoutMs` 缺省 600000 且为 1..2147483647 的整数。`id` 和 `testChunkId` 取当前必需运行项。 |
-| Review | fsd confirm --review-context返回{protocol,version,rule_version,request_fingerprint,targets,sources}；submission:{protocol:'interface-review/1',mutationId,requestFingerprint,reviewer:{kind,identity},items}。每个item匹配targetChunk/sourceFingerprint，完整 checks/scenarios/anchors 见本页后文。 |
+| Review | `fsd confirm --review-context` 返回 `{protocol,version,rule_version,request_fingerprint,targets,sources}`。加 `--content-mode model` 使用 `ModelReviewContext`。submission:{protocol:'interface-review/1',mutationId,requestFingerprint,reviewer:{kind,identity},items}。每个item匹配targetChunk/sourceFingerprint，完整 checks/scenarios/anchors 见本页后文。 |
 | Migration | version create的baselineFingerprint来自preflight；每层 apply 的 `migration` 只处置本层分析返回的真实旧 `chunks`、`artifacts` 和 `auxiliary_files`。`migration.chunks` 的动作是 `retain`、`replace`、`retire`，均不可用来移除当前有效节点。 |
 | 原制品选择/输出 | `includeArtifactPaths` 仅在当前迁移 TDD 选择单个无属主原文件，analyze/apply 使用同一路径和令牌。旧 Node 转换还会按实际讨论范围选取已有绑定的原文件，可在 FSD 和 TDD 的 `migration.artifact_sources` 取得同样的完整字节载体。候选 `artifacts` 与本次交付的 `artifact_sources` 分属不同用途，未选无属主文件不会形成 pending。 |
 
@@ -1549,7 +1554,7 @@ ait repos show
 | --- | --- |
 | derives | `/2` 从唯一 PRD 根到唯一顶层 FSD 根。顶层 FSD 讨论取得整份已确认 PRD。原图按该版记录解释。 |
 | decomposes | FSD chunk→子FSD根，每份FSD就是模块；递归层数不限。 |
-| details | `/2` 从叶 FSD 普通具体功能 chunk 到普通 TDD 根。同一 FSD 的普通职责统一分解或细化。旧图的模块 TEST 到实际测试 TDD 的历史关系沿用原记录。 |
+| details | `/2` 从本层直接实现的 FSD 普通具体功能 chunk 到普通 TDD 根。同一职责的 `details` 与 `decomposes` 互斥。同一 FSD 内不同职责可以各自选择。旧图的模块 TEST 到实际测试 TDD 的历史关系沿用原记录。 |
 | depends_on | 同父FSD兄弟chunk→chunk；跨子模块依赖提升到共同父FSD的两个边界chunk。类型引用只是依赖原因，不是另一种边。 |
 
 所有关系由结构化graph变更交core校验，PRD/FSD/TDD正文不承载关系声明。`/2` 的 TEST 不作为任何规格业务边的端点。普通根及 TEST 分别从图中的独立绑定投影 `target_file`。测试覆盖及文件所属根单独记录。最终修改粒度是文件。无孤儿、完整上游可达PRD、每模块TEST、TDD单元TEST以及唯一制品属主都由core门禁约束。模块名内部使用下划线，如git_credentials；只有父子模块名字连接用连字符，如ait_core-git_credentials。
@@ -1636,6 +1641,29 @@ type ReferencedDiscussion = {
   mode:'discussion-context-references';version:string;layer:Layer;id:string;parent:string|null;
   context_token:string;texts:string[];background_refs:TextRef[];evolution:ReferencedContext
 };
+type ModelInput = {
+  mode:'model-input';text:string;
+  sources:{id:string;view:'before'|'current';roles:string[];ranges:[number,number][]}[]
+};
+type ModelContentRef = number;
+type WithModelContentRef<T> = Omit<T,'content'> & {content_ref:ModelContentRef};
+type ModelTestArtifact = {target:string;state:'absent'} |
+  {target:string;state:'loaded';sha256:string;content_ref:ModelContentRef};
+type ModelContext = Omit<EvolutionContext,'sources'|'upstream_changes'|'migration'> & {
+  sources:WithModelContentRef<SourceItem>[];
+  upstream_changes?:(Omit<UpstreamChange,'before'|'after'> & {
+    before_ref:ModelContentRef|null;after_ref:ModelContentRef|null
+  })[];
+  migration?:Omit<MigrationContext,'sources'|'artifact_sources'> & {
+    sources:WithModelContentRef<MigrationContext['sources'][number]>[];
+    artifact_sources?:WithModelContentRef<MigrationArtifactSource>[]
+  };
+  test_artifact?:ModelTestArtifact
+};
+type ModelDiscussion = {
+  mode:'discussion-context-model';version:string;layer:Layer;id:string;parent:string|null;
+  context_token:string;model_input:ModelInput;evolution:ModelContext
+};
 type Placement = {file:string;after_chunk:string|null};
 type Decision = {id:string;reason:string} & (
   | {action:'add';content:string;placement:Placement}
@@ -1703,6 +1731,10 @@ type ReviewContext = {
   targets:{target_chunk:string;source_fingerprint:string;criteria:ReviewCriterion[];required_scenario_kinds:ScenarioKind[]}[];
   sources:{source_id:string;chunk_id:string;file:string;hash:string;content:string}[]
 };
+type ModelReviewContext = Omit<ReviewContext,'sources'> & {
+  sources:WithModelContentRef<ReviewContext['sources'][number]>[];
+  model_input:ModelInput
+};
 type ReviewSubmission = {
   protocol:'interface-review/1';mutationId:string;requestFingerprint:string;
   reviewer:{kind:'human'|'model';identity:string};
@@ -1736,7 +1768,7 @@ type AcceptanceStatus = {
 
 #### 验收结果字段
 
-`AcceptanceRun.id` 使用 1–128 个字母、数字、下划线或连字符。`id` 和 `testChunkId` 精确匹配 `required_runs`。`command` 与 `argv` 均省略时使用 `acceptance set` 的命令，`after` 缺省 `[]`，`timeoutMs` 缺省 600000 毫秒且为 1..2147483647 的整数。core 根据覆盖绑定自动加入由单元到模块再到父模块的前置关系，消费这些子项的实际通过结果后才启动本模块的独立 run。每个进程对应一个声明的 run，逐项记录实际运行、退出状态及失败或未运行原因。
+`AcceptanceRun.id` 使用 1–128 个字母、数字、下划线或连字符。`id` 和 `testChunkId` 精确匹配 `required_runs`。`command` 与 `argv` 均省略时使用 `acceptance set` 的命令，`after` 缺省 `[]`，`timeoutMs` 缺省 600000 毫秒且为 1..2147483647 的整数。core 根据覆盖绑定自动加入由单元到模块再到父模块的前置关系，消费这些子项的实际通过结果后才启动本模块的独立 run。每个进程对应一个声明的 run，逐项记录实际运行、退出状态及失败或未运行原因。混合模块的 `unit_targets` 与 `child_tests` 共同提供前置，模块自身的 run 在两组实际前置全部通过后才启动。
 
 | 字段 | 含义 |
 | --- | --- |
@@ -1752,6 +1784,7 @@ type AcceptanceStatus = {
 | --- | --- |
 | Discussion | `{mode:'discussion-context',version:string,layer:Layer,id:string,parent:string\|null,background:string,context_token:string,evolution?:EvolutionContext}`；新格式 analyze 必有 evolution。 |
 | ReferencedDiscussion | 显式 `contentMode:"references"` 的 analyze 返回此分支。`TextRef` 的索引和起止值是非负安全整数，范围取 UTF-8 字节，起点包含、终点排除，且两端位于字符边界。`null` 与零长度范围分别表示缺失一侧和已存在的空正文。 |
+| ModelDiscussion / ModelReviewContext | 显式 `model` 讨论或只读接口审阅成功时返回。`ModelContentRef` 是当前响应 `model_input.sources` 的非负安全整数索引，从零开始，范围与原文核验见[模型阅读载体](#模型阅读载体)。原 `context_token` 和 `request_fingerprint` 继续用于各自的提交。 |
 | Written | `{mode:'written',layer:Layer,id:string,file:string,chunks:string[],edges:Edge[],phase:VersionPhase,audit?:{skip_context:true,at:string},evolution?:EvolutionApplied}`。 |
 | DecomposeWritten | `{mode:'written',src:string,dst:string,rel:'decomposes',file:string,phase:VersionPhase,audit?:{skip_context:true,at:string},evolution?:EvolutionApplied}`；没有 version/id/chunks 字段。 |
 | VersionPhase | 新写流程使用 empty、prd-creating、prd-confirm、fsd-creating、fsd-confirm、tdd-creating、tdd-confirm、merged；最终确认是否仍有效由 `confirmation.state` 表达。prd_locked、impl_locked、coding、version-confirmed、recovery-pending 为历史兼容读值。 |
@@ -1764,7 +1797,7 @@ type AcceptanceStatus = {
 | 存储图 SpecGraph | `{version:number,updated:string\|null,specs:{uri,title,type,version,chunk_id,file,metadata:Record<string,unknown>}[],edges:{src,dst,rel,weight:number,metadata:Record<string,unknown>}[]}`；除标注 number/null/Record 的字段外均为 string。query 的 ViewEdge 为 `{src,dst,rel,metadata}`，不含 weight。 |
 | GenerationVerification | `{enforcement:"report"\|"block",passed:boolean,findings:object[]}`，逐属主完整字段见 [codegen verify](#codegen-verify)。 |
 | GovernanceFinding | `{code:string,message:string,chunkId?:string,file?:string,targetFile?:string,enforcement:'warn'\|'block'}`；Violation 为 `{code,message,chunkId?,file?,enforcement?}`。 |
-| capabilities | 八个能力 spec_evolution、structured_graph、layered_acceptance、scoped_revert、failure_details、interface_review、publication_details、legacy_migration 均为 1。`chunk_readiness?:1`、`context_references?:1`、`direct_test_artifacts?:1` 分别表示逐目标就绪、引用正文和直接 TEST 文件属主。`package_version` 是实际安装包版本。 |
+| capabilities | 八个能力 spec_evolution、structured_graph、layered_acceptance、scoped_revert、failure_details、interface_review、publication_details、legacy_migration 均为 1。`chunk_readiness?:1`、`context_references?:1`、`direct_test_artifacts?:1` 分别表示逐目标就绪、引用正文和直接 TEST 文件属主。`model_input?:1` 表示支持模型阅读载体。`package_version` 是实际安装包版本。 |
 | 有效 policy | `{generation_receipts:{enforcement:'report'\|'block'},target_file_existence:{enforcement:'warn'\|'block'},derives_residue:{enforcement:'warn'\|'block'},artifact_scopes:{prefix:string,parent_suffix:string,enforcement:'warn'\|'block',exempt_paths:string[],exempt_test_splits:string[]}[],capabilities?,migration?}`；损坏配置报错，不返回空策略。 |
 | policy.migration | 含适用来源格式、转换目标、基线指纹及阻断原因。完整字段见 [version status](#version-status)。 |
 
@@ -1781,6 +1814,157 @@ type AcceptanceStatus = {
 | 决定 | 同一命令目标/父/file和context-token，apply JSON含原originId、明确originResolution、完整decisions及graph。`retain` 承接原文件，`modify` 提交实际增改。`delete` 明确退出该旧来源，FSD 父来源关闭后仍须独立处置子来源，TDD 的合法旧绑定可形成待完成的批准退役。`decisions` 只接受增改，无正文增改时为 `[]`。移除现行节点或借原来源处置绕过图门禁的请求整批拒绝。 |
 | 生成 | pending阶段不能write/delete；本层全部处置后confirm，才按真实active或approved旧binding准备唯一目标；`/2` 的 TEST 以自己的真实文件绑定交付并验收；旧图沿用原测试 TDD。 |
 | 返回与失败 | 已知领域失败保留 details/effect/issues；未知传输仅 ok/code/error 三键。先等待已启动工作结束并核对公开状态；来源缺坏或跨调用已改变时停止，按真实原因重新分析。 |
+
+## 模型阅读载体
+
+先用 `ait version status --capabilities` 取得 `data.capabilities.model_input`。值为 `1` 时，可以在同一套讨论、接口审阅和单文件生成命令中选择 `model`。宿主把返回的 `text` 完整交给模型。每项来源的 `id`、`view`、`roles` 和 `ranges` 供宿主核对正文、用途及前后态。来自不同身份的同文契约仍有各自的来源条目。规格文件和版本可从讨论或审阅来源字段、生成上下文的条目元数据取得。原有 `inline` 和 `references` 按各自载体读取，旧运行时按公开能力选择支持的模式。
+
+`ModelInput.sources` 保存本次来源的顺序。每项 `ranges` 的顺序对应其原文。字节范围可能指回正文不同位置，按返回顺序取片段并拼接即可还原该来源。起点包含，终点排除，二者均为 UTF-8 字符边界。保留 `null` 的缺失一侧。已存在的空正文可用零长度区间表示。生成中的空文件和不存在文件还须通过该制品的 `state` 区分。`content_ref` 等数值索引与正文标注的从一开始的来源编号分别解释。
+
+下列 PowerShell 7 片段沿用[完整调用模板](#完整-powershell-调用模板)中定义的 `Invoke-Ait`、`Write-JsonUtf8` 和 `Get-AitSha256`。把相应例子用于模板中的同一阶段。`$DraftRoot` 是项目中受管目录之外的已有草稿目录。每个片段把完整正文保存到指定文件，宿主可读取完整文件送给模型。
+
+~~~powershell
+function Read-AitModelSource($ModelInput, $SourceIndex) {
+    if ($ModelInput.mode -cne 'model-input' -or $ModelInput.text -isnot [string] -or
+        ($SourceIndex -isnot [int] -and $SourceIndex -isnot [long]) -or
+        $SourceIndex -lt 0 -or $SourceIndex -ge $ModelInput.sources.Count) {
+        throw '模型正文或来源索引无效'
+    }
+    $source = $ModelInput.sources[[int]$SourceIndex]
+    $utf8 = [Text.UTF8Encoding]::new($false, $true)
+    $bytes = $utf8.GetBytes($ModelInput.text)
+    $pieces = foreach ($range in $source.ranges) {
+        if ($range.Count -ne 2 -or
+            ($range[0] -isnot [int] -and $range[0] -isnot [long]) -or
+            ($range[1] -isnot [int] -and $range[1] -isnot [long]) -or
+            $range[0] -lt 0 -or $range[0] -gt $range[1] -or $range[1] -gt $bytes.Length) {
+            throw '来源字节区间无效'
+        }
+        $start = [int]$range[0]
+        $end = [int]$range[1]
+        foreach ($offset in @($start, $end)) {
+            if ($offset -lt $bytes.Length -and ($bytes[$offset] -band 0xc0) -eq 0x80) {
+                throw '区间端点不在 UTF-8 字符边界'
+            }
+        }
+        $utf8.GetString($bytes, $start, $end - $start)
+    }
+    return ($pieces -join '')
+}
+
+function Write-AitModelText($ModelInput, [string]$Path) {
+    if ($ModelInput.mode -cne 'model-input' -or $ModelInput.text -isnot [string]) {
+        throw '缺少完整模型正文'
+    }
+    [IO.File]::WriteAllText([IO.Path]::GetFullPath($Path), $ModelInput.text, [Text.UTF8Encoding]::new($false, $true))
+}
+~~~
+
+### 从规格讨论的 JSON 取得模型正文
+
+在 `version create` 成功后使用本例。`$PrdRoot` 为 `baseline-summary --scope prd --format json` 返回的唯一 PRD 根，空项目使用拟建根。`$UserRequest` 为完整的原始诉求。FSD/TDD 及 `fsd decompose` 沿用相同的 analyze 字段和各自公开锚点，省略 `userRequest`。缺必需来源或现行测试制品不可读时，按外层 `code` 和 `details.issues` 处理，修正问题后重新取得完整讨论。
+
+~~~powershell
+$policy = Invoke-Ait @('version', 'status', '--capabilities')
+if ($policy.capabilities.model_input -ne 1) { throw '当前安装未报告模型阅读能力' }
+$analysis = Join-Path $DraftRoot 'prd-model-analyze.json'
+Write-JsonUtf8 @{
+    protocol='spec-evolution/1'; kind='analyze'; contentMode='model'; userRequest=$UserRequest
+} $analysis
+$discussion = Invoke-Ait @('prd', 'create', $PrdRoot, '--evolution-file', $analysis)
+if ($discussion.mode -cne 'discussion-context-model' -or $discussion.id -cne $PrdRoot) {
+    throw '缺少所选 PRD 的模型讨论'
+}
+$prdSource = $discussion.evolution.sources | Where-Object {
+    $_.id -ceq $PrdRoot -and $_.view -ceq 'current' -and $_.projection -ceq 'document'
+} | Select-Object -First 1
+if ($null -ne $prdSource) {
+    $currentPrd = Read-AitModelSource $discussion.model_input $prdSource.content_ref
+}
+Write-AitModelText $discussion.model_input (Join-Path $DraftRoot 'prd-model.md')
+~~~
+
+模型读取 `prd-model.md` 后，宿主可用上一步的 `$discussion.context_token` 将实际决定提交到同一根和文件。apply 草稿仍用原 `userRequest`、`decisions` 和 `graph`，省略 `contentMode`。已有正文字段或图没有实际变化时提交相应空差异。实际提交可沿用 `Invoke-Ait @('prd','create',$PrdRoot,'--evolution-file',$ProposalFile,'--context-token',$discussion.context_token)`，其中 `$ProposalFile` 是根据本次讨论生成的 apply 草稿路径。
+
+### 从只读审阅的 JSON 取得模型正文
+
+本例在 FSD 设计及本层待办处置完成后、提交审阅前运行，使用前面已核对的 `model_input` 能力。审阅定位的行号按还原后的每份来源从一开始计算。如果审阅的来源或指纹过期，重新读取上下文并审阅当前来源。
+
+~~~powershell
+$review = Invoke-Ait @('fsd', 'confirm', '--review-context', '--content-mode', 'model')
+$utf8 = [Text.UTF8Encoding]::new($false, $true)
+foreach ($source in $review.sources) {
+    $text = Read-AitModelSource $review.model_input $source.content_ref
+    if ((Get-AitSha256 ($utf8.GetBytes($text))) -cne $source.hash) {
+        throw "审阅来源摘要不符 $($source.source_id)"
+    }
+}
+Write-AitModelText $review.model_input (Join-Path $DraftRoot 'fsd-review-model.md')
+~~~
+
+完成逐项目标、判据和场景的审阅后，将 `$review.request_fingerprint` 原样放入 `review.json` 的 `requestFingerprint`，用原 `source_id` 和逐源行号填 `anchors`、`basis`，再运行 `ait fsd confirm --review-file review.json`。此提交使用普通审阅结构。此前只读调用没有冻结 FSD 或登记审阅结论。
+
+### 从生成指针读取模型正文并登记回执
+
+在本次活动版本的 `tdd confirm` 成功后运行。`$tddConfirmed` 是该步骤的 `data`，同版图提供三类真实文件属主，下面从图选本次需要生成的一个文件。已有文件、空文件和新文件按核验后的目标状态处理。
+
+~~~powershell
+$Version = $tddConfirmed.version
+$ownerGraph = Invoke-Ait @('specgraph', 'export', '--version', $Version)
+$owners = @($ownerGraph.specs | Where-Object { $_.metadata.artifact_binding.owner -ceq $_.chunk_id })
+$owners | Select-Object chunk_id,type,file,@{Name='target';Expression={$_.metadata.artifact_binding.target}}
+$ownerId = Read-Host '选择这次要生成的文件属主 ID'
+$selected = @($owners | Where-Object { $_.chunk_id -ceq $ownerId })
+if ($selected.Count -ne 1) { throw '请选择同版图中的唯一文件属主' }
+$delivery = Invoke-Ait @('codegen', 'prepare', $selected[0].chunk_id, '--version', $Version, '--content-mode', 'model')
+$actualOwner = if ($delivery.owner_chunk_id) { $delivery.owner_chunk_id } else { $delivery.tdd_root }
+if ($delivery.version -cne $Version -or $actualOwner -cne $selected[0].chunk_id -or
+    $delivery.target_file -cne $selected[0].metadata.artifact_binding.target) {
+    throw '交付的版本、属主或文件不符'
+}
+$utf8 = [Text.UTF8Encoding]::new($false, $true)
+$raw = [IO.File]::ReadAllBytes($delivery.bundle_path)
+if ($raw.Length -ne $delivery.bytes -or (Get-AitSha256 $raw) -cne $delivery.sha256) {
+    throw '实际交付文件与指针的字节数或摘要不符'
+}
+$model = ConvertFrom-Json -InputObject ($utf8.GetString($raw))
+if ($model.sources[0].id -cne 'Generation context') { throw '缺少生成上下文来源' }
+$context = ConvertFrom-Json -InputObject (Read-AitModelSource $model 0)
+$target = @($context.artifacts | Where-Object { $_.target_file -ceq $delivery.target_file })
+if ($context.version.id -cne $Version -or $context.target -cne $delivery.target_file -or
+    $target.Count -ne 1 -or $target[0].state -cnotin @('loaded', 'absent')) {
+    throw '生成上下文中的目标不符或不可读'
+}
+foreach ($item in $context.items) {
+    $index = $item.sourceNumber - 1
+    $bytes = $utf8.GetBytes((Read-AitModelSource $model $index))
+    if ($model.sources[$index].id -cne $item.id -or $bytes.Length -ne $item.textBytes -or
+        (Get-AitSha256 $bytes) -cne $item.textSha256) { throw '规格来源字节不符' }
+}
+foreach ($artifact in $context.artifacts) {
+    $index = $artifact.sourceNumber - 1
+    if ($model.sources[$index].id -cne $artifact.id) { throw '制品来源身份不符' }
+    if ($artifact.state -ceq 'loaded') {
+        $bytes = $utf8.GetBytes((Read-AitModelSource $model $index))
+        if ($bytes.Length -ne $artifact.bytes -or (Get-AitSha256 $bytes) -cne $artifact.sha256) {
+            throw '制品原字节与交付摘要不符'
+        }
+    } elseif ($artifact.state -cne 'absent' -or $artifact.bytes -ne 0 -or
+        $null -ne $artifact.sha256 -or $model.sources[$index].ranges.Count -ne 0) {
+        throw '制品状态无法核实'
+    }
+}
+Write-AitModelText $model (Join-Path $DraftRoot 'generation-model.md')
+$null = Read-Host "完整读取 generation-model.md 并完成唯一制品 $($delivery.target_file) 后按 Enter"
+$receipt = Invoke-Ait @('codegen', 'receipt', '--generation-token', $delivery.generation_token)
+if ($receipt.target_file -cne $delivery.target_file -or $receipt.bundle_sha256 -cne $delivery.sha256) {
+    throw '回执与实际交付不符'
+}
+$verification = Invoke-Ait @('codegen', 'verify', '--version', $Version)
+$verification.findings | Select-Object owner_chunk_id,tdd_root,target_file,code,message
+~~~
+
+整版核验仍须检查 `passed`、`enforcement` 和全部 `findings`。CLI 指针的长度和摘要覆盖实际 UTF-8 JSON 文件，Node 内存结果把同一结构放在 `model_input`。再次准备成功会替换前次令牌。已批准的退役仍在 prepare 和 receipt 都传 `--artifact-action delete`，只处理该次交付的 `target_file`，并核对退役原字节和实际缺失状态。
 
 ## 完整 PowerShell 调用模板
 
@@ -2365,11 +2549,15 @@ $reverted=Invoke-Ait @('version','revert',$preview.version,'--confirm',
 | `ait prd create <真实根> --content x --content-file body.md` | `USAGE_ERROR`，正文来源互斥。 |
 | `ait fsd create <真实根> --evolution-file analyze.json --content x` | `USAGE_ERROR`，新旧正文输入互斥。 |
 | `ait fsd confirm --review-context --review-file review.json` | `USAGE_ERROR`，只读上下文与提交互斥。 |
+| `ait fsd confirm --content-mode model` 或 `ait fsd confirm --review-file review.json --content-mode model` | `USAGE_ERROR`，模型模式只用于审阅读取。 |
+| `ait fsd confirm --review-context --content-mode references` | `USAGE_ERROR`，审阅读取的唯一显式模式为 `model`。 |
+| analyze 中 `contentMode:"unknown"` 或 `null`，或 apply 中携带 `contentMode:"model"` | `USAGE_ERROR`，提交时不读取模型载体或写规格。 |
 | `ait version status --capabilities <真实版本>` | `USAGE_ERROR`，能力查询不接受版本位置参数。 |
 | `ait version revert <真实版本>` | `USAGE_ERROR`，执行缺少 confirm；`--preview` 可单独只读调用。 |
 | `ait version confirm <真实版本> --root other` 或 `--cancel` | `USAGE_ERROR`，无项目根覆盖或取消选项。 |
 | 普通 apply 的 `decisions` 中加入 `keep` 或 `delete` | `USAGE_ERROR`，同批增改及图均未提交。 |
 | 普通 apply 的 `graph.nodes.remove` 填入现行 chunk ID | `USAGE_ERROR`，尝试间接换 ID 或断开最后有效归属也会按实际图/范围诊断整批拒绝。 |
+| `ait codegen prepare <真实属主> --content-mode unknown` 或重复 `--content-mode` | `USAGE_ERROR`，参数检查停止交付。 |
 | `ait codegen receipt` | `USAGE_ERROR`，缺少真实 generation-token。 |
 | 无活动版本时执行 `ait codegen prepare <真实属主>` 或以同项目先前真实令牌调用 `ait codegen receipt --generation-token <token>` | `NO_ACTIVE_VERSION`，CLI 退出 1。 |
 | 唯一活动版本尚未取得有效 TDD 确认时执行上述两种调用 | `TDD_NOT_CONFIRMED`，CLI 退出 1。 |

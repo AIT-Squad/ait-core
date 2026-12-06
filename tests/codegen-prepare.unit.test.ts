@@ -11,8 +11,9 @@ import {
   type SelectedGenerationView, type Specs,
 } from "../src/doc-model/schemas.js";
 import {
-  buildDiscussionInput, buildGenerationContext, buildGenerationContentReferences, prepareDiscussionInput,
-  type ArtifactSource, type GenerationContext, type ReferencedGenerationContext,
+  buildDiscussionInput, buildGenerationContext, buildGenerationContentReferences, buildGenerationModelInput,
+  encodeGenerationModelInput, prepareDiscussionInput, type ArtifactSource, type ArtifactText,
+  type GenerationContext, type GenerationModelInput, type ModelGenerationContext, type ReferencedGenerationContext,
 } from "../src/new-model/codegen.js";
 import type * as Protocol from "../src/protocol/types.js";
 import { resolveRetiringBeforeSnapshot } from "../src/orchestration/generation-receipts.js";
@@ -2700,9 +2701,11 @@ describe("unit_codegen_prepare | effective PRD changes in the direct TEST graph"
       "the test path cannot stand in for the implementation").code).toBe("SOURCE_INVALID");
     expect(expectFailure(buildGenerationContext({ ...unitInput, artifact: testedArtifact }),
       "the tested implementation cannot become the TEST write target").code).toBe("SOURCE_INVALID");
-    expect(expectFailure(buildGenerationContext({ ...unitInput, artifact: existingTest,
-      testedArtifact: { ...testedArtifact, content: source.slice(0, -1) } }),
+    const truncatedTested = { ...unitInput, artifact: existingTest,
+      testedArtifact: { ...testedArtifact, content: source.slice(0, -1) } };
+    expect(expectFailure(buildGenerationContext(truncatedTested),
       "the complete tested implementation must match the recorded hash").code).toBe("STALE_INPUT");
+    expect(buildGenerationModelInput(truncatedTested)).toEqual(buildGenerationContext(truncatedTested));
     const notYetWritten = { state: "absent", target: fixture.testedPath } as const;
     const firstImplementation = expectOk(buildGenerationContext({ ...unitInput, artifact: existingTest, testedArtifact: notYetWritten }),
       "unit TEST preserves the observed absence of its implementation");
@@ -2723,9 +2726,10 @@ describe("unit_codegen_prepare | effective PRD changes in the direct TEST graph"
     expect(invalidHash.error).toContain(reason);
     expect(invalidHash.details?.issues[0]?.field).toBe(`artifacts.${artifactIndex}.owner`);
 
-    const invalidContext = expectFailure(buildGenerationContext({ snapshot: wrongRoot, prdChanges, owner: DIRECT_UNIT_TEST,
-      artifact: existingTest, testedArtifact }),
+    const invalidRequest = { snapshot: wrongRoot, prdChanges, owner: DIRECT_UNIT_TEST, artifact: existingTest, testedArtifact };
+    const invalidContext = expectFailure(buildGenerationContext(invalidRequest),
       "generation rejects the malformed TEST owner in the supplied snapshot");
+    expect(buildGenerationModelInput(invalidRequest)).toEqual(invalidContext);
     expect(invalidContext.code).toBe("SOURCE_INVALID");
     expect(invalidContext.error).toContain(reason);
     expect(invalidContext.details?.issues[0]?.field).toBe(`input.snapshot.artifacts.${artifactIndex}.owner`);
@@ -2788,5 +2792,149 @@ describe("unit_codegen_prepare | effective PRD changes in the direct TEST graph"
       expect(inline.testedArtifact).toEqual(input.testedArtifact);
       expect(inline.artifact).toEqual(input.artifact);
     }
+  });
+});
+
+function modelSourceBytes(content: GenerationModelInput, index: number): Buffer {
+  const bytes = Buffer.from(content.text, "utf8");
+  const source = content.sources[index];
+  if (source === undefined) throw new Error(`Missing model source ${index + 1}`);
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  return Buffer.concat(source.ranges.map(([start, end]) => {
+    expect(start, source.id).toBeGreaterThanOrEqual(0);
+    expect(end, source.id).toBeGreaterThanOrEqual(start);
+    expect(end, source.id).toBeLessThanOrEqual(bytes.length);
+    const range = bytes.subarray(start, end);
+    expect(() => decoder.decode(range), source.id).not.toThrow();
+    return range;
+  }));
+}
+
+function expectModelEncoding(model: ModelGenerationContext): void {
+  const { content, bytes, sha256: digest } = model;
+  expect(content.mode).toBe("model-input");
+  const encoded = Buffer.from(JSON.stringify(content), "utf8");
+  expect(encodeGenerationModelInput(content)).toEqual(encoded);
+  expect(bytes).toBe(encoded.length);
+  expect(digest).toBe(sha256(encoded));
+}
+
+function expectModelArtifact(content: GenerationModelInput, index: number, kind: "tested" | "target",
+  artifact: Exclude<ArtifactText, { state: "unreadable" }>) {
+  const id = `Current ${kind} artifact: ${artifact.target}`;
+  const entry = content.sources[index];
+  expect(entry).toMatchObject({ id, view: "current", roles: [kind === "tested" ? "test" : "target"] });
+  const bytes = modelSourceBytes(content, index);
+  if (artifact.state === "absent") {
+    expect(entry?.ranges).toEqual([]);
+  } else {
+    expect(entry?.ranges).toHaveLength(1);
+    expect(bytes).toEqual(Buffer.from(artifact.content, "utf8"));
+  }
+  return { id, sourceNumber: index + 1, [`${kind}_file`]: artifact.target, state: artifact.state,
+    sha256: artifact.state === "loaded" ? artifact.sha256 : null, bytes: bytes.length };
+}
+
+describe("unit_codegen_prepare | model generation carrier", () => {
+  it("reconstructs the selected sources and file observations for the ordinary root and both TEST owners", () => {
+    const fixture = directContextFixture();
+    const { current, prdChanges } = fixture;
+    const implementation = "export const value = '现行实现 Ω💡';\r\n// 保留末尾空格  ";
+    const moduleTest = "// 模块验收 Ω\r\nexpect(processLeaf()).toBeDefined();";
+    const unitTest = "// 文件单测 💡\r\nexpect(value).toBe('现行实现 Ω💡');";
+    const loaded = (target: Protocol.ProjectPath, content: string) =>
+      ({ state: "loaded" as const, target, content, sha256: sha256(content) });
+    const tested = loaded(fixture.testedPath, implementation);
+    for (const { owner, ownerFile, artifact, testedArtifact } of [
+      { owner: CONSUMER_TDD, ownerFile: CONSUMER_TDD_FILE, artifact: tested, testedArtifact: undefined },
+      { owner: DIRECT_MODULE_TEST, ownerFile: fixture.leaf.document.file,
+        artifact: loaded(fixture.modulePath, moduleTest), testedArtifact: undefined },
+      { owner: DIRECT_UNIT_TEST, ownerFile: CONSUMER_TDD_FILE, artifact: loaded(fixture.unitPath, unitTest), testedArtifact: tested },
+    ]) {
+      const selection = selectDirectGeneration(current, ownerFile, owner, prdChanges);
+      const request = { ...selection, artifact, ...(testedArtifact === undefined ? {} : { testedArtifact }) };
+      const inline = expectOk(buildGenerationContext(request), `inline generation for ${owner}`);
+      const references = expectOk(buildGenerationContentReferences(request), `references generation for ${owner}`);
+      const model = expectOk(buildGenerationModelInput(request), `model generation for ${owner}`);
+      expectDirectReferenceCarrier(inline, references);
+      expectModelEncoding(model);
+      expect(expectOk(buildGenerationModelInput(request), `repeat model generation for ${owner}`)).toEqual(model);
+      const { content, bytes: _modelBytes, sha256: _modelDigest, ...modelFacts } = model;
+      const { content: _inlineContent, bytes: _inlineBytes, sha256: _inlineDigest, ...inlineFacts } = inline;
+      expect(modelFacts).toEqual(inlineFacts);
+      const { selected, selectedSources } = selection;
+      expect(modelFacts).toMatchObject({ version: current.version, revision: selected.view.revision,
+        owner, ownerFile, target: artifact.target, artifact, complete: true });
+      expect(model.testedArtifact).toEqual(testedArtifact);
+      expect(model.tdd).toBe(owner === CONSUMER_TDD ? ownerFile : undefined);
+      expect(content.sources[0]).toMatchObject({ id: "Generation context", view: "current", roles: ["context"] });
+
+      const artifacts = [];
+      const firstArtifact = selectedSources.items.length + 1;
+      if (testedArtifact !== undefined) {
+        artifacts.push(expectModelArtifact(content, firstArtifact, "tested", testedArtifact));
+      }
+      artifacts.push(expectModelArtifact(content, firstArtifact + artifacts.length, "target", artifact));
+      expect(content.sources).toHaveLength(firstArtifact + artifacts.length);
+      const metadata = JSON.parse(modelSourceBytes(content, 0).toString("utf8"));
+      expect(metadata).toMatchObject({ version: current.version, revision: selected.view.revision, owner, ownerFile,
+        target: artifact.target, artifactAction: "write", fingerprint: selectedSources.fingerprint, edges: selectedSources.edges });
+      expect(metadata.artifacts).toEqual(artifacts);
+      expect(metadata.items).toHaveLength(selectedSources.items.length);
+      for (const [index, { text, ...item }] of selectedSources.items.entries()) {
+        const sourceIndex = index + 1;
+        const modelSource = content.sources[sourceIndex]!;
+        expect(modelSource).toMatchObject({ view: item.view, roles: item.roles });
+        expect(metadata.items[index]).toMatchObject({ ...item, id: modelSource.id, sourceNumber: sourceIndex + 1,
+          textBytes: Buffer.byteLength(text, "utf8"), textSha256: sha256(text) });
+        expect(modelSourceBytes(content, sourceIndex)).toEqual(Buffer.from(text, "utf8"));
+      }
+      expectDirectPrdChanges(model.items, fixture);
+      expectNoDirectNavigationBody(model.items, owner === DIRECT_MODULE_TEST
+        ? [FSD_ROOT, DIRECT_MIDDLE] : [FSD_ROOT, DIRECT_MIDDLE, DIRECT_LEAF]);
+      expect(content.text).not.toContain(fixture.top.chunks[0]!.content);
+      expect(content.text).not.toContain(fixture.middle.chunks[0]!.content);
+      expect(content.text).not.toContain(fixture.provider.document.content);
+      if (owner === DIRECT_MODULE_TEST) {
+        expect(content.text).toContain(fixture.leaf.chunks[0]!.content);
+        expect(content.text).toContain(DIRECT_MODULE_CONTRACT);
+        expect(content.text).toContain(DIRECT_TYPE_DECLARATION);
+        expect(content.text).not.toContain(fixture.implementation.document.content);
+      } else {
+        expect(content.text).toContain(fixture.implementation.document.content);
+        expect(content.text).not.toContain(fixture.leaf.chunks[0]!.content);
+      }
+    }
+  });
+
+  it("binds absent and loaded-empty observations independently in the model fingerprint", () => {
+    const { current, prdChanges, testedPath, unitPath } = directContextFixture();
+    const selection = selectDirectGeneration(current, CONSUMER_TDD_FILE, DIRECT_UNIT_TEST, prdChanges);
+    const empty = (target: Protocol.ProjectPath) => ({ state: "loaded" as const, target, content: "", sha256: sha256("") });
+    const absent = (target: Protocol.ProjectPath) => ({ state: "absent" as const, target });
+    const inputs = [
+      { artifact: empty(unitPath), testedArtifact: empty(testedPath) },
+      { artifact: absent(unitPath), testedArtifact: empty(testedPath) },
+      { artifact: empty(unitPath), testedArtifact: absent(testedPath) },
+    ];
+    const fingerprints = new Set<Protocol.Sha256>();
+    for (const observations of inputs) {
+      const request = { ...selection, ...observations };
+      const model = expectOk(buildGenerationModelInput(request), "model generation with empty or absent file observations");
+      const inline = expectOk(buildGenerationContext(request), "inline generation with the same file observations");
+      expectDirectReferenceCarrier(inline, expectOk(buildGenerationContentReferences(request), "references with the same file observations"));
+      expectModelEncoding(model);
+      const { content } = model;
+      const firstArtifact = selection.selectedSources.items.length + 1;
+      const tested = expectModelArtifact(content, firstArtifact, "tested", observations.testedArtifact);
+      const target = expectModelArtifact(content, firstArtifact + 1, "target", observations.artifact);
+      expect(JSON.parse(modelSourceBytes(content, 0).toString("utf8"))).toMatchObject({
+        fingerprint: selection.selectedSources.fingerprint, artifacts: [tested, target],
+      });
+      expect(model.artifact).toEqual(observations.artifact);
+      expect(model.testedArtifact).toEqual(observations.testedArtifact);
+      fingerprints.add(model.sha256);
+    }
+    expect(fingerprints.size).toBe(inputs.length);
   });
 });

@@ -17,6 +17,7 @@ import * as path from "node:path";
 import { TextDecoder } from "node:util";
 import { parse as parseYaml } from "yaml";
 import {
+  buildModelInput,
   createSourceResolver,
   materializeSources,
   resolveSources,
@@ -24,6 +25,8 @@ import {
   type Bundle as SourcesBundle,
   type CorrectedTestBefore,
   type Item as SourcesItem,
+  type ModelInput,
+  type ModelInputSource,
   type SourcesRequest,
 } from "../context/sources.js";
 import {
@@ -230,6 +233,13 @@ export interface GenerationContentReferences {
 
 export type ReferencedGenerationContext = Omit<GenerationContext, "content"> & {
   content: GenerationContentReferences;
+};
+
+export type GenerationModelInputRole = SourcesItem["roles"][number] | "context";
+export type GenerationModelInput = ModelInput<GenerationModelInputRole>;
+
+export type ModelGenerationContext = Omit<GenerationContext, "content"> & {
+  content: GenerationModelInput;
 };
 
 export interface Impact {
@@ -1592,6 +1602,113 @@ export function buildGenerationContentReferences(input: GenerationContextInput):
   append(artifactContentParts(input.artifact, target.testedArtifact));
   const content: GenerationContentReferences = { mode: "generation-content-references", texts, content_refs: contentRefs };
   const encoded = encodeGenerationContentReferences(content);
+  return success({
+    version: current.version,
+    revision: current.revision,
+    ...target,
+    items: contextItems(sources, current, correctedTdd),
+    artifact: input.artifact,
+    content,
+    bytes: encoded.length,
+    sha256: createHash("sha256").update(encoded).digest("hex"),
+    complete: true,
+    ...(sources.retirementSource === undefined ? {} : { retirementSource: structuredClone(sources.retirementSource) }),
+  });
+}
+
+/** Produce the exact UTF-8 JSON used for model delivery and its fingerprint. */
+export function encodeGenerationModelInput(content: GenerationModelInput): Buffer {
+  const { mode, text, sources } = content;
+  return Buffer.from(JSON.stringify({ mode, text, sources }), "utf8");
+}
+
+/** Assemble the selected generation context as readable text with exact source ranges. */
+export function buildGenerationModelInput(input: SelectedGenerationContextInput): Protocol.Result<ModelGenerationContext>;
+export function buildGenerationModelInput(input: SnapshotGenerationContextInput): Protocol.Result<ModelGenerationContext>;
+export function buildGenerationModelInput(input: GenerationContextInput): Protocol.Result<ModelGenerationContext> {
+  const selected = selectGenerationSources(input);
+  if (!selected.ok) return selected;
+  const { sources, target, current, correctedTdd } = selected.data;
+  const ownerFile = target.ownerFile ?? target.tdd;
+  const modelSources: ModelInputSource<GenerationModelInputRole>[] = [];
+  const sourceMetadata = sources.items.map((item) => {
+    // Keep the same logical source ID across view changes; the metadata records
+    // the actual VersionRef and digest of each separate observation.
+    const sourceId = `${item.source.chunk} (${item.source.file}, ${item.projection})${
+      item.continuation === undefined ? "" : ` [original ${item.continuation.originId}]`
+    }`;
+    modelSources.push({
+      id: sourceId,
+      view: item.view,
+      roles: item.roles,
+      text: item.text,
+      // Keep the current target complete. For a delete, the approved old
+      // target is the design to preserve; other old views can share excerpts.
+      preserveWhole: (item.view === "current" || input.artifactAction === "delete") &&
+        (item.roles.includes("target") ||
+          (item.source.file === ownerFile && (item.projection === "document" || item.roles.includes("ancestor")))),
+    });
+    const { text, ...metadata } = item;
+    return {
+      id: sourceId,
+      sourceNumber: modelSources.length + 1, // Source 1 is the generation context below.
+      ...metadata,
+      textBytes: Buffer.byteLength(text, "utf8"),
+      textSha256: sha256Text(text),
+    };
+  });
+  const observations = [
+    ...(target.testedArtifact === undefined ? [] : [
+      { artifact: target.testedArtifact, kind: "tested" as const, role: "test" as const },
+    ]),
+    { artifact: input.artifact, kind: "target" as const, role: "target" as const },
+  ];
+  const artifactMetadata = observations.map(({ artifact, kind, role }) => {
+    const id = `Current ${kind} artifact: ${artifact.target}`;
+    modelSources.push({
+      id,
+      view: "current",
+      roles: [role],
+      text: artifact.state === "loaded" ? artifact.content : null,
+      preserveWhole: true,
+    });
+    return {
+      id,
+      sourceNumber: modelSources.length + 1,
+      [`${kind}_file`]: artifact.target,
+      state: artifact.state,
+      sha256: artifact.state === "loaded" ? artifact.sha256 : null,
+      bytes: artifact.state === "loaded" ? Buffer.byteLength(artifact.content, "utf8") : 0,
+    };
+  });
+  modelSources.unshift({
+    id: "Generation context",
+    view: "current",
+    roles: ["context"],
+    text: canonicalJson({
+      version: current.version,
+      revision: current.revision,
+      owner: target.owner,
+      ownerFile: target.ownerFile,
+      tdd: target.tdd,
+      target: target.target,
+      artifactAction: input.artifactAction ?? "write",
+      fingerprint: sources.fingerprint,
+      edges: sources.edges,
+      pendingOrigins: sources.pendingOrigins,
+      retirementSource: sources.retirementSource,
+      items: sourceMetadata,
+      artifacts: artifactMetadata,
+    }),
+    preserveWhole: true,
+  });
+  let content: GenerationModelInput;
+  try {
+    content = buildModelInput(modelSources);
+  } catch (error) {
+    return failure("SOURCE_INVALID", error instanceof Error ? error.message : String(error));
+  }
+  const encoded = encodeGenerationModelInput(content);
   return success({
     version: current.version,
     revision: current.revision,

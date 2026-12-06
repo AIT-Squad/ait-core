@@ -2508,6 +2508,29 @@ function validateDownwardStructure(
     const root = indexes.rootsByFile.get(file);
     if (root?.layer !== "fsd") continue;
     const responsibilities = fileChunks.filter((chunk) => chunk.role === "responsibility");
+    if (facts.direct) {
+      for (const responsibility of responsibilities) {
+        const hasDecompositions = outgoingEdges(indexes, responsibility.id, "decomposes").length > 0;
+        const hasDetails = outgoingEdges(indexes, responsibility.id, "details").length > 0;
+        if (hasDecompositions && hasDetails) {
+          issues.push(makeIssue({
+            code: "FSD_CHILD_MODE_INVALID",
+            message: `FSD responsibility ${responsibility.id} cannot both decompose child FSDs and detail TDDs.`,
+            severity: newRuleSeverity,
+            file,
+            chunk: responsibility.id,
+          }));
+        } else if (!hasDecompositions && !hasDetails) {
+          addPending(issues, validation, requiredScope, strictNewProfile, {
+            owner: responsibility.id,
+            closeAt: "tdd",
+            message: `FSD responsibility ${responsibility.id} has no child-module decomposition or detailed TDD yet.`,
+            file,
+          });
+        }
+      }
+      continue;
+    }
     const tests = fileChunks.filter((chunk) => chunk.role === "test");
     const decompositions = responsibilities.flatMap((chunk) => outgoingEdges(indexes, chunk.id, "decomposes"));
     const details = responsibilities.flatMap((chunk) => outgoingEdges(indexes, chunk.id, "details"));
@@ -2550,7 +2573,6 @@ function validateDownwardStructure(
         }));
       }
     }
-    if (facts.direct) continue;
     for (const test of tests) {
       const testDetails = outgoingEdges(indexes, test.id, "details");
       if (testDetails.length === 0) {

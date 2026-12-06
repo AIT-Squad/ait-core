@@ -3470,10 +3470,9 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
       if (!analysis.ok) return analysis;
       if (analysis.data === null || !normalBinding(analysis.data, binding) ||
           layerFileDesignFingerprint(analysis.data, specFile) !== selected.designFingerprint) continue;
-      const reader = createChunkReader({ snapshot: analysis.data });
-      if (!reader.ok) return reader;
-      const inputs = consumedTestGenerationItems(snapshot, context.data, testGenerationCoverage(snapshot, specFile, binding.owner));
-      if (!inputs.every(item => matchesModuleAcceptanceItem(analysis.data!, reader.data, item))) continue;
+      const unmatched = unmatchedModuleAcceptanceItem(analysis.data, specFile, binding.owner, moduleAcceptanceDesignItems(context.data));
+      if (!unmatched.ok) return unmatched;
+      if (unmatched.data !== undefined) continue;
       acceptedAnalysis = selected;
     } else if (!sameSources || confirmed.data.sources.length > 0) {
       if (!specFile.startsWith("tdd/")) continue;
@@ -5430,6 +5429,22 @@ function indexedGenerationClosureIds(input: IndexedGenerationSources, record: Ge
   return resultSuccess({ current, before: ids.before });
 }
 
+async function readIndexedModuleGenerationItems(input: IndexedGenerationSources, owner: Protocol.ChunkId,
+  file: Protocol.SpecFile): Protocol.AsyncResult<GenerationContext["items"]> {
+  const { view } = input;
+  const selection = resolveSources({ mode: "generation-selection", view, owner, target: file, prdChanges: input.prdChanges });
+  if (!selection.ok) return selection;
+  const selected = await readMutationSnapshot({ project: view.project, version: view.version,
+    expectedMutationRevision: view.mutationRevision, selection: selection.data });
+  if (!selected.ok) return selected;
+  const resolver = createSourceResolver({ selected: selected.data });
+  if (!resolver.ok) return resolver;
+  const changes = input.prdChanges.length === 0 ? resultSuccess([]) : await readSelectedPrdChanges(view, selected.data);
+  if (!changes.ok) return changes;
+  const sources = resolver.data.resolve({ profile: "generation", target: file, owner, artifactAction: "write", prdChanges: changes.data });
+  return sources.ok ? resultSuccess(resolvedGenerationItems(sources.data)) : sources;
+}
+
 async function checkIndexedGenerationManifest(input: IndexedGenerationSources, stored: Evidence.Manifest,
   record: GenerationOwnerFields & { target: Protocol.ProjectPath }, evidence: {
     indexedRetirement?: IndexedCompactRetirement;
@@ -5442,8 +5457,36 @@ async function checkIndexedGenerationManifest(input: IndexedGenerationSources, s
   const context: GenerationSourceContext = { tdd: file, target: record.target, items: [], ...generationOwnerProjection(record),
     ...(evidence.delivery?.retirementSource === undefined ? {} : { retirementSource: evidence.delivery.retirementSource }) };
   const stale = (source: string) => resultFailure("STALE_INPUT", "Generation source changed: " + source, { file, field: source });
+  if (stored.policyVersion !== GENERATION_RULE_VERSION) return stale("generation-policy");
   const retiring = evidence.delivery?.artifactAction === "delete";
   const module = isModuleAcceptance(snapshot, file);
+  const binding = snapshot.artifacts.find(item => item.target === record.target);
+  const owner = binding === undefined ? undefined : input.chunks.get(binding.owner);
+  const moduleRoot = module && !retiring ? owner?.containingChunk ?? undefined : undefined;
+  const boundary = moduleRoot === undefined ? undefined :
+    snapshot.edges.find(edge => edge.rel === "decomposes" && edge.dst === moduleRoot)?.src ?? moduleRoot;
+  const wholeBoundary = stored.sources.find(source => source.kind === "chunk" && source.view === "current" &&
+    source.projection === "public-interface" && source.id === boundary);
+  // A defining chunk or a clause hash requires the same projection that issued the delivery.
+  const requiresProjection = boundary !== undefined && snapshot.interfaceExports.some(row => row.boundary === boundary &&
+    (row.definition !== boundary || boundary !== moduleRoot && row.contractSha256 !== wholeBoundary?.sha256));
+  const moduleProjection = requiresProjection && owner !== undefined
+    ? await readIndexedModuleGenerationItems(input, owner.id, file) : resultSuccess(undefined);
+  if (!moduleProjection.ok) return moduleProjection.code === "INTERFACE_MISSING" ? stale(boundary ?? file) : moduleProjection;
+  const moduleItems = moduleProjection.data;
+  if (moduleItems !== undefined) {
+    const expected = new Set(moduleItems.filter(item => item.view === "current" &&
+      (item.projection === "public-interface" || input.chunks.get(item.source.chunk)?.layer === "fsd"))
+      .map(item => canonical([item.source.chunk, item.source.version, sourceProjectionForItem(item),
+        item.projection === "public-interface" ? digest(item.content) : item.source.sha256])));
+    const registered = stored.sources.filter(source => source.kind === "chunk" && source.view === "current" &&
+      (source.projection === "public-interface" || input.chunks.get(source.id)?.layer === "fsd"));
+    const unrelated = registered.find(source => source.state !== "loaded" ||
+      !expected.has(canonical([source.id, source.version, source.projection, source.sha256])));
+    if (unrelated !== undefined || registered.length !== expected.size) return stale(unrelated?.id ?? boundary ?? file);
+  } else if (boundary !== undefined && boundary !== moduleRoot && wholeBoundary === undefined) {
+    return stale(boundary);
+  }
   const compact = evidence.indexedRetirement;
   const original = retiring && compact === undefined
     ? resolveSelectedRetiringBeforeSnapshot({ snapshot, tdd: file, target: record.target }) : resultSuccess(undefined);
@@ -5465,12 +5508,15 @@ async function checkIndexedGenerationManifest(input: IndexedGenerationSources, s
     view: "current", projection: "record", state: "loaded", version });
   const add = (entry: Evidence.SourceEntry) => sources.set(key(entry), entry);
   const note = (source: Evidence.SourceEntry) => ids[source.view].add(source.id);
-  if (stored.policyVersion !== GENERATION_RULE_VERSION) return stale("generation-policy");
   for (const source of stored.sources) {
     if (source.kind === "chunk") {
-      const checked = await checkIndexedChunkSource(input, source, module, retired, evidence.moduleInterfaceGraph);
-      if (!checked.ok) return checked;
-      if (!checked.data) return stale(source.id);
+      const publicModuleSource = module && !retiring && source.view === "current" && source.projection === "public-interface";
+      if (publicModuleSource && moduleItems === undefined && (source.id !== boundary || boundary === moduleRoot)) return stale(source.id);
+      if (!publicModuleSource || moduleItems === undefined) {
+        const checked = await checkIndexedChunkSource(input, source, module, retired, evidence.moduleInterfaceGraph);
+        if (!checked.ok) return checked;
+        if (!checked.data) return stale(source.id);
+      }
       note(source);
       add(source);
       continue;
@@ -5501,8 +5547,6 @@ async function checkIndexedGenerationManifest(input: IndexedGenerationSources, s
     note(source);
     add(source);
   }
-  const binding = snapshot.artifacts.find(item => item.target === record.target);
-  const owner = binding === undefined ? undefined : input.chunks.get(binding.owner);
   if (!retiring && (owner === undefined || !ids.current.has(owner.id))) return stale(record.owner ?? file);
   if (!retiring && owner?.layer === "tdd") {
     for (const member of input.chunks.values()) {
@@ -5529,14 +5573,16 @@ async function checkIndexedGenerationManifest(input: IndexedGenerationSources, s
     const transitions = prdTransitionIdentities(input, id);
     if (transitions.length > 0 && !transitions.some(change => change.after.sha256 === node.source.sha256)) return stale(id);
   }
-  const closure = (sourceIds: { current: ReadonlySet<string>; before: ReadonlySet<string> }) => generationClosureProjection({
-    snapshot, context, sourceIds, validatedSnapshot: true, retirementGraphs: input.retirementGraphs,
+  // An indexed read can include candidate definitions that a complete boundary already supplies.
+  const chosen = moduleItems === undefined ? indexedGenerationClosureIds(input, record, ids, retiring) : resultSuccess(undefined);
+  if (!chosen.ok) return chosen;
+  const expanded = generationClosureProjection({
+    snapshot, context: moduleItems === undefined ? context : { ...context, items: moduleItems },
+    ...(chosen.data === undefined ? {} : { sourceIds: chosen.data }),
+    validatedSnapshot: true, retirementGraphs: input.retirementGraphs,
     ...(compact === undefined ? {} : { indexedRetirement: compact }),
     ...(effective ? { effective: true as const } : {}),
   });
-  const chosen = indexedGenerationClosureIds(input, record, ids, retiring);
-  if (!chosen.ok) return chosen;
-  const expanded = closure(chosen.data);
   if (!expanded.ok) return expanded;
   const captured = stored.sources.find(source => source.id === closureId);
   const closureHash = digest(canonical(expanded.data));
@@ -6513,11 +6559,27 @@ GenerationSourceContext["items"] {
     : testedIds.has(item.source.chunk) || item.projection === "public-interface" && childBoundaries.has(item.source.chunk)));
 }
 
-function matchesModuleAcceptanceItem(snapshot: Specs.Snapshot, reader: ChunkReader, item: GenerationSourceContext["items"][number]): boolean {
-  if (item.projection !== "public-interface") return matchesAcceptedGenerationItem(snapshot, reader, item, sameConsumedTestSource);
-  const projected = reader.read(item.source.chunk, "public-interface");
-  return projected.ok && projected.data.state !== "missing" && projected.data.source.file === item.source.file &&
-    projected.data.content === item.content;
+function unmatchedModuleAcceptanceItem(snapshot: Specs.Snapshot, file: Protocol.SpecFile, owner: Protocol.ChunkId,
+  items: GenerationSourceContext["items"]): Protocol.Result<GenerationSourceContext["items"][number] | undefined> {
+  const reader = createChunkReader({ snapshot });
+  if (!reader.ok) return reader;
+  const unmatched = items.find(item => item.projection !== "public-interface" &&
+    !matchesAcceptedGenerationItem(snapshot, reader.data, item, sameConsumedTestSource));
+  if (unmatched !== undefined) return resultSuccess(unmatched);
+
+  const current = items.filter(item => item.projection === "public-interface");
+  const selected = resolveSources({ current: snapshot, profile: "generation", target: file, owner, prdChanges: [] });
+  if (!selected.ok) {
+    const required = current.find(item => item.source.chunk === selected.details?.issues[0]?.chunk) ?? current[0] ?? items[0];
+    return required !== undefined && (selected.code === "INTERFACE_MISSING" || selected.code === "SOURCE_MISSING")
+      ? resultSuccess(required) : selected;
+  }
+  const accepted = resolvedGenerationItems(selected.data).filter(item => item.projection === "public-interface");
+  const matches = (left: GenerationContext["items"][number], right: GenerationContext["items"][number]) =>
+    left.view === right.view && left.source.file === right.source.file && left.source.chunk === right.source.chunk &&
+    left.content === right.content && canonical(left.roles) === canonical(right.roles);
+  return resultSuccess(current.find(item => !accepted.some(candidate => matches(item, candidate))) ??
+    accepted.find(item => !current.some(candidate => matches(item, candidate))));
 }
 
 function sameConsumedTestSource(accepted: Protocol.Source, current: Protocol.Source): boolean {
@@ -6561,7 +6623,7 @@ async function changedTestGenerationSources(snapshot: Specs.Snapshot, opening: S
   const items = current.filter(item => !previousDesign.has(design(item)));
   const changed = items.length > 0 || current.length !== previous.length ||
     (!moduleDesign && canonical(coverage) !== canonical(openingCoverage));
-  return resultSuccess({ changed, items, coverage });
+  return resultSuccess({ changed, items: moduleDesign ? current : items, coverage });
 }
 
 /** Confirm retained module design and reconcile its recorded unit TEST births and corrections. */
@@ -6885,11 +6947,16 @@ Protocol.AsyncResult<ArtifactConfirmationTarget[]> {
           if (unmatched !== undefined || acceptedCoverage.length !== testChanges.data.coverage.length) {
             missingTestSource = { chunk: unmatched?.test ?? acceptedCoverage[0]?.test ?? owner, field: "testCoverage" };
           } else {
-            const reader = createChunkReader({ snapshot: acceptedSource });
-            if (!reader.ok) return reader;
-            const unmatched = testChanges.data.items.find(item => directModule
-              ? !matchesModuleAcceptanceItem(acceptedSource, reader.data, item)
-              : !matchesAcceptedGenerationItem(acceptedSource, reader.data, item, sameConsumedTestSource));
+            let unmatched: GenerationContext["items"][number] | undefined;
+            if (directModule) {
+              const selected = unmatchedModuleAcceptanceItem(acceptedSource, tdd, owner, testChanges.data.items);
+              if (!selected.ok) return selected;
+              unmatched = selected.data;
+            } else {
+              const reader = createChunkReader({ snapshot: acceptedSource });
+              if (!reader.ok) return reader;
+              unmatched = testChanges.data.items.find(item => !matchesAcceptedGenerationItem(acceptedSource, reader.data, item, sameConsumedTestSource));
+            }
             if (unmatched !== undefined) missingTestSource = { chunk: unmatched.source.chunk, field: unmatched.source.file };
           }
         }

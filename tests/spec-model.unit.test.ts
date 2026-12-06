@@ -3432,6 +3432,325 @@ describe("unit_spec_model | indexed sibling dependency proposals", () => {
   });
 });
 
+describe("unit_spec_model | contract ownership in current proposals", () => {
+  const boundaryFile = "fsd/[FSD]-product.md";
+  const consumerBoundary = "[FSD]-product:model";
+  const providerBoundary = "[FSD]-product:storage";
+  const providerFile = "fsd/[FSD]-product-storage.md";
+  const providerDefinition = "[FSD]-product-storage:repository";
+  const consumer = `${MODEL_ROOT}:legacy_helper`;
+  const symbol = "StorageApi";
+  const signature = "export interface StorageApi { load(key: string): string }";
+  const owner = { boundary: providerBoundary, symbol, definition: providerDefinition, implementation: "[TDD]-storage" };
+  const namedContract = (declaration: string): string =>
+    ["#### `StorageApi`", "| Item | Contract |", "| --- | --- |", "| 完整声明 | `" + declaration + "` |", ""].join("\n");
+  const legacyCopy = namedContract(signature);
+
+  const callSymbol = "core.storage.load";
+  const callSignature = "core.storage.load(input: { key: string }): Promise<string>";
+  const callContract = [
+    "#### `core.storage.load`",
+    "| 项目 | 契约 |",
+    "| --- | --- |",
+    "| 调用签名 | `" + callSignature + "` |",
+    "| 参数与缺省 | `input.key` 必填。 |",
+    "| 返回 | 返回对应键的存储值。 |",
+    "| 错误与副作用 | 找不到键时报告 SOURCE_MISSING，读取无写入。 |",
+    "| 行为 | 以原键查询。 |",
+    "",
+  ].join("\n");
+
+  function chunkContent(snapshot: Specs.Snapshot, id: string): string {
+    return expectOk(readChunk({ snapshot, chunk: id, projection: "full" }), `read ${id}`).content;
+  }
+
+  function contractDigest(snapshot: Specs.Snapshot, id: string): string {
+    const section = expectOk(readChunk({ snapshot, chunk: id, projection: "public-interface" }), `read interface ${id}`);
+    if (section.state !== "present") throw new Error(`Missing fixture interface ${id}`);
+    return rawSha256(section.content);
+  }
+
+  function inheritedFixture(contract = legacyCopy, exportSymbol = symbol,
+    use: { provider?: string; legacy?: boolean } = {}) {
+    const seed = makeDirectGraphSnapshot(makeCompleteSnapshot(undefined, { kind: "baseline" }));
+    const inheritedEdits: [string, string][] = [
+      [providerBoundary, chunkContent(seed, providerBoundary).replace(`${signature}\n`, contract)],
+      [consumer, chunkContent(seed, consumer) + "### Historical interface copy\n" + contract],
+    ];
+    if (!use.legacy) inheritedEdits.push([providerDefinition, chunkContent(seed, providerDefinition) + contract]);
+    const baseline = inheritedEdits.reduce((snapshot, [id, content]) => replaceChunkRaw(snapshot, id, content), seed);
+    const parent = rehashSnapshot({ ...baseline,
+      interfaceExports: use.legacy ? [] : [{ ...owner, symbol: exportSymbol, contractSha256: contractDigest(baseline, providerBoundary) }],
+      dependencyUses: baseline.dependencyUses.map((dependency) => ({ ...dependency,
+        provider: use.provider ?? providerDefinition, symbols: [exportSymbol],
+      })),
+    });
+    const working = rehashSnapshot({ ...parent, version: INDEXED_WORK,
+      chunks: parent.chunks.map((chunk) => ({ ...chunk, source: { ...chunk.source, version: INDEXED_WORK } })),
+      documents: parent.documents.map((document) => ({ ...document, version: INDEXED_WORK })),
+    });
+    return { parent, working };
+  }
+
+  function proposeBoth(fixture: ReturnType<typeof inheritedFixture>, changes: Specs.ChangeSet,
+    stage: "fsd" | "tdd", files: string[]) {
+    const indexed = captureInheritedDelta(fixture.parent, files);
+    const full = makeMaterializedMutation(fixture.working);
+    const validation = validationFor(fixture.working, stage, false, changes.decisions.map(({ id }) => id));
+    const original = cloneFixture({ indexed, full, changes, validation });
+    const indexedResult = proposeSpecChange({ before: indexed, changes, validation });
+    const fullResult = proposeSpecChange({ before: full, changes, validation });
+    expect({ indexed, full, changes, validation }).toEqual(original);
+    return { indexedResult, fullResult };
+  }
+
+  function expectAccepted(results: ReturnType<typeof proposeBoth>, expected: Record<string, string>, label: string) {
+    const indexed = expectOk(results.indexedResult, `${label} (indexed)`);
+    const full = expectOk(results.fullResult, `${label} (full)`);
+    expect(indexed.batch?.changes.decisions.map(({ id }) => id)).toEqual(Object.keys(expected));
+    expect(full.history.batches.at(-1)?.changes.decisions.map(({ id }) => id)).toEqual(Object.keys(expected));
+    const documentsRoot = layoutFor(INDEXED_WORK).documentsRoot;
+    const expectedPaths = [...new Set(Object.keys(expected).map((id) =>
+      `${documentsRoot}/${sourceRef(full.after.semantic, id).file}`))].sort();
+    for (const proposal of [indexed, full]) {
+      expect(proposal.report.passed, JSON.stringify(proposal.report.issues)).toBe(true);
+      const documentPaths = proposal.writes.changes.filter(({ path }) => path.endsWith(".md")).map(({ path }) => path);
+      expect(documentPaths.sort()).toEqual(expectedPaths);
+    }
+    for (const [id, content] of Object.entries(expected)) {
+      expect(chunkContent(full.after.semantic, id)).toBe(content);
+      const file = sourceRef(full.after.semantic, id).file;
+      const document = indexed.after.documents.find((candidate) => candidate.file === file);
+      const range = document?.chunks.find((candidate) => candidate.id === id);
+      if (document === undefined || range === undefined) throw new Error(`Missing accepted indexed source ${id}`);
+      expect(Buffer.from(document.content).subarray(range.startByte, range.endByte).toString("utf8")).toBe(content);
+      expect(range.sha256).toBe(rawSha256(content));
+      for (const { writes } of [indexed, full]) {
+        const path = `${documentsRoot}/${file}`;
+        expect(writes.changes).toContainEqual(expect.objectContaining({ path, action: "write",
+          bytes: new Uint8Array(Buffer.from(document.content, "utf8")) }));
+      }
+    }
+    expect(indexed.after.graph.interfaceExports).toEqual(full.after.semantic.interfaceExports);
+    expect(indexed.after.graph.dependencyUses).toEqual(full.after.semantic.dependencyUses);
+    return full.after.semantic;
+  }
+
+  function expectRejected({ indexedResult, fullResult }: ReturnType<typeof proposeBoth>, file: string, id: string,
+    label: string, expectedSymbol = symbol, expectedDefinition = providerDefinition) {
+    for (const result of [indexedResult, fullResult]) {
+      const failure = expectFailure<docModelSchemas.IndexedProposal | Specs.Proposal>(result, label);
+      expect(failure).toMatchObject({ code: "MUTATION_CONFLICT", details: { effect: "none", issues: [expect.objectContaining({
+        file, chunk: id, field: "changes.decisions.content", severity: "block",
+      })] } });
+      expect(failure.error).toContain(expectedSymbol);
+      expect(failure.error).toContain(`belongs to provider ${expectedDefinition} (boundary ${providerBoundary})`);
+      expect(result).not.toHaveProperty("data");
+    }
+  }
+
+  it.each(["introduce", "revise"] as const)("rejects a consumer that tries to %s a provider contract before any write", (action) => {
+    const fixture = inheritedFixture();
+    const { working } = fixture;
+    const changes = modifyChunkChange(working, MODEL_ROOT, chunkContent(working, MODEL_ROOT) + "Local retry behavior.\n");
+    const id = action === "introduce" ? `${MODEL_ROOT}:foreign_contract` : consumer;
+    if (action === "introduce") {
+      changes.decisions.push({ id, action: "add", placement: { file: MODEL_TDD, after: MODEL_ROOT },
+        content: `<!-- @id:${id} -->
+## Storage call design
+${legacyCopy}`, reason: "copy the complete provider contract into a new consumer chunk" });
+      changes.graph.nodes.set.push({ id, file: MODEL_TDD, role: "responsibility", layer: "tdd", containingChunk: MODEL_ROOT });
+    } else {
+      const revised = chunkContent(working, id).replace(signature, signature.replace("key: string", "key: number"));
+      changes.decisions.push(...modifyChunkChange(working, id, revised).decisions);
+    }
+    expectRejected(proposeBoth(fixture, changes, "tdd", [MODEL_TDD]), MODEL_TDD, id, action);
+  });
+
+  it("rejects rewriting a historical declaration at the FSD exposure when its definition belongs to a child", () => {
+    const fixture = inheritedFixture();
+    const { working } = fixture;
+    const revised = chunkContent(working, providerBoundary).replace(signature, signature.replace("key: string", "key: number"));
+    const changes = modifyChunkChange(working, providerBoundary, revised);
+    expectRejected(proposeBoth(fixture, changes, "fsd", [boundaryFile]),
+      boundaryFile, providerBoundary, "revise a declaration at the exposure");
+  });
+
+  it("inherits historical copy bytes while accepting a local calling rule", () => {
+    const fixture = inheritedFixture();
+    const before = chunkContent(fixture.working, consumer);
+    const content = before.replace("### Historical interface copy",
+      "Call `StorageApi` after validating the local input.\n\n### Historical interface copy");
+    expect(before).toContain(legacyCopy);
+    expect(content).toContain(legacyCopy);
+    const changes = modifyChunkChange(fixture.working, consumer, content);
+    const after = expectAccepted(proposeBoth(fixture, changes, "tdd", [MODEL_TDD]), { [consumer]: content }, "local calling rule");
+    expect(after.interfaceExports).toEqual(fixture.parent.interfaceExports);
+    expect(after.dependencyUses).toEqual(fixture.parent.dependencyUses);
+  });
+
+  it("accepts removing a consumer copy while retaining its actual provider reference", () => {
+    const fixture = inheritedFixture();
+    const before = chunkContent(fixture.working, consumer);
+    const content = before.replace(`### Historical interface copy\n${legacyCopy}`,
+      "### Storage call\n#### `StorageApi`\nUse the provider contract to handle missing keys.\n");
+    const changes = modifyChunkChange(fixture.working, consumer, content);
+    const after = expectAccepted(proposeBoth(fixture, changes, "tdd", [MODEL_TDD]), { [consumer]: content }, "consumer copy removal");
+    expect(chunkContent(after, consumer)).not.toContain(signature);
+    expect(chunkContent(after, providerDefinition)).toContain(signature);
+    expect(after.interfaceExports).toEqual(fixture.parent.interfaceExports);
+    expect(after.dependencyUses).toEqual(fixture.parent.dependencyUses);
+  });
+
+  it("accepts a revised contract at the registered definition and a short exposure at its boundary", () => {
+    const fixture = inheritedFixture();
+    const { working } = fixture;
+    const contract = signature.replace(": string }", ": Uint8Array }");
+    const definition = chunkContent(working, providerDefinition).replace(legacyCopy, namedContract(contract));
+    const exposure = chunkContent(working, providerBoundary).replace(legacyCopy,
+      "#### `StorageApi`\nExposes the storage contract defined by its repository responsibility.\n");
+    const changes = modifyChunkChange(working, providerDefinition, definition);
+    changes.decisions.push(...modifyChunkChange(working, providerBoundary, exposure).decisions);
+    const after = expectAccepted(proposeBoth(fixture, changes, "fsd", [boundaryFile, providerFile]),
+      { [providerDefinition]: definition, [providerBoundary]: exposure }, "real provider revision");
+    expect(after.interfaceExports).toEqual([{ ...owner, contractSha256: contractDigest(after, providerBoundary) }]);
+    expect(after.interfaceExports[0]?.contractSha256).not.toBe(fixture.parent.interfaceExports[0]?.contractSha256);
+    expect(after.dependencyUses).toEqual(fixture.parent.dependencyUses);
+    expect(chunkContent(after, consumer)).toBe(chunkContent(working, consumer));
+  });
+
+  it("accepts an independent same-name contract and its export in the same batch", () => {
+    const fixture = inheritedFixture();
+    const { working } = fixture;
+    const independent = { boundary: consumerBoundary, symbol, definition: consumerBoundary, implementation: MODEL_ROOT };
+    const ownContract = namedContract("export interface StorageApi { size(): number }");
+    const content = chunkContent(working, consumerBoundary) + ownContract;
+    const changes = modifyChunkChange(working, consumerBoundary, content);
+    changes.graph.interfaceExports.set.push(independent);
+    const after = expectAccepted(proposeBoth(fixture, changes, "fsd", [boundaryFile]),
+      { [consumerBoundary]: content }, "independent provider with the same name");
+    expect(after.interfaceExports).toEqual([
+      { ...independent, contractSha256: contractDigest(after, consumerBoundary) },
+      ...fixture.parent.interfaceExports,
+    ]);
+    expect(after.dependencyUses).toEqual(fixture.parent.dependencyUses);
+    expect(chunkContent(after, providerDefinition)).toBe(chunkContent(working, providerDefinition));
+  });
+
+  it("uses the FSD contract boundary for a legacy dependency and honors an explicit definition when present", () => {
+    const implementation = owner.implementation;
+    const fixture = inheritedFixture(callContract, callSymbol, { provider: implementation, legacy: true });
+    const { working } = fixture;
+    expect(working.interfaceExports).toEqual([]);
+    expect(working.dependencyUses).toEqual([expect.objectContaining({
+      boundaryConsumer: consumerBoundary, boundaryProvider: providerBoundary, provider: implementation, symbols: [callSymbol],
+    })]);
+    const revisedContract = callContract.replace("以原键查询。", "查询时先将键转为小写。");
+    const boundaryContent = chunkContent(working, providerBoundary).replace(callContract, revisedContract);
+    const change = modifyChunkChange(working, providerBoundary, boundaryContent);
+    const accepted = expectAccepted(proposeBoth(fixture, change, "fsd", [boundaryFile]),
+      { [providerBoundary]: boundaryContent }, "revise the legacy FSD provider contract");
+    expect(accepted.interfaceExports).toEqual([]);
+    expect(accepted.dependencyUses).toEqual(working.dependencyUses);
+
+    const explicit = inheritedFixture(callContract, callSymbol, { provider: implementation });
+    const rejected = modifyChunkChange(explicit.working, providerBoundary, boundaryContent);
+    expectRejected(proposeBoth(explicit, rejected, "fsd", [boundaryFile]),
+      boundaryFile, providerBoundary, "honor the explicit definition over the legacy boundary", callSymbol);
+  });
+
+  it.each([
+    [consumer, MODEL_TDD, "revise the consumer's inherited copy"],
+    [owner.implementation, "tdd/[TDD]-storage.md", "add a declaration at the implementation TDD"],
+  ] as const)("rejects a legacy dependency declaration at %s", (id, file, label) => {
+    const fixture = inheritedFixture(callContract, callSymbol, { provider: owner.implementation, legacy: true });
+    const { working } = fixture;
+    const revisedContract = callContract.replace("以原键查询。", "查询时先将键转为小写。");
+    const original = chunkContent(working, id);
+    const content = id === consumer ? original.replace(callContract, revisedContract)
+      : original + "### Storage contract\n" + revisedContract;
+    const change = modifyChunkChange(working, id, content);
+    expectRejected(proposeBoth(fixture, change, "tdd", [file]), file, id, label, callSymbol, providerBoundary);
+  });
+
+  it("rejects a new consumer copy of a provider's calling contract table", () => {
+    const fixture = inheritedFixture(callContract, callSymbol);
+    const { working } = fixture;
+    const content = chunkContent(working, MODEL_ROOT) + "### Storage calls\n" + callContract;
+    const changes = modifyChunkChange(working, MODEL_ROOT, content);
+    expectRejected(proposeBoth(fixture, changes, "tdd", [MODEL_TDD]),
+      MODEL_TDD, MODEL_ROOT, "introduce a calling contract table", callSymbol);
+  });
+
+  it.each([
+    ["signature", callSignature, callSignature.replace("Promise<string>", "Promise<number>")],
+    ["parameters", "必填。", "可省略。"],
+    ["return", "返回对应键的存储值。", "始终返回空字符串。"],
+    ["errors", "报告 SOURCE_MISSING", "报告 READ_FAILED"],
+    ["behavior", "以原键查询。", "查询时先将键转为小写。"],
+  ] as const)("rejects a consumer edit to the inherited calling contract's %s", (row, original, revised) => {
+    const fixture = inheritedFixture(callContract, callSymbol);
+    const { working } = fixture;
+    const previous = chunkContent(working, consumer);
+    expect(previous).toContain(original);
+    const changes = modifyChunkChange(working, consumer, previous.replace(original, revised));
+    expectRejected(proposeBoth(fixture, changes, "tdd", [MODEL_TDD]), MODEL_TDD, consumer, row, callSymbol);
+  });
+
+  it.each([
+    ["declaration list", "### 完整数据与函数声明\n```ts\nexport interface StorageApi { load(key: number): string }\n```\n"],
+    ["type identity table", [
+      "### 本区段完整类型定义",
+      "| 类型身份 | 完整声明 |",
+      "| --- | --- |",
+      "| `storage_contracts.StorageApi`（StorageApi） | `export interface StorageApi { load(key: number): string }` |",
+      "",
+    ].join("\n")],
+  ] as const)("rejects a consumer's conflicting declaration in a %s", (form, declaration) => {
+    const fixture = inheritedFixture();
+    const content = chunkContent(fixture.working, MODEL_ROOT) + declaration;
+    const changes = modifyChunkChange(fixture.working, MODEL_ROOT, content);
+    expectRejected(proposeBoth(fixture, changes, "tdd", [MODEL_TDD]), MODEL_TDD, MODEL_ROOT, form);
+  });
+
+  it("accepts a provider reference and a separately qualified same-name call from the consumer", () => {
+    const fixture = inheritedFixture(callContract, callSymbol);
+    const { working } = fixture;
+    const reference = [
+      "### Storage dependency",
+      "#### `core.storage.load`",
+      "| 项目 | 契约 |",
+      "| --- | --- |",
+      "| 提供方契约 | 请参阅 `core.storage.load`。 |",
+      "| 调用 | `await core.storage.load({ key })` |",
+      "",
+    ].join("\n");
+    const independentSymbol = "core.model.load";
+    const independent = { boundary: consumerBoundary, symbol: independentSymbol, definition: consumerBoundary, implementation: MODEL_ROOT };
+    const ownContract = callContract.replaceAll(callSymbol, independentSymbol)
+      .replace("Promise<string>", "Promise<number>")
+      .replace("返回对应键的存储值。", "返回本地计数。");
+    const boundaryContent = chunkContent(working, consumerBoundary) + ownContract;
+    const consumerContent = chunkContent(working, consumer)
+      .replace("### Historical interface copy\n" + callContract, reference);
+    const callChange = modifyChunkChange(working, consumer, consumerContent);
+    const afterCall = expectAccepted(proposeBoth(fixture, callChange, "tdd", [MODEL_TDD]),
+      { [consumer]: consumerContent }, "provider reference");
+    expect(afterCall.interfaceExports).toEqual(fixture.parent.interfaceExports);
+    const exportChange = modifyChunkChange(working, consumerBoundary, boundaryContent);
+    exportChange.graph.interfaceExports.set.push(independent);
+    const afterExport = expectAccepted(proposeBoth(fixture, exportChange, "fsd", [boundaryFile]),
+      { [consumerBoundary]: boundaryContent }, "same-name call with a distinct qualified identity");
+    expect(afterExport.interfaceExports).toEqual([
+      { ...independent, contractSha256: contractDigest(afterExport, consumerBoundary) },
+      ...fixture.parent.interfaceExports,
+    ]);
+    expect(afterCall.dependencyUses).toEqual(fixture.parent.dependencyUses);
+    expect(afterExport.dependencyUses).toEqual(fixture.parent.dependencyUses);
+  });
+
+});
+
 describe("unit_spec_model | portable specification and artifact changes", () => {
   it.each(["LF", "CRLF"] as const)("uses %s source bytes for modify and LF for add in both current proposals", (style) => {
     const eol = style === "CRLF" ? "\r\n" : "\n";

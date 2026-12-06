@@ -9,7 +9,8 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { createCoreApi } from "../src/index.js";
 import type {
-  ApiResult, CoreApi, Decision, GenerationItemStatus, GenerationReceipt, GenerationVerification, GraphChanges, MemoryDelivery, TestBinding,
+  ApiResult, CoreApi, Decision, EvolutionWrittenResult, GenerationItemStatus, GenerationReceipt,
+  GenerationVerification, GraphChanges, MemoryDelivery, ModelInput, ModelInterfaceReviewContext, TestBinding,
 } from "../src/index.js";
 import { ordinaryProjectRoot } from "./fixtures/lifecycle.js";
 
@@ -147,7 +148,10 @@ function apiMethods(): Map<string, string[]> {
     for (const method of definitions.get(group.type.typeName.getText(tree))!.members) {
       if (!ts.isMethodSignature(method) || !method.type) throw new Error("Public method needs concrete type");
       const name = propertyName(group.name) + "." + propertyName(method.name);
-      const signature = `core.${name}(${method.parameters.map((parameter) => parameter.getText(tree)).join(",")}):${method.type.getText(tree)}`;
+      const typeParameters = method.typeParameters?.map((parameter) => parameter.getText(tree));
+      const generic = typeParameters === undefined ? "" : `<${typeParameters.join(",")}>`;
+      const parameters = method.parameters.map((parameter) => parameter.getText(tree)).join(",");
+      const signature = `core.${name}${generic}(${parameters}):${method.type.getText(tree)}`;
       expected.set(name, [...expected.get(name) ?? [], signature]);
     }
   }
@@ -318,7 +322,7 @@ function checkDocumentedLayerConfirmations(file: typeof NODE_REFERENCE): void {
     expect(result).toMatch(/按生效顺序[^。]*(?:批次 ID|变更批次)/u);
     expect(result).toMatch(/(?:无|没有)[^。]*\[\]/u);
     expect(result).toMatch(/兼容[^。]*可(?:以)?省略/u);
-    if (layer === "fsd") expect(result).toMatch(/reviewContext=true[^；。]*不含[^；。]*confirmed_batches/u);
+    if (layer === "fsd") expect(result).toMatch(/只读预览[^；。]*不含[^；。]*confirmed_batches/u);
   }
 }
 
@@ -353,7 +357,21 @@ function generationExamples() {
   load("export async function prepareReferencedBundle(");
   load("export async function generateFileAndTests(", "\nexports.checkDelivery = checkDelivery;");
   load("export async function generationRepairCandidates(");
+  load("export function readModelSource(");
   return {
+    readModelSource: exports.readModelSource as (carrier: ModelInput, index: number) => string,
+    discussPrdWithModel: exports.discussPrdWithModel as (
+      core: CoreApi, id: string, request: string,
+      model: (text: string) => Promise<{ decisions: Decision[]; graph: GraphChanges }>,
+    ) => Promise<{ written: EvolutionWrittenResult; firstSource: string | null }>,
+    readModelReview: exports.readModelReview as (
+      core: CoreApi, model: (text: string) => Promise<void>,
+    ) => Promise<{ review: ModelInterfaceReviewContext; firstSource: string | null }>,
+    generateWithModel: exports.generateWithModel as (
+      core: CoreApi, version: string, owner: string, output: "memory" | "file",
+      model: (text: string) => Promise<string>,
+      writeTarget: (target: string, content: string) => Promise<void>,
+    ) => Promise<GenerationReceipt>,
     generateFileAndTests: exports.generateFileAndTests as GenerateFileAndTests,
     prepareReferencedBundle: exports.prepareReferencedBundle as PrepareReferencedBundle,
     generationRepairCandidates: exports.generationRepairCandidates as (core: CoreApi, version: string) => Promise<{
@@ -393,7 +411,7 @@ const exampleTargets = {
   "fsd-test": "tests/greeting-module.cjs",
 } as const;
 
-async function writeExampleDesign(core: CoreApi): Promise<string> {
+async function writeExampleDesign(core: CoreApi, examples: ReturnType<typeof generationExamples>): Promise<string> {
   const protocol = "spec-evolution/1" as const;
   const analyze = { protocol, kind: "analyze" } as const;
   const userRequest = "向用户显示保留姓名汉字的问候。";
@@ -425,6 +443,29 @@ async function writeExampleDesign(core: CoreApi): Promise<string> {
         content: greetingRequirement("WHEN 输入「访问者」 THEN 系统 SHALL 返回「你好，访问者」。") },
     ],
   } }));
+  const prdAnalysis = { ...analyze, userRequest };
+  const inlinePrd = unwrap(await core.prd.create({ id: examplePrd, evolution: prdAnalysis }));
+  if (inlinePrd.mode !== "discussion-context" || inlinePrd.evolution === undefined) {
+    throw new Error("The documented PRD example needs its complete inline counterpart");
+  }
+  const modeledPrd = unwrap(await core.prd.create({
+    id: examplePrd, evolution: { ...prdAnalysis, contentMode: "model" },
+  }));
+  expect(modeledPrd).toMatchObject({ mode: "discussion-context-model", id: examplePrd });
+  expect(modeledPrd).not.toHaveProperty("background");
+  expect(modeledPrd).not.toHaveProperty("texts");
+  expect(modeledPrd.evolution.sources.map(({ content_ref, ...identity }) => ({
+    ...identity, content: examples.readModelSource(modeledPrd.model_input, content_ref),
+  }))).toEqual(inlinePrd.evolution.sources);
+  expect(modeledPrd.evolution.original_request).toBe(userRequest);
+  expect(modeledPrd.model_input.text).toContain(userRequest);
+  expect(inlinePrd.background).toContain("本地语言问候");
+  const discussion = await examples.discussPrdWithModel(core, examplePrd, userRequest, async (...args) => {
+    expect(args).toEqual([modeledPrd.model_input.text]);
+    return { decisions: [], graph: fixtureGraph() };
+  });
+  expect(discussion.firstSource).toBe(inlinePrd.evolution.sources[0]?.content ?? null);
+  expect(discussion.written).toMatchObject({ id: examplePrd, chunks: [], evolution: { decisions: [] } });
   unwrap(await core.prd.confirm());
 
   const fsdGraph = fixtureGraph();
@@ -449,6 +490,25 @@ async function writeExampleDesign(core: CoreApi): Promise<string> {
     ],
   } }));
   const review = unwrap(await core.fsd.confirm({ reviewContext: true }));
+  const beforePreview = unwrap(await core.session.get());
+  expect(await Reflect.apply(core.fsd.confirm, core.fsd, [{ contentMode: "model" }]))
+    .toMatchObject({ ok: false, code: "USAGE_ERROR" });
+  let reviewText: string | undefined;
+  const modeled = await examples.readModelReview(core, async (...args) => {
+    expect(args).toHaveLength(1);
+    [reviewText] = args;
+  });
+  const { model_input, sources, ...reviewIdentity } = modeled.review;
+  expect(reviewText).toBe(model_input.text);
+  expect(reviewText).toContain("返回带原样姓名的问候");
+  expect({
+    ...reviewIdentity,
+    sources: sources.map(({ content_ref, ...identity }) => ({
+      ...identity, content: examples.readModelSource(model_input, content_ref),
+    })),
+  }).toEqual(review);
+  expect(modeled.firstSource).toBe(review.sources[0]?.content ?? null);
+  expect(unwrap(await core.session.get())).toEqual(beforePreview);
   expect(review.targets.map((target) => target.target_chunk)).toEqual([exampleFsd]);
   unwrap(await core.fsd.confirm({ review: {
     protocol: review.protocol, mutationId: "node-api-greeting-review", requestFingerprint: review.request_fingerprint,
@@ -598,10 +658,24 @@ describe("unit_api_docs", () => {
       expect(mode).toMatch(/仅 analyze[^。]*默认.*inline/u);
       expect(mode).toMatch(/apply[^。]*USAGE_ERROR/u);
       expect(documentedMethodRow(NODE_REFERENCE, method, "discussion-context-references")).toMatch(/texts.*background_refs.*content_ref/u);
+      expect(documentedMethodRow(NODE_REFERENCE, method, "model 成功分支"))
+        .toMatch(/discussion-context-model.*context_token.*model_input.*content_ref.*before_ref.*after_ref/u);
     }
     expect(documentedMethodRow(NODE_REFERENCE, "core.version.inspect", "evolution.pending[].targets")).toMatch(/blocked_by.*source_id.*confirmation_id.*batch_id/u);
     expect(documentedMethodRow(NODE_REFERENCE, "core.graph.export", "调用与缺省语义")).toMatch(/正式基线.*完整有效图.*空增量.*继承/u);
-    expect(documentedMethodRow(NODE_REFERENCE, "core.delivery.prepare", "input.contentMode")).toMatch(/默认.*inline.*references/u);
+    const reviewMode = documentedMethodRow(NODE_REFERENCE, "core.fsd.confirm", "参数与默认");
+    expect(reviewMode).toMatch(/reviewContext:true.*contentMode:"model".*省略.*InterfaceReviewContext/u);
+    expect(reviewMode).toMatch(/非法组合.*USAGE_ERROR/u);
+    expect(documentedMethodRow(NODE_REFERENCE, "core.fsd.confirm", "返回分支"))
+      .toMatch(/request_fingerprint.*targets.*ModelInterfaceReviewContext.*content_ref.*model_input\.text/u);
+    expect(documentedMethodRow(NODE_REFERENCE, "core.delivery.prepare", "input.contentMode"))
+      .toMatch(/默认.*inline.*references.*model_input:1.*model.*UTF-8 JSON/u);
+    expect(documentedMethodRow(NODE_REFERENCE, "core.delivery.prepare", "data.model_input"))
+      .toMatch(/text.*有序 UTF-8 半开区间.*bundle_path.*JSON/u);
+    const modelGuide = text.split("## 模型阅读载体的完整消费")[1]?.split(/^## /mu)[0];
+    expect(modelGuide).toMatch(/只将该 `text` 送给模型/u);
+    expect(modelGuide).toMatch(/UTF-8 字节计，起点包含、终点排除。按原顺序连接/u);
+    expect(modelGuide).toMatch(/ranges:\[\][^。]*空正文[^。]*before_ref:null[^。]*after_ref:null/u);
 
     const acceptanceSet = "core.acceptance.set";
     expect(documentedMethodRow(NODE_REFERENCE, acceptanceSet, "参数与默认")).toMatch(/plan\.version.*"current".*唯一活动版本/u);
@@ -641,7 +715,7 @@ describe("unit_api_docs", () => {
     expect(testDiscussion).toMatch(/background_refs[^。]*同一段/u);
     expect(testDiscussion).toMatch(/不存在[^。；]*省略/u);
     expect(testDiscussion).toMatch(/不可读[^。]*失败/u);
-    for (const capability of ["chunk_readiness", "context_references", "direct_test_artifacts"]) {
+    for (const capability of ["chunk_readiness", "context_references", "direct_test_artifacts", "model_input"]) {
       expect(documentedMethodRow(NODE_REFERENCE, "core.governance.getPolicy", "data.capabilities." + capability)).toMatch(/1.*可省略/u);
     }
     expect(text).toMatch(/data\.by_action[^\n]*当前普通写入仅计 `add`、`modify`[^\n]*历史 `add`、`modify`、`delete`、`keep`/u);
@@ -678,7 +752,14 @@ describe("unit_api_docs", () => {
     const cwd = path.join(base, "project");
     const home = path.join(base, "home");
     const originalEnvironment = new Map(isolatedEnvironmentKeys.map((key) => [key, process.env[key]]));
-    let bundleToRemove: string | undefined;
+    const bundlesToRemove: string[] = [];
+    const rememberBundle = (bundlePath: string): void => {
+      const relative = path.relative(tempRoot, bundlePath);
+      if (relative !== "" && !path.isAbsolute(relative) && relative !== ".." &&
+          !relative.startsWith(`..${path.sep}`)) {
+        bundlesToRemove.push(bundlePath);
+      }
+    };
     try {
       initializeGitFixture(cwd, home);
       const core = client(cwd);
@@ -690,7 +771,18 @@ describe("unit_api_docs", () => {
       expect(await core.generation.registerReceipt({ generationToken: "unissued" })).toMatchObject({ ok: false, code: "NO_ACTIVE_VERSION" });
       expect(metadataBytes(cwd)).toEqual(formalBefore);
 
-      const { generateFileAndTests, prepareReferencedBundle, generationRepairCandidates, regenerateCandidate } = generationExamples();
+      const examples = generationExamples();
+      const { readModelSource } = examples;
+      const shared: ModelInput = { mode: "model-input", text: "前需求😀后", sources: [
+        { id: "reordered", view: "current", roles: ["target"], ranges: [[9, 13], [3, 9]] },
+        { id: "empty", view: "before", roles: ["target"], ranges: [] },
+        { id: "invalid", view: "current", roles: ["target"], ranges: [[1, 3]] },
+      ] };
+      expect(readModelSource(shared, 0)).toBe("😀需求");
+      expect(readModelSource(shared, 1)).toBe("");
+      expect(() => readModelSource(shared, 2)).toThrow(RangeError);
+      expect(() => readModelSource(shared, 3)).toThrow(RangeError);
+      const { generateFileAndTests, prepareReferencedBundle, generationRepairCandidates, regenerateCandidate } = examples;
       const version = "v0.1";
       const generated: MemoryDelivery[] = [];
       const bodyByKind = {
@@ -700,9 +792,11 @@ describe("unit_api_docs", () => {
       };
       const verification = await generateFileAndTests(core, version, async (openedCore, activeVersion) => {
         expect(activeVersion).toBe(version);
-        const root = await writeExampleDesign(openedCore);
+        const root = await writeExampleDesign(openedCore, examples);
         const beforeRejections = metadataBytes(cwd);
         expect(await openedCore.delivery.prepare({ tddRootId: root })).toMatchObject({ ok: false, code: "TDD_NOT_CONFIRMED" });
+        expect(await openedCore.delivery.prepare({ tddRootId: root, contentMode: "model" }))
+          .toMatchObject({ ok: false, code: "TDD_NOT_CONFIRMED" });
         expect(await openedCore.generation.registerReceipt({ generationToken: "unissued" })).toMatchObject({ ok: false, code: "TDD_NOT_CONFIRMED" });
         expect(await openedCore.delivery.prepare({ version: "baseline", tddRootId: root, output: "file" })).toMatchObject({ ok: false, code: "PHASE_NOT_OPEN" });
         expect(await openedCore.delivery.prepare({ version: "v9.9", tddRootId: root })).toMatchObject({ ok: false, code: "VERSION_NOT_FOUND" });
@@ -742,11 +836,7 @@ describe("unit_api_docs", () => {
       const fileReference = await prepareReferencedBundle(core, version, exampleRoot, "file");
       const bundlePath = fileReference.delivery.bundle_path;
       if (bundlePath === undefined) throw new Error("File output must supply the real bundle path");
-      const relativeBundle = path.relative(tempRoot, bundlePath);
-      if (relativeBundle !== "" && !path.isAbsolute(relativeBundle) && relativeBundle !== ".." &&
-          !relativeBundle.startsWith(`..${path.sep}`)) {
-        bundleToRemove = bundlePath;
-      }
+      rememberBundle(bundlePath);
       expect(fileReference.targetState).toBe("loaded");
       expect(fileReference.body).toBe(reference.body);
       expect(path.isAbsolute(bundlePath)).toBe(true);
@@ -780,6 +870,43 @@ describe("unit_api_docs", () => {
       expect(await core.generation.registerReceipt({ generationToken: originalUnit.generation_token }))
         .toMatchObject({ ok: false, code: "GENERATION_TOKEN_STALE" });
       expect(metadataBytes(cwd)).toEqual(beforeStaleReceipt);
+
+      const modelRequest = { version, ownerChunkId: exampleUnit, contentMode: "model" } as const;
+      const modelDelivery = unwrap(await core.delivery.prepare(modelRequest));
+      expect(modelDelivery).toMatchObject({ version, owner_chunk_id: exampleUnit, owner_kind: "tdd-test",
+        target_file: unitTarget, target_state: "loaded" });
+      expect(modelDelivery).not.toHaveProperty("content");
+      expect(modelDelivery).not.toHaveProperty("tdd_root");
+      const carrier = modelDelivery.model_input;
+      const contextIndex = carrier.sources.findIndex((entry) => entry.id === "Generation context");
+      const context = JSON.parse(readModelSource(carrier, contextIndex)) as {
+        artifacts: { id: string; tested_file?: string; state: string; bytes: number; sha256: string | null }[];
+      };
+      const tested = context.artifacts.find((entry) => entry.tested_file === exampleTargets["tdd-root"]);
+      expect(tested).toMatchObject({ state: "loaded", bytes: Buffer.byteLength(bodyByKind["tdd-root"]),
+        sha256: hash(bodyByKind["tdd-root"]) });
+      const testedSource = carrier.sources.findIndex((entry) => entry.id === tested?.id && entry.roles.includes("test"));
+      expect(testedSource).toBeGreaterThanOrEqual(0);
+      expect(readModelSource(carrier, testedSource)).toBe(bodyByKind["tdd-root"]);
+      const expectedBytes = Buffer.from(JSON.stringify({ mode: carrier.mode, text: carrier.text, sources: carrier.sources }), "utf8");
+      expect(modelDelivery).toMatchObject({ bytes: expectedBytes.length, sha256: hash(expectedBytes) });
+      const modelFile = unwrap(await core.delivery.prepare({ ...modelRequest, output: "file" }));
+      rememberBundle(modelFile.bundle_path);
+      expect(modelFile).toMatchObject({ version, target_file: unitTarget, bytes: expectedBytes.length, sha256: hash(expectedBytes) });
+      expect(modelFile).not.toHaveProperty("model_input");
+      expect(fs.readFileSync(modelFile.bundle_path)).toEqual(expectedBytes);
+
+      const replacement = beforeEdit.toString("utf8") + "// 模型交付保留中文\n";
+      const modelReceipt = await examples.generateWithModel(core, version, exampleUnit, "memory", async (...args) => {
+        expect(args).toEqual([carrier.text]);
+        return replacement;
+      }, async (target, content) => {
+        expect(target).toBe(unitTarget);
+        expect(content).toBe(replacement);
+        fs.writeFileSync(unitFile, content, "utf8");
+      });
+      expect(modelReceipt).toMatchObject({ version, owner_chunk_id: exampleUnit, owner_kind: "tdd-test",
+        target_file: unitTarget, bundle_sha256: hash(expectedBytes), artifact_sha256: hash(replacement) });
       expect(unwrap(await core.generation.verifyReceipts({ version }))).toMatchObject({ passed: true, findings: [] });
     } finally {
       for (const [key, value] of originalEnvironment) {
@@ -789,7 +916,7 @@ describe("unit_api_docs", () => {
       if (path.dirname(base) !== tempRoot || !path.basename(base).startsWith("ait-documentation-")) {
         throw new Error(`Unexpected temporary fixture location: ${base}`);
       }
-      if (bundleToRemove !== undefined) fs.rmSync(bundleToRemove, { force: true });
+      for (const bundle of bundlesToRemove) fs.rmSync(bundle, { force: true });
       fs.rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   }, 120_000);

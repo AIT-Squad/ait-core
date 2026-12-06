@@ -1399,7 +1399,9 @@ function apiMethods(): Map<string, string[]> {
     for (const method of definitions.get(group.type.typeName.getText(tree))!.members) {
       if (!ts.isMethodSignature(method) || !method.type) throw new Error("Public method needs concrete type");
       const name = propertyName(group.name) + "." + propertyName(method.name);
-      const signature = `core.${name}(${method.parameters.map((parameter) => parameter.getText(tree)).join(",")}):${method.type.getText(tree)}`;
+      const typeParameters = method.typeParameters?.map((parameter) => parameter.getText(tree));
+      const generics = typeParameters ? `<${typeParameters.join(",")}>` : "";
+      const signature = `core.${name}${generics}(${method.parameters.map((parameter) => parameter.getText(tree)).join(",")}):${method.type.getText(tree)}`;
       expected.set(name, [...expected.get(name) ?? [], signature]);
     }
   }
@@ -1677,8 +1679,11 @@ console.log('DOC_RESULT='+JSON.stringify({reverted,deliveries:delivered.map(({ve
       exampleContaining("export async function generateFileAndTests("),
       exampleContaining("export async function generationRepairCandidates("),
     );
-    const cliExamples = fences(document(DOCS[1])).filter((fence) => fence.language === "powershell" && fence.text.includes("$ownerGraph"));
-    expect(cliExamples).toHaveLength(1);
+    const cliExamples = fences(document(DOCS[1])).filter(({ language, text }) =>
+      language === "powershell" && text.includes(".capabilities.direct_test_artifacts") &&
+      /Invoke-Ait\s+@\('codegen',\s*'prepare',[^\r\n]*'--content-mode',\s*'references'\)/u.test(text) &&
+      text.includes("Get-AitTestedFile") && text.includes("Read-AitGenerationBundle"));
+    expect(cliExamples, "The CLI reference supplies one direct TEST owner flow with generation references").toHaveLength(1);
     const cliExample = cliExamples[0]!;
     expect(cliExample.text).toMatch(/^\$Version = \$tddConfirmed\.version$/mu);
     const documentedCalls = [...cliExample.text.matchAll(/Invoke-Ait\s+@\(([^\r\n]*)\)/gu)].map(([, argumentsText]) =>

@@ -2526,8 +2526,14 @@ async function generate(version,roots,{missingReceipt=false,restore=false,corrup
     const source=path.resolve('project-docs','versions',version,fileOf(greet)),before=fs.readFileSync(source);
     const guard=unwrap(await call('guard.evaluate',{toolName:'write',input:{path:source}}));assert.equal(guard.decision,'block');
     fs.unlinkSync(source);const damaged=docs();
-    try{reject(await call('delivery.prepare',{tddRootId:greet,version}),'SOURCE_MISSING');assert.deepEqual(docs(),damaged);}
-    finally{fs.writeFileSync(source,before);}
+    try{
+      for(const options of [{},{contentMode:'model'}]){
+        reject(await call('delivery.prepare',{tddRootId:greet,version,...options}),'SOURCE_MISSING');
+        assert.deepEqual(docs(),damaged);
+      }
+      reject(installedCli(['codegen','prepare',greet,'--version',version,'--content-mode','model']),'SOURCE_MISSING');
+      assert.deepEqual(docs(),damaged);
+    }finally{fs.writeFileSync(source,before);}
   }
   for(const id of roots){
     const target=targets[id],expected=Buffer.from(artifactFor({target_file:target}),'utf8');
@@ -6738,7 +6744,7 @@ async function call(method,input){
   else if(method==='fsd.decompose'){argv=['fsd','decompose',input.parentSplit,input.childRootId,'--evolution-file',save(input.evolution)];optional('--file',input.file);optional('--context-token',input.contextToken);}
   else if(/^(prd|fsd|tdd)\.create$/.test(method)){argv=[method.split('.')[0],'create',input.id,'--evolution-file',save(input.evolution)];optional('--parent',input.parent);optional('--file',input.file);optional('--context-token',input.contextToken);}
   else if(method==='fsd.revert')argv=['fsd','revert'];
-  else if(/^(prd|fsd|tdd)\.confirm$/.test(method)){argv=[method.split('.')[0],'confirm'];if(input?.reviewContext)argv.push('--review-context');if(input?.review)argv.push('--review-file',save(input.review));}
+  else if(/^(prd|fsd|tdd)\.confirm$/.test(method)){argv=[method.split('.')[0],'confirm'];if(input?.reviewContext)argv.push('--review-context');if(input?.review)argv.push('--review-file',save(input.review));optional('--content-mode',input?.contentMode);}
   else if(method==='delivery.prepare'){argv=['codegen','prepare',input.ownerChunkId??input.tddRootId,'--version',input.version];optional('--artifact-action',input.artifactAction);optional('--content-mode',input.contentMode);}
   else if(method==='generation.registerReceipt'){argv=['codegen','receipt','--generation-token',input.generationToken];optional('--artifact-action',input.artifactAction);}
   else if(method==='generation.verifyReceipts')argv=['codegen','verify','--version',input.version];
@@ -6834,6 +6840,48 @@ function readTexts(texts){
     const bytes=buffers[text_index];assert.ok(bytes&&start_byte<=end_byte&&end_byte<=bytes.length);
     return decoder.decode(bytes.subarray(start_byte,end_byte));
   };
+}
+function readModel(carrier){
+  assert.equal(carrier.mode,'model-input');
+  assert.equal(typeof carrier.text,'string');
+  assert.ok(Array.isArray(carrier.sources)&&carrier.sources.length>0);
+  const bytes=Buffer.from(carrier.text,'utf8'),decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true});
+  assert.ok(bytes.length>carrier.text.length,'The installed fixture exercises multibyte source text');
+  return (index,id,view,roles)=>{
+    assert.ok(Number.isSafeInteger(index)&&index>=0&&index<carrier.sources.length);
+    const source=carrier.sources[index];
+    assert.deepEqual([source.id,source.view,source.roles],[id,view,roles]);
+    return source.ranges.map(([start,end])=>{
+      assert.ok(Number.isSafeInteger(start)&&Number.isSafeInteger(end)&&0<=start&&start<=end&&end<=bytes.length,id);
+      return decoder.decode(bytes.subarray(start,end));
+    }).join('');
+  };
+}
+function compareModelDiscussion(model,inline){
+  assert.equal(model.mode,'discussion-context-model');
+  assert.equal(typeof model.context_token,'string');
+  assert.ok(model.context_token.length>0,'The read returns a token to submit unchanged');
+  assert.deepEqual([model.version,model.layer,model.id,model.parent],[inline.version,inline.layer,inline.id,inline.parent]);
+  assert.equal(Object.hasOwn(model,'background'),false);
+  const read=readModel(model.model_input);
+  const original=model.model_input.sources.findIndex(source=>source.roles.includes('user-request'));
+  assert.equal(read(original,'original-request','current',['user-request']),inline.evolution.original_request);
+  const sourceText=({content_ref,...source})=>({...source,content:read(content_ref,source.id,source.view,source.roles)});
+  const {sources,upstream_changes,test_artifact,...facts}=model.evolution;
+  const {sources:expectedSources,upstream_changes:expectedChanges,...expectedFacts}=inline.evolution;
+  assert.deepEqual(facts,expectedFacts);
+  assert.deepEqual(sources.map(sourceText),expectedSources);
+  assert.deepEqual(upstream_changes?.map(({before_ref,after_ref,...change})=>({...change,
+    before:before_ref===null?null:read(before_ref,change.source_id,'before',['upstream-change']),
+    after:after_ref===null?null:read(after_ref,change.source_id,'current',['upstream-change']),
+  })),expectedChanges);
+  const testMarker='\n\n## 现行测试文件\n\n';
+  if(inline.background.includes(testMarker)){
+    const artifact=inline.background.split(testMarker).at(-1), endOfPath=artifact.indexOf('\n\n');
+    const target=artifact.slice(0,endOfPath),text=artifact.slice(endOfPath+2);
+    assert.deepEqual([test_artifact.target,test_artifact.state,test_artifact.sha256],[target,'loaded',hash(text)]);
+    assert.equal(read(test_artifact.content_ref,target,'current',['current-test-artifact']),text);
+  }
 }
 function rejectZero(result,code){
   assert.equal(result.ok,false,JSON.stringify(result));assert.equal(result.code,code,JSON.stringify(result));
@@ -7212,6 +7260,7 @@ const roleRequirement=rolePrd+':greet', roleResponsibility=roleFsd+':greet';
 const roleModule=roleFsd+':TEST', roleUnit=roleTdd+':TEST', oldTest='[TDD]-roles_tests';
 const roleImplementation='src/roles_greet.mjs', roleModuleFile='tests/roles_module.test.mjs', roleUnitFile='tests/roles_unit.test.mjs';
 const roleProtocol='spec-evolution/1', migrationProtocol='spec-migration/1';
+const modelMode={contentMode:'model'};
 const legacySchema='ait-specgraph/1', directSchema='ait-specgraph/2';
 const scenario=configuration.roleScenario, version=configuration.version;
 const legacy=scenario==='historical', conversion=scenario==='conversion';
@@ -7364,7 +7413,8 @@ function roleProgram(target){
 }
 async function generateRole(owner,originalBytes){
   const {id,kind,file,target}=owner;
-  const delivery=await run('delivery.prepare',{version,...(legacy?{tddRootId:id}:{ownerChunkId:id})});
+  const input={version,...(legacy?{tddRootId:id}:{ownerChunkId:id})};
+  let delivery=await run('delivery.prepare',input);
   let bytes;
   if(mode==='cli'){
     assert.equal(Object.hasOwn(delivery,'content'),false);
@@ -7400,6 +7450,62 @@ async function generateRole(owner,originalBytes){
     assert.equal(body.split(tddRootMarker).length-1,kind==='fsd-test'?0:1,'TDD root body is included once in its owned file and unit deliveries');
     if(kind==='tdd-test')assert.ok(body.includes(roleProgram(roleImplementation).trim()),'Unit design has the actual immutable implementation input');
   }
+  if(conversion){
+    const existing=fs.readFileSync(target);
+    const modeled=await run('delivery.prepare',{...input,...modelMode});
+    assertOwner(modeled);
+    assert.equal(modeled.version,version);
+    assert.equal(modeled.source_file,delivery.source_file);
+    assert.equal(Object.hasOwn(modeled,'content'),false);
+    let carrier,encoded;
+    if(mode==='cli'){
+      assert.equal(Object.hasOwn(modeled,'model_input'),false);
+      assert.equal(Object.hasOwn(modeled,'target_state'),false);
+      assert.ok(path.isAbsolute(modeled.bundle_path));
+      bundleDirectories.push(path.dirname(modeled.bundle_path));
+      encoded=fs.readFileSync(modeled.bundle_path);
+      carrier=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(encoded));
+    }else{
+      assert.equal(Object.hasOwn(modeled,'bundle_path'),false);
+      assert.equal(modeled.target_state,'loaded');
+      carrier=modeled.model_input;
+      encoded=Buffer.from(JSON.stringify(carrier),'utf8');
+    }
+    assert.deepEqual([modeled.bytes,modeled.sha256],[encoded.length,hash(encoded)]);
+    const read=readModel(carrier);
+    const contextIndex=carrier.sources.findIndex(source=>source.id==='Generation context');
+    const context=JSON.parse(read(contextIndex,'Generation context','current',['context']));
+    assert.deepEqual([context.version,context.owner,context.ownerFile,context.target],
+      [{kind:'version',id:version},id,file,target]);
+    const sources=[...body.matchAll(/\n## Source ([^\n]+)\n([^\n]+)\n\n([\s\S]*?)\n\n<!-- end-source:\1 -->\n/gu)];
+    assert.ok(sources.length>0);
+    const modelSources=context.items.map(({id:sourceId,sourceNumber,source,projection,roles,view})=>
+      ({source,projection,roles,view,text:read(sourceNumber-1,sourceId,view,roles)}));
+    assert.deepEqual(modelSources,sources.map(([, ,header,text])=>{
+      const {source,projection,roles,view}=JSON.parse(header);
+      return {source,projection,roles,view,text};
+    }),'The model carrier recovers every selected source and excludes navigation-only bodies');
+    const actualArtifacts=context.artifacts.map(({id:sourceId,sourceNumber,target_file,tested_file,state,bytes,sha256})=>{
+      const text=read(sourceNumber-1,sourceId,'current',[target_file===undefined?'test':'target']);
+      return {file:target_file??tested_file,state,bytes,sha256,text};
+    });
+    const expectedArtifacts=(kind==='tdd-test'?[roleImplementation,target]:[target]).map(file=>{
+      const original=fs.readFileSync(file);
+      return {file,state:'loaded',bytes:original.length,sha256:hash(original),text:original.toString('utf8')};
+    });
+    assert.deepEqual(actualArtifacts,expectedArtifacts);
+    assert.deepEqual(fs.readFileSync(target),existing);
+    delivery=modeled;
+    if(mode==='node'&&kind==='fsd-test'){
+      const pointer=await run('delivery.prepare',{...input,...modelMode,output:'file'});
+      assertOwner(pointer);
+      assert.equal(Object.hasOwn(pointer,'model_input'),false);
+      bundleDirectories.push(path.dirname(pointer.bundle_path));
+      assert.deepEqual(fs.readFileSync(pointer.bundle_path),encoded);
+      assert.deepEqual([pointer.bytes,pointer.sha256],[modeled.bytes,modeled.sha256]);
+      delivery=pointer;
+    }
+  }
   const before=projectFiles();
   fs.mkdirSync(path.dirname(target),{recursive:true});
   fs.writeFileSync(target,roleProgram(target));
@@ -7415,7 +7521,7 @@ async function generateRole(owner,originalBytes){
   }
   assert.deepEqual([receipt.version,receipt.target_file,receipt.bundle_sha256,receipt.artifact_sha256],
     [version,target,delivery.sha256,hash(fs.readFileSync(target))]);
-  return {id,kind,file,target,artifactSha256:receipt.artifact_sha256,deliveryBytes:bytes.length};
+  return {id,kind,file,target,artifactSha256:receipt.artifact_sha256,deliveryBytes:delivery.bytes};
 }
 async function confirmRoleRuns(){
   const inspection=await run('version.inspect',{version});
@@ -7536,6 +7642,7 @@ if(conversion){
 const candidatePolicy=await run('governance.getPolicy');
 assert.equal(packageVersion(candidatePolicy),configuration.packageVersion);
 assert.equal(candidatePolicy.capabilities.direct_test_artifacts,1);
+assert.equal(candidatePolicy.capabilities.model_input,1);
 let migration;
 if(conversion){
   const prior=candidatePolicy.migration;
@@ -7563,7 +7670,7 @@ if(conversion){
 }
 const prdIntent={id:rolePrd}, fsdIntent={id:roleFsd,parent:rolePrd}, tddIntent={id:roleTdd,parent:roleResponsibility};
 const originalRequirement=prdReqBody('Ada','Hello, Ada!'), nextRequirement=prdReqBody('雪','Hello, 雪!');
-const prdParams={userRequest:scenario==='iteration'?'把现有问候验收样例改为雪，保留原需求身份。':request,
+const prdParams={userRequest:scenario==='iteration'?'把现有问候验收样例改为雪，保留原需求身份。😀':request,
   ...(conversion?{includeChunkIds:migrationSources.prd}:{})};
 const prdDiscussion=await roleAnalyze('prd.create',prdIntent,prdParams);
 assert.equal(prdDiscussion.evolution.original_request,prdParams.userRequest);
@@ -7585,7 +7692,16 @@ if(conversion){
   assert.equal(before.hash,hash(originalRequirement));
   prdProposal.migration=migrationChoices(prdDiscussion,'prd');
 }
-const written=good(await roleApply('prd.create',prdIntent,prdDiscussion,prdProposal,prdParams));
+let selectedDiscussion=prdDiscussion;
+if(scenario==='iteration'){
+  const before=projectFiles();
+  selectedDiscussion=await run('prd.create',{...prdIntent,evolution:{protocol:roleProtocol,kind:'analyze',...prdParams,...modelMode}});
+  compareModelDiscussion(selectedDiscussion,prdDiscussion);
+  const bad=await roleApply('prd.create',prdIntent,selectedDiscussion,prdProposal,{...prdParams,...modelMode});
+  assert.deepEqual([bad.ok,bad.code],[false,'USAGE_ERROR']);
+  assert.deepEqual(projectFiles(),before,'Model discussion and invalid apply preserve the fixture');
+}
+const written=good(await roleApply('prd.create',prdIntent,selectedDiscussion,prdProposal,prdParams));
 const applied=written.evolution.decisions;
 assert.deepEqual(applied,prdDecisions.map(({id,action})=>({id,action})));
 const prdConfirmation=await run('prd.confirm');
@@ -7600,6 +7716,14 @@ if(scenario==='iteration'){
   assert.deepEqual(prdDocuments.map(({content})=>content),[prdRootBody+nextRequirement]);
   assert.deepEqual(next.evolution.upstream_changes.map(({source_id,before,after})=>({source_id,before,after})),
     [{source_id:roleRequirement,before:originalRequirement,after:nextRequirement}]);
+  const before=projectFiles();
+  const model=await run('fsd.create',{...fsdIntent,evolution:{protocol:roleProtocol,kind:'analyze',...modelMode}});
+  compareModelDiscussion(model,next);
+  const [{before_ref,after_ref}]=model.evolution.upstream_changes;
+  const beforeRanges=model.model_input.sources[before_ref].ranges,afterRanges=model.model_input.sources[after_ref].ranges;
+  assert.ok(beforeRanges.some(([start,end])=>afterRanges.some(([nextStart,nextEnd])=>
+    Math.max(start,nextStart)<Math.min(end,nextEnd))),'The original and revised requirement share unchanged bytes in the model text');
+  assert.deepEqual(projectFiles(),before,'Recovering the actual before and after sources has no writes');
   assertRoleGraph(await readGraph(version,'iteration-after-prd'),version);
   console.log(JSON.stringify({ok:true,data:{scenario,version,basedOn:opened.based_on,graphSchema:opened.graph_schema,decisions:applied,bundleDirectories}}));
 }else {
@@ -7635,7 +7759,21 @@ if(scenario==='iteration'){
   const acceptedFsd=good(await roleApply('fsd.create',fsdIntent,fsdDiscussion,fsdProposal,fsdParams));
   assert.ok(acceptedFsd.edges.some(edge=>canonicalFact(edge)===canonicalFact(roleEdges[0])));
   const review=await run('fsd.confirm',{reviewContext:true});
-  assert.equal((await run('fsd.confirm',{review:await host.review(review)})).phase,'fsd-confirm');
+  let reviewForSubmission=review;
+  if(conversion){
+    const before=projectFiles();
+    const {model_input,...model}=await run('fsd.confirm',{reviewContext:true,...modelMode});
+    const read=readModel(model_input);
+    assert.ok(review.targets.length>0&&review.sources.length>0,'Review uses an actual interface and its sources');
+    reviewForSubmission={...model,sources:model.sources.map(({content_ref,...source})=>({...source,
+      content:read(content_ref,source.source_id,'current',['review-source']),
+    }))};
+    assert.deepEqual(reviewForSubmission,review,'Recovered review has the same line anchors and complete original sources');
+    const bad=await call('fsd.confirm',{...modelMode,review:await host.review(reviewForSubmission)});
+    assert.deepEqual([bad.ok,bad.code],[false,'USAGE_ERROR']);
+    assert.deepEqual(projectFiles(),before,'Review selection and rejection do not submit the review');
+  }
+  assert.equal((await run('fsd.confirm',{review:await host.review(reviewForSubmission)})).phase,'fsd-confirm');
   if(conversion){
     const progress=(await run('version.inspect',{version})).evolution.migration;
     assert.deepEqual([...progress.pending_source_ids].sort(),[...migrationSources.tdd].sort());

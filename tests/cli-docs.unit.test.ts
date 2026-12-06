@@ -9,7 +9,7 @@ import ts from "typescript";
 import { parse } from "yaml";
 import type {
   AcceptanceOutcome, DocumentResult, GenerationVerification, GraphChanges,
-  LayerConfirmResult, SpecGraph, TestBinding,
+  InterfaceReviewContext, LayerConfirmResult, ModelDiscussion, ModelInput, ModelInterfaceReviewContext, SpecGraph, TestBinding,
 } from "../src/index.js";
 import { copyOrdinaryProjectFiles, ordinaryProjectRoot } from "./fixtures/lifecycle.js";
 
@@ -50,6 +50,28 @@ function referenceTypes(file: typeof CLI_DOC): string {
   expect(declarations, `${file} supplies one complete local type reference`).toHaveLength(1);
   expect(declarations[0]!.text, `${file} types must close without private modules`).not.toMatch(/^\s*(?:import\b|export\s+(?:type\s+)?\{[^}]*\}\s+from\b)/mu);
   return declarations[0]!.text;
+}
+
+function modelExamples(file: typeof CLI_DOC): string[] {
+  const section = document(file).split("\n## 模型阅读载体\n")[1]?.split("\n## ")[0];
+  if (section === undefined) throw new Error("Missing the model carrier examples");
+  return fences(section).filter(({ language }) => language === "powershell").map(({ text }) => text);
+}
+
+function documentedModelArgs(assignment: string, values: Record<string, string> = {}): string[] {
+  const prefix = assignment + " = Invoke-Ait @(";
+  const lines = modelExamples(CLI_DOC).flatMap((example) => example.split("\n"))
+    .filter((line) => line.startsWith(prefix));
+  expect(lines, assignment + " uses one documented CLI argument array").toHaveLength(1);
+  const line = lines[0]!;
+  expect(line.endsWith(")")).toBe(true);
+  return line.slice(prefix.length, -1).split(/,\s*/u).map((argument) => {
+    const literal = /^'([^']*)'$/u.exec(argument);
+    if (literal !== null) return literal[1]!;
+    const value = values[argument];
+    if (value === undefined) throw new Error("No public value for documented argument " + argument);
+    return value;
+  });
 }
 
 function ast(file: string): ts.SourceFile {
@@ -258,12 +280,55 @@ type CliFailure = { ok: false; code: string; error: string };
 function readTextRef(texts: string[], { text_index, start_byte, end_byte }: TextRef): string {
   expect(Number.isSafeInteger(text_index) && text_index >= 0 && text_index < texts.length).toBe(true);
   const bytes = Buffer.from(texts[text_index]!, "utf8");
-  expect(Number.isSafeInteger(start_byte) && Number.isSafeInteger(end_byte)).toBe(true);
-  expect(0 <= start_byte && start_byte <= end_byte && end_byte <= bytes.length).toBe(true);
-  for (const endpoint of [start_byte, end_byte]) {
+  return readUtf8Range(bytes, start_byte, end_byte);
+}
+
+function readUtf8Range(bytes: Buffer, start: number, end: number): string {
+  expect(Number.isSafeInteger(start) && Number.isSafeInteger(end)).toBe(true);
+  expect(0 <= start && start <= end && end <= bytes.length).toBe(true);
+  for (const endpoint of [start, end]) {
     if (endpoint < bytes.length) expect(bytes[endpoint]! & 0xc0).not.toBe(0x80);
   }
-  return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(start_byte, end_byte));
+  return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(start, end));
+}
+
+function readModelSource(model: ModelInput, index: number): string {
+  expect(model.mode).toBe("model-input");
+  expect(Number.isSafeInteger(index) && index >= 0 && index < model.sources.length).toBe(true);
+  const bytes = Buffer.from(model.text, "utf8");
+  return model.sources[index]!.ranges.map((range) => {
+    expect(range).toHaveLength(2);
+    return readUtf8Range(bytes, range[0], range[1]);
+  }).join("");
+}
+
+function assertModelGeneration(carrier: string, version: string, owner: string, target: string, testedFile: string, testedText: string): void {
+  const model = JSON.parse(carrier) as ModelInput;
+  expect(model.sources[0]?.id).toBe("Generation context");
+  const context = JSON.parse(readModelSource(model, 0)) as {
+    items: { id: string; sourceNumber: number; textBytes: number; textSha256: string }[];
+    artifacts: { id: string; sourceNumber: number; target_file?: string; tested_file?: string;
+      state: string; bytes: number; sha256: string | null }[];
+  };
+  expect(context).toMatchObject({ version: { kind: "version", id: version }, owner, target });
+  expect(context.items.length).toBeGreaterThan(0);
+  for (const item of context.items) {
+    const index = item.sourceNumber - 1;
+    const bytes = Buffer.from(readModelSource(model, index), "utf8");
+    expect(model.sources[index]?.id).toBe(item.id);
+    expect(bytes.length).toBe(item.textBytes);
+    expect(createHash("sha256").update(bytes).digest("hex")).toBe(item.textSha256);
+  }
+  expect(context.artifacts).toEqual([
+    expect.objectContaining({ tested_file: testedFile, state: "loaded", bytes: Buffer.byteLength(testedText),
+      sha256: createHash("sha256").update(testedText, "utf8").digest("hex") }),
+    expect.objectContaining({ target_file: target, state: "absent", bytes: 0, sha256: null }),
+  ]);
+  const [tested, absent] = context.artifacts;
+  for (const artifact of context.artifacts) expect(model.sources[artifact.sourceNumber - 1]?.id).toBe(artifact.id);
+  expect(Buffer.from(readModelSource(model, tested!.sourceNumber - 1), "utf8")).toEqual(Buffer.from(testedText, "utf8"));
+  expect(model.text).toContain(testedText);
+  expect(model.sources[absent!.sourceNumber - 1]?.ranges).toEqual([]);
 }
 
 type ExpectedBundleArtifact = { kind: "tested" | "target"; file: string; content?: string };
@@ -418,13 +483,20 @@ function exerciseDocumentedCli(analyzeExample: string, analyzeCommand: string): 
     expect(invoke<{ok: boolean}>("init", "--check").ok).toBe(false);
     invoke("init", "--name", "demo");
     expect(invoke("version", "status", "--capabilities")).toMatchObject({
-      capabilities: { direct_test_artifacts: 1, context_references: 1 },
+      capabilities: { direct_test_artifacts: 1, context_references: 1, model_input: 1 },
     });
     for (const args of [
       ["unknown"], ["--version", "extra"], ["init", "--check=true"], ["init", "--check", "--refresh-wrapper"],
       ["version", "confirm", requestedVersion, "--root", cwd], ["version", "confirm", requestedVersion, "--cancel"],
       ["version", "status", "--capabilities", "--capabilities"], ["version", "status", "--capabilities", requestedVersion],
       ["fsd", "confirm", "--review-context", "--review-file", "unused.json"], ["codegen", "receipt"],
+      ["fsd", "confirm", "--content-mode", "model"],
+      ["fsd", "confirm", "--review-file", "unused.json", "--content-mode", "model"],
+      ["fsd", "confirm", "--review-context", "--content-mode"],
+      ["fsd", "confirm", "--review-context", "--content-mode="],
+      ["fsd", "confirm", "--review-context", "--content-mode", "inline"],
+      ["fsd", "confirm", "--review-context", "--content-mode", "references"],
+      ["fsd", "confirm", "--review-context", "--content-mode", "model", "--content-mode", "model"],
       [...prdArgs, "--content", "text", "--content-file", "unused.md"],
       [...fsdArgs, "--evolution-file", "unused.json", "--content", "text"],
       ["codegen", "prepare", tdd, "--content-mode", "inline", "--content-mode", "references"],
@@ -492,9 +564,10 @@ function exerciseDocumentedCli(analyzeExample: string, analyzeCommand: string): 
     ], tddGraph);
     reject(preparation(tdd), "TDD_NOT_CONFIRMED");
     reject(registration("unissued"), "TDD_NOT_CONFIRMED");
-    invoke("tdd", "confirm");
+    const tddConfirmed = invoke<LayerConfirmResult>("tdd", "confirm");
+    expect(tddConfirmed.version).toBe(version);
 
-    const exported = graphExport("--version", version);
+    const exported = invoke<SpecGraph>(...documentedModelArgs("$ownerGraph", { $Version: tddConfirmed.version }));
     const byUri = new Map(exported.specs.map((node) => [node.uri, node.chunk_id]));
     expect(exported.edges.map(({ src, dst, rel }) => [byUri.get(src), byUri.get(dst), rel]))
       .toContainEqual([responsibility, tdd, "details"]);
@@ -566,13 +639,31 @@ function exerciseDocumentedCli(analyzeExample: string, analyzeCommand: string): 
           bytes: Buffer.byteLength(report), sha256: createHash("sha256").update(report).digest("hex") });
         expect(exact?.startsWith("\n" + report)).toBe(true);
       }
+      const useModel = node.chunk_id === unit;
+      const resultDelivery = useModel ? invoke<Delivery>(...documentedModelArgs("$delivery", {
+        "$selected[0].chunk_id": node.chunk_id, $Version: tddConfirmed.version,
+      })) : delivery;
+      if (useModel) {
+        expect(resultDelivery).toMatchObject({ ...owner, version, target_file: binding.target });
+        expect(resultDelivery).not.toHaveProperty("tdd_root");
+        expect(resultDelivery.generation_token).toMatch(/\S/u);
+        expect(path.isAbsolute(resultDelivery.bundle_path)).toBe(true);
+        const fileBytes = fs.readFileSync(resultDelivery.bundle_path);
+        expect(fileBytes.length).toBe(resultDelivery.bytes);
+        expect(createHash("sha256").update(fileBytes).digest("hex")).toBe(resultDelivery.sha256);
+        assertModelGeneration(new TextDecoder("utf-8", { fatal: true }).decode(fileBytes),
+          version, node.chunk_id, binding.target, implementation, report);
+      }
       const body = bodies.get(delivery.target_file);
       if (body === undefined) throw new Error("Unexpected target " + delivery.target_file);
       const artifact = path.join(cwd, delivery.target_file);
       fs.mkdirSync(path.dirname(artifact), { recursive: true });
       fs.writeFileSync(artifact, body);
-      const receipt = invoke(...registration(delivery.generation_token));
-      expect(receipt).toMatchObject({ ...owner, version, target_file: delivery.target_file, bundle_sha256: delivery.sha256,
+      const receiptArgs = useModel ? documentedModelArgs("$receipt", {
+        "$delivery.generation_token": resultDelivery.generation_token,
+      }) : registration(resultDelivery.generation_token);
+      const receipt = invoke(...receiptArgs);
+      expect(receipt).toMatchObject({ ...owner, version, target_file: delivery.target_file, bundle_sha256: resultDelivery.sha256,
         artifact_sha256: createHash("sha256").update(body, "utf8").digest("hex"), generated_at: expect.any(String) });
       if (ordinary) expect(receipt).toHaveProperty("tdd_root", tdd);
       else expect(receipt).not.toHaveProperty("tdd_root");
@@ -633,6 +724,22 @@ function exerciseDocumentedCli(analyzeExample: string, analyzeCommand: string): 
     if (!inheritedPrd || !inheritedFsd || !inheritedTdd) throw new Error("Expected the inherited design roots");
     reject(preparation(inheritedTdd.chunk_id, "--version", next.based_on), "PHASE_NOT_OPEN");
 
+    const inlineReview = invoke<InterfaceReviewContext>("fsd", "confirm", "--review-context");
+    const modelReview = invoke<ModelInterfaceReviewContext>(...documentedModelArgs("$review"));
+    const { sources: inlineSources, ...reviewFacts } = inlineReview;
+    const { sources: modelSources, model_input: reviewModel, ...modelReviewFacts } = modelReview;
+    expect(inlineSources.length).toBeGreaterThan(0);
+    expect(modelReviewFacts).toEqual(reviewFacts);
+    expect(modelReviewFacts).toMatchObject({ version: next.version, request_fingerprint: expect.stringMatching(/^[0-9a-f]{64}$/u) });
+    expect(modelReviewFacts).not.toHaveProperty("confirmed_batches");
+    expect(modelSources.map(({ content_ref, ...entry }) => {
+      const content = readModelSource(reviewModel, content_ref);
+      expect(reviewModel.sources[content_ref]?.id).toBe(entry.source_id);
+      expect(createHash("sha256").update(content, "utf8").digest("hex")).toBe(entry.hash);
+      return { ...entry, content };
+    })).toEqual(inlineSources);
+    expect(invoke("version", "status", next.version)).toMatchObject({ phase: "empty" });
+
     const scope = ["prd", "create", inheritedPrd.chunk_id];
     const current = documentedPrd(inheritedPrd.chunk_id);
     expect(current.version).toBe(next.version);
@@ -647,8 +754,21 @@ function exerciseDocumentedCli(analyzeExample: string, analyzeCommand: string): 
       decisions: [], graph: removal }), "--context-token", current.context_token]);
     const unchanged = documentedPrd(inheritedPrd.chunk_id);
     expect(unchanged.evolution).toEqual(current.evolution);
+    const model = invoke<ModelDiscussion>(...documentedModelArgs("$discussion", {
+      $PrdRoot: inheritedPrd.chunk_id,
+      $analysis: jsonFile("prd-model-analyze.json", { ...prdAnalyze, contentMode: "model" }),
+    }));
+    expect(model).toMatchObject({ mode: "discussion-context-model", version: next.version, id: inheritedPrd.chunk_id,
+      context_token: expect.stringMatching(/\S/u), evolution: { original_request: prdAnalyze.userRequest } });
+    expect(model.model_input.text).toContain(prdAnalyze.userRequest);
+    const modelPrd = model.evolution.sources.find(({ id, view, projection }) =>
+      id === inheritedPrd.chunk_id && view === "current" && projection === "document");
+    if (modelPrd === undefined) throw new Error("Model discussion did not identify the current PRD source");
+    const originalBytes = Buffer.from(original.content, "utf8");
+    expect(model.model_input.sources[modelPrd.content_ref]?.id).toBe(original.id);
+    expect(Buffer.from(readModelSource(model.model_input, modelPrd.content_ref), "utf8")).toEqual(originalBytes);
     const revisedText = original.content.trimEnd() + "\n\n" + prdAnalyze.userRequest + "\n";
-    expect(apply(scope, unchanged.context_token, [{ id: selected.id, action: "modify",
+    expect(apply(scope, model.context_token, [{ id: selected.id, action: "modify",
       reason: prdAnalyze.userRequest, content: revisedText }], emptyGraph(), prdAnalyze.userRequest).chunks).toEqual([selected.id]);
     const revised = documentedPrd(inheritedPrd.chunk_id);
     expect(apply(scope, revised.context_token, [], emptyGraph(), prdAnalyze.userRequest).chunks).toEqual([]);
@@ -675,16 +795,27 @@ describe("unit_cli_docs", () => {
     checkDocumentedGeneration(file);
     for (const command of ["prd create", "fsd create", "fsd decompose", "tdd create"]) {
       const mode = documentedMethodRow(file, command, "analyze JSON 的 contentMode");
-      expect(mode).toMatch(/默认.*inline.*references/u);
+      expect(mode).toMatch(/默认.*inline.*references.*model.*model_input/u);
       expect(mode).toMatch(/apply[^。]*USAGE_ERROR/u);
       expect(documentedMethodRow(file, command, "references 成功结果")).toMatch(/texts.*background_refs.*content_ref/u);
+      expect(documentedMethodRow(file, command, "model 成功结果"))
+        .toMatch(/discussion-context-model.*context_token.*model_input\.text.*content_ref.*model_input\.sources/u);
     }
     expect(documentedMethodRow(file, "version status", "pending[].targets")).toMatch(/ready.*blocked.*blocked_by.*source_id.*confirmation_id.*batch_id/u);
     const capabilities = documentedMethodRow(file, "version status", "--capabilities 的能力位");
-    expect(capabilities).toMatch(/chunk_readiness\?:1.*context_references\?:1.*direct_test_artifacts\?:1/u);
+    expect(capabilities).toMatch(/chunk_readiness\?:1.*context_references\?:1.*model_input\?:1.*direct_test_artifacts\?:1/u);
     expect(documentedMethodRow(file, "specgraph export", "--version <v>")).toMatch(/正式基线.*完整有效图.*继承/u);
-    expect(documentedMethodRow(file, "codegen prepare", "--content-mode <inline|references>")).toMatch(/默认.*inline.*references.*重复.*USAGE_ERROR/u);
-    expect(documentedMethodRow(file, "codegen prepare", "文件载体")).toMatch(/content_refs.*UTF-8.*bytes.*sha256/u);
+    expect(documentedMethodRow(file, "codegen prepare", "--content-mode <inline|references|model>"))
+      .toMatch(/默认.*inline.*references.*model_input.*model.*缺值.*空值.*未知值.*重复.*USAGE_ERROR/u);
+    expect(documentedMethodRow(file, "codegen prepare", "文件载体"))
+      .toMatch(/content_refs.*UTF-8.*model.*bundle_path.*model-input.*text.*sources.*bytes.*sha256/u);
+    expect(documentedMethodRow(file, "fsd confirm", "--content-mode model"))
+      .toMatch(/仅与.*--review-context.*省略.*原内联.*缺值.*空值.*重复.*inline.*references.*实际确认.*提交审阅.*USAGE_ERROR/u);
+    const examples = modelExamples(file);
+    expect(examples.some((example) => /kind='analyze'; contentMode='model'; userRequest=\$UserRequest/u.test(example))).toBe(true);
+    expect(examples.some((example) => example.includes("Read-AitModelSource $review.model_input $source.content_ref"))).toBe(true);
+    expect(examples.some((example) => example.includes("[IO.File]::ReadAllBytes($delivery.bundle_path)") &&
+      example.includes("Read-AitModelSource $model 0") && example.includes("Write-AitModelText $model"))).toBe(true);
     const template = fences(document(file)).find(({ language, text }) => language === "powershell" &&
       text.includes("function Read-AitGenerationBundle"));
     expect(template?.text).toContain("[System.Text.Json.JsonDocument]::Parse");

@@ -41,6 +41,13 @@ export interface ChunkReader {
   read(chunk: Protocol.ChunkId, projection: "public-interface"): Protocol.Result<Specs.InterfaceText>;
 }
 
+/** The exact UTF-8 range of an interface item, including its Markdown heading. */
+export interface NamedContractSection {
+  symbol: string;
+  startByte: number;
+  endByte: number;
+}
+
 export class ChunkParseError extends Error {
   readonly code: "CHUNK_PARSE_ERROR" = "CHUNK_PARSE_ERROR";
   readonly file: string;
@@ -487,6 +494,56 @@ function classifyMarkdownLine(
   }
 
   return { active: true, heading: parseMarkdownHeading(line) };
+}
+
+// The entire code-span title is a symbol, with optional namespace and type parameters.
+const CONTRACT_IDENTIFIER = /[$_\p{ID_Start}][$\p{ID_Continue}]*/u.source;
+const CONTRACT_SYMBOL = new RegExp(
+  "^`(" + CONTRACT_IDENTIFIER + `(?:[.]${CONTRACT_IDENTIFIER})*`
+    + `(?:<${CONTRACT_IDENTIFIER}(?:,[ \t]*${CONTRACT_IDENTIFIER})*>)?` + ")`$",
+  "u",
+);
+
+/** Read interface items from raw Markdown. All offsets are relative to the input. */
+export function readNamedContractSections(content: string): Protocol.Result<NamedContractSection[]> {
+  if (typeof content !== "string") {
+    return parserFailure("USAGE_ERROR", "Named contract content must be a string.", { field: "content" });
+  }
+  const invalidSurrogate = findUnpairedSurrogate(content);
+  if (invalidSurrogate !== null) {
+    return parserFailure("SPEC_INVALID", "Named contract content contains an unpaired UTF-16 surrogate.", {
+      field: "content",
+      line: invalidSurrogate.line,
+      issueCode: "SPEC_UTF8_INVALID",
+    });
+  }
+
+  const sections: NamedContractSection[] = [];
+  const openSections: { level: number; section: NamedContractSection }[] = [];
+  const markdown: MarkdownScanState = { fence: null };
+  const endOfContent = Buffer.byteLength(content, "utf8");
+  for (const line of scanRawMarkdownLines(content)) {
+    const { active, heading } = classifyMarkdownLine(line.text, markdown);
+    if (!active) continue;
+    const id = parseIdComment(line.text);
+    const level = heading?.level ?? (id !== null && isLegalChunkId(id) ? 0 : undefined);
+    if (level === undefined) continue;
+
+    let open = openSections.at(-1);
+    while (open !== undefined && open.level >= level) {
+      open.section.endByte = line.startByte;
+      openSections.pop();
+      open = openSections.at(-1);
+    }
+
+    const symbol = heading === null ? undefined : CONTRACT_SYMBOL.exec(heading.title)?.[1];
+    if (symbol !== undefined) {
+      const section = { symbol, startByte: line.startByte, endByte: endOfContent };
+      sections.push(section);
+      openSections.push({ level, section });
+    }
+  }
+  return { ok: true, data: sections };
 }
 
 function sameVersionRef(left: Protocol.VersionRef, right: Protocol.VersionRef): boolean {

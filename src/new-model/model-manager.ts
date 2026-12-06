@@ -6874,9 +6874,9 @@ export function validateDirectDiscussionScope(graph: DiscussionGraph, scope: Spe
     return lifecycleFailure("DEPENDENCY_INVALID", "Discussion parent must be the owning FSD responsibility", { file: scope.file, chunk: parent.id });
   }
   const structure = scope.kind === "tdd" ? "details" : "decomposes";
-  const members = new Set(graph.chunks.filter(({ file }) => file === parent.file).map(({ id }) => id));
-  if (graph.edges.some(({ rel, src }) => rel !== "depends_on" && rel !== "derives" && rel !== structure && members.has(src))) {
-    return lifecycleFailure("DEPENDENCY_INVALID", "The parent FSD uses a different structural role", { file: parent.file, chunk: parent.id });
+  const conflictingStructure = structure === "details" ? "decomposes" : "details";
+  if (graph.edges.some(({ rel, src }) => src === parent.id && rel === conflictingStructure)) {
+    return lifecycleFailure("DEPENDENCY_INVALID", "The parent FSD responsibility uses a different structural role", { file: parent.file, chunk: parent.id });
   }
   if (root === undefined) {
     if (scope.kind === "decompose" && (graph.chunks.some(({ id }) => id === scope.childRoot) ||

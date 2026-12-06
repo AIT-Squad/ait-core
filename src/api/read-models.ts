@@ -688,7 +688,7 @@ async function implementedCapabilities(): Promise<Capabilities> {
   }
   return { spec_evolution: 1, structured_graph: 1, layered_acceptance: 1, scoped_revert: 1,
     failure_details: 1, interface_review: 1, publication_details: 1, legacy_migration: 1,
-    chunk_readiness: 1, context_references: 1, direct_test_artifacts: 1, package_version: metadata.version };
+    chunk_readiness: 1, context_references: 1, model_input: 1, direct_test_artifacts: 1, package_version: metadata.version };
 }
 
 export async function readPublicPolicy(project: Protocol.ProjectContext): Promise<EffectiveGovernancePolicy> {

@@ -39,7 +39,10 @@ import { decodeRecord, dumpModel } from "../foundation/yaml.js";
 import { buildGenerationContext, type ArtifactText } from "../new-model/codegen.js";
 import { evaluateLayerGovernance, evaluateSelectedGenerationGovernance } from "../new-model/governance.js";
 import { validateSpec } from "../new-model/validator.js";
-import { planDelivery, planDeliveryFromArtifact, prepareDelivery, type ContextDelivery } from "../orchestration/context-delivery.js";
+import {
+  planDelivery, planDeliveryFromArtifact, prepareDelivery,
+  type ContextDelivery, type ModelContextDelivery, type ReferencedContextDelivery,
+} from "../orchestration/context-delivery.js";
 import {
   inspectArtifact,
   observeGenerationReceipt,
@@ -1699,7 +1702,7 @@ async function verifyCorrectedTestOriginal(source: GenerationSource, version: Pr
 }
 
 async function planSelectedGeneration(source: GenerationSource, artifact: ArtifactText, output: "memory" | "file",
-  contentMode: "inline" | "references", artifactAction: "write" | "delete") {
+  contentMode: "inline" | "references" | "model", artifactAction: "write" | "delete") {
   const { selected, selectedSources, prdChanges, correctionBefore } = source;
   if (selected === undefined || selectedSources === undefined || prdChanges === undefined) {
     return failure<never>("SOURCE_MISSING", "Generation source has no selected context material");
@@ -1727,7 +1730,7 @@ interface PrepareGenerationInput {
   owner?: Protocol.ChunkId;
   version?: string;
   output?: "memory" | "file";
-  contentMode?: "inline" | "references";
+  contentMode?: "inline" | "references" | "model";
   artifactAction?: "write" | "delete";
 }
 
@@ -1743,10 +1746,22 @@ type RootPrepareInput = PrepareGenerationInput & { tdd: Protocol.SpecFile; owner
 export function prepareGeneration(
   input: RootPrepareInput & { contentMode?: "inline" },
 ): Protocol.AsyncResult<CodegenResult<RootDelivery<Delivery>>>;
+export function prepareGeneration(
+  input: RootPrepareInput & { contentMode: "references" },
+): Protocol.AsyncResult<CodegenResult<RootDelivery<ReferencedContextDelivery>>>;
+export function prepareGeneration(
+  input: RootPrepareInput & { contentMode: "model" },
+): Protocol.AsyncResult<CodegenResult<RootDelivery<ModelContextDelivery>>>;
 export function prepareGeneration(input: RootPrepareInput): Protocol.AsyncResult<CodegenResult<RootDelivery<ContextDelivery>>>;
 export function prepareGeneration(
   input: PrepareGenerationInput & { contentMode?: "inline" },
 ): Protocol.AsyncResult<CodegenResult<Delivery>>;
+export function prepareGeneration(
+  input: PrepareGenerationInput & { contentMode: "references" },
+): Protocol.AsyncResult<CodegenResult<ReferencedContextDelivery>>;
+export function prepareGeneration(
+  input: PrepareGenerationInput & { contentMode: "model" },
+): Protocol.AsyncResult<CodegenResult<ModelContextDelivery>>;
 export function prepareGeneration(input: PrepareGenerationInput): Protocol.AsyncResult<CodegenResult>;
 export async function prepareGeneration(input: PrepareGenerationInput): Protocol.AsyncResult<CodegenResult> {
   try {
@@ -1755,7 +1770,8 @@ export async function prepareGeneration(input: PrepareGenerationInput): Protocol
         Object.hasOwn(object, "tdd") === Object.hasOwn(object, "owner") ||
         !exactKeys(object, ["project", "tdd", "owner", "version", "output", "contentMode", "artifactAction"]) ||
         (object.output !== undefined && object.output !== "memory" && object.output !== "file") ||
-        (object.contentMode !== undefined && object.contentMode !== "inline" && object.contentMode !== "references") ||
+        (object.contentMode !== undefined && object.contentMode !== "inline" && object.contentMode !== "references" &&
+          object.contentMode !== "model") ||
         (object.artifactAction !== undefined && object.artifactAction !== "write" && object.artifactAction !== "delete")) {
       return failure("USAGE_ERROR", "prepareGeneration input is invalid", { field: "input" });
     }

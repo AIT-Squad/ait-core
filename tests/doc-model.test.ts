@@ -26,6 +26,7 @@ import { describe, expect, it, vi } from "vitest";
 import { parse as parseYaml } from "yaml";
 import { ZodError, type z } from "zod";
 
+import { resolveSources } from "../src/context/sources.js";
 import { ChunkParseError, isLegalChunkId, parseSpecDocument, parseText, readChunk } from "../src/doc-model/chunk-parser.js";
 import type { Chunk, ParsedFile } from "../src/doc-model/chunk-parser.js";
 import * as docModelSchemas from "../src/doc-model/schemas.js";
@@ -4332,6 +4333,139 @@ function makeDirectGraphSnapshot(legacy = makeCompleteSnapshot()): Specs.Snapsho
 }
 
 describe("module_specgraph_model_doc_model_tests | direct TEST owners", () => {
+
+  it("writes a direct file design beside child modules and rejects a second mode on the same responsibility", async ({ onTestFinished }) => {
+    const cwd = mkdtempSync(join(tmpdir(), "ait-doc-model-mixed-"));
+    onTestFinished(() => rmSync(cwd, { recursive: true, force: true }));
+    const project = { cwd, docsRoot: join(cwd, "project-docs", "docs"), metaRoot: join(cwd, "project-docs", ".meta") };
+    const version = { kind: "version", id: "v0.1" } as const;
+    const parent = "[FSD]-product";
+    const parentFile = `fsd/${parent}.md`;
+    const parentTest = `${parent}:TEST`;
+    const branch = `${parent}:model`;
+    const direct = `${parent}:reporting`;
+    const root = "[TDD]-reporting";
+    const file = `tdd/${root}.md`;
+    const unit = `${root}:TEST`;
+    const unitFile = "tests/reporting.unit.test.ts";
+    const artifact = "src/reporting.ts";
+    const source = makeDirectGraphSnapshot(makeCompleteSnapshot(project, version));
+    const seeded = rebuildFile(source, parentFile, [...fileInputs(source, parentFile), {
+      id: direct, layer: "fsd", role: "responsibility", containingChunk: parent, title: "Reporting",
+      raw: `<!-- @id:${direct} -->\n## Reporting\n格式化当前处理结果。\n### 对外接口\n`,
+    }]);
+    const snapshot = rehashSnapshot({ ...seeded, testCoverage: seeded.testCoverage.map((coverage) =>
+      coverage.test === parentTest ? { ...coverage, subjects: [...coverage.subjects, direct] } : coverage),
+    });
+    const before = makeMaterializedMutation(snapshot);
+    seedStorage(cwd, before.storage);
+    mkdirSync(project.docsRoot, { recursive: true });
+    const versions = join(project.metaRoot, "versions");
+    mkdirSync(versions, { recursive: true });
+    writeFileSync(join(versions, `${version.id}.yaml`), dumpModel({ version: version.id, created_at: ISO, phase: "tdd-creating" }), "utf8");
+
+    const savedBefore = expectOk(await readSpecSnapshot({ project, version }), "read the existing project");
+    const parentCoverage = snapshot.testCoverage.find(({ test }) => test === parentTest)!;
+    const changes: Specs.ChangeSet = {
+      decisions: [
+        { id: root, action: "add", placement: { file, after: null }, reason: "design the ordinary file",
+          content: `<!-- @id:${root} -->\n${targetDeclarationFixture(artifact)}## Reporting design\n内部转换已完成的处理结果。\n` },
+        { id: unit, action: "add", placement: { file, after: root }, reason: "design the file's unit checks",
+          content: `<!-- @id:${unit} -->\n${targetDeclarationFixture(unitFile)}## Reporting TEST\n验证：保留结果顺序并拒绝缺少状态的输入。\n` },
+      ],
+      graph: {
+        ...emptyGraphDelta(),
+        nodes: { set: [
+          { id: root, file, layer: "tdd", role: "root", containingChunk: null },
+          { id: unit, file, layer: "tdd", role: "test", containingChunk: root },
+        ], remove: [] },
+        add: [{ src: direct, dst: root, rel: "details" }],
+        artifactBindings: { set: [{ owner: root, target: artifact }, { owner: unit, target: unitFile }], removeOwners: [] },
+        testCoverage: { set: [
+          { ...parentCoverage, unitTargets: [unit] },
+          { test: unit, kind: "unit", subjects: [root], testTdds: [], childTests: [], unitTargets: [],
+            requiredRuns: [{ id: "unit_reporting", scenario: null }] },
+        ], removeTests: [] },
+      },
+    };
+    const snapshotBefore = cloneFixture(before);
+    const validation = validationFor(snapshot, "tdd", false, [direct, root, unit]);
+    const invalid = cloneFixture(changes);
+    invalid.graph.add = [{ src: branch, dst: root, rel: "details" }];
+    expect(expectFailure(proposeSpecChange({ before, validation, changes: invalid }), "reject the first conflicting edge"))
+      .toMatchObject({ code: "SPEC_INVALID", details: { effect: "none", issues: [expect.objectContaining({
+        file: parentFile, chunk: branch, field: "changes.graph",
+      })] } });
+    expect(existsSync(safeDiskPath(cwd, `${before.storage.layout.view.documentsRoot}/${file}`))).toBe(false);
+    expect(expectOk(await readSpecSnapshot({ project, version }), "read after rejection")).toEqual(savedBefore);
+
+    const accepted = expectOk(proposeSpecChange({ before, validation, changes }), "accept the same design from its direct sibling");
+    expect(accepted.report).toMatchObject({ passed: true, issues: [] });
+    expectOk(await commitWriteSet({ writeSet: accepted.writes }), "persist the mixed sibling design");
+    const saved = expectOk(await readSpecSnapshot({ project, version }), "read mixed sibling design");
+    expect(expectOk(queryRelations({ snapshot: saved, target: branch, direction: "out", rels: ["decomposes", "details"] }), "child branch"))
+      .toEqual({ found: true, edges: [{ src: branch, dst: "[FSD]-product-model", rel: "decomposes" }] });
+    expect(expectOk(queryRelations({ snapshot: saved, target: direct, direction: "out", rels: ["decomposes", "details"] }), "direct sibling"))
+      .toEqual({ found: true, edges: changes.graph.add });
+    expect(expectOk(resolveArtifact({ snapshot: saved, owner: root }), "ordinary file's saved owner"))
+      .toMatchObject({ owner: root, ownerFile: file, ownerKind: "tdd-root", target: artifact, fsd: parentFile });
+    expect(expectOk(readTestScope({ snapshot: saved, target: parentTest }), "mixed module's own test and prerequisites"))
+      .toMatchObject({ pending: [], targets: [{ id: parentTest, targetFile: "tests/product.test.ts",
+        childTests: [MODEL_MODULE_TEST, "[FSD]-product-storage:TEST"], unitTargets: [unit],
+        requiredRuns: [{ id: "module_product", scenario: parentTest }],
+      }] });
+    expect(before).toEqual(snapshotBefore);
+  });
+
+  it("delivers the edited provider contract with the existing downstream design and rejects redeclaring it there", () => {
+    const baseline = makeDirectGraphSnapshot();
+    const before = makeMaterializedMutation(baseline);
+    const provider = "[FSD]-product:storage";
+    const consumer = `${MODEL_ROOT}:legacy_helper`;
+    const previous = expectOk(readChunk({ snapshot: baseline, chunk: provider, projection: "full" }), "read the provider owner");
+    const oldSignature = "export interface StorageApi { load(key: string): string }";
+    const declaration = "#### `StorageApi`\nexport interface StorageApi { load(key: string): string | null }\n";
+    const newClause = declaration + "An unknown key returns null.\n";
+    const updated = previous.content.replace(`${oldSignature}\n`, newClause);
+    const providerChange = modifyChunkChange(baseline, provider, updated);
+    providerChange.graph.interfaceExports.set.push({ boundary: provider, symbol: "StorageApi", definition: provider, implementation: provider });
+    const proposal = expectOk(proposeSpecChange({ before, changes: providerChange,
+      validation: validationFor(baseline, "fsd", false, [provider]),
+    }), "accept the contract change at the provider");
+    expect(proposal.report).toMatchObject({ passed: true, issues: [] });
+    const current = proposal.after.semantic;
+    const immutable = cloneFixture(proposal.after);
+    const context = expectOk(resolveSources({ before: baseline, current, profile: "design-discussion", target: MODEL_TDD, prdChanges: [],
+      scope: { kind: "tdd", file: MODEL_TDD, parent: "[FSD]-product-model:worker" },
+    }), "read downstream discussion after the upstream edit");
+    const contract = expectOk(readChunk({ snapshot: current, chunk: provider, projection: "public-interface" }), "read revised provider section");
+    expect(contract).toMatchObject({ state: "present", content: expect.stringContaining("An unknown key returns null.") });
+    expect(context.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ view: "before", projection: "public-interface", source: previous.source,
+        text: expect.stringContaining(oldSignature), roles: expect.arrayContaining(["dependency"]) }),
+      expect.objectContaining({ view: "current", projection: "public-interface", source: contract.source,
+        text: expect.stringContaining(newClause.trimEnd()), roles: expect.arrayContaining(["dependency"]) }),
+      expect.objectContaining({ view: "current", projection: "document", source: expect.objectContaining({ file: MODEL_TDD }),
+        text: baseline.documents.find(({ file }) => file === MODEL_TDD)!.content }),
+    ]));
+
+    const currentDesign = expectOk(readChunk({ snapshot: current, chunk: consumer, projection: "full" }), "read downstream chunk");
+    const tryDesign = (body: string) => proposeSpecChange({ before: proposal.after,
+      changes: modifyChunkChange(current, consumer, currentDesign.content + body),
+      validation: validationFor(current, "tdd", false, [consumer]),
+    });
+    expect(expectFailure(tryDesign(`\n${declaration}`), "reject a new copy in the consumer"))
+      .toMatchObject({ code: "MUTATION_CONFLICT", details: { effect: "none", issues: [expect.objectContaining({
+        file: MODEL_TDD, chunk: consumer, field: "changes.decisions.content",
+      })] } });
+    expect(proposal.after).toEqual(immutable);
+    const local = expectOk(tryDesign("\nWhen StorageApi returns null, preserve the original lookup key for diagnostics.\n"), "accept a local calling rule");
+    expect(local.report).toMatchObject({ passed: true, issues: [] });
+    expect(local.after.semantic.interfaceExports).toEqual(current.interfaceExports);
+    expect(local.after.semantic.dependencyUses).toEqual(current.dependencyUses);
+    expect(expectOk(readChunk({ snapshot: local.after.semantic, chunk: provider, projection: "public-interface" }), "provider after consumer change"))
+      .toEqual(contract);
+  });
 
   it("uses only the captured snapshots and distinguishes structural validity from interface review", () => {
     const snapshot = makeDirectGraphSnapshot();

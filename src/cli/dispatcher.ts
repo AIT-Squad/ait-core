@@ -284,15 +284,26 @@ function docCreate(layer: DocLayer): CommandSpec {
 function docConfirm(layer: DocLayer): CommandSpec {
   return {
     positionals: [],
-    flags: layer === "fsd" ? { "review-context": "boolean", "review-file": "value" } : {},
+    flags: layer === "fsd" ? { "review-context": "boolean", "review-file": "value", "content-mode": "value" } : {},
+    ...(layer === "fsd" ? {
+      rejectDuplicateFlags: ["content-mode"],
+      enums: { "content-mode": ["model"] },
+    } : {}),
     validate: (_args, flags) => {
       if (flags["review-context"] === true && flags["review-file"] !== undefined) {
         throw new UsageError("参数非法：--review-context 与 --review-file 互斥");
       }
+      if (flags["content-mode"] !== undefined && flags["review-context"] !== true) {
+        throw new UsageError("参数非法：--content-mode 仅与 --review-context 同用");
+      }
     },
     run: ({ core, flags }) => {
       if (layer !== "fsd") return core[layer].confirm();
-      if (flags["review-context"] === true) return core.fsd.confirm({ reviewContext: true });
+      if (flags["review-context"] === true) {
+        return flags["content-mode"] === "model"
+          ? core.fsd.confirm({ reviewContext: true, contentMode: "model" })
+          : core.fsd.confirm({ reviewContext: true });
+      }
       const review = readJsonFlag<InterfaceReviewSubmission>(flags, "review-file");
       return core.fsd.confirm(review === undefined ? undefined : { review });
     },
@@ -494,14 +505,14 @@ const COMMANDS: Record<string, CommandSpec> = {
     positionals: ["ownerChunkId"],
     rejectDuplicateFlags: ["content-mode"],
     flags: { version: "value", "artifact-action": "value", "content-mode": "value" },
-    enums: { "artifact-action": ["delete"], "content-mode": ["inline", "references"] },
+    enums: { "artifact-action": ["delete"], "content-mode": ["inline", "references", "model"] },
     run: async ({ core, args, flags }) => {
       const ownerChunkId = args[0]!;
       const options: Omit<DeliveryPrepareInput, "ownerChunkId" | "tddRootId"> = { output: "file" };
       if (typeof flags.version === "string") options.version = flags.version;
       if (flags["artifact-action"] === "delete") options.artifactAction = "delete";
       const contentMode = flags["content-mode"];
-      if (contentMode === "inline" || contentMode === "references") options.contentMode = contentMode;
+      if (contentMode === "inline" || contentMode === "references" || contentMode === "model") options.contentMode = contentMode;
 
       const result = await core.delivery.prepare({ ...options, ownerChunkId });
       if (result.ok || result.code !== "USAGE_ERROR" || result.details?.effect !== "none" ||

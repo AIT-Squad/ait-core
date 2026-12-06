@@ -322,6 +322,12 @@ export function artifactOwnerKind(node: Specs.NodeFact): ArtifactOwnerKind | und
   return undefined;
 }
 
+function mixedResponsibilityModes(source: Specs.NodeFact): Protocol.Result<never> {
+  return failure("SPEC_INVALID", `FSD responsibility ${source.id} cannot both decompose a child module and detail a TDD.`, {
+    file: source.file, chunk: source.id, field: "changes.graph",
+  });
+}
+
 function indexDirectGraph(graph: ArtifactGraph): Protocol.Result<{
   nodes: Map<Protocol.ChunkId, Specs.NodeFact>;
   incoming: Map<Protocol.ChunkId, Specs.Edge>;
@@ -331,7 +337,7 @@ function indexDirectGraph(graph: ArtifactGraph): Protocol.Result<{
 }> {
   const nodes = new Map(graph.chunks.map((node) => [node.id, node]));
   const incoming = new Map<Protocol.ChunkId, Specs.Edge>();
-  const modes = new Map<Protocol.SpecFile, "decomposes" | "details">();
+  const modes = new Map<Protocol.ChunkId, "decomposes" | "details">();
   let derives: Specs.Edge | undefined;
   for (const edge of graph.edges) {
     const source = nodes.get(edge.src);
@@ -363,13 +369,9 @@ function indexDirectGraph(graph: ArtifactGraph): Protocol.Result<{
         target.layer !== (edge.rel === "details" ? "tdd" : "fsd")) {
       return failure("SPEC_INVALID", `Invalid ${edge.rel} endpoints.`, location);
     }
-    const priorMode = modes.get(source.file);
-    if (priorMode !== undefined && priorMode !== edge.rel) {
-      return failure("SPEC_INVALID", `FSD ${source.file} mixes decomposes and details across its responsibilities.`, {
-        file: source.file, chunk: source.id, field: "changes.graph",
-      });
-    }
-    modes.set(source.file, edge.rel);
+    const priorMode = modes.get(source.id);
+    if (priorMode !== undefined && priorMode !== edge.rel) return mixedResponsibilityModes(source);
+    modes.set(source.id, edge.rel);
   }
   const roots = new Map<Protocol.SpecFile, Specs.NodeFact>();
   const tests = new Map<Protocol.SpecFile, Specs.NodeFact>();
@@ -468,11 +470,10 @@ export function directArtifactFacts(snapshot: ArtifactGraph, owner: Specs.NodeFa
   const edge = details[0]!;
   const parent = snapshot.chunks.find((chunk) => chunk.id === edge.src);
   if (edge.dst !== root.id || parent?.layer !== "fsd" || parent.role !== "responsibility") {
-    return failure("SPEC_INVALID", "A details edge must connect a leaf FSD responsibility to the TDD root.", fields);
+    return failure("SPEC_INVALID", "A details edge must connect an FSD responsibility to the TDD root.", fields);
   }
-  const parentMembers = new Set(snapshot.chunks.filter((chunk) => chunk.file === parent.file).map((chunk) => chunk.id));
-  if (snapshot.edges.some((edge) => edge.rel === "decomposes" && parentMembers.has(edge.src))) {
-    return failure("SPEC_INVALID", "A TDD details source must belong to a leaf FSD.", fields);
+  if (snapshot.edges.some((edge) => edge.rel === "decomposes" && edge.src === parent.id)) {
+    return mixedResponsibilityModes(parent);
   }
   return success({ fsd: parent.file, kind, binding: binding.data });
 }

@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { parse as parseYaml } from "yaml";
 import { dispatch, runCli } from "../src/cli/dispatcher.js";
 import { createCoreApi } from "../src/index.js";
-import type { ApiResult, CoreApi, CoreResult, Decision, DeliveryPointer, GraphChanges, RollbackScope, TextRef } from "../src/index.js";
+import type { ApiResult, CoreApi, CoreResult, Decision, DeliveryPointer, GraphChanges, ModelInput, RollbackScope, TextRef } from "../src/index.js";
 
 const fixtureRoot = fs.realpathSync(os.tmpdir());
 const tmpDirs: string[] = [];
@@ -61,6 +61,20 @@ function apiIn<T extends object>(cwd: string, work: (core: CoreApi) => Promise<A
 function apiData<T extends object>(result: ApiResult<T>): T {
 	if (!result.ok) throw new Error(result.code + ": " + result.error);
 	return result.data;
+}
+
+async function runCliJson<T extends object>(project: string, argv: string[], exitCode: 0 | 1): Promise<ApiResult<T>> {
+	const previous = process.cwd();
+	const stdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+	try {
+		process.chdir(project);
+		expect(await runCli(argv), argv.join(" ")).toBe(exitCode);
+		expect(stdout).toHaveBeenCalledOnce();
+		return JSON.parse(String(stdout.mock.calls[0]?.[0])) as ApiResult<T>;
+	} finally {
+		stdout.mockRestore();
+		process.chdir(previous);
+	}
 }
 
 type SuccessData = Extract<CoreResult, { ok: true }>["data"];
@@ -232,23 +246,58 @@ const DIRECT_PROGRAM = "src/direct_greeting.mjs";
 const DIRECT_TEST_FILE = "tests/direct_unit.test.mjs";
 const DIRECT_DESIGN = "导出 greet。以你好，开头并直接拼接字符串姓名。";
 
-async function prepareDirectDispatcherProject(core: CoreApi): Promise<void> {
+async function prepareDirectDispatcherProject(core: CoreApi, project: string, carriers: string): Promise<void> {
 	const protocol = "spec-evolution/1" as const;
 	const userRequest = "建立可独立验收的问候功能\n保留原输入及非 ASCII 字节 雪 🧪";
 	const graph = (): GraphChanges => ({ nodes: { set: [], remove: [] }, add: [], remove: [], artifacts: { set: [], remove: [] },
 		tests: { set: [], remove: [] }, interfaces: { set: [], remove: [] }, uses: { set: [], remove: [] } });
+	const analyze = { protocol, kind: "analyze" } as const;
+	const model = { ...analyze, contentMode: "model" } as const;
+	const saveInput = (name: string, evolution: object): string => {
+		const file = path.join(carriers, name + ".json");
+		fs.writeFileSync(file, JSON.stringify(evolution), "utf8");
+		return file;
+	};
 	const add = (id: string, file: string, after_chunk: string | null, markdown: string): Decision =>
 		({ id, action: "add", reason: "建立最小问候项目", placement: { file, after_chunk }, content: "<!-- @id:" + id + " -->\n" + markdown + "\n" });
 	const apply = async (layer: "prd" | "fsd" | "tdd", decisions: Decision[], changes: GraphChanges, parent?: string) => {
 		const id = decisions[0]!.id;
-		const analyze = { protocol, kind: "analyze" as const };
 		const intent = { id, ...(parent === undefined ? {} : { parent }) };
+		const beforeDiscussion = digestTree(project);
+		const argv = [layer, "create", id];
+		if (parent !== undefined) argv.push("--parent", parent);
+		const nodeModel = apiData(layer === "prd"
+			? await core.prd.create({ id, evolution: { ...model, userRequest } })
+			: await core[layer].create({ ...intent, evolution: model }));
+		const modelFile = saveInput(layer + " 模型讨论", layer === "prd" ? { ...model, userRequest } : model);
+		const cliModel = apiData(await runCliJson(project, [...argv, "--evolution-file", modelFile], 0));
+		expect(cliModel).toEqual(nodeModel);
+		expect(nodeModel).toMatchObject({ id, layer, version: DIRECT_VERSION, mode: "discussion-context-model",
+			model_input: { mode: "model-input", text: expect.stringContaining(userRequest) } });
 		const discussion = apiData(layer === "prd"
 			? await core.prd.create({ id, evolution: { ...analyze, userRequest } })
 			: await core[layer].create({ ...intent, evolution: analyze }));
 		if (discussion.mode !== "discussion-context") throw new Error("Missing " + layer + " fixture discussion");
 		const evolution = { protocol, kind: "apply" as const, decisions, graph: changes };
-		const contextToken = discussion.context_token;
+		expect(nodeModel.context_token).toBe(discussion.context_token);
+		if (!("mode" in cliModel) || cliModel.mode !== "discussion-context-model") {
+			throw new Error("Expected a CLI model discussion response");
+		}
+		if (!("context_token" in cliModel) || typeof cliModel.context_token !== "string" || cliModel.context_token.length === 0) {
+			throw new Error("Missing CLI discussion token");
+		}
+		const contextToken = cliModel.context_token;
+		if (layer === "prd") {
+			const defaultFile = saveInput("默认讨论", { ...analyze, userRequest });
+			expect(apiData(await runCliJson(project, [...argv, "--evolution-file", defaultFile], 0))).toEqual(discussion);
+			const unknownFile = saveInput("未知正文模式", { ...analyze, userRequest, contentMode: "unknown" });
+			const invalidApply = saveInput("提交混用正文模式", { ...evolution, userRequest, contentMode: "model" });
+			for (const args of [[...argv, "--evolution-file", unknownFile], [...argv, "--evolution-file"],
+				[...argv, "--context-token", contextToken, "--evolution-file", invalidApply]]) {
+				expect(await runCliJson(project, args, 1)).toMatchObject({ ok: false, code: "USAGE_ERROR", error: expect.any(String) });
+			}
+		}
+		expect(digestTree(project)).toEqual(beforeDiscussion);
 		apiData(layer === "prd"
 			? await core.prd.create({ id, contextToken, evolution: { ...evolution, userRequest } })
 			: await core[layer].create({ ...intent, contextToken, evolution }));
@@ -285,6 +334,29 @@ async function prepareDirectDispatcherProject(core: CoreApi): Promise<void> {
 		add(DIRECT_RESPONSIBILITY, DIRECT_FSD_FILE, DIRECT_FSD, "## 拼接姓名\n\n将中文问候前缀和原姓名拼接。\n\n### 对外接口"),
 		add(DIRECT_MODULE, DIRECT_FSD_FILE, DIRECT_RESPONSIBILITY, "## TEST 模块验收\n\n1. 单测通过后在独立进程读取真实制品，核对 Unicode 问候。\n\n### 对外接口"),
 	], fsd, DIRECT_PRD);
+	const beforeReview = digestTree(project);
+	const childRootId = DIRECT_FSD + "-greeting";
+	const decompose = apiData(await core.fsd.decompose({ parentSplit: DIRECT_RESPONSIBILITY, childRootId, evolution: model }));
+	const childAnalysis = saveInput("子模块讨论", model);
+	const cliDecompose = apiData(await runCliJson(project,
+		["fsd", "decompose", DIRECT_RESPONSIBILITY, childRootId, "--evolution-file", childAnalysis], 0));
+	expect(cliDecompose).toEqual(decompose);
+	expect(decompose).toMatchObject({ id: childRootId, parent: DIRECT_RESPONSIBILITY, mode: "discussion-context-model",
+		model_input: { mode: "model-input", text: expect.stringContaining(userRequest) } });
+	const reviewArgs = ["fsd", "confirm", "--review-context"];
+	const originalReview = apiData(await core.fsd.confirm({ reviewContext: true }));
+	const modelReview = apiData(await core.fsd.confirm({ reviewContext: true, contentMode: "model" }));
+	const reviewFile = saveInput("接口审阅提交", {
+		protocol: originalReview.protocol, mutationId: "cli-review-fixture", requestFingerprint: originalReview.request_fingerprint,
+		reviewer: { kind: "human", identity: "CLI fixture" }, items: [],
+	});
+	expect(await runCliJson(project, ["fsd", "confirm", "--review-file", reviewFile, "--content-mode=model"], 1))
+		.toMatchObject({ ok: false, code: "USAGE_ERROR", error: expect.stringContaining("--content-mode") });
+	expect(apiData(await runCliJson(project, reviewArgs, 0))).toEqual(originalReview);
+	expect(apiData(await runCliJson(project, [...reviewArgs, "--content-mode", "model"], 0))).toEqual(modelReview);
+	expect(modelReview).toMatchObject({ version: DIRECT_VERSION, request_fingerprint: originalReview.request_fingerprint,
+		targets: originalReview.targets, model_input: { mode: "model-input" } });
+	expect(digestTree(project)).toEqual(beforeReview);
 	apiData(await core.fsd.confirm());
 
 	const tdd = graph();
@@ -311,14 +383,17 @@ describe("unit_cli_dispatcher", () => {
 		["version", "status", "v1.0", "--include-review-context"],
 		["prd", "create", "[PRD]-demo", "--evolution-file", "input.json", "--content", "legacy"],
 		["fsd", "confirm", "--review-context", "--review-file", "review.json"],
+		["fsd", "confirm", "--review-context", "--content-mode=unknown"],
+		["fsd", "confirm", "--review-context", "--content-mode"],
+		["fsd", "confirm", "--review-context", "--content-mode=model", "--content-mode", "model"],
+		["fsd", "confirm", "--content-mode=model"],
+		["fsd", "confirm", "--review-context", "--review-file", "review.json", "--content-mode=model"],
 		["codegen", "prepare", "[TDD]-demo", "--artifact-action", "invalid"],
 		["version", "revert", "v1.0", "--rollback-kind", "invalid"],
 		["acceptance", "set", "node test", "--unknown-option"],
 	])("rejects conflicting or malformed extended CLI argv without effects: %j", async (...argv) => {
-		const root = mkTmp(), before = digestTree(root), previous = process.cwd();
-		process.chdir(root);
-		try { expect(await dispatch(argv)).toMatchObject({ ok: false, code: "USAGE_ERROR" }); }
-		finally { process.chdir(previous); }
+		const root = mkTmp(), before = digestTree(root);
+		expect(await runCliJson(root, argv, 1)).toMatchObject({ ok: false, code: "USAGE_ERROR", error: expect.any(String) });
 		expect(digestTree(root)).toEqual(before);
 	});
 	it("reads JSON carriers as fatal UTF8 and rejects malformed documents before API work", async () => {
@@ -406,8 +481,9 @@ describe("unit_cli_dispatcher", () => {
 		expect(rejected).toEqual(await apiIn(project, (core) => core.delivery.prepare({
 			ownerChunkId: id, output: "file", contentMode: "references",
 		})));
-		for (const flags of [["--content-mode", "unknown"], ["--content-mode"], ["--content-mode", "inline", "--content-mode=references"]]) {
-			expect(await dispatchIn(project, ["codegen", "prepare", id, ...flags])).toMatchObject({ ok: false, code: "USAGE_ERROR" });
+		for (const flags of [["--content-mode", "unknown"], ["--content-mode"], ["--content-mode", "inline", "--content-mode=references"],
+			["--content-mode", "model", "--content-mode=model"]]) {
+			expect(await runCliJson(project, ["codegen", "prepare", id, ...flags], 1)).toMatchObject({ ok: false, code: "USAGE_ERROR" });
 		}
 		expect(digestTree(project)).toEqual(before);
 	});
@@ -523,11 +599,11 @@ describe("unit_cli_dispatcher", () => {
 		}
 		try {
 			const core = inProject(project, () => createCoreApi());
-			await prepareDirectDispatcherProject(core);
+			await prepareDirectDispatcherProject(core, project, carriers);
 			const run = async (argv: string[]): Promise<SuccessData> => apiData(await dispatchIn(project, argv));
 			const version = DIRECT_VERSION;
 			const beforeQueries = digestTree(project);
-			expect(await run(["version", "status", "--capabilities"])).toMatchObject({ capabilities: { direct_test_artifacts: 1 } });
+			expect(await run(["version", "status", "--capabilities"])).toMatchObject({ capabilities: { direct_test_artifacts: 1, model_input: 1 } });
 			const status = await run(["version", "status", version]);
 			expect(status).toMatchObject({ version, phase: "tdd-confirm", graph_schema: "ait-specgraph/2" });
 			expect(status).toEqual(apiData(await core.version.status({ version })));
@@ -556,18 +632,26 @@ describe("unit_cli_dispatcher", () => {
 			fs.writeFileSync(tested, testedProgram);
 
 			const identity = { owner_chunk_id: DIRECT_UNIT, owner_file: DIRECT_TDD_FILE, owner_kind: "tdd-test", target_file: DIRECT_TEST_FILE };
-			const previous = process.cwd();
-			const stdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
-			let result: ApiResult<DeliveryPointer>;
-			try {
-				process.chdir(project);
-				expect(await runCli(["codegen", "prepare", DIRECT_UNIT, "--content-mode=references"])).toBe(0);
-				expect(stdout).toHaveBeenCalledOnce();
-				result = JSON.parse(String(stdout.mock.calls[0]?.[0])) as ApiResult<DeliveryPointer>;
-			} finally {
-				stdout.mockRestore();
-				process.chdir(previous);
-			}
+			const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+			const modelDelivery = apiData(await core.delivery.prepare({ ownerChunkId: DIRECT_UNIT, version, contentMode: "model" }));
+			const modelPointer = apiData(await runCliJson<DeliveryPointer>(project,
+				["codegen", "prepare", DIRECT_UNIT, "--version", version, "--content-mode", "model"], 0));
+			const modelBytes = fs.readFileSync(modelPointer.bundle_path);
+			expect(path.dirname(path.dirname(fs.realpathSync(modelPointer.bundle_path)))).toBe(bundleRoot);
+			expect(modelPointer).toEqual({ ...identity, version, source_file: modelDelivery.source_file,
+				bundle_path: expect.any(String), bytes: modelDelivery.bytes, sha256: modelDelivery.sha256, generation_token: expect.any(String) });
+			expect(modelBytes.length).toBe(modelPointer.bytes);
+			expect(createHash("sha256").update(modelBytes).digest("hex")).toBe(modelPointer.sha256);
+			const modelContent = JSON.parse(utf8.decode(modelBytes)) as ModelInput;
+			expect(modelContent).toEqual(modelDelivery.model_input);
+			expect(modelContent).toMatchObject({ mode: "model-input", text: expect.stringContaining(DIRECT_DESIGN) });
+			const testedSource = modelContent.sources.find(({ id }) => id === "Current tested artifact: " + DIRECT_PROGRAM);
+			if (testedSource === undefined) throw new Error("Missing tested artifact source in model content");
+			const modelTextBytes = Buffer.from(modelContent.text, "utf8");
+			expect(testedSource.ranges.map(([start, end]) => utf8.decode(modelTextBytes.subarray(start, end))).join("")).toBe(testedProgram);
+
+			const result = await runCliJson<DeliveryPointer>(project,
+				["codegen", "prepare", DIRECT_UNIT, "--content-mode=references"], 0);
 			const pointer = apiData(result);
 			const bundle = fs.readFileSync(pointer.bundle_path);
 			expect(path.dirname(path.dirname(fs.realpathSync(pointer.bundle_path)))).toBe(bundleRoot);
@@ -575,7 +659,6 @@ describe("unit_cli_dispatcher", () => {
 				...identity, version, bundle_path: expect.any(String), source_file: expect.any(String),
 				bytes: bundle.length, sha256: createHash("sha256").update(bundle).digest("hex"), generation_token: expect.any(String),
 			} });
-			const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 			const { mode, texts, content_refs } = JSON.parse(utf8.decode(bundle)) as {
 				mode: string; texts: string[]; content_refs: TextRef[];
 			};
@@ -610,7 +693,8 @@ describe("unit_cli_dispatcher", () => {
 			const beforeReadOnlyCalls = digestTree(project);
 			const bundlesBeforeReadOnlyCalls = digestTree(bundleRoot);
 			const bundleEntries = fs.readdirSync(bundleRoot);
-			expect(bundleEntries).toEqual([path.basename(path.dirname(pointer.bundle_path))]);
+			expect(bundleEntries).toHaveLength(2);
+			expect(bundleEntries).toEqual(expect.arrayContaining([modelPointer, pointer].map(({ bundle_path }) => path.basename(path.dirname(bundle_path)))));
 			expect(await run(["codegen", "receipt", "--generation-token", pointer.generation_token])).toEqual(receipt);
 			const { findings } = await run(["codegen", "verify", "--version", version]);
 			expect(findings).toEqual(expect.arrayContaining([

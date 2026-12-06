@@ -6,6 +6,7 @@ import type {
   SpecGraph,
   VersionPhase,
 } from "../doc-model/schemas.js";
+import type { ModelInput } from "../context/sources.js";
 import type { InitResult as LegacyInitResult } from "../init/init-manager.js";
 import type { CloneInput, CloneResult } from "../init/clone-manager.js";
 import type { GitCredentialHandler } from "../git/types.js";
@@ -49,6 +50,7 @@ export type {
   SpecGraph,
   VersionPhase,
 } from "../doc-model/schemas.js";
+export type { ModelInput } from "../context/sources.js";
 export type { CloneInput, ClonedRepository, CloneResult } from "../init/clone-manager.js";
 export type {
   GitAuthenticationOptions,
@@ -248,8 +250,8 @@ export type DecomposeInput = ControlledInput<LegacyDecomposeInput, { userRequest
 export type LayerRevertInput = Record<string, never>;
 
 export type FsdConfirmInput =
-  | { reviewContext: true; review?: never }
-  | { reviewContext?: false; review?: InterfaceReviewSubmission };
+  | { reviewContext: true; contentMode?: "model"; review?: never }
+  | { reviewContext?: false; contentMode?: never; review?: InterfaceReviewSubmission };
 
 export type ArtifactOwnerIdentity =
   | { tdd_root: string; owner_chunk_id?: never; owner_file?: never; owner_kind?: never }
@@ -283,11 +285,13 @@ export type TddRootGenerationStatus = Omit<GenerationStatus, "items" | "retireme
   pending_origin_targets?: (PendingOriginTarget & { tdd_root: string })[];
 };
 
+export type ContentMode = "inline" | "references" | "model";
+
 export type DeliveryPrepareInput = (
   | { tddRootId: string; ownerChunkId?: never }
   | { ownerChunkId: string; tddRootId?: never }
 ) & {
-  contentMode?: "inline" | "references";
+  contentMode?: ContentMode;
   version?: string;
   output?: "memory" | "file";
   artifactAction?: "delete";
@@ -407,6 +411,12 @@ export type DeliveryMetadata = ArtifactOwnerIdentity & {
 
 export type MemoryDelivery = DeliveryMetadata & {
   content: string;
+  target_state: "loaded" | "absent" | "unreadable";
+};
+
+/** The model mode exposes the parsed carrier; file delivery retains the same pointer. */
+export type ModelMemoryDelivery = DeliveryMetadata & {
+  model_input: ModelInput;
   target_state: "loaded" | "absent" | "unreadable";
 };
 
@@ -583,6 +593,7 @@ export interface Capabilities {
   legacy_migration: 1;
   chunk_readiness?: 1;
   context_references?: 1;
+  model_input?: 1;
   direct_test_artifacts?: 1;
   package_version: string;
 }
@@ -1077,7 +1088,39 @@ export type ReferencedDiscussion = Omit<LegacyDiscussionResult, "mode" | "backgr
   evolution: ReferencedContext;
 };
 
-export type WithAnalysisMode<I, M extends "inline" | "references"> =
+/** A zero-based source index in the model_input returned by the same call. */
+export type ModelContentRef = number;
+export type WithModelContentRef<T> = Omit<T, "content"> & { content_ref: ModelContentRef };
+
+export type ModelTestArtifact =
+  | { target: string; state: "absent" }
+  | { target: string; state: "loaded"; sha256: string; content_ref: ModelContentRef };
+
+export type ModelContext = Omit<EvolutionContext, "sources" | "upstream_changes" | "migration"> & {
+  sources: WithModelContentRef<SourceItem>[];
+  upstream_changes?: (Omit<ChangeSource, "before" | "after"> & {
+    before_ref: ModelContentRef | null;
+    after_ref: ModelContentRef | null;
+  })[];
+  migration?: Omit<Migration, "sources" | "artifact_sources"> & {
+    sources: WithModelContentRef<Migration["sources"][number]>[];
+    artifact_sources?: WithModelContentRef<NonNullable<Migration["artifact_sources"]>[number]>[];
+  };
+  test_artifact?: ModelTestArtifact;
+};
+
+export type ModelDiscussion = Omit<LegacyDiscussionResult, "mode" | "background"> & {
+  mode: "discussion-context-model";
+  model_input: ModelInput;
+  evolution: ModelContext;
+};
+
+export type ModelInterfaceReviewContext = Omit<InterfaceReviewContext, "sources"> & {
+  sources: WithModelContentRef<InterfaceReviewContext["sources"][number]>[];
+  model_input: ModelInput;
+};
+
+export type WithAnalysisMode<I, M extends ContentMode> =
   I extends { evolution: infer E extends { kind: "analyze" } }
     ? Omit<I, "evolution"> & { evolution: Omit<E, "contentMode"> & { contentMode: M } }
     : never;
@@ -1127,6 +1170,10 @@ export type DeletionReceipt = ArtifactOwnerIdentity & {
 };
 
 export type DeletionMemory = MemoryDelivery & {
+  artifact_action: "delete";
+  before_artifact_sha256: string;
+};
+export type ModelDeletionMemory = ModelMemoryDelivery & {
   artifact_action: "delete";
   before_artifact_sha256: string;
 };
@@ -1195,33 +1242,49 @@ export interface VersionApi {
   inspect(input: InspectVersionInput): R<VersionInspection & EvolutionInspection>;
 }
 
+type AnalysisResult<M extends ContentMode, InlineResult extends object> =
+  M extends "model" ? ModelDiscussion : M extends "references" ? ReferencedDiscussion : InlineResult;
+
 export interface PrdApi {
+  create(input: WithAnalysisMode<PrdInput, "model">): R<ModelDiscussion>;
   create(input: WithAnalysisMode<PrdInput, "references">): R<ReferencedDiscussion>;
   create(input: PrdInput): R<DocumentResult>;
   create(
     input: PrdInput | WithAnalysisMode<PrdInput, "inline" | "references">,
   ): R<DocumentResult | ReferencedDiscussion>;
+  create<M extends ContentMode>(input: WithAnalysisMode<PrdInput, M>): R<AnalysisResult<M, DocumentResult>>;
+  create(input: PrdInput | WithAnalysisMode<PrdInput, ContentMode>): R<DocumentResult | ReferencedDiscussion | ModelDiscussion>;
   confirm(): R<LayerConfirmResult>;
   revert(input?: LayerRevertInput): R<LayerRevertResult>;
 }
 
 export interface FsdApi {
+  create(input: WithAnalysisMode<DocumentInput, "model">): R<ModelDiscussion>;
   create(input: WithAnalysisMode<DocumentInput, "references">): R<ReferencedDiscussion>;
   create(input: DocumentInput): R<DocumentResult>;
   create(
     input: DocumentInput | WithAnalysisMode<DocumentInput, "inline" | "references">,
   ): R<DocumentResult | ReferencedDiscussion>;
-  confirm(input: { reviewContext: true; review?: never }): R<InterfaceReviewContext>;
-  confirm(input?: { reviewContext?: false; review?: InterfaceReviewSubmission }): R<LayerConfirmResult>;
+  create<M extends ContentMode>(input: WithAnalysisMode<DocumentInput, M>): R<AnalysisResult<M, DocumentResult>>;
+  create(input: DocumentInput | WithAnalysisMode<DocumentInput, ContentMode>): R<DocumentResult | ReferencedDiscussion | ModelDiscussion>;
+  confirm(input: { reviewContext: true; contentMode: "model"; review?: never }): R<ModelInterfaceReviewContext>;
+  confirm(input: { reviewContext: true; contentMode?: never; review?: never }): R<InterfaceReviewContext>;
+  confirm(input: { reviewContext: true; contentMode?: "model"; review?: never }): R<InterfaceReviewContext | ModelInterfaceReviewContext>;
+  confirm(input?: { reviewContext?: false; contentMode?: never; review?: InterfaceReviewSubmission }): R<LayerConfirmResult>;
+  confirm(input: FsdConfirmInput): R<LayerConfirmResult | InterfaceReviewContext | ModelInterfaceReviewContext>;
   revert(input?: LayerRevertInput): R<LayerRevertResult>;
+  decompose(input: WithAnalysisMode<DecomposeInput, "model">): R<ModelDiscussion>;
   decompose(input: WithAnalysisMode<DecomposeInput, "references">): R<ReferencedDiscussion>;
   decompose(input: DecomposeInput): R<DecomposeResult>;
   decompose(
     input: DecomposeInput | WithAnalysisMode<DecomposeInput, "inline" | "references">,
   ): R<DecomposeResult | ReferencedDiscussion>;
+  decompose<M extends ContentMode>(input: WithAnalysisMode<DecomposeInput, M>): R<AnalysisResult<M, DecomposeResult>>;
+  decompose(input: DecomposeInput | WithAnalysisMode<DecomposeInput, ContentMode>): R<DecomposeResult | ReferencedDiscussion | ModelDiscussion>;
 }
 
 export interface TddApi {
+  create(input: WithAnalysisMode<DocumentInput, "model">): R<ModelDiscussion>;
   create(input: WithAnalysisMode<DocumentInput, "references">): R<ReferencedDiscussion>;
   create(input: DocumentInput): R<DocumentResult>;
   create(input: TddInput): R<DocumentResult>;
@@ -1231,9 +1294,13 @@ export interface TddApi {
   create(
     input: TddInput | WithAnalysisMode<DocumentInput, "inline" | "references">,
   ): R<DocumentResult | ReferencedDiscussion>;
+  create<M extends ContentMode>(input: WithAnalysisMode<DocumentInput, M>): R<AnalysisResult<M, DocumentResult>>;
+  create(input: TddInput | WithAnalysisMode<DocumentInput, ContentMode>): R<DocumentResult | ReferencedDiscussion | ModelDiscussion>;
   confirm(): R<LayerConfirmResult>;
   revert(input?: LayerRevertInput): R<LayerRevertResult>;
 }
+
+type LegacyDeliveryInput = DeliveryPrepareInput & { contentMode?: "inline" | "references" };
 
 export interface DeliveryApi {
   prepare(input: DeliveryPrepareInput & {
@@ -1245,7 +1312,18 @@ export interface DeliveryApi {
     tddRootId: string;
     artifactAction: "delete";
     output?: "memory";
+    contentMode: "model";
+  }): R<TddRootDelivery<ModelDeletionMemory>>;
+  prepare(input: LegacyDeliveryInput & {
+    tddRootId: string;
+    artifactAction: "delete";
+    output?: "memory";
   }): R<TddRootDelivery<DeletionMemory>>;
+  prepare(input: DeliveryPrepareInput & {
+    tddRootId: string;
+    artifactAction: "delete";
+    output?: "memory";
+  }): R<TddRootDelivery<DeletionMemory | ModelDeletionMemory>>;
   prepare(input: DeliveryPrepareInput & {
     tddRootId: string;
     artifactAction?: never;
@@ -1255,15 +1333,57 @@ export interface DeliveryApi {
     tddRootId: string;
     artifactAction?: never;
     output?: "memory";
+    contentMode: "model";
+  }): R<TddRootDelivery<ModelMemoryDelivery>>;
+  prepare(input: LegacyDeliveryInput & {
+    tddRootId: string;
+    artifactAction?: never;
+    output?: "memory";
   }): R<TddRootDelivery<MemoryDelivery>>;
   prepare(input: DeliveryPrepareInput & {
     tddRootId: string;
+    artifactAction?: never;
+    output?: "memory";
+  }): R<TddRootDelivery<MemoryDelivery | ModelMemoryDelivery>>;
+  prepare(input: DeliveryPrepareInput & {
+    tddRootId: string;
+    output: "file";
+  }): R<TddRootDelivery<DeliveryPointer | DeletionPointer>>;
+  prepare(input: LegacyDeliveryInput & {
+    tddRootId: string;
   }): R<TddRootDelivery<MemoryDelivery | DeliveryPointer | DeletionMemory | DeletionPointer>>;
+  prepare(input: DeliveryPrepareInput & {
+    tddRootId: string;
+    contentMode: "model";
+  }): R<TddRootDelivery<ModelMemoryDelivery | DeliveryPointer | ModelDeletionMemory | DeletionPointer>>;
+  prepare(input: DeliveryPrepareInput & {
+    tddRootId: string;
+  }): R<TddRootDelivery<MemoryDelivery | ModelMemoryDelivery | DeliveryPointer | DeletionMemory | ModelDeletionMemory | DeletionPointer>>;
   prepare(input: DeliveryPrepareInput & { artifactAction: "delete"; output: "file" }): R<DeletionPointer>;
-  prepare(input: DeliveryPrepareInput & { artifactAction: "delete"; output?: "memory" }): R<DeletionMemory>;
+  prepare(input: DeliveryPrepareInput & {
+    artifactAction: "delete";
+    output?: "memory";
+    contentMode: "model";
+  }): R<ModelDeletionMemory>;
+  prepare(input: LegacyDeliveryInput & { artifactAction: "delete"; output?: "memory" }): R<DeletionMemory>;
+  prepare(input: DeliveryPrepareInput & {
+    artifactAction: "delete";
+    output?: "memory";
+  }): R<DeletionMemory | ModelDeletionMemory>;
   prepare(input: DeliveryPrepareInput & { artifactAction?: never; output: "file" }): R<DeliveryPointer>;
-  prepare(input: DeliveryPrepareInput & { artifactAction?: never; output?: "memory" }): R<MemoryDelivery>;
-  prepare(input: DeliveryPrepareInput): R<MemoryDelivery | DeliveryPointer | DeletionMemory | DeletionPointer>;
+  prepare(input: DeliveryPrepareInput & {
+    artifactAction?: never;
+    output?: "memory";
+    contentMode: "model";
+  }): R<ModelMemoryDelivery>;
+  prepare(input: LegacyDeliveryInput & { artifactAction?: never; output?: "memory" }): R<MemoryDelivery>;
+  prepare(input: DeliveryPrepareInput & { artifactAction?: never; output?: "memory" }): R<MemoryDelivery | ModelMemoryDelivery>;
+  prepare(input: DeliveryPrepareInput & { output: "file" }): R<DeliveryPointer | DeletionPointer>;
+  prepare(input: LegacyDeliveryInput): R<MemoryDelivery | DeliveryPointer | DeletionMemory | DeletionPointer>;
+  prepare(input: DeliveryPrepareInput & {
+    contentMode: "model";
+  }): R<ModelMemoryDelivery | DeliveryPointer | ModelDeletionMemory | DeletionPointer>;
+  prepare(input: DeliveryPrepareInput): R<MemoryDelivery | ModelMemoryDelivery | DeliveryPointer | DeletionMemory | ModelDeletionMemory | DeletionPointer>;
 }
 
 export interface GraphApi {

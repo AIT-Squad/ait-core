@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { createChunkReader, parseSpecDocument, readChunk } from "../src/doc-model/chunk-parser.js";
+import { createChunkReader, parseSpecDocument, readChunk, readNamedContractSections } from "../src/doc-model/chunk-parser.js";
 import { BaselineIndexSchema, hashSnapshot, SpecGraphSchema, type Specs } from "../src/doc-model/schemas.js";
 import { saveModel } from "../src/foundation/yaml.js";
 import type * as Protocol from "../src/protocol/types.js";
@@ -207,6 +207,75 @@ describe("unit_chunk_parser | spec-evolution/1 原字节与接口投影", () => 
       endByte: Buffer.byteLength(content, "utf8"),
       sha256: rawSha256(raw),
     }]);
+  });
+
+  it.each([
+    { label: "LF", newline: "\n" },
+    { label: "CRLF", newline: "\r\n" },
+  ])("$label 命名契约保留中文、围栏原文和准确的 UTF-8 范围", ({ newline }) => {
+    const prefix = [
+      "### 对外接口",
+      "独有前置约束 🧪",
+      "> #### `Quoted.fake`",
+      "    #### `Indented.fake`",
+      "",
+    ].join(newline);
+    const first = [
+      "  #### `Specs.readChunk` ####",
+      "接口说明 Ω  ",
+      "````markdown",
+      "#### `Literal.fenced`",
+      "```",
+      "### 围栏内伪边界",
+      "<!-- @id:[FSD]-example -->",
+      "````",
+      "##### 调用细节",
+      "嵌套说明 🧪",
+      "",
+    ].join(newline);
+    const second = [
+      "#### `目录.读取`",
+      "读取契约正文",
+      "~~~~markdown",
+      "#### `Literal.tilde`",
+      "~~~~",
+      "保留尾白  ",
+      "",
+    ].join(newline);
+    const suffix = ["### 独有条款", "独立说明保留完整，末尾没有换行。  "].join(newline);
+    const content = prefix + first + second + suffix;
+    const bytes = Buffer.from(content, "utf8");
+    const sections = expectOk(readNamedContractSections(content), "read named contract sections");
+    const firstStart = Buffer.byteLength(prefix, "utf8");
+    const secondStart = firstStart + Buffer.byteLength(first, "utf8");
+    const secondEnd = secondStart + Buffer.byteLength(second, "utf8");
+
+    expect(sections).toEqual([
+      { symbol: "Specs.readChunk", startByte: firstStart, endByte: secondStart },
+      { symbol: "目录.读取", startByte: secondStart, endByte: secondEnd },
+    ]);
+    expect(sections.map(({ startByte, endByte }) => bytes.subarray(startByte, endByte))).toEqual([
+      Buffer.from(first, "utf8"),
+      Buffer.from(second, "utf8"),
+    ]);
+    expect(bytes.subarray(0, sections[0]!.startByte)).toEqual(Buffer.from(prefix, "utf8"));
+    expect(bytes.subarray(sections[1]!.endByte)).toEqual(Buffer.from(suffix, "utf8"));
+  });
+
+  it("实际 chunk 标记结束上一契约，末段延续到 UTF-8 文件末尾", () => {
+    const firstMarker = "<!-- @id:[FSD]-catalog:one -->\n";
+    const first = "#### `Specs.first`\n第一项。\n";
+    const nextMarker = "<!-- @id:[FSD]-catalog:two -->\n相邻来源独有条款。\n";
+    const second = "##### `Specs.second`\n最后一项 🧪  ";
+    const content = firstMarker + first + nextMarker + second;
+    const firstStart = Buffer.byteLength(firstMarker, "utf8");
+    const firstEnd = Buffer.byteLength(firstMarker + first, "utf8");
+    const secondStart = Buffer.byteLength(firstMarker + first + nextMarker, "utf8");
+
+    expect(expectOk(readNamedContractSections(content), "read adjacent contracts")).toEqual([
+      { symbol: "Specs.first", startByte: firstStart, endByte: firstEnd },
+      { symbol: "Specs.second", startByte: secondStart, endByte: Buffer.byteLength(content, "utf8") },
+    ]);
   });
 
   it.each([

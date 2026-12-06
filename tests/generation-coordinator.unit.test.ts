@@ -27,7 +27,7 @@ import { initializeProject } from "../src/init/init-manager.js";
 import { writeRepositories } from "../src/init/repository-config.js";
 import { prepareDelivery, type DeliveryPointer } from "../src/orchestration/context-delivery.js";
 import { registerGenerationReceipt } from "../src/orchestration/generation-receipts.js";
-import { readGenerationRecords, readVersionArtifacts, resolveGenerationToken, type Delivery } from "../src/orchestration/generation-receipts.js";
+import { readGenerationRecords, readGenerationTokenBinding, readVersionArtifacts, resolveGenerationToken, type Delivery } from "../src/orchestration/generation-receipts.js";
 
 import {
   createLifecycleWorkspace,
@@ -1787,11 +1787,60 @@ async function e48CloseFsdCoverage(project: Protocol.ProjectContext, version: st
     "confirm unchanged FSD clauses and current test coverage").phase).toBe("fsd-confirm");
 }
 
+async function e48WriteModelArtifact(project: Protocol.ProjectContext, version: string, design: string, program: string) {
+  const selection = { project, version, owner: e3IMPL_ROOT, contentMode: "model" } as const;
+  const observed = await observeGeneration(project, () => prepareGeneration({ ...selection, output: "memory" }));
+  const memoryResult = e4Data(observed.result, "prepare the selected implementation as a memory model");
+  if (memoryResult.mode !== "prepare" || memoryResult.delivery.output !== "memory") {
+    throw new Error("Expected the model carrier in memory");
+  }
+  const memory = memoryResult.delivery;
+  expect(memory.content.mode).toBe("model-input");
+  const ownerSource = memory.content.sources.find(({ id, view, roles }) =>
+    id === `${e3IMPL_ROOT} (${e3IMPL_FILE}, document)` && view === "current" && roles.includes("target"));
+  if (ownerSource === undefined) throw new Error("Expected the full selected TDD source in the model");
+  const modelText = Buffer.from(memory.content.text, "utf8");
+  expect(Buffer.concat(ownerSource.ranges.map(([start, end]) => modelText.subarray(start, end))))
+    .toEqual(Buffer.from(design, "utf8"));
+  expect(readSpecFiles(observed.whole)).toContain(e3IMPL_FILE);
+  expect(readSpecFiles(observed.whole)).not.toContain(e3FSD_FILE);
+  expect(observed.sections.some(({ file, text }) => file.endsWith(e3FSD_FILE) && text.includes(e48ParentClause)))
+    .toBe(true);
+  const identity = { version: { kind: "version", id: version }, owner: e3IMPL_ROOT, ownerFile: e3IMPL_FILE,
+    tdd: e3IMPL_FILE, target: e4IMPL_ARTIFACT, artifactAction: "write" };
+  expect(e4Data(await readGenerationTokenBinding({ project, generationToken: memory.token }), "read the memory model token binding"))
+    .toMatchObject({ ...identity, deliveryId: memory.record.id, contextSha256: memory.sha256 });
+
+  const fileResult = e4Data(await prepareGeneration({ ...selection, output: "file" }), "prepare the same implementation as a model file");
+  if (fileResult.mode !== "prepare" || fileResult.delivery.output !== "file") {
+    throw new Error("Expected the model carrier on disk");
+  }
+  const file = fileResult.delivery;
+  try {
+    const carrier = fs.readFileSync(file.path);
+    expect(carrier).toEqual(Buffer.from(JSON.stringify(memory.content), "utf8"));
+    expect(file).toMatchObject({ bytes: carrier.length, sha256: e2Sha256(carrier), record: identity });
+    expect(memory).toMatchObject({ bytes: file.bytes, sha256: file.sha256 });
+    expect(file.token).not.toBe(memory.token);
+    const receipt = await e4WriteReceipt(project, file, program);
+    const recorded = e4Data(await registerGenerationReceiptForDelivery({ project, generationToken: file.token }),
+      "read the receipt bound to the actual model file");
+    expect(recorded).toMatchObject({ artifact: { owner: e3IMPL_ROOT, ownerKind: "tdd-root", target: e4IMPL_ARTIFACT },
+      graphSchema: "ait-specgraph/2", contextSha256: file.sha256, repeated: true, receipt });
+    return { receipt, token: file.token, deliveryId: file.record.id };
+  } finally {
+    fs.rmSync(file.path, { force: true });
+    fs.rmdirSync(path.dirname(file.path));
+  }
+}
+
 async function e48WriteArtifacts(project: Protocol.ProjectContext, version: string,
   beforeModuleReceipt: (delivery: Pick<Delivery, "record" | "token">) => Promise<void>) {
   const design = await e48Snapshot(project, { kind: "version", id: version });
   const responsibilityRange = design.documents.find(({ file }) => file === e3FSD_FILE)?.chunks.find(({ id }) => id === e3FSD_RESP);
   if (responsibilityRange === undefined) throw new Error("Expected the indexed range of the actual parent responsibility");
+  const implementation = design.documents.find(({ file }) => file === e3IMPL_FILE);
+  if (implementation === undefined) throw new Error("Expected the indexed implementation TDD");
   const completed = [];
   for (const identity of e48Owners) {
     const read = await observeGeneration(project, () => prepareGeneration({
@@ -1850,9 +1899,15 @@ async function e48WriteArtifacts(project: Protocol.ProjectContext, version: stri
       .replace("assert.equal(implementation.value, 42);\n", "");
     const program = identity.owner === e3IMPL_ROOT ? e4Implementation + "// /2 managed implementation\n"
       : identity.owner === e3FSD_TEST ? moduleProgram : testProgram;
-    const receipt = await e4WriteReceipt(project, delivery, program,
-      identity.owner === e3FSD_TEST ? () => beforeModuleReceipt(delivery) : undefined);
-    expect(receipt).toMatchObject({ ...identity, deliveryId: delivery.record.id, artifactAction: "write", active: true });
+    const { receipt, token, deliveryId } = identity.owner === e3IMPL_ROOT
+      ? await e48WriteModelArtifact(project, version, implementation.content, program)
+      : {
+        receipt: await e4WriteReceipt(project, delivery, program,
+          identity.owner === e3FSD_TEST ? () => beforeModuleReceipt(delivery) : undefined),
+        token: delivery.token,
+        deliveryId: delivery.record.id,
+      };
+    expect(receipt).toMatchObject({ ...identity, deliveryId, artifactAction: "write", active: true });
     if (identity.owner === e3FSD_TEST) {
       const docsRepository = path.dirname(project.docsRoot);
       const beforeRepeat = treeDigest(docsRepository, [".git"]);
@@ -1863,7 +1918,7 @@ async function e48WriteArtifacts(project: Protocol.ProjectContext, version: stri
       expect(repeated.receipt).toEqual(receipt);
       expectSameDigest(beforeRepeat, treeDigest(docsRepository, [".git"]));
     }
-    completed.push({ ...identity, receipt, token: delivery.token, bytes: Buffer.from(program) });
+    completed.push({ ...identity, receipt, token, bytes: Buffer.from(program) });
   }
   const records = e4Data(await readGenerationRecords({ project, version: { kind: "version", id: version } }), "verify all three direct owners");
   expect(records.check).toMatchObject({ passed: true, issues: [] });
@@ -2854,6 +2909,8 @@ describe("unit_generation_coordinator | direct TEST owner lifecycle", () => {
         () => prepareGeneration({ project, tdd: e3IMPL_FILE, output: "file" }));
       await expectGenerationGate(project, "NO_ACTIVE_VERSION",
         () => prepareGeneration({ project, version: version.id, owner: e3FSD_TEST }));
+      await expectGenerationGate(project, "NO_ACTIVE_VERSION",
+        () => prepareGeneration({ project, owner: e3IMPL_ROOT, contentMode: "model" }));
       e4Data(await openVersion({ project, version: version.id }), "open the direct TEST version");
       await expectGenerationGate(project, "PHASE_NOT_OPEN",
         () => prepareGeneration({ project, version: "baseline", tdd: e3IMPL_FILE }));
@@ -2932,6 +2989,9 @@ describe("unit_generation_coordinator | direct TEST owner lifecycle", () => {
       expect(e4Data(await readGenerationRecords({ project, version, mode: "historical" }), "history after blocked deliveries")).toEqual(historyBefore);
       fs.rmdirSync(testedFile);
 
+      await expectGenerationGate(project, "USAGE_ERROR", () => prepareGeneration({
+        project, version: version.id, owner: e3IMPL_ROOT, contentMode: "unknown" as never,
+      }));
       const files = await e48WriteArtifacts(project, version.id, async (delivery) => {
         const state = e4Data(await readVersionSnapshot({ project, version: version.id }), "current confirmed version");
         const mutation = e4Data(await readMutationSnapshot({ project, version }), "current module TEST design");

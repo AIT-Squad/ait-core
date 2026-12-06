@@ -75,7 +75,7 @@ type DiscussionReturns<Document extends object, Decompose extends object> = read
   T.R<Document>, T.R<Document>, T.R<Document>, T.R<Decompose>,
 ];
 
-function discussionModes(contentMode: 'inline' | 'references'): void {
+function discussionModes(contentMode: 'inline' | 'references', anyMode: T.ContentMode): void {
   const evolution = { protocol: 'spec-evolution/1', kind: 'analyze' } as const;
   const prd = { id: '[PRD]-consumer' };
   const fsd = { id: '[FSD]-consumer' };
@@ -101,11 +101,29 @@ function discussionModes(contentMode: 'inline' | 'references'): void {
     api.prd.create({ ...prd, evolution: { ...prdEvolution, contentMode } }), api.fsd.create({ ...fsd, evolution: variable }),
     api.tdd.create({ ...tdd, evolution: variable }), api.fsd.decompose({ ...child, evolution: variable }),
   ] as const;
+  const model = { ...evolution, contentMode: 'model' } as const;
+  const explicitModel = [
+    api.prd.create({ ...prd, evolution: { ...prdEvolution, contentMode: 'model' } }), api.fsd.create({ ...fsd, evolution: model }),
+    api.tdd.create({ ...tdd, evolution: model }), api.fsd.decompose({ ...child, evolution: model }),
+  ] as const;
+  const variableAnyMode = { ...evolution, contentMode: anyMode };
+  const selectedAnyMode = [
+    api.prd.create({ ...prd, evolution: { ...prdEvolution, contentMode: anyMode } }), api.fsd.create({ ...fsd, evolution: variableAnyMode }),
+    api.tdd.create({ ...tdd, evolution: variableAnyMode }), api.fsd.decompose({ ...child, evolution: variableAnyMode }),
+  ] as const;
   type Inline = DiscussionReturns<T.DocumentResult, T.DecomposeResult>;
   type References = DiscussionReturns<T.ReferencedDiscussion, T.ReferencedDiscussion>;
+  type Model = DiscussionReturns<T.ModelDiscussion, T.ModelDiscussion>;
   type Variable = DiscussionReturns<T.DocumentResult | T.ReferencedDiscussion, T.DecomposeResult | T.ReferencedDiscussion>;
-  const asserted: [Assert<Equal<typeof defaults, Inline>>, Assert<Equal<typeof explicitInline, Inline>>,
-    Assert<Equal<typeof explicitReferences, References>>, Assert<Equal<typeof selected, Variable>>] = [true, true, true, true];
+  type AnyMode = DiscussionReturns<
+    T.DocumentResult | T.ReferencedDiscussion | T.ModelDiscussion,
+    T.DecomposeResult | T.ReferencedDiscussion | T.ModelDiscussion
+  >;
+  const asserted: [
+    Assert<Equal<typeof defaults, Inline>>, Assert<Equal<typeof explicitInline, Inline>>,
+    Assert<Equal<typeof explicitReferences, References>>, Assert<Equal<typeof explicitModel, Model>>,
+    Assert<Equal<typeof selected, Variable>>, Assert<Equal<typeof selectedAnyMode, AnyMode>>,
+  ] = [true, true, true, true, true, true];
   void asserted;
 }
 
@@ -131,6 +149,68 @@ async function readReferenceDiscussion(): Promise<void> {
     Buffer.from(resolve(content_ref), encoding));
   const token: string = context_token;
   void background; void sources; void changes; void originals; void artifactSources; void token;
+}
+
+function readModelSource(input: T.ModelInput, sourceIndex: number): string {
+  const mode: 'model-input' = input.mode;
+  const text: string = input.text;
+  const source = input.sources[sourceIndex];
+  if (source === undefined) throw new RangeError('Unknown model source index');
+  const identity: [string, 'before' | 'current', string[]] = [source.id, source.view, source.roles];
+  const ranges: [number, number][] = source.ranges;
+  const bytes = Buffer.from(text, 'utf8');
+  void mode; void identity;
+  return ranges.map(([start, end]) => bytes.subarray(start, end).toString('utf8')).join('');
+}
+
+async function readModelDiscussion(): Promise<void> {
+  const result = await api.tdd.create({ id: '[TDD]-consumer', evolution: {
+    protocol: 'spec-evolution/1', kind: 'analyze', contentMode: 'model',
+  } });
+  if (!result.ok) return;
+  const { model_input, context_token, evolution } = result.data;
+  const mode: 'discussion-context-model' = result.data.mode;
+  const sources: string[] = evolution.sources.map((source) => readModelSource(model_input, source.content_ref));
+  const changes = (evolution.upstream_changes ?? []).map(({ before_ref, after_ref }) => ({
+    before: before_ref === null ? null : readModelSource(model_input, before_ref),
+    after: after_ref === null ? null : readModelSource(model_input, after_ref),
+  }));
+  const artifact = evolution.test_artifact;
+  if (artifact?.state === 'loaded') {
+    const testContent: string = readModelSource(model_input, artifact.content_ref);
+    void testContent;
+  }
+  const applied = await api.tdd.create({ id: result.data.id, contextToken: context_token, evolution: {
+    protocol: 'spec-evolution/1', kind: 'apply', decisions: [], graph,
+  } });
+  if (applied.ok && applied.data.mode === 'written') {
+    const decisions: T.EvolutionApplied['decisions'] | undefined = applied.data.evolution?.decisions;
+    void decisions;
+  }
+  void mode; void sources; void changes;
+}
+
+async function readModelReview(): Promise<void> {
+  const selected = api.fsd.confirm({ reviewContext: true, contentMode: 'model' });
+  const asserted: [
+    Assert<Equal<typeof selected, T.R<T.ModelInterfaceReviewContext>>>,
+    Assert<Equal<typeof review, T.R<T.InterfaceReviewContext>>>,
+  ] = [true, true];
+  const current = await selected;
+  if (current.ok) {
+    const { model_input, request_fingerprint, targets, sources } = current.data;
+    const fingerprint: string = request_fingerprint;
+    const criteria: T.InterfaceReviewCriterion[][] = targets.map((target) => target.criteria);
+    const scenarios: T.ReviewScenarioKind[][] = targets.map((target) => target.required_scenario_kinds);
+    const sourceTexts: string[] = sources.map((source) => readModelSource(model_input, source.content_ref));
+    void fingerprint; void criteria; void scenarios; void sourceTexts;
+  }
+  const legacy = await review;
+  if (legacy.ok) {
+    const sourceTexts: string[] = legacy.data.sources.map((source) => source.content);
+    void sourceTexts;
+  }
+  void asserted;
 }
 
 async function readLowerLayerChanges(): Promise<void> {
@@ -231,14 +311,15 @@ const oldCapabilities: T.Capabilities = {
   spec_evolution: 1, structured_graph: 1, layered_acceptance: 1, scoped_revert: 1, failure_details: 1,
   interface_review: 1, publication_details: 1, legacy_migration: 1, package_version: '0.4.3',
 };
-const currentCapabilities: T.Capabilities = { ...oldCapabilities, chunk_readiness: 1, context_references: 1 };
+const currentCapabilities: T.Capabilities = { ...oldCapabilities, chunk_readiness: 1, context_references: 1, model_input: 1 };
 
 async function readCapabilities(): Promise<void> {
   const result = await api.governance.getPolicy();
   if (result.ok) {
     const readiness: 1 | undefined = result.data.capabilities?.chunk_readiness;
     const references: 1 | undefined = result.data.capabilities?.context_references;
-    void readiness; void references;
+    const modelInput: 1 | undefined = result.data.capabilities?.model_input;
+    void readiness; void references; void modelInput;
   }
 }
 
@@ -336,8 +417,10 @@ const artifactBindings = [
 ] satisfies T.GraphChanges['artifacts']['set'];
 void artifactBindings;
 
-async function readKnownRootDeliveries(version: string, output: 'memory' | 'file', action: 'write' | 'delete'): Promise<void> {
-  const prepare = {
+async function readKnownRootDeliveries(
+  version: string, output: 'memory' | 'file', action: 'write' | 'delete', useModel: boolean,
+): Promise<void> {
+  const prepareLegacy = {
     write: {
       memory: () => api.delivery.prepare({ version, tddRootId }),
       file: () => api.delivery.prepare({ version, tddRootId, output: 'file' }),
@@ -350,6 +433,26 @@ async function readKnownRootDeliveries(version: string, output: 'memory' | 'file
     write: { memory: () => T.R<T.TddRootDelivery<T.MemoryDelivery>>; file: () => T.R<T.TddRootDelivery<T.DeliveryPointer>> };
     delete: { memory: () => T.R<T.TddRootDelivery<T.DeletionMemory>>; file: () => T.R<T.TddRootDelivery<T.DeletionPointer>> };
   };
+  const prepareModel = {
+    write: {
+      memory: () => api.delivery.prepare({ version, tddRootId, contentMode: 'model' }),
+      file: () => api.delivery.prepare({ version, tddRootId, output: 'file', contentMode: 'model' }),
+    },
+    delete: {
+      memory: () => api.delivery.prepare({ version, tddRootId, artifactAction: 'delete', output: 'memory', contentMode: 'model' }),
+      file: () => api.delivery.prepare({ version, tddRootId, artifactAction: 'delete', output: 'file', contentMode: 'model' }),
+    },
+  } satisfies {
+    write: {
+      memory: () => T.R<T.TddRootDelivery<T.ModelMemoryDelivery>>;
+      file: () => T.R<T.TddRootDelivery<T.DeliveryPointer>>;
+    };
+    delete: {
+      memory: () => T.R<T.TddRootDelivery<T.ModelDeletionMemory>>;
+      file: () => T.R<T.TddRootDelivery<T.DeletionPointer>>;
+    };
+  };
+  const prepare = useModel ? prepareModel : prepareLegacy;
   if (action === 'write') {
     const delivery = await prepare.write[output]();
     if (!delivery.ok) return;
@@ -406,6 +509,41 @@ function readArtifactOwner(owner: T.ArtifactOwnerIdentity): string {
   const root: undefined = owner.tdd_root;
   void kind; void root;
   return owned[0];
+}
+
+async function readTestModelDeliveries(version: string): Promise<void> {
+  for (const ownerChunkId of [fsdTestId, tddTestId]) {
+    const memory = api.delivery.prepare({ version, ownerChunkId, output: 'memory', contentMode: 'model' });
+    const file = api.delivery.prepare({ version, ownerChunkId, output: 'file', contentMode: 'model' });
+    const asserted: [
+      Assert<Equal<typeof memory, T.R<T.ModelMemoryDelivery>>>,
+      Assert<Equal<typeof file, T.R<T.DeliveryPointer>>>,
+    ] = [true, true];
+    for (const delivery of [await memory, await file]) {
+      if (!delivery.ok) continue;
+      const data = delivery.data;
+      if (data.owner_kind === 'fsd-test' || data.owner_kind === 'tdd-test') {
+        const owner: [string, string, string, undefined] = [data.owner_chunk_id, data.owner_file, data.target_file, data.tdd_root];
+        void owner;
+      }
+      if ('bundle_path' in data) {
+        const bundlePath: string = data.bundle_path;
+        void bundlePath;
+      } else {
+        const text: string = data.model_input.text;
+        const sourceTexts: string[] = data.model_input.sources.map((_, index) => readModelSource(data.model_input, index));
+        void text; void sourceTexts;
+      }
+      const receipt = await api.generation.registerReceipt({ generationToken: data.generation_token });
+      if (receipt.ok) {
+        // @ts-expect-error an owner selector yields a generic receipt token
+        const root: string = receipt.data.tdd_root;
+        readArtifactOwner(receipt.data);
+        void root;
+      }
+    }
+    void asserted;
+  }
 }
 
 async function readGenericDeliveriesAndFindings(version: string): Promise<void> {
@@ -484,7 +622,8 @@ const currentFindings = [
 const legacyFinding = {
   ...missingArtifact, tdd_root: '[TDD]-consumer-test', target_file: 'tests/legacy-consumer.test.ts',
 } satisfies T.GenerationVerification['findings'][number];
-void readKnownRootDeliveries; void readGenericDeliveriesAndFindings; void currentFindings; void legacyFinding;
+void readKnownRootDeliveries; void readTestModelDeliveries; void readGenericDeliveriesAndFindings;
+void currentFindings; void legacyFinding;
 
 async function inspect(): Promise<void> {
   const response = await ordinary;
@@ -528,7 +667,8 @@ void applyPrdDifference;void retireMigrationSource;void originResolution;void ev
 void readLowerLayerChanges; void readConfirmedBatches;
 void confirmationWithBatches; void confirmationWithoutBatches;
 void prdDiscussion; void noRelatedChanges; void contextWithChange;
-void discussionModes; void readReferenceDiscussion; void referencedFile; void referencedMemory;
+void discussionModes; void readReferenceDiscussion; void readModelDiscussion; void readModelReview;
+void referencedFile; void referencedMemory;
 void currentContext; void currentCapabilities; void readCapabilities;
 `;
 
@@ -574,6 +714,14 @@ api.prd.create({ id, contextToken: 'opaque', evolution: { ...apply, userRequest:
 api.fsd.create({ id: '[FSD]-consumer', contextToken: 'opaque', evolution: { ...apply, contentMode: 'references' } });
 // @ts-expect-error references is restricted to analysis for decomposition
 api.fsd.decompose({ parentSplit: ready.id, childRootId: '[FSD]-consumer-child', contextToken: 'opaque', evolution: { ...apply, contentMode: 'references' } });
+// @ts-expect-error model input is restricted to analysis for PRD create
+api.prd.create({ id, contextToken: 'opaque', evolution: { ...apply, userRequest: 'change', contentMode: 'model' } });
+// @ts-expect-error model input is restricted to analysis for FSD create
+api.fsd.create({ id: '[FSD]-consumer', contextToken: 'opaque', evolution: { ...apply, contentMode: 'model' } });
+// @ts-expect-error model input is restricted to analysis for TDD create
+api.tdd.create({ id: '[TDD]-consumer', contextToken: 'opaque', evolution: { ...apply, contentMode: 'model' } });
+// @ts-expect-error model input is restricted to analysis for decomposition
+api.fsd.decompose({ parentSplit: ready.id, childRootId: '[FSD]-consumer-child', contextToken: 'opaque', evolution: { ...apply, contentMode: 'model' } });
 // @ts-expect-error unknown content modes cannot select a fallback overload
 api.tdd.create({ id: '[TDD]-consumer', evolution: { protocol: 'spec-evolution/1', kind: 'analyze', contentMode: 'auto' } });
 // @ts-expect-error a pending target requires its own ID
@@ -586,7 +734,13 @@ const missingBatch: PendingTarget['sources'][number] = { source_id: id, confirma
 const wrongCapability: T.Capabilities = { ...oldCapabilities, chunk_readiness: 0 };
 // @ts-expect-error byte offsets are numbers
 const wrongTextRef: T.TextRef = { text_index: 0, start_byte: '1', end_byte: 4 };
+// @ts-expect-error the model capability is 1 when present
+const wrongModelCapability: T.Capabilities = { ...oldCapabilities, model_input: 0 };
+const modelSource = { id: 'source', view: 'before', roles: ['ancestor'], ranges: [] } satisfies T.ModelInput['sources'][number];
+// @ts-expect-error a model source range contains two numeric byte offsets
+const wrongModelRange: T.ModelInput['sources'][number] = { ...modelSource, ranges: [[1, '4']] };
 void missingTarget; void invalidBlockers; void missingBatch; void wrongCapability; void wrongTextRef;
+void wrongModelCapability; void wrongModelRange;
 const historicalDecision = { id, before_hash: 'a'.repeat(64), reason: 'Old action' };
 // @ts-expect-error keep is a historical action and is excluded from the write union
 const keep: T.Decision = { ...historicalDecision, action: 'keep' };
@@ -643,6 +797,18 @@ api.prd.create({id:'[PRD]-consumer',evolution:{protocol:'spec-evolution/1',kind:
 api.version.inspect({});
 // @ts-expect-error context request and submission are mutually exclusive
 api.fsd.confirm({reviewContext:true,review:{}});
+const reviewSubmission: T.InterfaceReviewSubmission = {
+  protocol: 'interface-review/1', mutationId: 'review', requestFingerprint: 'fingerprint',
+  reviewer: { kind: 'human', identity: 'reviewer' }, items: [],
+};
+// @ts-expect-error selecting model input requires a read-only review request
+api.fsd.confirm({ contentMode: 'model' });
+// @ts-expect-error a review submission cannot select a model carrier
+api.fsd.confirm({ reviewContext: false, review: reviewSubmission, contentMode: 'model' });
+// @ts-expect-error a model review request cannot carry a submission
+api.fsd.confirm({ reviewContext: true, review: reviewSubmission, contentMode: 'model' });
+// @ts-expect-error read-only interface review supports model or the default carrier
+api.fsd.confirm({ reviewContext: true, contentMode: 'references' });
 // @ts-expect-error explicit extra version tag parameters are unsupported
 api.version.create({version:'v1.0',tag:'other'});
 // @ts-expect-error cancellation is not an approved API option
@@ -656,6 +822,8 @@ void credential;void unknown;
 api.delivery.prepare({ version: 'v1.0' });
 // @ts-expect-error the two prepare selectors are mutually exclusive
 api.delivery.prepare({ tddRootId, ownerChunkId: fsdTestId, output: 'file' });
+// @ts-expect-error model delivery still requires a single selector
+api.delivery.prepare({ tddRootId, ownerChunkId: tddTestId, contentMode: 'model' });
 // @ts-expect-error the two status selectors are mutually exclusive
 api.generation.status({ version: 'v1.0', tddRootId, ownerChunkId: tddTestId });
 // @ts-expect-error a verification finding for a TEST cannot carry a TDD root field
@@ -670,7 +838,7 @@ api.version.confirm({ version: 'v1.0', mutationId: 'legacy-mutation' });
 // @ts-expect-error inspection accepts the business version and review selection
 api.version.inspect({ version: 'v1.0', recoveryId: 'legacy-recovery' });
 
-async function readDynamicDiscussion(contentMode: 'inline' | 'references'): Promise<void> {
+async function readDynamicDiscussion(contentMode: T.ContentMode): Promise<void> {
   const result = await api.prd.create({ id, evolution: {
     protocol: 'spec-evolution/1', kind: 'analyze', userRequest: 'change', contentMode,
   } });
@@ -679,17 +847,37 @@ async function readDynamicDiscussion(contentMode: 'inline' | 'references'): Prom
   const prematureBackground: string = result.data.background;
   // @ts-expect-error a dynamic result needs narrowing before reading the reference table
   const prematureTexts: string[] = result.data.texts;
+  // @ts-expect-error a dynamic result needs narrowing before reading model input
+  const prematureModel: T.ModelInput = result.data.model_input;
   if (result.data.mode === 'discussion-context') {
     const background: string = result.data.background;
     void background;
   } else if (result.data.mode === 'discussion-context-references') {
     const texts: string[] = result.data.texts;
     void texts;
+  } else if (result.data.mode === 'discussion-context-model') {
+    const modelText: string = result.data.model_input.text;
+    void modelText;
   }
   void prematureBackground;
   void prematureTexts;
+  void prematureModel;
 }
 void readDynamicDiscussion;
+
+async function misuseModelDelivery(): Promise<void> {
+  const memory = await api.delivery.prepare({ ownerChunkId: tddTestId, contentMode: 'model' });
+  if (memory.ok) {
+    // @ts-expect-error bundle paths are exclusive to file delivery
+    void memory.data.bundle_path;
+  }
+  const file = await api.delivery.prepare({ ownerChunkId: fsdTestId, output: 'file', contentMode: 'model' });
+  if (file.ok) {
+    // @ts-expect-error the model carrier for file delivery is read from the bundle path
+    void file.data.model_input;
+  }
+}
+void misuseModelDelivery;
 
 async function misusePreview(): Promise<void> {
   const result = await api.version.revert({ version: 'v1.0', preview: true });

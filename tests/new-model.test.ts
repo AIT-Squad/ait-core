@@ -5039,7 +5039,7 @@ function v048BirthDecisions(changes: Specs.ChangeSet): Decision[] {
   });
 }
 
-async function v048CreateFsdFixture(auditModule = false): Promise<E2Fixture> {
+async function v048CreateFsdFixture(auditMode?: "decompose" | "details"): Promise<E2Fixture> {
   const fixture = await e2OpenFixture({ graph: "ait-specgraph/2" });
   const prd = e2PrdChanges();
   prd.graph.nodes.set.push(e2Node(V050_AUDIT_REQUIREMENT, E2_PRD_FILE, "prd", E2_PRD_ROOT, "responsibility"));
@@ -5063,7 +5063,7 @@ async function v048CreateFsdFixture(auditModule = false): Promise<E2Fixture> {
   const rootResponsibility = root.decisions.find(({ id }) => id === E2_FSD_RESPONSIBILITY);
   if (rootResponsibility?.action !== "add") throw new Error("Missing real parent clause");
   rootResponsibility.content = e2FsdChunk(E2_FSD_RESPONSIBILITY, "批次协调", V048_PARENT_CLAUSE);
-  if (auditModule) {
+  if (auditMode !== undefined) {
     root.graph.nodes.set.push(e2Node(V050_AUDIT_PARENT, E2_FSD_FILE, "fsd", E2_FSD_ROOT, "responsibility"));
     root.decisions.push(e2AddDecision(V050_AUDIT_PARENT, E2_FSD_FILE,
       e2FsdChunk(V050_AUDIT_PARENT, "审计职责", "记录每个批次的审计事件。"), E2_FSD_TEST, "建立独立审计模块的父职责"));
@@ -5086,7 +5086,7 @@ async function v048CreateFsdFixture(auditModule = false): Promise<E2Fixture> {
   childGraph.tests.set = [v048TestBinding(E2_CHILD_TEST, "module", E2_CHILD_RESPONSIBILITY, "v048_leaf_module"),
     { ...rootTest, child_tests: [E2_CHILD_TEST] }];
   await applyBirth("fsd.decompose", V048_CHILD_SCOPE, child, childGraph);
-  if (auditModule) {
+  if (auditMode === "decompose") {
     const auditResponsibility = `${V050_AUDIT_ROOT}:engine`;
     const auditTest = `${V050_AUDIT_ROOT}:TEST`;
     const graph = e2EmptyGraphDelta();
@@ -5113,6 +5113,70 @@ async function v048CreateFsdFixture(auditModule = false): Promise<E2Fixture> {
 }
 
 describe("unit_model_manager | module TEST discussion and child correction", () => {
+  it("uses the exact responsibility for mixed sibling decomposition and detail discussions", { timeout: 90_000 }, async () => {
+    const fixture = await v048CreateFsdFixture("details");
+    const opening = (await v028Current(fixture)).semantic;
+    const before = treeSnapshot(fixture.root);
+    const scope = { ...V048_TDD_SCOPE, parent: V050_AUDIT_PARENT };
+    const wrongScope = { ...scope, parent: E2_FSD_RESPONSIBILITY };
+    await expect(v048Analyze(fixture, "tdd.create", wrongScope)).rejects.toMatchObject({
+      code: "DEPENDENCY_INVALID", details: { effect: "none", issues: [expect.objectContaining({
+        file: E2_FSD_FILE, chunk: E2_FSD_RESPONSIBILITY,
+      })] },
+    });
+    const discussion = await v048Analyze(fixture, "tdd.create", scope);
+    expect(discussion.evolution.sources).toContainEqual(expect.objectContaining({
+      id: V050_AUDIT_PARENT, file: E2_FSD_FILE, view: "current",
+    }));
+    expect(treeSnapshot(fixture.root)).toEqual(before);
+
+    const tdd = e2TddChanges();
+    const decisions = v048BirthDecisions(tdd);
+    const graph = v048Graph();
+    graph.nodes.set = tdd.graph.nodes.set.map(({ containingChunk, ...node }) => ({ ...node, containing_chunk: containingChunk }));
+    graph.add = [{ src: V050_AUDIT_PARENT, dst: E2_TDD_ROOT, rel: "details" }];
+    graph.artifacts.set = [{ owner_chunk: E2_TDD_ROOT, target_file: E2_ARTIFACT },
+      { owner_chunk: E2_TDD_TEST, target_file: V048_UNIT_TEST_FILE }];
+    graph.tests.set = [v048TestBinding(E2_TDD_TEST, "unit", E2_TDD_ROOT, "v050_engine_unit"), {
+      ...v048TestBinding(E2_FSD_TEST, "module", E2_FSD_RESPONSIBILITY, "v048_root_module"),
+      subjects: [E2_FSD_RESPONSIBILITY, V050_AUDIT_PARENT], child_tests: [E2_CHILD_TEST], unit_targets: [E2_TDD_TEST],
+    }];
+    await expect(v048Apply(fixture, "tdd.create", wrongScope, discussion, decisions, graph))
+      .rejects.toMatchObject({ code: "CONTEXT_TOKEN_STALE", details: { effect: "none" } });
+    const wrongEdge = { ...graph, add: [{ ...graph.add[0]!, src: E2_FSD_RESPONSIBILITY }] };
+    await expect(v048Apply(fixture, "tdd.create", scope, discussion, decisions, wrongEdge))
+      .rejects.toMatchObject({ code: "SPEC_INVALID", details: { effect: "none" } });
+    expect(treeSnapshot(fixture.root)).toEqual(before);
+    expect(await v048Apply(fixture, "tdd.create", scope, discussion, decisions, graph))
+      .toMatchObject({ mode: "written", file: E2_TDD_FILE, evolution: {
+        decisions: [{ id: E2_TDD_ROOT, action: "add" }, { id: E2_TDD_TEST, action: "add" }],
+      } });
+
+    const after = (await v028Current(fixture)).semantic;
+    const owners = after.edges.filter(({ dst }) => dst === E2_TDD_ROOT || dst === E2_CHILD_FSD_ROOT);
+    expect(owners).toHaveLength(2);
+    expect(owners).toEqual(expect.arrayContaining([
+      { src: V050_AUDIT_PARENT, dst: E2_TDD_ROOT, rel: "details" },
+      { src: E2_FSD_RESPONSIBILITY, dst: E2_CHILD_FSD_ROOT, rel: "decomposes" },
+    ]));
+    expect(after.documents.filter(({ file }) => file !== E2_TDD_FILE)).toEqual(opening.documents);
+    const accepted = treeSnapshot(fixture.root);
+    await expect(v048Analyze(fixture, "tdd.create", V048_TDD_SCOPE))
+      .rejects.toMatchObject({ code: "CONTEXT_TOKEN_STALE", details: { effect: "none" } });
+    expect(treeSnapshot(fixture.root)).toEqual(accepted);
+
+    expect(await executeOperation(fixture.project.cwd, "fsd.revert", {})).toMatchObject({ phase: "fsd-creating" });
+    const reopened = treeSnapshot(fixture.root);
+    await expect(v048Analyze(fixture, "fsd.decompose", V050_AUDIT_SCOPE)).rejects.toMatchObject({
+      code: "DEPENDENCY_INVALID", details: { effect: "none", issues: [expect.objectContaining({
+        file: E2_FSD_FILE, chunk: V050_AUDIT_PARENT,
+      })] },
+    });
+    expect((await v048Analyze(fixture, "fsd.decompose", V048_CHILD_SCOPE)).evolution.relations)
+      .toContainEqual({ src: E2_FSD_RESPONSIBILITY, dst: E2_CHILD_FSD_ROOT, rel: "decomposes" });
+    expect(treeSnapshot(fixture.root)).toEqual(reopened);
+  });
+
   it("retains module acceptance sources and prerequisites after a child TEST-only edit", { timeout: 90_000 }, async () => {
     const fixture = await v048CreateFsdFixture();
     const { cwd } = fixture.project;
@@ -5179,7 +5243,7 @@ describe("unit_model_manager | module TEST discussion and child correction", () 
   });
 
   it("corrects an existing child from its confirmed parent while a sibling module has a real pending change", { timeout: 90_000 }, async () => {
-    const fixture = await v048CreateFsdFixture(true);
+    const fixture = await v048CreateFsdFixture("decompose");
     const { cwd } = fixture.project;
     const opening = await v028Current(fixture);
     const before = opening.semantic;

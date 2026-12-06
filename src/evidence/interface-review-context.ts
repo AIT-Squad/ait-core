@@ -1,4 +1,5 @@
-import { createSourceResolver, materializeSources, type Bundle as SourceBundle } from "../context/sources.js";
+import type { ModelInterfaceReviewContext } from "../api/types.js";
+import { buildModelInput, createSourceResolver, materializeSources, type Bundle as SourceBundle } from "../context/sources.js";
 import { createChunkReader, type ChunkReader } from "../doc-model/chunk-parser.js";
 import { hashSnapshot, SpecsSnapshotSchema, type Specs } from "../doc-model/schemas.js";
 import type * as Protocol from "../protocol/types.js";
@@ -313,4 +314,18 @@ export function assembleInterfaceReviewContext(
 
 export function buildInterfaceReviewContext(input: InterfaceReviewInput): ReviewResult<InterfaceReviewContext> {
   return assembleInterfaceReviewContext(input);
+}
+
+export function modelInterfaceReviewContext(context: InterfaceReviewContext): ModelInterfaceReviewContext {
+  const model_input = buildModelInput(context.sources.map((source) => ({
+    id: source.source_id,
+    view: "current",
+    roles: ["review-source"],
+    text: source.content,
+  })));
+  return {
+    ...context,
+    sources: context.sources.map(({ content: _content, ...source }, content_ref) => ({ ...source, content_ref })),
+    model_input,
+  };
 }

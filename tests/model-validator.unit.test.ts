@@ -6,10 +6,17 @@ import {
   expect,
   it,
 } from "vitest";
-import { hashSnapshot } from "../src/doc-model/schemas.js";
-import type { Specs } from "../src/doc-model/schemas.js";
+import {
+  encodeIndexedGraph,
+  encodeIndexedIndex,
+  hashIndexedRevisions,
+  hashSnapshot,
+  projectIndexedDeltaBase,
+} from "../src/doc-model/schemas.js";
+import type { IndexedView, IndexedViewInput, Specs } from "../src/doc-model/schemas.js";
 import { scanContentRelations, validateSpec } from "../src/new-model/validator.js";
 import type * as Protocol from "../src/protocol/types.js";
+import { proposeSpecChange } from "../src/specgraph/model.js";
 import { makeCompleteSnapshot } from "./fixtures/model-snapshot.js";
 
 const ZERO_SHA256 = "0".repeat(64);
@@ -565,5 +572,127 @@ describe("/2 structural validation and direct TEST ownership", () => {
     const historicalReport = expectOk(validateSpec({ snapshot: old, validation: validationFor(old, "final", false) }), "original graph report");
     expect(historicalReport).toMatchObject({ passed: true, issues: [] });
     expect(old.documents.some(({ file }) => file === OLD_MODEL_TEST_TDD)).toBe(true);
+  });
+});
+
+const ROOT_FSD_FILE = "fsd/[FSD]-product.md";
+const ROOT_MODULE_TEST = "[FSD]-product:TEST";
+const MODEL_RESPONSIBILITY = "[FSD]-product:model";
+const STORAGE_RESPONSIBILITY = "[FSD]-product:storage";
+const STORAGE_ROOT = "[TDD]-storage";
+const STORAGE_TEST = "[TDD]-storage:TEST";
+const STORAGE_DETAILS: Specs.Edge = { src: STORAGE_RESPONSIBILITY, dst: STORAGE_ROOT, rel: "details" };
+
+function makeSiblingModesSnapshot(storageDetailed = true): Specs.Snapshot {
+  const snapshot = makeDirectGraphSnapshot();
+  const excludedFiles = new Set(["fsd/[FSD]-product-storage.md"]);
+  if (!storageDetailed) excludedFiles.add("tdd/[TDD]-storage.md");
+  const excludedChunks = new Set(snapshot.chunks.filter(({ file }) => excludedFiles.has(file)).map(({ id }) => id));
+  const edges = snapshot.edges.filter(({ src, dst }) => !excludedChunks.has(src) && !excludedChunks.has(dst));
+  if (storageDetailed) edges.push(STORAGE_DETAILS);
+  return rehashSnapshot({
+    ...snapshot,
+    edges,
+    documents: snapshot.documents.filter(({ file }) => !excludedFiles.has(file)),
+    chunks: snapshot.chunks.filter(({ id }) => !excludedChunks.has(id)),
+    artifacts: snapshot.artifacts.filter(({ owner }) => !excludedChunks.has(owner)),
+    testCoverage: snapshot.testCoverage.filter(({ test }) => !excludedChunks.has(test)).map((coverage) =>
+      coverage.test === ROOT_MODULE_TEST
+        ? { ...coverage, childTests: [MODEL_MODULE_TEST], unitTargets: storageDetailed ? [STORAGE_TEST] : [] }
+        : coverage),
+  });
+}
+
+function makeGraphOnlyIndexedView(snapshot: Specs.Snapshot): IndexedView {
+  const { project, version, profile } = snapshot;
+  if (version.kind !== "version") throw new Error("Expected an active version in the validator fixture");
+  const { index, graph } = expectOk(projectIndexedDeltaBase(snapshot), "project fixture graph and index");
+  const metadata = "project-docs/.meta";
+  const input: IndexedViewInput = {
+    project, version, index, graph, projection: "indexed/1",
+    documents: [], origins: [], scope: { ids: [], files: [] },
+    physical: [
+      { path: metadata + "/chunks-index-" + version.id + ".yaml",
+        before: { state: "loaded", sha256: rawSha256(expectOk(encodeIndexedIndex(index), "encode fixture index")) } },
+      { path: metadata + "/specgraph-" + version.id + ".yaml",
+        before: { state: "loaded", sha256: rawSha256(expectOk(encodeIndexedGraph(graph), "encode fixture graph")) } },
+      { path: metadata + "/spec-history/" + version.id + ".json", before: { state: "absent" } },
+      { path: metadata + "/spec-retiring/" + version.id + ".json", before: { state: "absent" } },
+      { path: metadata + "/profile.json", before: { state: "absent" } },
+    ],
+    history: null,
+    profileState: { persisted: profile, view: profile, sourceFingerprint: ZERO_SHA256, transition: null },
+    policy: validationFor(snapshot).policy,
+    business: { retiring: snapshot.retiring },
+  };
+  return { ...input, ...expectOk(hashIndexedRevisions(input), "bind indexed validator fixture") };
+}
+
+describe("unit_model_validator | /2 普通职责向下去向", () => {
+  it("允许兄弟职责分别分解和细化，父 TEST 同时覆盖直属单测和子模块 TEST", () => {
+    const snapshot = makeSiblingModesSnapshot();
+    const validation = validationFor(snapshot, "tdd");
+    const view = makeGraphOnlyIndexedView(snapshot);
+    expect(expectOk(validateSpec({ view, validation }), "indexed TDD confirmation"))
+      .toMatchObject({ passed: true, issues: [] });
+    expect(expectOk(validateSpec({ snapshot, validation: validationFor(snapshot) }), "full final inspection"))
+      .toMatchObject({ passed: true, issues: [] });
+  });
+
+  it("同一职责混用时拒绝建边提案，确认报告定位到违规 chunk", () => {
+    const snapshot = makeSiblingModesSnapshot();
+    const before = makeGraphOnlyIndexedView(snapshot);
+    const original = cloneFixture(before);
+    const mixedDetails = { ...STORAGE_DETAILS, src: MODEL_RESPONSIBILITY };
+    const proposal = proposeSpecChange({
+      before,
+      validation: validationFor(snapshot, "tdd", true),
+      changes: {
+        decisions: [],
+        graph: {
+          nodes: { set: [], remove: [] },
+          add: [mixedDetails],
+          remove: [STORAGE_DETAILS],
+          artifactBindings: { set: [], removeOwners: [] },
+          testCoverage: { set: [], removeTests: [] },
+          interfaceExports: { set: [], remove: [] },
+          dependencyUses: { set: [], remove: [] },
+        },
+      },
+    });
+    expect(proposal).toMatchObject({
+      ok: false, code: "SPEC_INVALID",
+      details: { effect: "none", issues: expect.arrayContaining([
+        expect.objectContaining({ file: ROOT_FSD_FILE, chunk: MODEL_RESPONSIBILITY, field: "changes.graph" }),
+      ]) },
+    });
+    expect(before).toEqual(original);
+
+    const candidate = rehashSnapshot({ ...snapshot, edges: snapshot.edges.map((edge) =>
+      edge.rel === "details" && edge.dst === STORAGE_ROOT ? mixedDetails : edge) });
+    const view = makeGraphOnlyIndexedView(candidate);
+    const validation = validationFor(candidate, "tdd");
+    const indexed = expectOk(validateSpec({ view, validation }), "indexed TDD confirmation rejects mixed modes");
+    const complete = expectOk(validateSpec({ snapshot: candidate, validation: validationFor(candidate) }),
+      "full final inspection rejects mixed modes");
+    for (const report of [indexed, complete]) {
+      expect(report.passed).toBe(false);
+      expect(report.issues.filter(({ code }) => code === "FSD_CHILD_MODE_INVALID")).toMatchObject([
+        { severity: "block", file: ROOT_FSD_FILE, chunk: MODEL_RESPONSIBILITY },
+      ]);
+    }
+  });
+
+  it.each([
+    { stage: "fsd", passed: true, severity: "warning" },
+    { stage: "tdd", passed: false, severity: "block" },
+  ] as const)("$stage 按阶段报告尚未细化的同级职责", ({ stage, passed, severity }) => {
+    const snapshot = makeSiblingModesSnapshot(false);
+    const view = makeGraphOnlyIndexedView(snapshot);
+    const validation = validationFor(snapshot, stage, true);
+    const report = expectOk(validateSpec({ view, validation }), "indexed pending responsibility");
+    expect(report).toMatchObject({ passed, issues: [
+      { code: "SPEC_PENDING", severity, file: ROOT_FSD_FILE, chunk: STORAGE_RESPONSIBILITY },
+    ] });
   });
 });

@@ -8,7 +8,7 @@ ait-core 是以 TypeScript 实现的规格演进与制品治理核心。项目�
                        → version confirm（受管 TEST 与最终确认）→ version merge → 新基线
 ```
 
-本文适用于 npm 包 **ait-core 0.4.3** 的 `spec-evolution/1` 工作流，示例采用 **v0.49** 规格对应的公开接口。core 提供 ESM 库和统一的 `ait` CLI。CLI 适配同一公共 Node API。ait-pi、ait-skill 等宿主负责模型调用、内容生成与工具拦截。
+本文介绍 npm 包 **ait-core 0.4.3** 的 `spec-evolution/1` 工作流。包内包含 ESM 库和统一的 `ait` CLI，两者使用相同的业务门禁。ait-pi、ait-skill 等宿主可以按已安装包声明的能力，将规格讨论、接口审阅和单文件生成的正文直接交给模型，并负责实际制品修改与工具拦截。
 
 - [Node API 参考](docs/node-api.md) 提供完整类型、方法、结果字段及宿主集成示例。
 - [CLI 参考](docs/cli.md) 提供命令、参数、文件交付及纯 CLI 的 PowerShell 调用模板。
@@ -107,7 +107,7 @@ ait repos show
 
 在宿主项目根创建 `createCoreApi()` client。它绑定创建当时的 `process.cwd()`，可在空目录调用 `core.project.init()` 或 `core.project.clone({docsUrl})`。`dispatch` 使用调用当时的目录。除同步判定 `core.guard.evaluate(...)` 外，业务方法均返回 `Promise<ApiResult<T>>`，先检查 `ok` 再读取 `data`。宿主根据公开事实决定下一步，同一项目的写调用按顺序完成。进度和凭据回调应避免重入 AIT 写调用。
 
-接入前可用 `core.governance.getPolicy()` 或 `ait version status --capabilities` 核对 `package_version` 与所需能力，例如 `spec_evolution:1`、`structured_graph:1`、`layered_acceptance:1`。`capabilities.direct_test_artifacts:1` 表示安装包支持 TEST 直接持有测试文件。使用这一能力前，再用 `core.version.status({version})` 或 `ait version status <version>` 确认所选版本的 `graph_schema` 为 `ait-specgraph/2`。能力不足或参数被拒绝时停止对应流程，保留分析、图和 TEST 门禁。工厂选项、完整 Node 示例与公开类型见 [Node API 参考](docs/node-api.md)。
+接入前可用 `core.governance.getPolicy()` 或 `ait version status --capabilities` 核对 `package_version` 与所需能力，例如 `spec_evolution:1`、`structured_graph:1`、`layered_acceptance:1`。`capabilities.direct_test_artifacts:1` 表示安装包支持 TEST 直接持有测试文件。使用这一能力前，再用 `core.version.status({version})` 或 `ait version status <version>` 确认所选版本的 `graph_schema` 为 `ait-specgraph/2`。`capabilities.model_input:1` 表示安装包支持模型阅读载体。能力不足或参数被拒绝时停止对应流程，保留分析、图和 TEST 门禁。工厂选项、完整 Node 示例与公开类型见 [Node API 参考](docs/node-api.md)。
 
 ## 规格到制品的流程
 
@@ -120,9 +120,9 @@ ait repos show
 | TDD | 在 `ait-specgraph/2` 中，每份 TDD 描述一个普通制品（如源码、文档、配置）的完整设计。根 chunk 持有普通制品，同一 TDD 的 TEST 持有单测文件。 |
 | SpecGraph | 保存 chunk→chunk 的关系、接口绑定、TEST 覆盖与唯一制品属主；规格正文不另写关系声明。 |
 
-在 `ait-specgraph/2` 中，`derives` 从唯一 PRD 根指向顶层 FSD 根。非叶 FSD 的普通职责用 `decomposes` 指向子模块根，叶 FSD 的普通职责用 `details` 指向普通 TDD 根。同一 FSD 的普通职责统一采用其中一种向下关系。`depends_on` 连接同一父 FSD 内的兄弟职责。跨子树协作使用最近共同父模块中的两个职责边界。
+在 `ait-specgraph/2` 中，`derives` 从唯一 PRD 根指向顶层 FSD 根。每个普通 FSD 职责按自身设计选择去向。本层直接实现的职责用 `details` 指向一个或多个普通 TDD 根，每份 TDD 仍只有一个上游职责。需要划分子模块的职责用 `decomposes` 指向子 FSD 根。同一份 FSD 的两个职责可以分别采用这两种关系，同一个职责混用则在写入前被拒绝。`depends_on` 连接同一父 FSD 内的兄弟职责。跨子树协作使用最近共同父模块中代表双方的职责边界。
 
-两类 TEST 的业务入边和出边均为空。节点的 `containingChunk` 保存所属根，图中的 `graph.artifacts.set` 用 `owner_chunk` 与 `target_file` 把普通根或 TEST 绑定到唯一制品，`graph.tests` 单独登记覆盖和运行项。core 将文件路径投影到对应属主的规格正文。接口的边界、定义、实现和消费位置也由图绑定。`ait-specgraph/1` 中已有的 TEST → 测试 TDD 关系和制品绑定继续按所选旧版读取。
+两类 TEST 的业务入边和出边均为空。节点的 `containingChunk` 保存所属根，图中的 `graph.artifacts.set` 用 `owner_chunk` 与 `target_file` 把普通根或 TEST 绑定到唯一制品，`graph.tests` 单独登记覆盖和运行项。core 将文件路径投影到对应属主的规格正文。接口的边界、定义、实现和消费位置也由图绑定。接口提供方在自己的职责中定义参数、结果、错误和行为。依赖或实现这些接口的下层设计从讨论取得完整契约及必要类型，正文描述自己的实现、调用和额外约束。公开契约变更在提供方受理，再沿图通知受影响的使用方。`ait-specgraph/1` 中已有的 TEST → 测试 TDD 关系和制品绑定继续按所选旧版读取。
 
 ### 分析、决定与逐层确认
 
@@ -159,6 +159,67 @@ PRD 确认后，`fsd create` 分析或调整根模块，`fsd decompose <parentSp
 
 可执行的首轮、后续迭代、单块修改、空差异与仅边变更示例见 [Node 完整流程](docs/node-api.md#完整-node-流程首轮与第二轮)和 [CLI PowerShell 模板](docs/cli.md#完整-powershell-调用模板)。
 
+例如，订单项目的 `[FSD]-product` 已受理两个普通职责。`[FSD]-product:checkout` 拆出 `[FSD]-product-checkout` 子模块，`[FSD]-product:pricing` 直接细化成 `[TDD]-order_pricing` 文件设计。使用包含 `{"protocol":"spec-evolution/1","kind":"analyze"}` 的 `design-analyze.json`，在对应阶段分别读取两份讨论。
+
+```sh
+ait fsd decompose "[FSD]-product:checkout" "[FSD]-product-checkout" --evolution-file design-analyze.json
+ait tdd create "[TDD]-order_pricing" --parent "[FSD]-product:pricing" --evolution-file design-analyze.json
+```
+
+第一条在 FSD 层开放且父职责已受理时调用。宿主根据该讨论的实际 `context_token` 提交子模块设计，完成接口审阅和 `fsd confirm` 后，再调用第二条讨论直接由定价职责承接的制品。每个模块仍单独定义自己的 TEST。
+
+### 模型阅读载体
+
+先通过 `core.governance.getPolicy()` 或 `ait version status --capabilities` 检查 `capabilities.model_input` 是否为 `1`。支持时，可在三个现有入口显式选择 `model`。
+
+| 用途 | Node API | CLI |
+| --- | --- | --- |
+| 规格讨论 | `prd.create`、`fsd.create`、`fsd.decompose` 或 `tdd.create` 的 `evolution` 中传入 `kind:"analyze"` 与 `contentMode:"model"` | 在 `--evolution-file` 的 analyze JSON 中设置 `"contentMode":"model"` |
+| 接口审阅读取 | `core.fsd.confirm({reviewContext:true,contentMode:"model"})` | `ait fsd confirm --review-context --content-mode model` |
+| 单个制品生成 | `core.delivery.prepare({ownerChunkId,contentMode:"model"})`。需要文件指针时额外传 `output:"file"` | `ait codegen prepare <属主ID> --content-mode model`，返回文件指针 |
+
+讨论、审阅读取及内存生成从成功结果的 `model_input.text` 取模型正文。文件生成读取 `bundle_path` 指向的完整 UTF-8 JSON，先用指针的 `bytes` 和 `sha256` 核对文件字节，再取其中的 `text`。`sources` 保留每项来源的身份、前后视图、用途和有序 `[startByte, endByte)` 区间。宿主以 UTF-8 字节切片并按顺序连接区间，可精确还原该来源，用于核对和定位审阅行号。缺失的变更一侧以 `null` 表示，空正文仍有自己的来源条目。模型直接读取单份 `text`。
+
+下面的 Node ESM 示例在已开版且可讨论 PRD 的项目根运行。保存为 `discuss-prd.mjs`。第三个参数指定宿主自己的 `.mjs` 模型适配器，其默认导出接收完整正文并返回模型结果。已有项目的 PRD 根取自正式基线，空项目使用调用者选定的初始根。
+
+```js
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { createCoreApi } from "ait-core";
+
+const [id, userRequest, modelFile] = process.argv.slice(2);
+if (!id || !userRequest?.trim() || !modelFile) {
+  throw new Error("请提供 PRD 根 ID、用户原话和模型适配器路径");
+}
+
+function take(result) {
+  if (!result.ok) throw new Error(`${result.code}: ${result.error}`);
+  return result.data;
+}
+
+const core = createCoreApi();
+const policy = take(await core.governance.getPolicy());
+if (policy.capabilities?.model_input !== 1) {
+  throw new Error("当前安装未声明模型阅读载体能力");
+}
+const { default: askModel } = await import(pathToFileURL(resolve(modelFile)).href);
+if (typeof askModel !== "function") throw new Error("模型适配器须默认导出函数");
+
+const context = take(await core.prd.create({
+  id,
+  evolution: { protocol: "spec-evolution/1", kind: "analyze", userRequest, contentMode: "model" },
+}));
+if (context.mode !== "discussion-context-model" || context.model_input.mode !== "model-input") {
+  throw new Error("缺少本次讨论的完整模型正文");
+}
+const proposal = await askModel(context.model_input.text);
+console.log(JSON.stringify({ contextToken: context.context_token, proposal }, null, 2));
+```
+
+例如从项目根运行 `node discuss-prd.mjs "[PRD]-product" "希望在提交订单前看到费用明细" ./ask-model.mjs`。核对模型决定后，宿主使用原 `context_token`、同一目标和原始诉求提交实际 apply。接口审阅同样先读取完整材料，再按原协议提交实际审阅，保留 `request_fingerprint` 及逐源定位。apply 和审阅提交均省略 `contentMode`。原有默认或显式 `inline`、`references` 载体按其各自契约继续使用。
+
+完整生成载体、回执与逐源区间的用法见 [Node 模型阅读示例](docs/node-api.md#模型阅读载体的完整消费)和 [CLI 模型阅读示例](docs/cli.md#模型阅读载体)。
+
 ### 第二轮迭代：从正式基线定位现有模块
 
 首轮合入后，从项目根开始下一轮。`core.graph.export()` 或 `ait specgraph export` 默认读取正式基线。开版后，把返回的 `version` 显式传给图导出。AIT 按该工作版本绑定的父基线及本轮差异还原完整有效图，新轮尚无差异时也能读到继承的节点、边和制品归属。两个导出调用都只读。`project-docs/versions/<version>/` 保存本轮实际改动及记录，未改的规格沿用父基线。以下示例以 `ait-specgraph/2` 的已合入项目为起点，使用尚未占用的版本号。
@@ -193,6 +254,12 @@ for (const edge of graph.edges.filter(edge => edge.rel === "decomposes")) {
   if (!parent || !child) throw new Error("继承的模块关系缺少端点");
   console.log({ parentSplit: parent.chunk_id, childRootId: child.chunk_id, file: child.file });
 }
+for (const edge of graph.edges.filter(edge => edge.rel === "details")) {
+  const parent = byUri.get(edge.src);
+  const tdd = byUri.get(edge.dst);
+  if (!parent || !tdd) throw new Error("继承的文件细化关系缺少端点");
+  console.log({ parent: parent.chunk_id, id: tdd.chunk_id, file: tdd.file });
+}
 const discussion = take(await core.prd.create({ id: prd.chunk_id,
   evolution: { protocol: "spec-evolution/1", kind: "analyze", userRequest } }));
 if (discussion.mode !== "discussion-context" || !discussion.evolution) throw new Error("缺少完整 PRD 讨论");
@@ -226,6 +293,12 @@ $graph.edges | Where-Object { $_.rel -ceq 'decomposes' } | ForEach-Object {
     if ($null -eq $parent -or $null -eq $child) { throw '继承的模块关系缺少端点' }
     [pscustomobject]@{ parentSplit = $parent.chunk_id; childRootId = $child.chunk_id; file = $child.file }
 }
+$graph.edges | Where-Object { $_.rel -ceq 'details' } | ForEach-Object {
+    $parent = $byUri[$_.src]
+    $tdd = $byUri[$_.dst]
+    if ($null -eq $parent -or $null -eq $tdd) { throw '继承的文件细化关系缺少端点' }
+    [pscustomobject]@{ parent = $parent.chunk_id; id = $tdd.chunk_id; file = $tdd.file }
+}
 $draft = Join-Path $PWD.Path 'next-prd-analyze.json'
 @{protocol='spec-evolution/1'; kind='analyze'; userRequest=$UserRequest} |
     ConvertTo-Json | Set-Content -LiteralPath $draft -Encoding utf8NoBOM
@@ -234,7 +307,7 @@ if ($discussion.mode -cne 'discussion-context' -or $null -eq $discussion.evoluti
 $discussion | ConvertTo-Json -Depth 100
 ```
 
-默认讨论返回完整内联正文。宿主把 `background` 和 `evolution.sources` 中的整份现行 PRD 连同用户原话交给模型。用本次的 `context_token` 提交实际 `add`、`modify` 或空差异，未涉及的块和关系继续继承。PRD 确认后，从 `core.version.inspect({version})` 或 `ait version status <version> --inspect` 读取本轮待办并选择实际目标。导出图中 `edges[].src` 和 `dst` 对应 `specs[].uri`，`derives` 找到顶层 FSD，`decomposes` 给出子模块的 `parentSplit` 和 `childRootId`。讨论时使用实际节点的 `chunk_id` 和规格 `file`。
+默认讨论返回完整内联正文。宿主把 `background` 和 `evolution.sources` 中的整份现行 PRD 连同用户原话交给模型。用本次的 `context_token` 提交实际 `add`、`modify` 或空差异，未涉及的块和关系继续继承。PRD 确认后，从 `core.version.inspect({version})` 或 `ait version status <version> --inspect` 读取本轮待办并选择实际目标。导出图中 `edges[].src` 和 `dst` 对应 `specs[].uri`，`derives` 找到顶层 FSD，`decomposes` 给出子模块讨论的 `parentSplit` 和 `childRootId`，`details` 给出文件设计讨论的 `parent` 和 `id`。讨论时使用实际节点的 `chunk_id` 和规格 `file`。
 
 需要查看所选版本的未决原来源时，使用 `core.graph.export({version, includePendingOrigins:true})` 或 `ait specgraph export --version <version> --include-pending-origins`。`pending_origins` 和 `origin_edges` 保留原来源身份，现行模块定位继续使用 `specs` 和 `edges`。逐目标就绪和可选引用正文的调用见 [Node API 参考](docs/node-api.md)和 [CLI 参考](docs/cli.md)。
 
@@ -252,7 +325,7 @@ $discussion | ConvertTo-Json -Depth 100
 
 Node 的 `core.delivery.prepare` 恰选 `tddRootId` 或 `ownerChunkId`。显式 `tddRootId` 在新图中选择普通根，在旧图中兼容该版真实 TDD 根。`ownerChunkId` 可选新图三类属主。新图返回 `owner_chunk_id`、`owner_file`、`owner_kind` 与 `target_file`，普通根同时返回 `tdd_root`，两类 TEST 省略 `tdd_root`。TypeScript 可将显式 TDD 根调用返回的 `generation_token` 原样传给 `registerReceipt`，成功回执的 `tdd_root` 仍为必有字符串。通用选择和按字符串读取的令牌按实际角色判读结果。
 
-CLI 的 `codegen prepare` 接收实际属主 ID 作为位置参数，固定返回仓外 `bundle_path`，目标状态在包内。Node 缺省返回内联 `content` 和 `target_state`，可用 `output:"file"` 选择文件交付。两个入口默认使用完整内联正文。选用 `contentMode:"references"` 或 `--content-mode references` 时，宿主核对该次载体的 UTF-8 字节数与 SHA-256 后，按同次引用还原完整正文。宿主把完整生成包交给模型，实际写入仅限 `target_file`。
+CLI 的 `codegen prepare` 接收实际属主 ID 作为位置参数，固定返回仓外 `bundle_path`，目标状态在包内。Node 缺省返回内联 `content` 和 `target_state`，可用 `output:"file"` 选择文件交付。两个入口默认使用完整内联正文。选用 `contentMode:"references"` 或 `--content-mode references` 时，宿主核对该次载体的 UTF-8 字节数与 SHA-256 后，按同次引用还原完整正文。默认内联使用完整正文，`references` 使用还原的完整正文。选择 `model` 时直接把载体的 `text` 交给模型，`bytes` 和 `sha256` 绑定完整 `{mode,text,sources}` JSON。模型载体的 `Generation context` 来源保留目标和适用被测文件的真实状态及字节依据，可按返回的来源区间核对。实际写入仅限 `target_file`。
 
 **Node ESM。** 在项目根从宿主调用下面的函数。`targetFile` 取自所选版本已确认图中的真实绑定。`generate` 由宿主提供，读取完整 `content` 并写入唯一 `target_file`。
 
@@ -319,12 +392,12 @@ Invoke-Ait @('codegen', 'verify', '--version', $Version)
 | 验证层 | 要证明的范围 |
 | --- | --- |
 | TDD TEST | 该文件的单元行为。 |
-| FSD TEST | 整个模块及其子模块组合；子层通过不能替代本模块验收。 |
-| 根模块 TEST | 完整项目的端到端验收。 |
+| FSD TEST | 本模块的对外行为及组合场景。模块自己的验收在直属 TDD 单测和直接子 FSD 验收两类必需前置均通过后运行。 |
+| 根模块 TEST | 根模块自身的端到端验收，按同一前置规则独立运行。 |
 
-TEST 覆盖、测试制品与固定 run 身份通过 SpecGraph 保存。新图的每个 run 按 `test_chunk` 定位该 TEST 直接绑定的文件，旧图按实际 `test_tdd_root` 读取。先 `acceptance show` 取得本轮 `layered.required_runs`，再按实际测试制品配置完整 `AcceptancePlan`，每个 run 精确匹配真实 `id/testChunkId`。CLI 使用 `acceptance set <command> --plan-file <UTF-8 JSON>`，Node 使用 `core.acceptance.set({command,plan})`。保存计划后可用 `acceptance run` 做独立验收。
+TEST 覆盖、测试制品与固定 run 身份通过 SpecGraph 保存。新图的每个 run 按 `test_chunk` 定位该 TEST 直接绑定的文件，旧图按实际 `test_tdd_root` 读取。先 `acceptance show` 取得本轮 `layered.required_runs`，再按实际测试制品配置完整 `AcceptancePlan`，每个 run 精确匹配真实 `id/testChunkId`。CLI 使用 `acceptance set <command> --plan-file <UTF-8 JSON>`，Node 使用 `core.acceptance.set({command,plan})`。保存计划后可用 `acceptance run` 做独立验收。跨平台使用共享计划时，可将 `plan.version` 写为 `"current"`，登记结果返回实际活动版本。每项 `argv` 的首元素为本机 PATH 中的工具名，后续参数原样传递，路径以项目根解析。`argv` 与该运行项的显式 `command` 互斥。
 
-`acceptance run` 和 `version confirm` 分别计算验收覆盖。每个新轮次都按依赖顺序运行该版完整计划，从文件单元 TEST 经各级模块到根 TEST。同一入口失败或超时后，产品与测试代码未变且证据仍适用时，可用同一入口补验。比如单元已通过、模块超时、根 TEST 等待模块，单元的证据 ID 与起止时间沿用，重新执行模块，模块通过后执行根 TEST。只调整失败项的超时可承接其他通过项。产品或测试代码变化、新版本、成功后主动重验都开启全量新轮次。
+`acceptance run` 和 `version confirm` 分别计算验收覆盖。每个新轮次都按依赖顺序运行该版完整计划。最终确认以物理 CPU 核心数为并发上限，逐项启动各自前置已通过的运行。同一入口失败或超时后，产品与测试代码未变且证据仍适用时，可用同一入口补验。比如单元已通过、模块超时、根 TEST 等待模块，单元的证据 ID 与起止时间沿用，重新执行模块，模块通过后执行根 TEST。只调整失败项的超时可承接其他通过项。产品或测试代码变化、新版本、成功后主动重验都开启全量新轮次。
 
 按结构化结果判断业务状态。成功须 `ran:true`、`passed:true`、`exitCode:0`、`layered.complete:true`，且每个必需 run 都有本轮实际通过证据。`not_run`、`skipped`、`stale`、缺配置和非零退出都不能记为通过。新执行的 `log_ref` 为 `null`，控制台输出用于当次排错。通过 `version status <version> --inspect` 或 `core.version.inspect({version})` 可读取结构化结果、退出码、原因与时间，包括异地取得的历史版本。
 
