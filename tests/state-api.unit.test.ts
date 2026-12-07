@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -6,7 +7,9 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 import { fileURLToPath } from "node:url";
 import * as OwnerState from "../src/state/state.js";
 import { initializeProject } from "../src/init/init-manager.js";
-import { queryProjectState } from "../src/orchestration/session-context.js";
+import { bindSources } from "../src/evidence/registry.js";
+import type { ArtifactReuseRecord, ArtifactReuseSource, GenerationEvidencePayload } from "../src/orchestration/generation-receipts.js";
+import { queryProjectState, type State } from "../src/orchestration/session-context.js";
 import { openVersion } from "../src/versioning/version-manager.js";
 import type * as Protocol from "../src/protocol/types.js";
 
@@ -107,6 +110,104 @@ async function nativeStateFixture<T>(work: (input: { root: string; home: string;
   }
 }
 
+function expectGenerationHistoryPreserved(state: State, generation: NonNullable<State["generation"]>): void {
+  const sourceVersion = "v0.9";
+  const recordedAt = "2026-11-01T00:00:00.000Z";
+  const sha256 = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
+  const checkout = { commit: "a".repeat(40), blob: "b".repeat(40), executable: true };
+  const moduleTest = {
+    owner: "[FSD]-state_module:TEST", ownerFile: "fsd/[FSD]-state_module.md", target: "tests/state-module.acceptance.test.ts",
+  };
+  const tddRoot = "[TDD]-state_fixture";
+  const tddFile = "tdd/[TDD]-state_fixture.md";
+  const tddTest = { owner: tddRoot + ":TEST", ownerFile: tddFile, target: "tests/state-fixture.unit.test.ts" };
+  const tddArtifact = { owner: tddRoot, ownerFile: tddFile, tdd: tddFile, target: "src/state-fixture.ts" };
+  const legacy = { tdd: "tdd/[TDD]-state_legacy.md", target: "src/state-legacy.ts" };
+  type Binding = Pick<ArtifactReuseSource, "owner" | "ownerFile" | "tdd" | "target">;
+  function reuse(id: string, binding: Binding, sourceCheckout?: typeof checkout) {
+    const designFingerprint = sha256("design " + binding.target);
+    const artifactFingerprint = sha256("artifact " + binding.target);
+    return {
+      id, ...binding, version: NEW_VERSION, sourcePath: binding.target, baselineFingerprint: sha256("baseline"),
+      originFingerprint: sha256("origin " + binding.target), beforeSha256: artifactFingerprint,
+      artifactSha256: artifactFingerprint, designFingerprint, createdAt: recordedAt, active: true,
+      source: { ...binding, version: sourceVersion, designFingerprint, artifactFingerprint,
+        ...(sourceCheckout === undefined ? {} : { checkout: sourceCheckout }) },
+    } satisfies ArtifactReuseRecord;
+  }
+  const moduleReuse = reuse("module-test", moduleTest, checkout);
+  const reuses = [moduleReuse, reuse("tdd-root", tddArtifact), reuse("tdd-test", tddTest), reuse("legacy", legacy)];
+  const reuseState = { ...state, generation: { ...generation, reuses } };
+  const reused = stateData(OwnerState.renderState({ state: reuseState, format: "json" }), "State with reuse sources");
+  if (reused.format !== "json") throw new Error("Missing reuse-source JSON");
+  expect(reused.state.generation?.reuses).toStrictEqual(reuses);
+  const markdown = stateData(OwnerState.renderState({ state: reuseState }), "State Markdown with generation files");
+  if (markdown.format !== "markdown") throw new Error("Missing generation-file Markdown");
+  for (const [role, owner, file, target] of [
+    ["fsd-test", moduleTest.owner, moduleTest.ownerFile, moduleTest.target],
+    ["tdd-root", tddArtifact.owner, tddArtifact.ownerFile, tddArtifact.target],
+    ["tdd-test", tddTest.owner, tddTest.ownerFile, tddTest.target],
+    ["legacy-tdd", "-", legacy.tdd, legacy.target],
+  ]) {
+    expect(markdown.content).toContain(`| ${role} | ${owner} | ${file} | ${target} | 复用 |`);
+  }
+
+  const manifest = stateData(bindSources({ policyVersion: "generation/1", sources: [{
+    kind: "policy", id: "generation-policy", view: "current", projection: "record", version: null,
+    state: "loaded", sha256: sha256("generation policy"),
+  }] }), "manifest for historical generation records");
+  function historicalRecord(id: string, value: GenerationEvidencePayload) {
+    const payload = new TextEncoder().encode(JSON.stringify(value));
+    return { id, kind: "generation" as const, schema: "generation/1", version: sourceVersion,
+      recordedAt, payload, payloadHash: sha256(payload), manifest };
+  }
+  function retirement(binding: Binding, owner: string, specFile: string) {
+    const target = binding.target;
+    const beforeArtifactSha256 = sha256("removed " + target);
+    const shared = { ...binding, version: { kind: "version" as const, id: sourceVersion },
+      artifactAction: "delete" as const, beforeArtifactSha256, createdAt: recordedAt };
+    const delivery = { ...shared, id: "delivery-" + owner, sourceRevision: sha256("source revision"),
+      contextSha256: sha256("context"), beforeRestoreRef: "restore:" + target };
+    const receipt = { ...shared, id: "receipt-" + owner, deliveryId: delivery.id, artifactState: "absent" as const };
+    const artifacts = [{ path: target, sha256: beforeArtifactSha256 }];
+    const deliveryRecord = historicalRecord(delivery.id, { protocol: "generation/1", type: "delivery", delivery,
+      contextBytes: 7, tokenDigest: sha256("token"), restoreSha256: beforeArtifactSha256,
+      expected: { artifacts, fingerprint: sha256(JSON.stringify({ artifacts })) } });
+    const receiptRecord = historicalRecord(receipt.id, { protocol: "generation/1", type: "receipt", receipt, changedFiles: [target] });
+    return { sliceId: "retiring-" + owner, owner, tdd: specFile, target, sourceVersion,
+      delivery: { ...delivery, active: true }, receipt: { ...receipt, active: true }, deliveryRecord, receiptRecord };
+  }
+  const directRetirement = retirement(tddTest, tddTest.owner, tddFile);
+  const legacyRetirement = retirement(legacy, "[TDD]-state_legacy", legacy.tdd);
+  const inheritedRetirements = [directRetirement, legacyRetirement];
+  const retiredState = { ...state, generation: { ...generation, inheritedRetirements } };
+  const rendered = stateData(OwnerState.renderState({ state: retiredState, format: "json" }), "State with inherited retirements");
+  if (rendered.format !== "json") throw new Error("Missing inherited-retirement JSON");
+  const preserved = rendered.state.generation?.inheritedRetirements;
+  expect(preserved).toStrictEqual(inheritedRetirements);
+  for (const record of ["deliveryRecord", "receiptRecord"] as const) {
+    expect(preserved?.[0]?.[record].payload).not.toBe(directRetirement[record].payload);
+  }
+
+  for (const source of [
+    { ...moduleReuse.source, owner: tddTest.owner },
+    { ...moduleReuse.source, checkout: { ...checkout, executable: "true" } },
+    { ...moduleReuse.source, checkout: { ...checkout, unexpected: true } },
+  ]) {
+    const invalid = { ...state, generation: { ...generation, reuses: [{ ...moduleReuse, source }] } };
+    expect(OwnerState.renderState({ state: invalid as unknown as State, format: "json" }))
+      .toMatchObject({ ok: false, code: "USAGE_ERROR", details: { effect: "none" } });
+  }
+  for (const entry of [
+    { ...directRetirement, owner: moduleTest.owner },
+    { ...legacyRetirement, receiptRecord: { ...legacyRetirement.receiptRecord, id: legacyRetirement.delivery.id } },
+    { ...legacyRetirement, deliveryRecord: { ...legacyRetirement.deliveryRecord, payload: new Uint8Array([1, 2, 3]) } },
+  ]) {
+    expect(OwnerState.renderState({ state: { ...state, generation: { ...generation, inheritedRetirements: [entry] } }, format: "json" }))
+      .toMatchObject({ ok: false, code: "USAGE_ERROR", details: { effect: "none" } });
+  }
+}
+
 describe("unit_state_api", () => {
   it("renders the complete actual State deterministically without filesystem reads or shared containers", { timeout: 120_000 }, async () => {
     await nativeStateFixture(async ({ root, project }) => {
@@ -146,6 +247,8 @@ describe("unit_state_api", () => {
       expect(result.state.version).not.toBe(actual.version);
       expect(result.state.generation).not.toBe(actual.generation);
       expect(result.state.acceptance).not.toBe(actual.acceptance);
+      if (actual.generation === null) throw new Error("Missing generation records for the new version");
+      expectGenerationHistoryPreserved(actual, actual.generation);
       expect(snapshot(root)).toEqual(before);
     });
   });

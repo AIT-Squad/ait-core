@@ -507,42 +507,73 @@ function stateGenerationVersion(value: unknown, version: string): boolean {
   return stateInput(value, ["kind", "id"]) && value.kind === "version" && value.id === version;
 }
 
+function stateDelivery(entry: unknown, version: string): entry is Record<string, unknown> & { id: string } {
+  return stateInput(entry,
+    ["id", "version", ...STATE_OWNER_KEYS, "target", "sourceRevision", "contextSha256", "artifactAction", "beforeArtifactSha256", "createdAt", "active", "beforeRestoreRef", "retirementSource"],
+    ["id", "version", "target", "sourceRevision", "contextSha256", "artifactAction", "beforeArtifactSha256", "createdAt", "active", "beforeRestoreRef"]) &&
+    stateText(entry.id) && stateArtifactIdentity(entry) && stateGenerationVersion(entry.version, version) &&
+    [entry.createdAt, entry.beforeRestoreRef].every(stateText) && [entry.sourceRevision, entry.contextSha256].every(stateHash) &&
+    ["write", "delete"].includes(entry.artifactAction as string) &&
+    (entry.beforeArtifactSha256 === null || stateHash(entry.beforeArtifactSha256)) && typeof entry.active === "boolean" &&
+    stateRetirementSource(entry);
+}
+
+function stateReceipt(entry: unknown, version: string, deliveries: ReadonlyMap<string, Record<string, unknown>>):
+  entry is Record<string, unknown> & { id: string } {
+  if (!stateInput(entry,
+      ["id", "deliveryId", "version", ...STATE_OWNER_KEYS, "target", "artifactSha256", "beforeArtifactSha256", "createdAt", "active", "artifactAction", "artifactState", "retirementSource"],
+      ["id", "deliveryId", "version", "target", "createdAt", "active", "artifactAction"]) ||
+      !stateText(entry.deliveryId) || !stateText(entry.id) || !stateText(entry.createdAt) ||
+      !stateArtifactIdentity(entry) || !stateGenerationVersion(entry.version, version) || typeof entry.active !== "boolean") return false;
+  const delivery = deliveries.get(entry.deliveryId);
+  return delivery !== undefined && [...STATE_OWNER_KEYS, "target", "artifactAction"].every((key) => delivery[key] === entry[key]) &&
+    (entry.artifactAction === "write" && stateHash(entry.artifactSha256) && entry.beforeArtifactSha256 === undefined && entry.artifactState === undefined ||
+      entry.artifactAction === "delete" && stateHash(entry.beforeArtifactSha256) && entry.artifactState === "absent" && entry.artifactSha256 === undefined) &&
+    stateRetirementSource(entry);
+}
+
+function stateInheritedRetirement(entry: unknown, version: string): boolean {
+  if (!stateInput(entry, ["sliceId", "owner", "tdd", "target", "sourceVersion", "delivery", "receipt", "deliveryRecord", "receiptRecord"]) ||
+      !stateText(entry.sliceId) || entry.sliceId.length === 0 || !stateText(entry.owner) || entry.owner.length === 0 ||
+      !stateProjectPath(entry.tdd) || !entry.tdd.endsWith(".md") || !stateProjectPath(entry.target) ||
+      !stateVersion(entry.sourceVersion) || entry.sourceVersion === version || !stateDelivery(entry.delivery, entry.sourceVersion)) return false;
+  const delivery = entry.delivery;
+  return delivery.artifactAction === "delete" && delivery.active === true && delivery.target === entry.target &&
+    (delivery.owner === undefined || delivery.owner === entry.owner) && (delivery.ownerFile ?? delivery.tdd) === entry.tdd &&
+    stateReceipt(entry.receipt, entry.sourceVersion, new Map([[delivery.id, delivery]])) && entry.receipt.active === true &&
+    entry.receipt.beforeArtifactSha256 === delivery.beforeArtifactSha256 &&
+    stateLedgerRecord(entry.deliveryRecord, "generation", entry.sourceVersion) && entry.deliveryRecord.id === delivery.id &&
+    stateLedgerRecord(entry.receiptRecord, "generation", entry.sourceVersion) && entry.receiptRecord.id === entry.receipt.id;
+}
+
+function stateCheckout(value: unknown): boolean {
+  const objectId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
+  return stateInput(value, ["commit", "blob", "executable"]) &&
+    stateText(value.commit) && objectId.test(value.commit) && stateText(value.blob) &&
+    value.blob.length === value.commit.length && objectId.test(value.blob) && typeof value.executable === "boolean";
+}
+
 function stateGenerationRecords(value: unknown, version: string): boolean {
-  if (!stateInput(value, ["deliveries", "receipts", "reuses", "check", "ledger"]) ||
+  if (!stateInput(value, ["deliveries", "receipts", "reuses", "check", "ledger", "inheritedRetirements"],
+        ["deliveries", "receipts", "reuses", "check", "ledger"]) ||
     !stateCheck(value.check) || !stateLedger(value.ledger, version, "generation")) return false;
   const deliveries = new Map<string, Record<string, unknown>>();
   return stateList(value.deliveries, (entry) => {
-    if (!stateInput(entry,
-      ["id", "version", ...STATE_OWNER_KEYS, "target", "sourceRevision", "contextSha256", "artifactAction", "beforeArtifactSha256", "createdAt", "active", "beforeRestoreRef", "retirementSource"],
-      ["id", "version", "target", "sourceRevision", "contextSha256", "artifactAction", "beforeArtifactSha256", "createdAt", "active", "beforeRestoreRef"]) ||
-      !stateText(entry.id) || deliveries.has(entry.id) || !stateArtifactIdentity(entry) || !stateGenerationVersion(entry.version, version) ||
-      ![entry.createdAt, entry.beforeRestoreRef].every(stateText) || ![entry.sourceRevision, entry.contextSha256].every(stateHash) ||
-      !["write", "delete"].includes(entry.artifactAction as string) ||
-      (entry.beforeArtifactSha256 !== null && !stateHash(entry.beforeArtifactSha256)) || typeof entry.active !== "boolean" ||
-      !stateRetirementSource(entry)) return false;
+    if (!stateDelivery(entry, version) || deliveries.has(entry.id)) return false;
     deliveries.set(entry.id, entry);
     return true;
-  }) && stateList(value.receipts, (entry) => {
-    if (!stateInput(entry,
-      ["id", "deliveryId", "version", ...STATE_OWNER_KEYS, "target", "artifactSha256", "beforeArtifactSha256", "createdAt", "active", "artifactAction", "artifactState", "retirementSource"],
-      ["id", "deliveryId", "version", "target", "createdAt", "active", "artifactAction"]) ||
-      !stateText(entry.deliveryId) || ![entry.id, entry.createdAt].every(stateText) ||
-      !stateArtifactIdentity(entry) || !stateGenerationVersion(entry.version, version) || typeof entry.active !== "boolean") return false;
-    const delivery = deliveries.get(entry.deliveryId);
-    return delivery !== undefined && [...STATE_OWNER_KEYS, "target", "artifactAction"].every((key) => delivery[key] === entry[key]) &&
-      (entry.artifactAction === "write" && stateHash(entry.artifactSha256) && entry.beforeArtifactSha256 === undefined && entry.artifactState === undefined ||
-        entry.artifactAction === "delete" && stateHash(entry.beforeArtifactSha256) && entry.artifactState === "absent" && entry.artifactSha256 === undefined) &&
-      stateRetirementSource(entry);
-  }) && stateList(value.reuses, (entry) => stateInput(entry,
+  }) && stateList(value.receipts, (entry) => stateReceipt(entry, version, deliveries)) && stateList(value.reuses, (entry) => stateInput(entry,
     ["id", "version", ...STATE_OWNER_KEYS, "target", "sourcePath", "baselineFingerprint", "originFingerprint", "beforeSha256", "artifactSha256", "designFingerprint", "createdAt", "active", "source"],
     ["id", "version", "target", "sourcePath", "baselineFingerprint", "originFingerprint", "beforeSha256", "artifactSha256", "designFingerprint", "createdAt", "active"]) &&
     [entry.id, entry.createdAt].every(stateText) && stateArtifactIdentity(entry) && stateProjectPath(entry.sourcePath) && entry.version === version &&
     [entry.baselineFingerprint, entry.originFingerprint, entry.beforeSha256, entry.artifactSha256, entry.designFingerprint].every(stateHash) && typeof entry.active === "boolean" &&
     (entry.source === undefined || stateInput(entry.source,
-      ["version", ...STATE_OWNER_KEYS, "target", "designFingerprint", "artifactFingerprint"],
+      ["version", ...STATE_OWNER_KEYS, "target", "designFingerprint", "artifactFingerprint", "checkout"],
       ["version", "target", "designFingerprint", "artifactFingerprint"]) &&
       stateVersion(entry.source.version) && stateArtifactIdentity(entry.source) &&
-      [entry.source.designFingerprint, entry.source.artifactFingerprint].every(stateHash)));
+      [entry.source.designFingerprint, entry.source.artifactFingerprint].every(stateHash) &&
+      (entry.source.checkout === undefined || stateCheckout(entry.source.checkout)))) &&
+    (value.inheritedRetirements === undefined || stateList(value.inheritedRetirements, (entry) => stateInheritedRetirement(entry, version)));
 }
 
 function stateRetirementSource(entry: Record<string, unknown>): boolean {
