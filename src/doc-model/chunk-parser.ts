@@ -546,6 +546,429 @@ export function readNamedContractSections(content: string): Protocol.Result<Name
   return { ok: true, data: sections };
 }
 
+/** A declared contract and the exact UTF-8 range in which it appears. */
+export interface ContractOccurrence extends NamedContractSection {
+  kind: "signature" | "type" | "command";
+  aliases: string[];
+}
+
+/** A complete heading section, including subheadings, for byte sharing. */
+export interface ContractMarkdownSection {
+  kind: "section";
+  title: string;
+  level: number;
+  startByte: number;
+  endByte: number;
+}
+
+type ContractIdentity = Pick<ContractOccurrence, "kind" | "symbol" | "aliases">;
+type ContractName = Pick<ContractIdentity, "symbol" | "aliases">;
+const QUALIFIED_CONTRACT_NAME = `${CONTRACT_IDENTIFIER}(?:[.]${CONTRACT_IDENTIFIER})*`;
+const CONTRACT_NAME = new RegExp(`^${QUALIFIED_CONTRACT_NAME}(?:<[^<>]+>)?$`, "u");
+const FUNCTION_NAME = new RegExp(
+  `^(?:(?:export[ \t]+)?(?:declare[ \t]+)?(?:async[ \t]+)?function[ \t]+)?(${QUALIFIED_CONTRACT_NAME})[ \t]*`,
+  "u",
+);
+const TYPE_DEFINITION = new RegExp(
+  `^(?:export[ \t]+)?(?:declare[ \t]+)?(type|interface|enum|class|namespace)[ \t]+(${QUALIFIED_CONTRACT_NAME})[ \t]*`,
+  "u",
+);
+const USAGE_LABEL = /^(?:CLI[ \t]*(?:用法|命令)|命令(?:路径|用法|签名)|Command(?: path| usage)?|Usage)$/iu;
+const EXAMPLE_LABEL = /^(?:(?:示例|样例|例子)|.*(?:示例|样例|例子)(?:[ :：]|$)|(?:Node[ \t]+|CLI[ \t]+)?(?:Examples?|Samples?|Usage)(?:[ :：]|$))/iu;
+const DECLARATION_LABEL = /^(?:完整(?:类型)?声明|完整签名|(?:接口|包内|类型|函数)声明|(?:函数|调用)签名|调用|声明|签名|Declaration|Signature)$/iu;
+const OVERLOAD_LABEL = /^(?:(?:Node|TypeScript)[ \t]+)?(?:(?:返回|调用|签名)重载|重载|Overloads?)$/iu;
+const IDENTITY_COLUMN = /^(?:类型身份|函数身份|接口身份|契约身份|调用名|(?:限定)?名称|Type(?: identity)?|Symbol|Name)$/iu;
+const ALIAS_COLUMN = /^(?:别名|显式别名|Alias(?:es)?)$/iu;
+
+interface ContractCodeSpan {
+  start: number;
+  end: number;
+  contentStart: number;
+  text: string;
+}
+
+function contractCodeSpans(text: string): ContractCodeSpan[] {
+  const runs = [...text.matchAll(/`+/g)];
+  const endings = new Map<number, number>();
+  const nextRun: (number | undefined)[] = [];
+  for (let index = runs.length - 1; index >= 0; index -= 1) {
+    const width = runs[index]![0].length;
+    nextRun[index] = endings.get(width);
+    endings.set(width, index);
+  }
+  const spans: ContractCodeSpan[] = [];
+  for (let index = 0; index < runs.length; index += 1) {
+    const opening = runs[index]!;
+    const start = opening.index;
+    const closingIndex = nextRun[index];
+    if (closingIndex === undefined || isMarkdownEscaped(text, start)) continue;
+    const closing = runs[closingIndex]!;
+    const code = text.slice(start + opening[0].length, closing.index).trimStart();
+    spans.push({ start, end: closing.index + closing[0].length,
+      contentStart: closing.index - code.length, text: code.trimEnd() });
+    index = closingIndex;
+  }
+  return spans;
+}
+
+function isMarkdownEscaped(text: string, index: number): boolean {
+  let backslashes = 0;
+  while (text[index - backslashes - 1] === "\\") backslashes += 1;
+  return backslashes % 2 !== 0;
+}
+
+interface ContractCell {
+  start: number;
+  text: string;
+}
+
+function contractTableCells(text: string): ContractCell[] | null {
+  const trimmed = text.trimEnd();
+  const opening = /^ {0,3}\|/.exec(trimmed);
+  if (opening === null && !trimmed.includes("|")) return null;
+  const spans = contractCodeSpans(trimmed);
+  const cells: ContractCell[] = [];
+  let start = opening?.[0].length ?? 0;
+  let spanIndex = 0;
+  const addCell = (end: number): void => {
+    const cell = trimmed.slice(start, end).trimStart();
+    const offset = end - start - cell.length;
+    cells.push({ start: start + offset, text: cell.trimEnd() });
+  };
+  for (let index = start; index < trimmed.length; index += 1) {
+    const span = spans[spanIndex];
+    if (span !== undefined && index === span.start) {
+      index = span.end - 1;
+      spanIndex += 1;
+    } else if (trimmed[index] === "|" && !isMarkdownEscaped(trimmed, index)) {
+      addCell(index);
+      start = index + 1;
+    }
+  }
+  if (start < trimmed.length) addCell(trimmed.length);
+  return cells.length < 2 ? null : cells;
+}
+
+function contractLabel(text: string): string {
+  return text.replace(/^\*\*(.*?)\*\*$|^`([^`]+)`$/u, "$1$2").trim();
+}
+
+function contractAliases(value: string): string[] | null {
+  const raw = value.trim().replace(/^(?:显式)?别名\s*[:：]\s*|^alias(?:es)?\s*:\s*/iu, "");
+  const aliases = raw.split(/[、,，]/u).map((alias) => contractLabel(alias.trim()));
+  return aliases.every((alias) => CONTRACT_NAME.test(alias)) ? [...new Set(aliases)] : null;
+}
+
+/** Separate an optional parenthetical alias list from a whole Markdown name/call. */
+function contractNameParts(value: string): { text: string; aliases: string[] } | null {
+  const spans = contractCodeSpans(value);
+  const first = spans[0];
+  if (first?.start === 0) {
+    const suffix = value.slice(first.end).trim();
+    if (suffix === "") return { text: first.text, aliases: [] };
+    const group = /^(?:\((.*)\)|（(.*)）)$/u.exec(suffix);
+    const aliases = group === null ? null : contractAliases(group[1] ?? group[2] ?? "");
+    return aliases === null ? null : { text: first.text, aliases };
+  }
+  const group = /^(.+?)\s*(?:\(([^()]*)\)|（([^（）]*)）)$/u.exec(value);
+  if (group !== null && CONTRACT_NAME.test(group[1]!)) {
+    const aliases = contractAliases(group[2] ?? group[3] ?? "");
+    if (aliases !== null) return { text: group[1]!, aliases };
+  }
+  return { text: value, aliases: [] };
+}
+
+function contractNameRoot(name: string): string {
+  const generic = name.indexOf("<");
+  return generic < 0 ? name : name.slice(0, generic);
+}
+
+function sameContractName(left: string, right: string): boolean {
+  const a = contractNameRoot(left);
+  const b = contractNameRoot(right);
+  return a === b || (!a.includes(".") && b.endsWith(`.${a}`)) || (!b.includes(".") && a.endsWith(`.${b}`));
+}
+
+const TYPE_BRACKETS = new Map([["(", ")"], ["[", "]"], ["{", "}"], ["<", ">"]]);
+
+/** Find top-level syntax without mistaking a nested type, literal or arrow for it. */
+function topLevelContractTokens(text: string, separator: string): number[] | null {
+  const closing: string[] = [];
+  const positions: number[] = [];
+  let quote: string | undefined;
+  for (let index = 0; index < text.length; index += 1) {
+    const character = text[index]!;
+    if (quote !== undefined) {
+      if (character === "\\") index += 1;
+      else if (character === quote) quote = undefined;
+      continue;
+    }
+    if (character === "'" || character === '"' || character === "`") {
+      quote = character;
+      continue;
+    }
+    if (character === "=" && text[index + 1] === ">") {
+      index += 1;
+      continue;
+    }
+    if (closing.length === 0 && character === separator) positions.push(index);
+    const match = TYPE_BRACKETS.get(character);
+    if (match !== undefined) closing.push(match);
+    else if (")]}>".includes(character)) {
+      if (closing.pop() !== character) return null;
+    }
+  }
+  return closing.length === 0 && quote === undefined ? positions : null;
+}
+
+function declaredContractIdentity(value: string): Omit<ContractIdentity, "aliases"> | null {
+  const type = TYPE_DEFINITION.exec(value);
+  if (type !== null) {
+    const tail = value.slice(type[0].length);
+    const separator = type[1] === "type" ? "=" : "{";
+    const index = topLevelContractTokens(tail, separator)?.[0];
+    if (index !== undefined && (separator !== "=" || tail.slice(index + 1).replace(/;$/, "").trim() !== "")) {
+      return { kind: "type", symbol: type[2]! };
+    }
+    return null;
+  }
+  const call = FUNCTION_NAME.exec(value);
+  if (call === null) return null;
+  const tail = value.slice(call[0].length);
+  if (!/^[<(]/.test(tail)) return null;
+  const returnColon = topLevelContractTokens(tail, ":")?.[0];
+  const parameters = returnColon === undefined ? "" : tail.slice(0, returnColon).trimEnd();
+  if (returnColon === undefined || !parameters.endsWith(")") || topLevelContractTokens(parameters, "(")?.length !== 1) return null;
+  const result = tail.slice(returnColon + 1).replace(/;$/, "").trim();
+  if (result === "" || topLevelContractTokens(result, ";")?.length !== 0) return null;
+  // An object return type can start the annotation or follow a type operator.
+  // A block after a completed return type is a function implementation.
+  const braces = topLevelContractTokens(result, "{");
+  if (braces?.some((index) => index !== 0 && !/(?:[&|?:]|=>|\bis)\s*$/u.test(result.slice(0, index)))) return null;
+  return { kind: "signature", symbol: call[1]! };
+}
+
+function fixedCommandPath(value: string, commandContext: boolean, declaredPath?: string): string | null {
+  const words = value.trim().replace(/^\$[ \t]+/u, "").split(/[ \t]+/u);
+  const program = /^ait(?:\.cmd|\.exe)?$/iu.test(words[0] ?? "");
+  if (program) words.shift();
+  if (declaredPath !== undefined && declaredPath.split(" ").every((word, index) => word === words[index])) {
+    return declaredPath;
+  }
+  const start = words.findIndex((word) => !/^[a-z][a-z0-9_-]*$/u.test(word));
+  const path = start === -1 ? words : words.slice(0, start);
+  if (path.length === 0 || (!program && !commandContext)) return null;
+  if (start !== -1 && !/^(?:[<\["'{]|-{1,2}[a-z])/u.test(words[start]!)) return null;
+  return path.join(" ");
+}
+
+function occurrence(identity: ContractIdentity, line: RawMarkdownLine): ContractOccurrence {
+  return { ...identity, startByte: line.startByte, endByte: line.endByte };
+}
+
+interface ContractTableRow {
+  cells: ContractCell[];
+  line: RawMarkdownLine;
+}
+
+interface OccurrenceHeading {
+  line: RawMarkdownLine;
+  name: ContractName | null;
+  direct: ContractOccurrence | null;
+  fixedCommand: boolean;
+}
+
+function declarationSpans(text: string): (ContractCodeSpan & { declaration: Omit<ContractIdentity, "aliases"> })[] {
+  const spans = contractCodeSpans(text);
+  const candidates = spans.length > 0 ? spans : [{ start: 0, end: text.length, contentStart: 0, text }];
+  return candidates.flatMap((span) => {
+    const code = span.text;
+    const separators = topLevelContractTokens(code, ";");
+    if (separators === null) return [];
+    let offset = 0;
+    const results: (ContractCodeSpan & { declaration: Omit<ContractIdentity, "aliases"> })[] = [];
+    for (const end of [...separators, code.length]) {
+      const part = code.slice(offset, end).trimStart();
+      const declaration = declaredContractIdentity(part.trimEnd().replace(/\\\|/gu, "|"));
+      if (declaration !== null) {
+        const start = span.contentStart + end - part.length;
+        results.push({ start, end: span.contentStart + Math.min(end + 1, code.length),
+          contentStart: start, text: part, declaration });
+      }
+      offset = end + 1;
+    }
+    return results.length === 1 ? [{ ...span, declaration: results[0]!.declaration }] : results;
+  });
+}
+
+function rowContracts(row: ContractTableRow, column: number, name: ContractName | null,
+  command: boolean, declaredPath?: string): ContractOccurrence[] {
+  const { line, cells } = row;
+  const cell = cells[column]!;
+  if (command) {
+    const spans = contractCodeSpans(cell.text);
+    return (spans.length > 0 ? spans : [{ start: 0, end: cell.text.length, text: cell.text }]).flatMap((span) => {
+      const symbol = fixedCommandPath(span.text, true, declaredPath);
+      if (symbol === null) return [];
+      const contract = occurrence({ kind: "command", symbol, aliases: [] }, line);
+      return [spans.length > 1 ? contractCellRange(contract, line, cell, span) : contract];
+    });
+  }
+  const declarations = declarationSpans(cell.text);
+  return declarations.flatMap((span) => {
+    const { symbol, kind } = span.declaration;
+    if (name !== null && ![name.symbol, ...name.aliases].some((alias) => sameContractName(alias, symbol))) return [];
+    const contract = occurrence({ kind, symbol: name?.symbol ?? symbol, aliases: name?.aliases ?? [] }, line);
+    return [declarations.length > 1 ? contractCellRange(contract, line, cell, span) : contract];
+  });
+}
+
+function contractCellRange(contract: ContractOccurrence, line: RawMarkdownLine,
+  cell: ContractCell, span: Pick<ContractCodeSpan, "start" | "end">): ContractOccurrence {
+  return { ...contract,
+    startByte: line.startByte + Buffer.byteLength(line.text.slice(0, cell.start + span.start), "utf8"),
+    endByte: line.startByte + Buffer.byteLength(line.text.slice(0, cell.start + span.end), "utf8") };
+}
+
+function declarationTableOccurrences(rows: ContractTableRow[], heading: OccurrenceHeading | null): ContractOccurrence[] {
+  const columns = rows[0]?.cells.map(({ text }) => contractLabel(text));
+  if (columns === undefined || rows[1]?.cells.length !== columns.length ||
+      !rows[1].cells.every(({ text }) => /^:?-{3,}:?$/.test(text))) return [];
+  const identityColumn = columns.findIndex((column) => IDENTITY_COLUMN.test(column));
+  const declarationColumn = columns.findIndex((column) => DECLARATION_LABEL.test(column));
+  const aliasColumn = columns.findIndex((column) => ALIAS_COLUMN.test(column));
+  const keyValue = columns.length === 2 && /^(?:项目|项目项|Item|Field)$/iu.test(columns[0]!);
+  if (!keyValue && (identityColumn < 0 || declarationColumn < 0)) return [];
+  const dataRows = rows.slice(2);
+  const pathRow = dataRows.find(({ cells }) => cells.length === columns.length && /^(?:命令路径|Command path)$/iu.test(contractLabel(cells[0]!.text)));
+  const pathText = pathRow === undefined ? null : contractNameParts(pathRow.cells[1]!.text);
+  const declaredPath = heading?.direct?.kind === "command" ? heading.direct.symbol
+    : pathText === null ? undefined : fixedCommandPath(pathText.text, true) ?? undefined;
+  return dataRows.flatMap((row) => {
+    if (row.cells.length !== columns.length) return [];
+    if (keyValue) {
+      const label = contractLabel(row.cells[0]!.text);
+      if (USAGE_LABEL.test(label)) return rowContracts(row, 1, null, true, declaredPath);
+      return DECLARATION_LABEL.test(label) || OVERLOAD_LABEL.test(label) ? rowContracts(row, 1, heading?.name ?? null, false) : [];
+    }
+    const name = contractNameParts(row.cells[identityColumn]!.text);
+    if (name === null || !CONTRACT_NAME.test(name.text)) return [];
+    const aliasText = row.cells[aliasColumn]?.text;
+    const columnAliases = aliasText === undefined || aliasText === "" ? [] : contractAliases(aliasText);
+    if (columnAliases === null) return [];
+    return rowContracts(row, declarationColumn, { symbol: name.text,
+      aliases: [...new Set([...name.aliases, ...columnAliases])].filter((alias) => alias !== name.text) }, false);
+  });
+}
+
+export function readContractOccurrences(content: string): Protocol.Result<ContractOccurrence[]>;
+export function readContractOccurrences(content: string, options: { includeSections: true }):
+  Protocol.Result<(ContractOccurrence | ContractMarkdownSection)[]>;
+/** Read declarations and, when requested, complete Markdown sections for byte sharing. */
+export function readContractOccurrences(content: string, options?: { includeSections: true }):
+  Protocol.Result<(ContractOccurrence | ContractMarkdownSection)[]> {
+  if (typeof content !== "string") {
+    return parserFailure("USAGE_ERROR", "Contract content must be a string.", { field: "content" });
+  }
+  const invalidSurrogate = findUnpairedSurrogate(content);
+  if (invalidSurrogate !== null) {
+    return parserFailure("SPEC_INVALID", "Contract content contains an unpaired UTF-16 surrogate.", {
+      field: "content", line: invalidSurrogate.line, issueCode: "SPEC_UTF8_INVALID",
+    });
+  }
+
+  const endOfContent = Buffer.byteLength(content, "utf8");
+  const results: (ContractOccurrence | ContractMarkdownSection)[] = [];
+  const openHeadings: { level: number; excluded: boolean; commands: boolean; section?: ContractMarkdownSection }[] = [];
+  const markdown: MarkdownScanState = { fence: null };
+  let heading: OccurrenceHeading | null = null;
+  let contracts: ContractOccurrence[] = [];
+  let rows: ContractTableRow[] = [];
+  let inComment = false;
+
+  function finishTable(): void {
+    if (rows.length !== 0) {
+      for (const contract of declarationTableOccurrences(rows, heading)) contracts.push(contract);
+      rows = [];
+    }
+  }
+
+  function finishHeading(endByte: number): void {
+    finishTable();
+    const direct = heading?.direct;
+    const name = heading?.name;
+    if (heading !== null && (direct != null || name != null)) {
+      const matching = contracts.findIndex((contract) => contract.kind === "command"
+        ? heading?.fixedCommand === true && contract.symbol === direct?.symbol
+        : direct == null && name != null && sameContractName(contract.symbol, name.symbol));
+      const declaration = direct ?? contracts[matching];
+      if (declaration !== undefined) {
+        results.push({ ...declaration, startByte: heading.line.startByte, endByte });
+        if (matching >= 0) contracts.splice(matching, 1);
+      }
+    }
+    for (const contract of contracts) results.push(contract);
+    contracts = [];
+  }
+
+  for (const line of scanRawMarkdownLines(content)) {
+    if (inComment) {
+      if (line.text.includes("-->")) inComment = false;
+      continue;
+    }
+    const { active, heading: markdownHeading } = classifyMarkdownLine(line.text, markdown);
+    const chunkId = active ? parseIdComment(line.text) : null;
+    const boundary = markdownHeading?.level ?? (chunkId !== null && isLegalChunkId(chunkId) ? 0 : undefined);
+    if (boundary !== undefined) {
+      finishHeading(line.startByte);
+      heading = null;
+      while (openHeadings.at(-1) !== undefined && openHeadings.at(-1)!.level >= boundary) {
+        const section = openHeadings.pop()?.section;
+        if (section !== undefined) section.endByte = line.startByte;
+      }
+      if (markdownHeading === null) continue;
+      const { title, level } = markdownHeading;
+      const parent = openHeadings.at(-1);
+      const excluded = parent?.excluded === true || (!title.startsWith("`") && EXAMPLE_LABEL.test(title));
+      const commands = parent?.commands === true || /^(?:CLI\b.*|.*(?:命令|子命令)|.*\b(?:sub)?commands?)$/iu.test(title);
+
+      const section = options?.includeSections === true && title !== ""
+        ? { kind: "section" as const, title, level, startByte: line.startByte, endByte: endOfContent } : undefined;
+      if (section !== undefined) results.push(section);
+      openHeadings.push({ level, excluded, commands, ...(section === undefined ? {} : { section }) });
+      const parts = !excluded && title.startsWith("`") ? contractNameParts(title) : null;
+      if (parts !== null) {
+        const identity = declaredContractIdentity(parts.text);
+        const subcommands = /^[a-z][a-z0-9_-]*[ \t]+[a-z][a-z0-9_-]*(?=[ \t]|$)/u.test(parts.text);
+        const command = fixedCommandPath(parts.text, commands || subcommands);
+        const name = CONTRACT_NAME.test(parts.text) ? { symbol: parts.text, aliases: parts.aliases } :
+          identity === null ? null : { symbol: identity.symbol, aliases: parts.aliases };
+        const direct = identity !== null ? occurrence({ ...identity, aliases: parts.aliases }, line) :
+          command !== null ? occurrence({ kind: "command", symbol: command, aliases: parts.aliases }, line) : null;
+        const withoutProgram = parts.text.replace(/^ait(?:\.cmd|\.exe)?[ \t]+/iu, "").replace(/[ \t]+/gu, " ");
+        heading = { line, name, direct, fixedCommand: command !== null && command === withoutProgram };
+      }
+      continue;
+    }
+    if (active && /^ {0,3}<!--/.test(line.text) && !line.text.includes("-->")) inComment = true;
+    const excluded = openHeadings.at(-1)?.excluded === true;
+    const cells = active && !excluded ? contractTableCells(line.text) : null;
+    if (cells !== null) {
+      rows.push({ cells, line });
+      continue;
+    }
+    finishTable();
+    if (!active || excluded) continue;
+    const text = line.text.trim().replace(/^[-*+][ \t]+/, "");
+    const direct = contractNameParts(text);
+    if (direct === null) continue;
+    const declaration = declaredContractIdentity(direct.text.replace(/\\\|/gu, "|"));
+    if (declaration !== null) contracts.push(occurrence({ ...declaration, aliases: direct.aliases }, line));
+  }
+  finishHeading(endOfContent);
+  return { ok: true, data: results };
+}
+
 function sameVersionRef(left: Protocol.VersionRef, right: Protocol.VersionRef): boolean {
   return left.kind === right.kind
     && (left.kind === "baseline" || left.id === (right as { kind: "version"; id: string }).id);

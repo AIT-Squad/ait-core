@@ -73,6 +73,7 @@ import {
   type Scope,
 } from "./codegen.js";
 import {
+  contractOwnershipSources,
   projectHistoricalSpecChange,
   proposeSpecChange,
   readMigrationArtifactSelection,
@@ -6964,6 +6965,30 @@ async function readIndexedAcceptedSource(input: {
     selection.data, sources, scope.file, changes);
 }
 
+/** Read only contract sources that the selected mutation did not already capture. */
+async function readIndexedContractProviders(before: IndexedView, changes: Specs.ChangeSet,
+  locations: ReadonlyMap<Protocol.ChunkId, Protocol.SpecFile>,
+): Protocol.AsyncResult<IndexedView> {
+  const providers = contractOwnershipSources({ before, changes });
+  if (!providers.ok) return providers;
+  const loaded = new Set(before.documents.map(({ file }) => file));
+  const ids = providers.data.filter((id) => {
+    const file = locations.get(id);
+    return file === undefined || !loaded.has(file);
+  });
+  if (ids.length === 0) return lifecycleSuccess(before);
+  const extra = await readMutationSnapshot({ project: before.project, version: before.version,
+    scope: { files: [], ids }, expectedMutationRevision: before.mutationRevision });
+  if (!extra.ok) return extra;
+  const physical = new Set(before.physical.map(({ path }) => path));
+  return lifecycleSuccess({ ...before,
+    documents: [...before.documents, ...extra.data.documents],
+    origins: [...before.origins, ...extra.data.origins],
+    physical: [...before.physical, ...extra.data.physical.filter(({ path }) => !physical.has(path))],
+    scope: { files: before.scope.files, ids: sortedUniqueStrings([...before.scope.ids, ...ids]) },
+  });
+}
+
 async function applyIndexedLayerDecision(input: CheckedLayerDecision, context: IndexedLayerCommandContext): Protocol.AsyncResult<Applied> {
   const { token, layer, project, changes } = input;
   const { version, scope } = token;
@@ -7031,8 +7056,7 @@ async function applyIndexedLayerDecision(input: CheckedLayerDecision, context: I
     expectedMutationRevision: selected.mutationRevision }) : lifecycleSuccess(selected);
   if (!captured.ok) return captured.code === "STALE_INPUT"
     ? lifecycleFailure("CONTEXT_TOKEN_STALE", "The selected specification sources changed after discussion") : captured;
-  const before = captured.data;
-  const beforeFacts = missing ? indexedLayerFacts(before) : context.facts;
+  let beforeFacts = missing ? indexedLayerFacts(captured.data) : context.facts;
   const scoped = validateLayerChangeScope({ current: beforeFacts, changes, layer, scope });
   if (!scoped.ok) return scoped;
   const moduleTest = downstream.data?.moduleTest;
@@ -7067,6 +7091,14 @@ async function applyIndexedLayerDecision(input: CheckedLayerDecision, context: I
       chunk: removed, field: "changes.graph.nodes.remove",
     });
   }
+  const ordinary = isOrdinaryScope(beforeFacts, scope);
+  const prepared = ordinary && layer !== "prd"
+    ? await readIndexedContractProviders(captured.data, changes, locations) : lifecycleSuccess(captured.data);
+  if (!prepared.ok) return prepared.code === "STALE_INPUT"
+    ? lifecycleFailure("CONTEXT_TOKEN_STALE", "The selected specification sources changed after discussion", { file: scope.file })
+    : prepared;
+  const before = prepared.data;
+  if (before !== captured.data) beforeFacts = indexedLayerFacts(before);
   const required = token.downstream?.ready ?? before.graph.nodes.filter(({ file, id }) => file === scope.file &&
     (before.business.migration === undefined || submitted.has(id))).map(({ id }) => id).sort(compareLifecycleText);
   const proposal = proposeSpecChange({ before, changes, validation: validationInput(before, layer, required) });
@@ -7088,7 +7120,6 @@ async function applyIndexedLayerDecision(input: CheckedLayerDecision, context: I
   let impact: LayerTransitionImpact = { affected: [] };
   const excluded = new Set<Protocol.ChunkId>();
   let evidenceWrites: Foundation.WriteSet[] = [];
-  const ordinary = isOrdinaryScope(beforeFacts, scope);
   if (batch !== null) {
     if (!ordinary) {
       const tddWrite = writesDirectMigrationTdd(beforeFacts, afterFacts, scope);

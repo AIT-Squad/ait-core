@@ -620,6 +620,89 @@ describe("unit_context_delivery | ordinary complete delivery", () => {
     expectNoOrchestration(file);
   }, 120_000);
 
+  it("revalidates the provider definition omitted from the model input before publishing", async () => {
+    const { cwd, docs, project, version, snapshot, implementation, unit, providers } =
+      await confirmedDeliveryFixture({ verifyProviderDefinition: true });
+    const provider = providers[0];
+    const exported = snapshot.interfaceExports.find(({ boundary, symbol }) => boundary === provider && symbol === "formatAmount");
+    const definition = snapshot.chunks.find(({ id }) => id === exported?.definition);
+    if (definition === undefined) throw new Error("Expected a registered provider definition");
+    const definitionPath = path.join(docs, "versions", version.id, definition.file);
+    const definitionBytes = fs.readFileSync(definitionPath);
+    const alteredDefinition = Buffer.from(definitionBytes.toString("utf8").replace("Format amount", "Alter amount"), "utf8");
+    expect(alteredDefinition).not.toEqual(definitionBytes);
+    for (const artifact of [implementation, unit]) {
+      const target = path.join(cwd, artifact.target);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, artifact.before);
+    }
+
+    const selection = { project, owner: unit.owner, contentMode: "model", output: "file" } as const;
+    const publishedModel = e3Data(await prepareGeneration(selection), "publish the model input with the verified provider");
+    if (publishedModel.mode !== "prepare" || publishedModel.delivery.output !== "file") {
+      throw new Error("Expected an external model file");
+    }
+    const { delivery } = publishedModel;
+    trackDirectory(path.dirname(delivery.path));
+    const bytes = fs.readFileSync(delivery.path);
+    expect(delivery).toMatchObject({ bytes: bytes.length, sha256: sha256(bytes) });
+    const model = JSON.parse(bytes.toString("utf8")) as GenerationModelInput;
+    expect(model.mode).toBe("model-input");
+    const modelBytes = Buffer.from(model.text, "utf8");
+    const restored = model.sources.map(({ ranges }) => Buffer.concat(ranges.map(([start, end]) => modelBytes.subarray(start, end))));
+    const index = JSON.parse(restored[0]!.toString("utf8")) as {
+      items: { sourceNumber: number; source: Protocol.Source; coveredChunks: Protocol.Source[]; projection: string;
+        textBytes: number; textSha256: string }[];
+    };
+    const indexedSources = index.items.flatMap(({ source, coveredChunks }) => [source, ...coveredChunks]);
+    expect(indexedSources.some(({ chunk }) => chunk === definition.id)).toBe(false);
+    const contract = index.items.find(({ source, projection }) => source.chunk === provider && projection === "public-interface");
+    if (contract === undefined) throw new Error("Expected the provider's public interface");
+    expect(restored[contract.sourceNumber - 1]!.toString("utf8")).toContain(repeatedProviderContract);
+    for (const { sourceNumber, textBytes, textSha256 } of index.items) {
+      const source = restored[sourceNumber - 1]!;
+      expect(source.length).toBe(textBytes);
+      expect(sha256(source)).toBe(textSha256);
+    }
+    const tested = model.sources.findIndex(({ id }) => id === "Current tested artifact: " + implementation.target);
+    expect(restored[tested]).toEqual(Buffer.from(implementation.before, "utf8"));
+    const target = model.sources.findIndex(({ id }) => id === "Current target artifact: " + unit.target);
+    expect(restored[target]).toEqual(Buffer.from(unit.before, "utf8"));
+    const history = async () => e3Data(await readGenerationRecords({ project, version, mode: "historical" }), "provider delivery history");
+    const published = await history();
+    expect(published.deliveries).toEqual([delivery.record]);
+
+    const originalPlan = ContextDelivery.planDelivery;
+    for (const code of ["SOURCE_MISSING", "SOURCE_INVALID"] as const) {
+      let unpublishedToken: string | undefined;
+      const planner = vi.spyOn(ContextDelivery, "planDelivery").mockImplementationOnce(async (input) => {
+        const prepared = await originalPlan(input);
+        if (prepared.ok) {
+          if (!("selected" in input)) throw new Error("Expected indexed source selection");
+          expect(input.selected.sections).toContainEqual(expect.objectContaining({ source: definition.source }));
+          unpublishedToken = prepared.data.registration.token;
+          if (code === "SOURCE_MISSING") fs.unlinkSync(definitionPath);
+          else fs.writeFileSync(definitionPath, alteredDefinition);
+        }
+        return prepared;
+      });
+      try {
+        expect(await prepareGeneration(selection)).toMatchObject({ ok: false, code, details: { effect: "none", issues: [
+          expect.objectContaining({ chunk: definition.id, file: definition.file }),
+        ] } });
+      } finally {
+        planner.mockRestore();
+        fs.writeFileSync(definitionPath, definitionBytes);
+      }
+      if (unpublishedToken === undefined) throw new Error("Expected planning to succeed before changing the source");
+      expect(await resolveGenerationToken({ project, generationToken: unpublishedToken }))
+        .toMatchObject({ ok: false, code: "STALE_INPUT" });
+      expect(await history()).toEqual(published);
+      expect(e3Data(await resolveGenerationToken({ project, generationToken: delivery.token }), "earlier provider delivery token"))
+        .toMatchObject({ deliveryId: delivery.record.id, contextSha256: delivery.sha256 });
+    }
+  }, 120_000);
+
   it("preserves the earlier real receipt and token when ordinary file publication fails", async () => {
     const spec = ordinarySpec;
     const { workspace, project, version } = await confirmedDeliveryFixture({ spec });
@@ -712,10 +795,11 @@ async function initializeGenerationRepositories(
   }
 }
 
-async function confirmedDeliveryFixture({ spec, beforeTddConfirm, includeRepeatedProviders = false }: {
+async function confirmedDeliveryFixture({ spec, beforeTddConfirm, includeRepeatedProviders = false, verifyProviderDefinition = false }: {
   spec?: E3TddSpec;
   beforeTddConfirm?: (project: Protocol.ProjectContext, version: Protocol.VersionRef) => Promise<void>;
   includeRepeatedProviders?: boolean;
+  verifyProviderDefinition?: boolean;
 } = {}) {
   const cwd = fs.mkdtempSync(path.join(temporaryRoot, "ait-orchestration-direct-owners-"));
   trackDirectory(cwd);
@@ -800,7 +884,8 @@ async function confirmedDeliveryFixture({ spec, beforeTddConfirm, includeRepeate
   const implementationResponsibility = "普通制品从叶职责得到的设计依据。";
   const moduleCriterion = "1. WHEN 调用模块的公开接口 doubleValue 分别输入 0 和 -1 THEN 模块 SHALL 依次返回 0 和 -2。";
   const fsdScope = { kind: "fsd", file: fsdFile, parent: prd } as const;
-  const providers = includeRepeatedProviders ? [`${fsd}:provider_first`, `${fsd}:provider_second`] : [];
+  const providers = includeRepeatedProviders ? [`${fsd}:provider_first`, `${fsd}:provider_second`]
+    : verifyProviderDefinition ? [`${fsd}:provider_first`] : [];
   const fsdDesign = birth("fsd", fsdFile, [
     { id: fsd, title: "Value module", containingChunk: null, role: "root", body: `${moduleBody}\n\n### 对外接口\n${moduleContract}\n` },
     { id: responsibility, title: "Value calculation", containingChunk: fsd, role: "responsibility", body: `${implementationResponsibility}\n\n### 对外接口\n` },
@@ -822,6 +907,7 @@ async function confirmedDeliveryFixture({ spec, beforeTddConfirm, includeRepeate
   await confirm("fsd");
 
   const unitTargets: Protocol.ChunkId[] = [];
+  const fsdUpdate = empty();
   const providerScopes: Extract<Parameters<typeof reviewLayer>[0]["scope"], { kind: "tdd" }>[] = [];
   for (const [index, provider] of providers.entries()) {
     const providerRoot = `[TDD]-direct_format_${index + 1}`;
@@ -832,6 +918,11 @@ async function confirmedDeliveryFixture({ spec, beforeTddConfirm, includeRepeate
       { id: providerTest, title: "TEST format amount", containingChunk: providerRoot, role: "test", body: "1. WHEN formatAmount receives the number 21 THEN it SHALL return the string 21." },
     ]);
     providerDesign.graph.add = [{ src: provider, dst: providerRoot, rel: "details" }];
+    if (verifyProviderDefinition) {
+      // The boundary declares the signature while the implementation source has no public projection.
+      fsdUpdate.graph.interfaceExports.set.push({ boundary: provider, symbol: "formatAmount",
+        definition: providerRoot, implementation: providerRoot });
+    }
     providerDesign.graph.artifactBindings.set = [
       { owner: providerRoot, target: `src/direct-format-${index + 1}.cjs` },
       { owner: providerTest, target: `tests/direct-format-${index + 1}.test.cjs` },
@@ -862,8 +953,23 @@ async function confirmedDeliveryFixture({ spec, beforeTddConfirm, includeRepeate
     { ...moduleCoverage, unitTargets: [...unitTargets, unit.owner] },
   ];
   await apply("tdd", tddScope, design);
-  e3Data(await reopenLayer({ project, layer: "fsd" }), "review the module's actual unit coverage");
-  await apply("fsd", fsdScope, empty());
+  if (verifyProviderDefinition) {
+    e3Data(await reopenLayer({ project, layer: "prd" }), "reopen the provider requirement");
+    const current = e3Data(await readMutationSnapshot({ project, version }), "read the provider requirement");
+    const requirement = current.semantic.chunks.find(({ id }) => id === `${prd}:value`);
+    const document = current.semantic.documents.find(({ file }) => file === prdFile);
+    const range = document?.chunks.find(({ id }) => id === `${prd}:value`);
+    if (requirement === undefined || document === undefined || range === undefined) throw new Error("Expected the provider requirement");
+    const update = empty();
+    update.decisions = [{ id: requirement.id, action: "modify", reason: "明确格式化声明由实现提供。",
+      before: { file: prdFile, documentSha256: document.sha256, range },
+      content: requirement.content.replace("三个制品。", "三个制品，并核对格式化声明的实现来源。") }];
+    await apply("prd", { kind: "prd", file: prdFile }, update);
+    await confirm("prd");
+  } else {
+    e3Data(await reopenLayer({ project, layer: "fsd" }), "review the module's actual unit coverage");
+  }
+  await apply("fsd", fsdScope, fsdUpdate);
   await confirm("fsd");
   for (const scope of [...providerScopes, tddScope]) await apply("tdd", scope, empty());
   await beforeTddConfirm?.(project, version);

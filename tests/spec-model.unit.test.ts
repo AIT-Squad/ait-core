@@ -3485,6 +3485,10 @@ describe("unit_spec_model | contract ownership in current proposals", () => {
         provider: use.provider ?? providerDefinition, symbols: [exportSymbol],
       })),
     });
+    return workingFixture(parent);
+  }
+
+  function workingFixture(parent: Specs.Snapshot) {
     const working = rehashSnapshot({ ...parent, version: INDEXED_WORK,
       chunks: parent.chunks.map((chunk) => ({ ...chunk, source: { ...chunk.source, version: INDEXED_WORK } })),
       documents: parent.documents.map((document) => ({ ...document, version: INDEXED_WORK })),
@@ -3501,7 +3505,7 @@ describe("unit_spec_model | contract ownership in current proposals", () => {
     const indexedResult = proposeSpecChange({ before: indexed, changes, validation });
     const fullResult = proposeSpecChange({ before: full, changes, validation });
     expect({ indexed, full, changes, validation }).toEqual(original);
-    return { indexedResult, fullResult };
+    return { indexedResult, fullResult, testCoverage: indexed.graph.testCoverage };
   }
 
   function expectAccepted(results: ReturnType<typeof proposeBoth>, expected: Record<string, string>, label: string) {
@@ -3533,21 +3537,97 @@ describe("unit_spec_model | contract ownership in current proposals", () => {
     }
     expect(indexed.after.graph.interfaceExports).toEqual(full.after.semantic.interfaceExports);
     expect(indexed.after.graph.dependencyUses).toEqual(full.after.semantic.dependencyUses);
+    expect(indexed.after.graph.testCoverage).toEqual(results.testCoverage);
+    expect(full.after.semantic.testCoverage).toEqual(results.testCoverage);
     return full.after.semantic;
   }
 
   function expectRejected({ indexedResult, fullResult }: ReturnType<typeof proposeBoth>, file: string, id: string,
-    label: string, expectedSymbol = symbol, expectedDefinition = providerDefinition) {
+    label: string, expectedSymbol = symbol, expectedDefinition = providerDefinition, expectedBoundary = providerBoundary) {
     for (const result of [indexedResult, fullResult]) {
       const failure = expectFailure<docModelSchemas.IndexedProposal | Specs.Proposal>(result, label);
       expect(failure).toMatchObject({ code: "MUTATION_CONFLICT", details: { effect: "none", issues: [expect.objectContaining({
         file, chunk: id, field: "changes.decisions.content", severity: "block",
       })] } });
       expect(failure.error).toContain(expectedSymbol);
-      expect(failure.error).toContain(`belongs to provider ${expectedDefinition} (boundary ${providerBoundary})`);
+      expect(failure.error).toContain(`belongs to provider ${expectedDefinition} (boundary ${expectedBoundary})`);
       expect(result).not.toHaveProperty("data");
     }
   }
+
+  const commandProvider = "[FSD]-product-model:worker";
+  const commandProviderFile = "fsd/[FSD]-product-model.md";
+  const command = "model read";
+  const usage = `ait ${command} <key> --format <format>`;
+  const commandContract = [
+    "#### `ait " + command + "`",
+    "| 项目 | 契约 |",
+    "| --- | --- |",
+    "| CLI 用法 | `" + usage + "` |",
+    "| 参数与缺省 | `key` 必填，`format` 默认为 `json`。 |",
+    "| 返回 | 输出模型值。 |",
+    "| 错误与副作用 | 找不到键时报告 SOURCE_MISSING，无写入。 |",
+    "| 行为 | 按原值查询。 |",
+    "",
+  ].join("\n");
+  const commandCopy = "### Historical command copy\n" + commandContract + "\n";
+
+  function directCommandFixture() {
+    const seed = makeDirectGraphSnapshot(makeCompleteSnapshot(undefined, { kind: "baseline" }));
+    const provider = replaceChunkRaw(seed, commandProvider, chunkContent(seed, commandProvider) + commandContract);
+    return workingFixture(replaceChunkRaw(provider, consumer, chunkContent(provider, consumer) + commandCopy.repeat(2)));
+  }
+
+  it.each([
+    ["parameterized usage", usage, "ait model read <key> --output <file>"],
+    ["return", "输出模型值。", "输出查询统计。"],
+    ["error", "报告 SOURCE_MISSING", "报告 READ_FAILED"],
+  ] as const)("rejects editing the %s of a direct parent’s command without a symbol registration", (row, oldValue, newValue) => {
+    const fixture = directCommandFixture();
+    const { working } = fixture;
+    expect(working.interfaceExports).toEqual([]);
+    const original = chunkContent(working, consumer);
+    expect(original).toContain(oldValue);
+    const changes = modifyChunkChange(working, MODEL_ROOT, chunkContent(working, MODEL_ROOT) + "Keep local read metrics.\n");
+    changes.decisions.push(...modifyChunkChange(working, consumer, original.replace(oldValue, newValue)).decisions);
+    expectRejected(proposeBoth(fixture, changes, "tdd", [MODEL_TDD, commandProviderFile, boundaryFile]),
+      MODEL_TDD, consumer, row, command, commandProvider, commandProvider);
+  });
+
+  it("counts unchanged command copies and rejects an identical additional occurrence", () => {
+    const fixture = directCommandFixture();
+    const original = chunkContent(fixture.working, consumer);
+    const unchangedCopies = original.replace("### Historical command copy", "Keep caller metrics.\n\n### Historical command copy");
+    const allowed = modifyChunkChange(fixture.working, consumer, unchangedCopies);
+    expectAccepted(proposeBoth(fixture, allowed, "tdd", [MODEL_TDD]),
+      { [consumer]: unchangedCopies }, "preserve two unchanged historical copies");
+    const extra = modifyChunkChange(fixture.working, consumer, original + commandCopy);
+    expectRejected(proposeBoth(fixture, extra, "tdd", [MODEL_TDD, commandProviderFile, boundaryFile]),
+      MODEL_TDD, consumer, "add a third historical copy", command, commandProvider, commandProvider);
+  });
+
+  it("accepts the provider revision and consolidation of the consumer copies into a local call and example", () => {
+    const fixture = directCommandFixture();
+    const { working } = fixture;
+    const revised = chunkContent(working, commandProvider).replace(usage, "ait model read <key> --format <format> --quiet");
+    const localCall = [
+      "### Model lookup",
+      "Call `ait model read` after validating the project-local key.",
+      "",
+      "#### Example",
+      "```sh",
+      "ait model read demo --format json",
+      "```",
+      "",
+    ].join("\n");
+    const consolidated = chunkContent(working, consumer).replace(commandCopy.repeat(2), localCall);
+    const providerChange = modifyChunkChange(working, commandProvider, revised);
+    expectAccepted(proposeBoth(fixture, providerChange, "fsd", [commandProviderFile, boundaryFile]),
+      { [commandProvider]: revised }, "revise the command at its true provider");
+    const consumerChange = modifyChunkChange(working, consumer, consolidated);
+    expectAccepted(proposeBoth(fixture, consumerChange, "tdd", [MODEL_TDD]),
+      { [consumer]: consolidated }, "consolidate both old copies into a local call and example");
+  });
 
   it.each(["introduce", "revise"] as const)("rejects a consumer that tries to %s a provider contract before any write", (action) => {
     const fixture = inheritedFixture();
@@ -3682,6 +3762,16 @@ ${legacyCopy}`, reason: "copy the complete provider contract into a new consumer
       MODEL_TDD, MODEL_ROOT, "introduce a calling contract table", callSymbol);
   });
 
+  it.each([callSymbol, "load"])("checks complete call signatures written as %s against the used provider", (identity) => {
+    const fixture = inheritedFixture(callContract, callSymbol);
+    const declaration = "### Storage call declaration\n" + callContract.replaceAll(callSymbol, identity)
+      .replace("Promise<string>", "Promise<number>");
+    const content = chunkContent(fixture.working, MODEL_ROOT) + declaration;
+    const changes = modifyChunkChange(fixture.working, MODEL_ROOT, content);
+    expectRejected(proposeBoth(fixture, changes, "tdd", [MODEL_TDD]),
+      MODEL_TDD, MODEL_ROOT, "declare a complete call signature", callSymbol);
+  });
+
   it.each([
     ["signature", callSignature, callSignature.replace("Promise<string>", "Promise<number>")],
     ["parameters", "必填。", "可省略。"],
@@ -3806,6 +3896,27 @@ ${legacyCopy}`, reason: "copy the complete provider contract into a new consumer
     const change = modifyChunkChange(working, MODEL_ROOT, content);
     expectRejected(proposeBoth(fixture, change, "tdd", [MODEL_TDD]),
       MODEL_TDD, MODEL_ROOT, "declare an explicit alias in a type identity table", identity);
+  });
+
+  it("resolves an unqualified alias through the used provider’s type table and accepts a distinct qualified row", () => {
+    const identity = "storage_contracts.LoadOptions";
+    const declaration = [
+      "#### 本区段完整类型定义",
+      "| 类型身份 | 完整声明 |",
+      "| --- | --- |",
+      "| `storage_contracts.LoadOptions`（PublicLoadOptions） | `export type LoadOptions = { key: string };` |",
+      "",
+    ].join("\n");
+    const fixture = inheritedFixture(declaration, identity);
+    const original = chunkContent(fixture.working, consumer);
+    const independent = original + "| `model_contracts.LoadOptions` | `export type LoadOptions = { key: number };` |\n";
+    const local = modifyChunkChange(fixture.working, consumer, independent);
+    expectAccepted(proposeBoth(fixture, local, "tdd", [MODEL_TDD]),
+      { [consumer]: independent }, "add a distinct qualified type row beside the unchanged foreign row");
+    const foreign = independent + "| `PublicLoadOptions` | `export type PublicLoadOptions = { key: number };` |\n";
+    const changes = modifyChunkChange(fixture.working, consumer, foreign);
+    expectRejected(proposeBoth(fixture, changes, "tdd", [MODEL_TDD, providerFile]),
+      MODEL_TDD, consumer, "redeclare the alias from the provider’s type row", identity);
   });
 
   it("checks a same-version declaration through the bound option and accepts unbound or independently qualified declarations", () => {

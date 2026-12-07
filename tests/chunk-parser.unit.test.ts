@@ -4,7 +4,9 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { createChunkReader, parseSpecDocument, readChunk, readNamedContractSections } from "../src/doc-model/chunk-parser.js";
+import {
+  createChunkReader, parseSpecDocument, readChunk, readContractOccurrences, readNamedContractSections,
+} from "../src/doc-model/chunk-parser.js";
 import { BaselineIndexSchema, hashSnapshot, SpecGraphSchema, type Specs } from "../src/doc-model/schemas.js";
 import { saveModel } from "../src/foundation/yaml.js";
 import type * as Protocol from "../src/protocol/types.js";
@@ -275,6 +277,137 @@ describe("unit_chunk_parser | spec-evolution/1 原字节与接口投影", () => 
     expect(expectOk(readNamedContractSections(content), "read adjacent contracts")).toEqual([
       { symbol: "Specs.first", startByte: firstStart, endByte: firstEnd },
       { symbol: "Specs.second", startByte: secondStart, endByte: Buffer.byteLength(content, "utf8") },
+    ]);
+  });
+
+  it.each([
+    { label: "LF", newline: "\n" },
+    { label: "CRLF", newline: "\r\n" },
+  ])("$label 从真实声明按原顺序和 UTF-8 字节读取命令、重载及限定类型", ({ newline }) => {
+    const fixed = ["#### `codegen prepare`", "固定子命令说明 Ω。", ""].join(newline);
+    const commandPath = "| 命令路径 | `codegen prepare` |";
+    const prepare = "`ait codegen prepare <ownerChunkId> --version <v>`";
+    const prepareWithMode = "`ait.cmd codegen prepare <ownerChunkId> --content-mode model`";
+    const verify = ["#### `ait codegen verify --version <v>`", "核验本版回执。", ""].join(newline);
+    const factory = [
+      "#### `Specs.createChunkReader(input: { snapshot: Specs.Snapshot }): Protocol.Result<Specs.ChunkReader>`",
+      "在当前组装中复用读取器 🧪。  ",
+      "",
+    ].join(newline);
+    const full = '`Specs.readChunk(input: { chunk: Protocol.ChunkId; projection: "full" }): Protocol.Result<Specs.ChunkText>`';
+    const projected = '`Specs.readChunk(input: { chunk: Protocol.ChunkId; projection: "public-interface" }): Protocol.Result<Specs.InterfaceText>`';
+    const interfaceText = '| `doc_model_schemas.Specs.InterfaceText`（别名：`Specs.InterfaceText`、`接口.正文`） | ``type InterfaceText = { state: "empty" } \\| { state: `present` };`` | 读取状态 \\| 中文 |';
+    const chunkText = '| `doc_model_schemas.Specs.ChunkText` (aliases: `Specs.ChunkText`) | `interface ChunkText { content: string; }` | 含原字节 |';
+    const chunkRange = '| `doc_model_schemas.Specs.ChunkRange` (alias: `Specs.ChunkRange`) | `interface ChunkRange { startByte: number; endByte: number; }` | 字节范围 |';
+    const last = ["#### `Specs.parseSpecDocument(input: ParseInput): Protocol.Result<Specs.ParsedSpecDocument>`", "最后一项，无末尾换行。  "].join(newline);
+    const content = [
+      "<!-- @id:[FSD]-catalog:contracts -->",
+      "### CLI 命令",
+      "前置说明 汉字 🧪",
+      fixed + "##### 参数约束",
+      "按属主取得源文档。",
+      "#### 调用规约",
+      "| 项目 | 规约 |",
+      "| --- | --- |",
+      commandPath,
+      `| CLI 用法 | ${prepare} 或 ${prepareWithMode} |`,
+      "| 命令示例 | `ait codegen receipt --version <v>` |",
+      verify + "### 对外接口",
+      factory + "##### 调用细节",
+      "读取器归本次组装使用。",
+      "#### 调用签名",
+      "| 项目 | 规约 |",
+      "| --- | --- |",
+      `| 返回重载 | ${full} 或 ${projected} |`,
+      "| 调用示例 | `Specs.readChunk(input)` |",
+      "#### 类型区段",
+      "| 类型身份 | 完整声明 | 语义 |",
+      "| --- | --- | --- |",
+      interfaceText,
+      chunkText,
+      chunkRange,
+      '| `Specs.截断类型` | `type 截断类型 =` | 省略声明 |',
+      "<!-- @id:[FSD]-catalog:next -->",
+      "相邻 chunk 说明。",
+      last,
+    ].join(newline);
+    const expected = [
+      ["command", "codegen prepare", [], fixed],
+      ["command", "codegen prepare", [], commandPath + newline],
+      ["command", "codegen prepare", [], prepare],
+      ["command", "codegen prepare", [], prepareWithMode],
+      ["command", "codegen verify", [], verify],
+      ["signature", "Specs.createChunkReader", [], factory],
+      ["signature", "Specs.readChunk", [], full],
+      ["signature", "Specs.readChunk", [], projected],
+      ["type", "doc_model_schemas.Specs.InterfaceText", ["Specs.InterfaceText", "接口.正文"], interfaceText + newline],
+      ["type", "doc_model_schemas.Specs.ChunkText", ["Specs.ChunkText"], chunkText + newline],
+      ["type", "doc_model_schemas.Specs.ChunkRange", ["Specs.ChunkRange"], chunkRange + newline],
+      ["signature", "Specs.parseSpecDocument", [], last],
+    ] as const;
+    const bytes = Buffer.from(content, "utf8");
+    const occurrences = expectOk(readContractOccurrences(content), "read declared contracts");
+    expect(occurrences).toEqual(expected.map(([kind, symbol, aliases, raw]) => {
+      const rawBytes = Buffer.from(raw, "utf8");
+      const startByte = bytes.indexOf(rawBytes);
+      expect(startByte).toBeGreaterThanOrEqual(0);
+      expect(bytes.lastIndexOf(rawBytes)).toBe(startByte);
+      return { kind, symbol, aliases, startByte, endByte: startByte + rawBytes.length };
+    }));
+    expect(occurrences.map(({ startByte, endByte }) => bytes.subarray(startByte, endByte))).toEqual(
+      expected.map(([, , , raw]) => Buffer.from(raw, "utf8")),
+    );
+  });
+
+  it("过滤假标题、调用、函数体与截断签名，真实 chunk 截断上一区段", () => {
+    const before = [
+      "<!-- @id:[FSD]-catalog:one -->",
+      "### 对外接口",
+      "> #### `Specs.readChunk(input: Input): Output`",
+      "    #### `Specs.readChunk(input: Input): Output`",
+      "~~~~markdown",
+      "#### `Specs.readChunk(input: Input): Output`",
+      "<!-- @id:[FSD]-catalog:fake -->",
+      "~~~~",
+      "#### CLI 示例",
+      "##### `ait codegen prepare <ownerChunkId>`",
+      "#### 函数示例",
+      "##### `Specs.readChunk(input: Input): Output`",
+      "#### `Specs.readChunk(input)`",
+      "#### `Specs.readChunk(input: { chunk: Protocol.ChunkId): Output`",
+      "#### `Specs.readChunk(input: Input): Protocol.Result<`",
+      "#### `Specs.readChunk(input: Input): Output { return input; }`",
+      "",
+    ].join("\n");
+    const first = "#### `Specs.readChunk(input: Input): Output`\n真实声明。\n";
+    const next = "<!-- @id:[FSD]-catalog:two -->\n相邻块正文。";
+    const content = before + first + next;
+    expect(expectOk(readContractOccurrences(content), "ignore non-declarations")).toEqual([{
+      symbol: "Specs.readChunk",
+      kind: "signature",
+      aliases: [],
+      startByte: Buffer.byteLength(before, "utf8"),
+      endByte: Buffer.byteLength(before + first, "utf8"),
+    }]);
+  });
+
+  it("一参数旧入口保留冻结原文的结果形状及字节区间", () => {
+    const content = "<!-- @id:[FSD]-catalog:legacy -->\r\n### 对外接口\r\n"
+      + "#### `Specs.readChunk`\r\n接口正文 Ω  \r\n"
+      + "#### `ait codegen verify --version <v>`\r\n新版命令。\r\n<!-- @id:[FSD]-catalog:next -->\r\n"
+      + "##### `目录.读取`\r\n末项 🧪  ";
+    const bytes = Buffer.from(content, "utf8");
+    const legacy = expectOk(readNamedContractSections(content), "read frozen legacy sections");
+    expect(legacy).toEqual([
+      { symbol: "Specs.readChunk", startByte: 53, endByte: 96 },
+      { symbol: "目录.读取", startByte: 187, endByte: 223 },
+    ]);
+    expect(legacy.map(({ startByte, endByte }) => bytes.subarray(startByte, endByte).toString("utf8"))).toEqual([
+      "#### `Specs.readChunk`\r\n接口正文 Ω  \r\n",
+      "##### `目录.读取`\r\n末项 🧪  ",
+    ]);
+    expect(expectOk(readContractOccurrences(content), "read current declaration in frozen Markdown")).toEqual([
+      { symbol: "codegen verify", kind: "command", aliases: [], startByte: 96, endByte: 154 },
     ]);
   });
 

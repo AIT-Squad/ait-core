@@ -6,6 +6,7 @@ import * as path from "node:path";
 import type { DeliveryPointer, MemoryDelivery } from "../api/types.js";
 import {
   createSourceResolver,
+  readGenerationSources,
   type Bundle as GenerationSources,
   type CorrectedTestBefore,
   type ResolveInput as SourceRequest,
@@ -30,7 +31,12 @@ import {
   type ReferencedGenerationContext,
 } from "../new-model/codegen.js";
 import type * as Protocol from "../protocol/types.js";
-import { SpecsSnapshotSchema, type SelectedGenerationView, type Specs } from "../doc-model/schemas.js";
+import {
+  SpecsSnapshotSchema,
+  type GenerationReadSelection,
+  type SelectedGenerationView,
+  type Specs,
+} from "../doc-model/schemas.js";
 import { resolveArtifact } from "../specgraph/model.js";
 import { readMutationSnapshot, readSpecSnapshot } from "../specgraph/snapshot.js";
 import { applyFileSets } from "../transactions/mutations.js";
@@ -813,17 +819,73 @@ async function writePreparedDelivery(prepared: PreparedDelivery): Protocol.Async
   }
 }
 
+/** Re-read the declaring boundaries, including those needed only to verify a delivered signature. */
+async function readPreparedWriteSources(
+  context: GenerationContext,
+  owner: Protocol.ChunkId,
+  view: SelectedGenerationView["view"],
+  read: (selection: GenerationReadSelection) => Protocol.AsyncResult<SelectedGenerationView>,
+): Protocol.AsyncResult<SelectedGenerationView> {
+  const node = view.graph.nodes.find(({ id }) => id === owner);
+  if (node === undefined) {
+    return failure("SOURCE_INVALID", "The current artifact owner is absent", { field: "input.prepared.context.owner" });
+  }
+  const closure = await readGenerationSources({ view, owner, target: node.file, prdChanges: [], read });
+  if (!closure.ok) return closure;
+  const { selected } = closure.data;
+  const files = new Set(selected.view.documents.map(({ file }) => file));
+  const capturedChunks = new Set(selected.sections.map(({ source }) => source.chunk));
+  const originals = new Map(view.migrationPrdSources?.map(({ id, source }) => [id, source]));
+  const currentPrdChunks = new Set<Protocol.ChunkId>();
+  const migrationPrdChunks = new Set<Protocol.ChunkId>();
+  // The registration validator reconstructs the confirmed PRD changes from these ranges.
+  for (const item of context.items) {
+    if (!item.roles.includes("requirement")) continue;
+    for (const source of [item.source, ...item.coveredChunks]) {
+      if (item.view === "current" && !files.has(source.file) && !capturedChunks.has(source.chunk)) {
+        currentPrdChunks.add(source.chunk);
+      }
+      const original = originals.get(source.chunk);
+      if (item.view === "before" && original?.file === source.file && original.sha256 === source.sha256 &&
+          sameVersion(original.version, source.version)) {
+        migrationPrdChunks.add(source.chunk);
+      }
+    }
+  }
+  if (currentPrdChunks.size === 0 && migrationPrdChunks.size === 0) return success(selected);
+  const requirements = await read({
+    files: [],
+    chunks: [...currentPrdChunks],
+    ...(migrationPrdChunks.size === 0 ? {} : { migrationPrdChunks: [...migrationPrdChunks] }),
+  });
+  if (!requirements.ok) return requirements;
+  return success({
+    ...selected,
+    sections: [...selected.sections, ...requirements.data.sections],
+    ...(requirements.data.migrationPrdSections === undefined
+      ? {} : { migrationPrdSections: requirements.data.migrationPrdSections }),
+  });
+}
+
 /** Revalidate a direct owner's current source ranges without reading navigation-only bodies. */
 async function revalidatePreparedDelivery(prepared: PreparedDelivery): Protocol.AsyncResult<null> {
   const { context, registration } = prepared;
+  const { owner } = context;
   const { project, version } = registration;
   const input = { prepared: registration, context, artifactAction: registration.record.artifactAction };
-  if (context.owner !== undefined && version.kind === "version") {
+  if (owner !== undefined && version.kind === "version") {
     const head = await readMutationSnapshot({ project, version, selection: { files: [], chunks: [] } });
     if (head.ok && head.data.view.graph.graphSchema === "ait-specgraph/2") {
       const { view } = head.data;
       if (view.revision !== context.revision) {
         return failure("STALE_INPUT", "Generation sources changed since preparation");
+      }
+      const read = (selection: GenerationReadSelection) => readMutationSnapshot({
+        project, version, expectedMutationRevision: view.mutationRevision, selection,
+      });
+      if (input.artifactAction === "write") {
+        const selected = await readPreparedWriteSources(context, owner, view, read);
+        return selected.ok ? revalidateDeliveryRegistration({ ...input, selected: selected.data }) : selected;
       }
       const currentItems = context.items.filter((item) => item.view === "current");
       const indexFiles = new Set(view.index.documents.map(({ file }) => file));
@@ -837,25 +899,7 @@ async function revalidatePreparedDelivery(prepared: PreparedDelivery): Protocol.
           if (!files.has(source.file) && indexChunks.get(source.chunk) === source.file) chunks.add(source.chunk);
         }
       }
-      const migrationPrdChunks = new Set<Protocol.ChunkId>();
-      if (input.artifactAction === "write" && view.migrationPrdSources !== undefined) {
-        const originals = new Map(view.migrationPrdSources.map(({ id, source }) => [id, source]));
-        for (const item of context.items) {
-          if (item.view !== "before" || !item.roles.includes("requirement")) continue;
-          for (const source of [item.source, ...item.coveredChunks]) {
-            const original = originals.get(source.chunk);
-            if (original !== undefined && original.file === source.file && original.sha256 === source.sha256 &&
-                sameVersion(original.version, source.version)) {
-              migrationPrdChunks.add(source.chunk);
-            }
-          }
-        }
-      }
-      const selected = files.size === 0 && chunks.size === 0 && migrationPrdChunks.size === 0 ? head : await readMutationSnapshot({
-        project, version, expectedMutationRevision: view.mutationRevision,
-        selection: { files: [...files], chunks: [...chunks],
-          ...(migrationPrdChunks.size === 0 ? {} : { migrationPrdChunks: [...migrationPrdChunks] }) },
-      });
+      const selected = files.size === 0 && chunks.size === 0 ? head : await read({ files: [...files], chunks: [...chunks] });
       return selected.ok ? revalidateDeliveryRegistration({ ...input, selected: selected.data }) : selected;
     }
     if (!head.ok && head.code !== "MIGRATION_REQUIRED" &&

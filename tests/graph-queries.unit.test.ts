@@ -7,7 +7,7 @@ import { buildDiscussionInput, buildGenerationContext, buildGenerationContentRef
 import type * as Protocol from "../src/protocol/types.js";
 import { projectHistoricalSpecChange, proposeSpecChange, readTestScope } from "../src/specgraph/model.js";
 import { validateSpec } from "../src/new-model/validator.js";
-import { analyzeImpact, queryImpact, traceImpact } from "../src/specgraph/queries.js";
+import { analyzeImpact, queryConfirmedImpact, queryImpact, traceImpact } from "../src/specgraph/queries.js";
 
 const VERSION: Protocol.VersionRef = { kind: "version", id: "v0.21" };
 
@@ -2245,5 +2245,191 @@ describe("unit_graph_queries | direct TEST graph edges", () => {
         from: PRIVATE_TEST, to: ROOT_TEST, view, relation: "details",
       }));
     }
+  });
+});
+
+describe("unit_graph_queries | confirmed contract sources", () => {
+  const transport = `${FSD_ROOT}:transport`;
+  const cli = `${FSD_ROOT}:cli`;
+  const monitor = `${FSD_ROOT}:monitor`;
+  const independent = `${FSD_ROOT}:independent`;
+  const queryTypes = `${FSD_ROOT}-consumer`;
+  const transportDesign = "[TDD]-impact_transport";
+  const transportTest = `${transportDesign}:TEST`;
+  const independentDesign = "[TDD]-impact_independent";
+  const independentTest = `${independentDesign}:TEST`;
+  const useQueries: Specs.Edge = { src: transport, dst: CONSUMER, rel: "depends_on" };
+  const useTransport: Specs.Edge = { src: cli, dst: transport, rel: "depends_on" };
+  const useHealth: Specs.Edge = { src: monitor, dst: CONSUMER, rel: "depends_on" };
+  const detailTransport: Specs.Edge = { src: transport, dst: transportDesign, rel: "details" };
+  const graphFormats = ["ait-specgraph/1", "ait-specgraph/2"] as const;
+
+  function fixture(graphSchema: (typeof graphFormats)[number], edits: {
+    queryClauses?: boolean;
+    transportContract?: boolean;
+    sharedType?: boolean;
+    privateImplementation?: boolean;
+  } = {}) {
+    const fsdChunk = (id: string, body: string, contract = "", owner: string | null = FSD_ROOT): FixtureChunkDefinition => ({
+      id, layer: "fsd", containingChunk: owner, role: owner === null ? "root" : "responsibility",
+      raw: chunkRaw(id, id, `${body}\n### 对外接口\n${contract}`),
+    });
+    const queryContract = [
+      edits.queryClauses ? "All query calls use the last confirmed snapshot." : "All query calls use the active snapshot.",
+      "export function readQuery(key: string): string;",
+      "export function listQueries(filter: QueryFilter): string[];",
+      "export function getQueryHealth(): boolean;",
+      "",
+    ].join("\n");
+    const transportContract = edits.transportContract
+      ? "export function serveTransport(port: number): Promise<{ address: string }>;\n"
+      : "export function serveTransport(port: number): Promise<void>;\n";
+    const typesContract = "#### `QueryFilter`\nexport interface QueryFilter { readonly limit: "
+      + (edits.sharedType ? "number" : "string") + " }\n";
+    const makeDesign = (id: string, body: string) => fixtureDocument(`tdd/${id}.md`, VERSION, "# File design\n", [
+      { id, layer: "tdd", containingChunk: null, role: "root", raw: chunkRaw(id, id, body) },
+      { id: `${id}:TEST`, layer: "tdd", containingChunk: id, role: "test",
+        raw: chunkRaw(`${id}:TEST`, "TEST", "Verify the file's behavior and failure handling.") },
+    ]);
+    const prd = fixtureDocument(PRD_FILE, VERSION, "# Product\n", [
+      { id: PRD_ROOT, layer: "prd", containingChunk: null, role: "root",
+        raw: chunkRaw(PRD_ROOT, "Product", "Expose graph queries through a transport and a CLI.") },
+    ]);
+    const fsd = fixtureDocument(ROOT_FSD_FILE, VERSION, "# Product module\n", [
+      fsdChunk(FSD_ROOT, "Coordinate query services and independent housekeeping.", "", null),
+      fsdChunk(CONSUMER, "Consumer owns the graph query API.", queryContract),
+      fsdChunk(transport, "Transport consumes readQuery and delegates listQueries to its adapter.", transportContract),
+      fsdChunk(cli, "CLI consumes serveTransport to start the transport."),
+      fsdChunk(monitor, "Monitor consumes only getQueryHealth."),
+      fsdChunk(independent, "Independent housekeeping uses a private file implementation."),
+    ]);
+    const types = fixtureDocument(`fsd/${queryTypes}.md`, VERSION, "# Query types\n", [
+      fsdChunk(queryTypes, "Consumer owns the definitions used by its query contracts.", typesContract, null),
+    ]);
+    const designs = [
+      makeDesign(transportDesign, "Implement the Transport adapter that calls listQueries."),
+      makeDesign(independentDesign, edits.privateImplementation
+        ? "Compact private housekeeping records before flushing."
+        : "Flush private housekeeping records in insertion order."),
+    ];
+    const unitCoverage = (design: string, run: string): Specs.TestCoverage => ({
+      test: `${design}:TEST`, kind: "unit", subjects: [design], childTests: [], unitTargets: [],
+      testTdds: graphSchema === "ait-specgraph/1" ? [`tdd/${design}.md`] : [],
+      requiredRuns: [{ id: run, scenario: null, ...(graphSchema === "ait-specgraph/1" ? { testTdd: `tdd/${design}.md` } : {}) }],
+    });
+    return snapshotFromParts({
+      graphSchema, project: defaultProject(), version: VERSION, documents: [prd, fsd, types, ...designs],
+      edges: [
+        { src: PRD_ROOT, dst: FSD_ROOT, rel: "derives" },
+        { src: CONSUMER, dst: queryTypes, rel: "decomposes" }, useQueries, useTransport, useHealth, detailTransport,
+        { src: independent, dst: independentDesign, rel: "details" },
+      ],
+      interfaceExports: [
+        ...["readQuery", "listQueries", "getQueryHealth", "QueryFilter"].map((symbol) => ({
+          boundary: CONSUMER, symbol, definition: symbol === "QueryFilter" ? queryTypes : CONSUMER,
+          implementation: CONSUMER, contractSha256: sha256(queryContract),
+        })),
+        { boundary: transport, symbol: "serveTransport", definition: transport,
+          implementation: transport, contractSha256: sha256(transportContract) },
+      ],
+      dependencyUses: [
+        { consumer: transport, provider: CONSUMER, boundaryConsumer: transport, boundaryProvider: CONSUMER, symbols: ["readQuery"] },
+        { consumer: transportDesign, provider: CONSUMER, boundaryConsumer: transport, boundaryProvider: CONSUMER,
+          symbols: ["QueryFilter", "listQueries"] },
+        { consumer: cli, provider: transport, boundaryConsumer: cli, boundaryProvider: transport, symbols: ["serveTransport"] },
+        { consumer: monitor, provider: CONSUMER, boundaryConsumer: monitor, boundaryProvider: CONSUMER, symbols: ["getQueryHealth"] },
+      ],
+      artifacts: graphSchema === "ait-specgraph/2" ? [
+        { owner: transportDesign, target: "src/impact-transport.ts" },
+        { owner: transportTest, target: "tests/impact-transport.test.ts" },
+        { owner: independentDesign, target: "src/impact-independent.ts" },
+        { owner: independentTest, target: "tests/impact-independent.test.ts" },
+      ] : [
+        { tdd: `tdd/${transportDesign}.md`, owner: transportDesign, target: "src/impact-transport.ts" },
+        { tdd: `tdd/${independentDesign}.md`, owner: independentDesign, target: "src/impact-independent.ts" },
+      ],
+      testCoverage: [unitCoverage(transportDesign, "impact_transport_unit"), unitCoverage(independentDesign, "impact_independent_unit")],
+    });
+  }
+
+  function select(before: Specs.Snapshot, after: Specs.Snapshot, layer: "fsd" | "tdd", ids: string[],
+    pendingProviders: string[] = [], commonContracts: string[] = []) {
+    const sources = ids.map((source_id) => ({ source_id, confirmation_id: "confirmed-queries", batch_id: "query-changes" }));
+    return expectOk(queryConfirmedImpact({ current: after, layer, pendingProviders,
+      batches: [{ before, after, sources, commonContracts }] }), `select confirmed ${layer} impact`);
+  }
+
+  it.each(graphFormats)("keeps Consumer and Transport attribution identical in separate queries and one batch (%s)", (format) => {
+    const before = fixture(format);
+    const queriesChanged = fixture(format, { queryClauses: true });
+    const transportChanged = fixture(format, { transportContract: true });
+    const bothChanged = fixture(format, { queryClauses: true, transportContract: true });
+    const jointFsd = select(before, bothChanged, "fsd", [CONSUMER, transport], [CONSUMER]);
+    expect(jointFsd.targets.find(({ id }) => id === transport)).toMatchObject({ state: "blocked", blocked_by: [CONSUMER] });
+    expect(jointFsd.targets.find(({ id }) => id === cli)).toMatchObject({ state: "ready", blocked_by: [], sources: [{
+      source_id: transport, confirmation_id: "confirmed-queries", batch_id: "query-changes",
+      reasons: ["before", "current"].map((view) => ({ origin: transport, from: transport, to: cli, view, relation: "depends_on" })),
+    }] });
+    expect(select(before, bothChanged, "fsd", [CONSUMER, transport]).targets.find(({ id }) => id === transport))
+      .toMatchObject({ state: "ready", blocked_by: [] });
+    const queryFsd = select(before, queriesChanged, "fsd", [CONSUMER], [CONSUMER]);
+    expect(queryFsd.targets.map(({ id }) => id)).toContain(monitor);
+    expect(queryFsd.targets.map(({ id }) => id)).not.toContain(cli);
+    expect(queryFsd.batches[0]!.beforeEdges).toContainEqual(useHealth);
+    expect(queryFsd.batches[0]!.afterEdges).toContainEqual(useHealth);
+    const jointTdd = select(before, bothChanged, "tdd", [CONSUMER, transport], [CONSUMER]);
+    for (const target of [transportDesign, transportTest]) {
+      expect(jointTdd.targets.find(({ id }) => id === target)?.sources.map(({ source_id }) => source_id))
+        .toEqual([CONSUMER, transport]);
+    }
+    for (const layer of ["fsd", "tdd"] as const) {
+      const joint = layer === "fsd" ? jointFsd : jointTdd;
+      for (const [source, after] of [[CONSUMER, queriesChanged], [transport, transportChanged]] as const) {
+        const separate = select(before, after, layer, [source], [CONSUMER]);
+        expect(joint.targets.flatMap((target) => {
+          const sources = target.sources.filter(({ source_id }) => source_id === source);
+          return sources.length === 0 ? [] : [{ ...target, sources }];
+        })).toEqual(separate.targets);
+        expect(joint.batches[0]!.reasons.filter(({ origin }) => origin === source)).toEqual(separate.batches[0]!.reasons);
+      }
+    }
+    for (const edges of [jointFsd.batches[0]!.beforeEdges, jointFsd.batches[0]!.afterEdges]) {
+      expect(edges).toEqual(expect.arrayContaining([useQueries, useTransport, detailTransport]));
+    }
+    const reasons = jointTdd.targets.find(({ id }) => id === transportDesign)!.sources[0]!.reasons;
+    for (const view of ["before", "current"]) {
+      expect(reasons).toContainEqual({ origin: CONSUMER, from: transport, to: transportDesign, view, relation: "details" });
+      if (format === "ait-specgraph/1") {
+        expect(reasons).toContainEqual({ origin: CONSUMER, from: transport, to: transportDesign, view, relation: "depends_on" });
+      }
+    }
+  });
+
+  it("attributes common clauses, shared definitions and an independent private edit to their own sources", () => {
+    const before = fixture("ait-specgraph/2");
+    const sharedType = fixture("ait-specgraph/2", { sharedType: true });
+    const typeImpact = select(before, sharedType, "fsd", [queryTypes]);
+    expect(typeImpact.targets.map(({ id }) => id)).toEqual([transport]);
+    expect(typeImpact.targets[0]!.sources[0]!.reasons).toEqual(["before", "current"].map((view) => ({
+      origin: queryTypes, from: CONSUMER, to: transport, view, relation: "depends_on",
+    })));
+    const changed = fixture("ait-specgraph/2", { queryClauses: true, sharedType: true, privateImplementation: true });
+    const combined = select(before, changed, "fsd", [CONSUMER, queryTypes, independentDesign], [], [CONSUMER]);
+    expect(combined.targets.find(({ id }) => id === monitor)?.sources.map(({ source_id }) => source_id)).toEqual([CONSUMER]);
+    expect(combined.targets.find(({ id }) => id === transport)?.sources.map(({ source_id }) => source_id)).toEqual([queryTypes, CONSUMER]);
+    expect(combined.targets.map(({ id }) => id)).not.toContain(cli);
+    const privateOnly = fixture("ait-specgraph/2", { privateImplementation: true });
+    const privateImpact = select(before, privateOnly, "tdd", [independentDesign], [CONSUMER]);
+    expect(privateImpact.targets).toMatchObject([{ id: independentTest, state: "ready", blocked_by: [],
+      sources: [{ source_id: independentDesign }] }]);
+    const combinedTdd = select(before, changed, "tdd", [CONSUMER, queryTypes, independentDesign], [CONSUMER], [CONSUMER]);
+    expect(combinedTdd.targets.filter(({ sources }) => sources.some(({ source_id }) => source_id === independentDesign)))
+      .toEqual(privateImpact.targets);
+    const originalScope = expectOk(readTestScope({ snapshot: before, target: transportTest }), "read original Transport run");
+    const currentScope = expectOk(readTestScope({ snapshot: changed, target: transportTest }), "read Transport run after changes");
+    expect(currentScope.targets).toEqual(originalScope.targets);
+    expect(currentScope.targets).toMatchObject([{ id: transportTest, targetFile: "tests/impact-transport.test.ts",
+      requiredRuns: [{ id: "impact_transport_unit", scenario: null }] }]);
+    expect(currentScope.pending).toEqual([]);
   });
 });

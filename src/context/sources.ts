@@ -14,6 +14,7 @@ import type { GenerationReadSelection, IndexedView, RetirementSource, SelectedGe
 import {
   createChunkReader,
   parseSpecDocument,
+  readContractOccurrences,
   readNamedContractSections,
   type ChunkReader,
 } from "../doc-model/chunk-parser.js";
@@ -150,233 +151,347 @@ export interface ModelInput<Role extends string = string> {
   sources: { id: string; view: SourceView; roles: Role[]; ranges: [startByte: number, endByte: number][] }[];
 }
 
-interface ModelInputPiece {
-  source: number;
-  sourceStart: number;
-  content: Buffer;
-  outputStart: number;
+interface ModelInputInterval {
+  start: number;
+  end: number;
 }
 
-type ModelInputPieceRange = { piece: ModelInputPiece; start: number; end: number };
+interface ModelInputMatch extends ModelInputInterval {
+  source: ModelInputPlan;
+  sourceStart: number;
+  rangeCount: number;
+}
 
 interface ModelInputPlan {
   index: number;
+  priority: number;
   content: Buffer;
-  parts: { sourceStart: number; range: ModelInputPieceRange }[];
-  emptyAt: number;
+  label: string;
+  matches: ModelInputMatch[];
+  retained: ModelInputInterval[];
+  wholeSource?: ModelInputPlan;
 }
 
-/** Locate an exact interval in a source whose lines may already be shared. */
-function modelInputSlice(plan: ModelInputPlan, start: number, end: number): ModelInputPieceRange[] {
-  const parts = plan.parts;
+interface ModelInputExcerpt extends ModelInputInterval {
+  plan: ModelInputPlan;
+  containsWholeSource?: true;
+}
+
+interface ModelInputOutputRange extends ModelInputInterval {
+  outputStart: number;
+}
+
+function modelInputIntervalAt(intervals: readonly ModelInputInterval[], start: number): number {
   let low = 0;
-  let high = parts.length;
+  let high = intervals.length;
   while (low < high) {
-    const mid = Math.floor((low + high) / 2);
-    const { sourceStart, range } = parts[mid]!;
-    if (sourceStart + range.end - range.start <= start) low = mid + 1;
-    else high = mid;
+    const middle = Math.floor((low + high) / 2);
+    if (intervals[middle]!.end <= start) low = middle + 1;
+    else high = middle;
   }
-  const ranges: ModelInputPieceRange[] = [];
-  for (let i = low; i < parts.length; i += 1) {
-    const { sourceStart, range } = parts[i]!;
-    if (sourceStart >= end) break;
-    ranges.push({ piece: range.piece, start: range.start + Math.max(0, start - sourceStart),
-      end: Math.min(range.end, range.start + end - sourceStart) });
-  }
-  return ranges;
+  return low;
 }
 
-function appendModelInputParts(plan: ModelInputPlan, sourceStart: number, ranges: readonly ModelInputPieceRange[]): void {
-  for (const range of ranges) {
-    const previous = plan.parts.at(-1);
-    if (previous?.range.piece === range.piece && previous.range.end === range.start) {
-      previous.range.end = range.end;
-    } else {
-      plan.parts.push({ sourceStart, range: { ...range } });
-    }
-    sourceStart += range.end - range.start;
+function modelInputRangeCount(plan: ModelInputPlan, start: number, end: number): number {
+  let count = 0;
+  let cursor = start;
+  for (let index = modelInputIntervalAt(plan.matches, start); index < plan.matches.length; index += 1) {
+    const match = plan.matches[index]!;
+    if (match.start >= end) break;
+    if (cursor < match.start) count += 1;
+    count += match.rangeCount;
+    cursor = match.end;
   }
+  return count + Number(cursor < end);
 }
 
-function* modelInputLines(content: Buffer): Iterable<{ start: number; end: number; text: string }> {
+function retainModelInputInterval(intervals: ModelInputInterval[], { start, end }: ModelInputInterval): void {
+  const first = modelInputIntervalAt(intervals, start);
+  let next = first;
+  while (next < intervals.length && intervals[next]!.start < end) {
+    start = Math.min(start, intervals[next]!.start);
+    end = Math.max(end, intervals[next]!.end);
+    next += 1;
+  }
+  intervals.splice(first, next - first, { start, end });
+}
+
+function modelInputLines(plan: ModelInputPlan, text: string): (ModelInputInterval & { text: string })[] {
+  const { content } = plan;
+  const lines: (ModelInputInterval & { text: string })[] = [];
+  const contracts = readNamedContractSections(text);
+  if (!contracts.ok) throw new TypeError(contracts.error);
+  const sections = contracts.data.map(({ startByte, endByte }) => ({ startByte, endByte,
+    sha256: sha256(content.subarray(startByte, endByte)) }));
+  let sectionIndex = 0;
+  const append = (start: number, end: number): void => {
+    while (sectionIndex < sections.length && sections[sectionIndex]!.endByte <= start) sectionIndex += 1;
+    const section = sections[sectionIndex];
+    const line = content.toString("utf8", start, end);
+    // Avoid cutting a changed named clause into common individual lines.
+    const key = section !== undefined && section.startByte < end
+      ? JSON.stringify([line, section.sha256]) : line;
+    lines.push({ start, end, text: key });
+  };
   let start = 0;
   for (let i = 0; i < content.length; i += 1) {
     const byte = content[i];
     if (byte !== 10 && byte !== 13) continue;
     if (byte === 13 && content[i + 1] === 10) i += 1;
     const end = i + 1;
-    yield { start, end, text: content.toString("utf8", start, end) };
+    append(start, end);
     start = end;
   }
-  if (start < content.length) yield { start, end: content.length, text: content.toString("utf8", start) };
+  if (start < content.length) append(start, content.length);
+  return lines;
 }
 
-/** Construct the model text once and retain ordered, byte-exact provenance for each input. */
+/** Collect runs across the two views of the same source, including their exact line endings. */
+function modelInputCommonRuns(left: ModelInputPlan, right: ModelInputPlan,
+  previous: ReturnType<typeof modelInputLines>, next: ReturnType<typeof modelInputLines>): ModelInputExcerpt[][] {
+  const byText = new Map<string, number>();
+  for (const [i, { text }] of previous.entries()) if (!byText.has(text)) byText.set(text, i);
+  const runs: ModelInputExcerpt[][] = [];
+  for (let cursor = 0; cursor < next.length;) {
+    const first = next[cursor]!;
+    const match = byText.get(first.text);
+    if (match === undefined) {
+      cursor += 1;
+      continue;
+    }
+    let count = 1;
+    while (next[cursor + count] !== undefined && next[cursor + count]!.text === previous[match + count]?.text) count += 1;
+    runs.push([
+      { plan: left, start: previous[match]!.start, end: previous[match + count - 1]!.end },
+      { plan: right, start: first.start, end: next[cursor + count - 1]!.end },
+    ]);
+    cursor += count;
+  }
+  return runs;
+}
+
+function modelInputShareNote(source: ModelInputPlan, start: number, length: number): string {
+  return "\n\n> #" + (source.index + 1) + " [" + start + "," + (start + length) + ")\n\n";
+}
+
+/** Construct the model text and keep ordered, byte-exact provenance for each source. */
 export function buildModelInput<Role extends string>(input: readonly ModelInputSource<Role>[]): ModelInput<Role> {
   const plans = input.map((source, index): ModelInputPlan => {
     if (source.text !== null && hasUnpairedSurrogate(source.text)) {
-      throw new TypeError(`Model source ${source.id} is not valid UTF-8 text.`);
+      throw new TypeError("Model source " + source.id + " is not valid UTF-8 text.");
     }
-    return { index, content: Buffer.from(source.text ?? "", "utf8"), parts: [], emptyAt: 0 };
+    const preserve = source.preserveWhole ?? (source.view === "current" && source.roles.some((role) => role === "target"));
+    const priority = preserve ? Number(source.view === "before") : 2;
+    return { index, priority,
+      content: Buffer.from(source.text ?? "", "utf8"),
+      label: JSON.stringify(source.id) + " (" + source.view + ", source " + (index + 1) + ")",
+      matches: [], retained: [] };
   });
-  const presentationPriority = (plan: ModelInputPlan): number => {
-    const source = input[plan.index]!;
-    if (source.preserveWhole === false || (source.preserveWhole !== true &&
-      (source.view !== "current" || !source.roles.some((role) => role === "target")))) return 2;
-    return source.view === "current" ? 0 : 1;
-  };
-  const planned: ModelInputPlan[] = [];
-  const whole = new Map<string, ModelInputPlan>();
-  const clauses = new Map<string, ModelInputPieceRange[]>();
-  const linesByView = { before: new Map<string, Map<string, ModelInputPieceRange[]>>(),
-    current: new Map<string, Map<string, ModelInputPieceRange[]>>() };
-  const opposite = { before: "current", current: "before" } as const;
-  const order = [...plans].sort((a, b) => presentationPriority(a) - presentationPriority(b) ||
-    b.content.length - a.content.length || Number(input[b.index]!.view === "current") - Number(input[a.index]!.view === "current"));
-  const hasOppositeView = new Set(input.map(({ id, view }) => JSON.stringify([id, view])));
-  for (const plan of order) {
-    const { id, view, text } = input[plan.index]!;
-    const preserveWhole = presentationPriority(plan) < 2;
-    if (text === null || text.length === 0) continue;
-    const earlier = whole.get(text);
-    if (earlier !== undefined) {
-      appendModelInputParts(plan, 0, modelInputSlice(earlier, 0, plan.content.length));
+  const renderOrder = [...plans].sort((a, b) => a.priority - b.priority);
+  const preferred = (a: ModelInputPlan, b: ModelInputPlan): number => a.priority - b.priority ||
+    b.content.length - a.content.length || Number(input[b.index]!.view === "current") - Number(input[a.index]!.view === "current") || a.index - b.index;
+  const planningOrder = [...plans].sort(preferred);
+  const contracts = new Map<string, ModelInputExcerpt[]>();
+  const completeText = new Map<string, ModelInputExcerpt[]>();
+  const wholeContracts = new Map<string, ModelInputPlan>();
+  const bySource = { before: new Map<string, ModelInputPlan[]>(), current: new Map<string, ModelInputPlan[]>() };
+  const contractSpans = new Map<ModelInputPlan, ModelInputInterval[]>();
+  for (const plan of planningOrder) {
+    const { text, id, view } = input[plan.index]!;
+    if (text === null || text === "") continue;
+    const wholeSource = wholeContracts.get(text);
+    if (wholeSource !== undefined && plan.priority === 2) {
+      plan.wholeSource = wholeSource;
+      retainModelInputInterval(wholeSource.retained, { start: 0, end: wholeSource.content.length });
       continue;
     }
-    let contained = false;
-    for (const candidate of planned) {
-      if (candidate.content.length <= plan.content.length) continue;
-      const start = candidate.content.indexOf(plan.content);
-      if (start < 0) continue;
-      const ranges = modelInputSlice(candidate, start, start + plan.content.length);
-      if (preserveWhole && ranges.length !== 1) continue;
-      appendModelInputParts(plan, 0, ranges);
-      contained = true;
-      break;
+    addMapValue(bySource[view], id, plan);
+    addMapValue(completeText, text, { plan, start: 0, end: plan.content.length });
+    const read = readContractOccurrences(text, { includeSections: true });
+    if (!read.ok) throw new TypeError(read.error);
+    const contractRanges = new Set<string>();
+    const spans: ModelInputInterval[] = [];
+    for (const { kind, startByte, endByte } of read.data) {
+      if (kind === "section") continue;
+      contractRanges.add(startByte + ":" + endByte);
+      retainModelInputInterval(spans, { start: startByte, end: endByte });
     }
-
-    const parsed = readNamedContractSections(text);
-    if (!parsed.ok) throw new TypeError(parsed.error);
-    const sections = parsed.data;
-    const sectionKeys = sections.map(({ symbol, startByte, endByte }) =>
-      `${symbol}\u0000${plan.content.toString("utf8", startByte, endByte)}`);
-    const otherLines = linesByView[opposite[view]].get(id);
-    if (!contained) {
-      let sourcePosition = 0;
-      const appendOwn = (end: number): void => {
-        if (sourcePosition >= end) return;
-        const piece = { source: plan.index, sourceStart: sourcePosition,
-          content: plan.content.subarray(sourcePosition, end), outputStart: 0 };
-        appendModelInputParts(plan, sourcePosition, [{ piece, start: 0, end: piece.content.length }]);
-      };
-      const matches: ({ start: number; end: number } &
-        ({ ranges: ModelInputPieceRange[] } | { priorStart: number; priorEnd: number }))[] = [];
-      if (!preserveWhole) {
-        let previousEnd = 0;
-        const firstInSource = new Map<string, (typeof sections)[number]>();
-        for (const [i, section] of sections.entries()) {
-          if (section.startByte < previousEnd) continue;
-          const key = sectionKeys[i]!;
-          const start = section.startByte;
-          const end = section.endByte;
-          const shared = clauses.get(key);
-          const prior = firstInSource.get(key);
-          if (shared !== undefined) {
-            matches.push({ start, end, ranges: shared });
-          } else if (prior !== undefined && prior.endByte <= start) {
-            matches.push({ start, end, priorStart: prior.startByte, priorEnd: prior.endByte });
-          } else {
-            firstInSource.set(key, section);
-            continue;
-          }
-          previousEnd = end;
-        }
-        if (otherLines !== undefined) {
-          let sectionIndex = 0;
-          let sectionEnd = 0;
-          for (const line of modelInputLines(plan.content)) {
-            while (sectionIndex < sections.length && sections[sectionIndex]!.startByte < line.end) {
-              sectionEnd = Math.max(sectionEnd, sections[sectionIndex++]!.endByte);
-            }
-            if (line.start < sectionEnd) continue;
-            const shared = otherLines.get(line.text);
-            if (shared !== undefined) matches.push({ start: line.start, end: line.end, ranges: shared });
-          }
-          matches.sort((a, b) => a.start - b.start);
-        }
-      }
-      for (const match of matches) {
-        appendOwn(match.start);
-        const shared = "ranges" in match ? match.ranges : modelInputSlice(plan, match.priorStart, match.priorEnd);
-        appendModelInputParts(plan, match.start, shared);
-        sourcePosition = match.end;
-      }
-      appendOwn(plan.content.length);
-    }
-
-    whole.set(text, plan);
-    planned.push(plan);
-    for (const [i, section] of sections.entries()) {
-      const key = sectionKeys[i]!;
-      const ranges = modelInputSlice(plan, section.startByte, section.endByte);
-      if (ranges.length === 1 && !clauses.has(key)) clauses.set(key, ranges);
-    }
-    if (!hasOppositeView.has(JSON.stringify([id, opposite[view]]))) continue;
-    let ownLines = linesByView[view].get(id);
-    if (ownLines === undefined) {
-      ownLines = new Map();
-      linesByView[view].set(id, ownLines);
-    }
-    for (const line of modelInputLines(plan.content)) {
-      if (!ownLines.has(line.text)) ownLines.set(line.text, modelInputSlice(plan, line.start, line.end));
-    }
-  }
-
-  const parts: string[] = [];
-  let offset = 0;
-  const append = (text: string): void => {
-    parts.push(text);
-    offset += Buffer.byteLength(text, "utf8");
-  };
-  append("# AIT model input\n\nShared excerpts are printed at their named source. The source index gives their ranges in this text.\n");
-  const sourceLabel = (index: number): string => {
-    const { id, view } = input[index]!;
-    return `${JSON.stringify(id)} (${view}, source ${index + 1})`;
-  };
-  for (const plan of [...plans].sort((a, b) => presentationPriority(a) - presentationPriority(b))) {
-    const { roles, text } = input[plan.index]!;
-    append(`
-## ${sourceLabel(plan.index)}
-
-Roles: ${roles.join(", ") || "none"}
-
-`);
-    plan.emptyAt = offset;
-    if (text === null) append("Source absent.\n");
-    else if (text === "") append("Source text is empty.\n");
-    for (const { sourceStart, range: { piece, start, end } } of plan.parts) {
-      if (piece.source === plan.index && piece.sourceStart + start === sourceStart) {
-        piece.outputStart = offset;
-        append(piece.content.toString("utf8", start, end));
+    contractSpans.set(plan, spans);
+    if (contractRanges.size !== 0 && wholeSource === undefined) wholeContracts.set(text, plan);
+    for (const occurrence of read.data) {
+      const { kind, startByte: start, endByte: end } = occurrence;
+      if (start >= end) continue;
+      const value = plan.content.toString("utf8", start, end);
+      const excerpt = { plan, start, end };
+      if (kind === "section") {
+        if (!contractRanges.has(start + ":" + end)) addMapValue(completeText, value, excerpt);
       } else {
-        append(`
-
-> Shared excerpt from ${sourceLabel(piece.source)}, bytes [${piece.sourceStart + start}, ${piece.sourceStart + end}).
-
-`);
+        for (const symbol of new Set([occurrence.symbol, ...occurrence.aliases])) {
+          addMapValue(contracts, JSON.stringify([kind, symbol, value]), excerpt);
+        }
       }
     }
-    append("\n");
   }
-  const sources = input.map(({ id, view, roles, text }, index) => {
-    const plan = plans[index]!;
-    const ranges: ModelInput<Role>["sources"][number]["ranges"] = plan.parts.map(({ range: { piece, start, end } }) =>
-      [piece.outputStart + start, piece.outputStart + end]);
-    if (text === "") ranges.push([plan.emptyAt, plan.emptyAt]);
-    return { id, view, roles: [...roles], ranges };
-  });
-  return { mode: "model-input", text: parts.join(""), sources };
+
+  // A complete plain excerpt can occur within a larger source without a matching heading.
+  const groups = [...contracts.values(), ...completeText.values()];
+  for (const [i, plan] of planningOrder.entries()) {
+    if (plan.priority < 2 || plan.wholeSource !== undefined ||
+      plan.content.length === 0 || (contractSpans.get(plan)?.length ?? 0) > 0) continue;
+    const whole = { plan, start: 0, end: plan.content.length };
+    for (let earlier = 0; earlier < i; earlier += 1) {
+      const source = planningOrder[earlier]!;
+      if (source.wholeSource !== undefined || source.content.length <= plan.content.length) continue;
+      const start = source.content.indexOf(plan.content);
+      if (start < 0) continue;
+      const enclosing = { plan: source, start, end: start + plan.content.length };
+      const sourceSpans = contractSpans.get(source) ?? [];
+      // Keep source identity when a plain excerpt overlaps a declaration.
+      if ((sourceSpans[modelInputIntervalAt(sourceSpans, start)]?.start ?? enclosing.end) < enclosing.end) continue;
+      groups.push([{ ...enclosing, containsWholeSource: true }, whole]);
+    }
+  }
+  const lineCache = new Map<ModelInputPlan, ReturnType<typeof modelInputLines>>();
+  const linesOf = (plan: ModelInputPlan): ReturnType<typeof modelInputLines> => {
+    const lines = lineCache.get(plan) ?? modelInputLines(plan, input[plan.index]!.text!);
+    lineCache.set(plan, lines);
+    return lines;
+  };
+  for (const [id, before] of bySource.before) {
+    for (const old of before) for (const current of bySource.current.get(id) ?? []) {
+      if (old.priority < 2 && current.priority < 2) continue;
+      const [left, right] = preferred(old, current) < 0 ? [old, current] : [current, old];
+      for (const run of modelInputCommonRuns(left, right, linesOf(left), linesOf(right))) groups.push(run);
+    }
+  }
+
+  const originalSize = plans.reduce((bytes, plan) => bytes + plan.content.length + Buffer.byteLength(plan.label) +
+    Buffer.byteLength(input[plan.index]!.roles.join(", ")) + 32, 32);
+  const rangeCost = 4 + 2 * String(originalSize).length;
+  const width = ({ start, end }: ModelInputInterval): number => end - start;
+  const overlapping = (spans: readonly ModelInputInterval[], start: number, end: number): boolean =>
+    (spans[modelInputIntervalAt(spans, start)]?.start ?? end) < end;
+  for (const group of groups.filter((group) => group.length > 1).sort((a, b) => width(b[0]!) - width(a[0]!))) {
+    group.sort((a, b) => preferred(a.plan, b.plan) || a.start - b.start);
+    let donor: ModelInputExcerpt | undefined;
+    for (const excerpt of group) {
+      const { plan, start, end } = excerpt;
+      const alreadyShared = overlapping(plan.matches, start, end);
+      if (!alreadyShared || excerpt.containsWholeSource) donor ??= excerpt;
+      if (donor === undefined || alreadyShared || donor.plan === plan || plan.priority < 2 ||
+        overlapping(plan.retained, start, end)) continue;
+      const position = modelInputIntervalAt(plan.matches, start);
+      const previous = plan.matches[position - 1];
+      const next = plan.matches[position];
+      const source = donor.plan;
+      const sourceStart = donor.start;
+      const length = end - start;
+      const joinsPrevious = previous?.end === start && previous.source === source &&
+        previous.sourceStart + width(previous) === sourceStart;
+      const joinsNext = next?.start === end && next.source === source && sourceStart + length === next.sourceStart;
+      const mergedStart = joinsPrevious ? previous.start : start;
+      const mergedEnd = joinsNext ? next.end : end;
+      const mergedSourceStart = joinsPrevious ? previous.sourceStart : sourceStart;
+      const noteCost = (at: number, bytes: number): number => Buffer.byteLength(JSON.stringify(modelInputShareNote(source, at, bytes)), "utf8") - 2;
+      const existingCost = (joinsPrevious ? noteCost(previous.sourceStart, width(previous)) : 0) +
+        (joinsNext ? noteCost(next.sourceStart, width(next)) : 0);
+      const rangeCount = modelInputRangeCount(source, mergedSourceStart, mergedSourceStart + mergedEnd - mergedStart);
+      const gapStart = previous?.end ?? 0;
+      const gapEnd = next?.start ?? plan.content.length;
+      const extraRanges = rangeCount + Number(start > gapStart) + Number(end < gapEnd) - Number(gapStart < gapEnd) -
+        (joinsPrevious ? previous.rangeCount : 0) - (joinsNext ? next.rangeCount : 0);
+      const excerptCost = noteCost(mergedSourceStart, mergedEnd - mergedStart) - existingCost + extraRanges * rangeCost;
+      if (length <= excerptCost) continue;
+      plan.matches.splice(position - Number(joinsPrevious), Number(joinsPrevious) + Number(joinsNext),
+        { source, sourceStart: mergedSourceStart, start: mergedStart, end: mergedEnd, rangeCount });
+      retainModelInputInterval(source.retained, { start: sourceStart, end: sourceStart + length });
+    }
+  }
+
+  const render = (share: boolean): ModelInput<Role> => {
+    const pieces: string[] = [];
+    const ownRanges = plans.map((): ModelInputOutputRange[] => []);
+    const emptyPositions = new Map<number, number>();
+    let offset = 0;
+    const append = (text: string): void => {
+      pieces.push(text);
+      offset += Buffer.byteLength(text, "utf8");
+    };
+    append("# AIT model input\n");
+    if (share) append("\n> #N [a,b) means source N, original bytes a to b.\n");
+    for (const plan of renderOrder) {
+      const { roles, text } = input[plan.index]!;
+      append("\n## " + plan.label + "\n\nRoles: " + (roles.join(", ") || "none") + "\n\n");
+      if (plan.wholeSource !== undefined) {
+        append("> Same text as source " + (plan.wholeSource.index + 1) + ".\n\n");
+        continue;
+      }
+      if (text === null) append("Source absent.\n");
+      else if (text === "") {
+        emptyPositions.set(plan.index, offset);
+        append("Source text is empty.\n");
+      }
+      let start = 0;
+      const appendOriginal = (end: number): void => {
+        if (start >= end) return;
+        ownRanges[plan.index]!.push({ start, end, outputStart: offset });
+        append(plan.content.toString("utf8", start, end));
+      };
+      for (const match of share ? plan.matches : []) {
+        appendOriginal(match.start);
+        append(modelInputShareNote(match.source, match.sourceStart, width(match)));
+        start = match.end;
+      }
+      appendOriginal(plan.content.length);
+      append("\n");
+    }
+    // Resolve source ranges in donor order, flattening shared and local bytes of containing sources.
+    const material = [...ownRanges];
+    if (share) for (const plan of planningOrder) {
+      if (plan.matches.length === 0) continue;
+      const own = ownRanges[plan.index]!;
+      const ranges: ModelInputOutputRange[] = [];
+      let ownIndex = 0;
+      for (const match of plan.matches) {
+        const local = own[ownIndex];
+        if (local !== undefined && local.start < match.start) {
+          ranges.push(local);
+          ownIndex += 1;
+        }
+        const donor = material[match.source.index]!;
+        const sourceEnd = match.sourceStart + width(match);
+        for (let i = modelInputIntervalAt(donor, match.sourceStart); i < donor.length; i += 1) {
+          const part = donor[i]!;
+          if (part.start >= sourceEnd) break;
+          const start = Math.max(part.start, match.sourceStart);
+          const end = Math.min(part.end, sourceEnd);
+          const targetStart = match.start + start - match.sourceStart;
+          ranges.push({ start: targetStart, end: targetStart + end - start, outputStart: part.outputStart + start - part.start });
+        }
+      }
+      const last = own[ownIndex];
+      if (last !== undefined) ranges.push(last);
+      material[plan.index] = ranges;
+    }
+    const sources = input.map(({ id, view, roles, text }, index) => {
+      const plan = plans[index]!;
+      const ranges: ModelInput<Role>["sources"][number]["ranges"] = material[plan.wholeSource?.index ?? index]!
+        .map((part) => [part.outputStart, part.outputStart + width(part)]);
+      if (text === "") {
+        const emptyAt = emptyPositions.get(index)!;
+        ranges.push([emptyAt, emptyAt]);
+      }
+      return { id, view, roles: [...roles], ranges };
+    });
+    return { mode: "model-input", text: pieces.join(""), sources };
+  };
+
+  // Compare both carriers after whole-contract sharing so only profitable fragment references are added.
+  const unshared = render(false);
+  if (plans.every(({ matches }) => matches.length === 0)) return unshared;
+  const shared = render(true);
+  return Buffer.byteLength(shared.text, "utf8") <= Buffer.byteLength(unshared.text, "utf8") &&
+    Buffer.byteLength(JSON.stringify(shared), "utf8") <= Buffer.byteLength(JSON.stringify(unshared), "utf8") ? shared : unshared;
 }
 
 export interface ImpactInput {

@@ -3686,6 +3686,26 @@ describe("unit_source_resolver | direct TEST owner sources", () => {
     expect(reads.flatMap(({ chunks }) => chunks).sort()).toEqual(expectedChunks.sort());
   });
 
+  function expectExactModelSources(model: discussionSources.ModelInput, sources: readonly discussionSources.ModelInputSource[]): void {
+    const bytes = Buffer.from(model.text, "utf8");
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    expect(model.mode).toBe("model-input");
+    expect(model.sources.map(({ ranges: _ranges, ...source }) => source))
+      .toEqual(sources.map(({ text: _text, preserveWhole: _preserveWhole, ...source }) => source));
+    for (const [index, source] of model.sources.entries()) {
+      const excerpts = source.ranges.map(([start, end]) => {
+        expect(Number.isSafeInteger(start) && Number.isSafeInteger(end)).toBe(true);
+        expect(start).toBeGreaterThanOrEqual(0);
+        expect(end).toBeGreaterThanOrEqual(start);
+        expect(end).toBeLessThanOrEqual(bytes.length);
+        const excerpt = bytes.subarray(start, end);
+        expect(() => decoder.decode(excerpt)).not.toThrow();
+        return excerpt;
+      });
+      expect(Buffer.concat(excerpts), source.id).toEqual(Buffer.from(sources[index]!.text ?? "", "utf8"));
+    }
+  }
+
   it("reconstructs complete UTF-8 model sources while sharing identical text and retaining changed public clauses", () => {
     const sharedLine = "共同说明：保留字节 📘  \r\n";
     const sharedContract = "#### `Processing.Result`\r\n| 公共返回 | 字符串结果 Ω |\r\n";
@@ -3705,23 +3725,7 @@ describe("unit_source_resolver | direct TEST owner sources", () => {
     ];
 
     const model = discussionSources.buildModelInput(sources);
-    const bytes = Buffer.from(model.text, "utf8");
-    const decoder = new TextDecoder("utf-8", { fatal: true });
-    expect(model.mode).toBe("model-input");
-    expect(model.sources.map(({ ranges: _ranges, ...source }) => source))
-      .toEqual(sources.map(({ text: _text, ...source }) => source));
-    for (const [index, source] of model.sources.entries()) {
-      const excerpts = source.ranges.map(([start, end]) => {
-        expect(Number.isSafeInteger(start) && Number.isSafeInteger(end)).toBe(true);
-        expect(start).toBeGreaterThanOrEqual(0);
-        expect(end).toBeGreaterThanOrEqual(start);
-        expect(end).toBeLessThanOrEqual(bytes.length);
-        const excerpt = bytes.subarray(start, end);
-        expect(() => decoder.decode(excerpt)).not.toThrow();
-        return excerpt;
-      });
-      expect(Buffer.concat(excerpts), source.id).toEqual(Buffer.from(sources[index]!.text ?? "", "utf8"));
-    }
+    expectExactModelSources(model, sources);
     expect(model.sources[1]!.ranges).toHaveLength(1);
     expect(model.sources[5]!.ranges).toEqual([[expect.any(Number), expect.any(Number)]]);
     expect(model.sources[5]!.ranges[0]![0]).toBe(model.sources[5]!.ranges[0]![1]);
@@ -3731,6 +3735,145 @@ describe("unit_source_resolver | direct TEST owner sources", () => {
       expect(model.text.split(text)).toHaveLength(2);
     }
     expect(discussionSources.buildModelInput(sources)).toEqual(model);
+  });
+
+  it("shares exact command, signature, type and nested section bytes across independent sources", () => {
+    const commandUsage = '| 命令用法 | `ait report read --version <version> --format json --include-metadata` |';
+    const command = [
+      "#### `ait report read`", "| 项目 | 规约 |", "| --- | --- |",
+      "| 命令路径 | `ait report read` |", commandUsage,
+      "| 返回与错误 | 输出报告及来源。报告不存在时返回 `REPORT_MISSING`。 |", "",
+    ].join("\n");
+    const signature = "| 调用签名 | `Reports.read(input: { version: Protocol.VersionRef; includeMetadata?: boolean }): Protocol.Result<Report.ReadResult>;` |";
+    const typeRow = "| `Report.ReadResult` | `export interface ReportSnapshot { readonly version: Protocol.VersionRef; readonly entries: readonly ReportEntry[]; }` | `ReportSnapshot` |";
+    const nested = [
+      "### 报告交付规则", "交付保留真实来源身份、成员顺序和调用方提交的版本。",
+      "#### 结果核验", "若无匹配记录，空数组保留；已有记录的报告正文、区间和摘要一起交付。🧾  ", "",
+    ].join("\n");
+    const oldNested = nested.replaceAll("\n", "\r\n");
+    const oldUsage = commandUsage.replace("--format json --include-metadata", "--format text --legacy-layout");
+    const oldSignature = signature.replace("Report.ReadResult", "Legacy.TextReport");
+    const overload = '| 返回重载 | `Reports.read(input: { version: Protocol.VersionRef; format: "text" }): Protocol.Result<string>;` |';
+    const currentError = "| 错误 | `REPORT_LOCKED` 表示当前版本不可读。 |";
+    const historicalError = "| 错误 | `REPORT_RETIRED` 表示旧版仅可按原版本读取。 |";
+    const method = (declaration: string, ...rules: string[]) =>
+      ["| 项目 | 规约 |", "| --- | --- |", declaration, ...rules, ""].join("\n");
+    const types = ["| 类型身份 | 完整声明 | 显式别名 |", "| --- | --- | --- |", typeRow, ""].join("\n");
+    const sources: discussionSources.ModelInputSource[] = [
+      { id: "v0.67 report provider", view: "current", roles: ["dependency", "type"],
+        text: "## 提供方 CLI\n" + command + "## Node 契约\n" + method(signature, currentError) +
+          "## 提供方类型\n" + types + nested + "### 提供方约束\n写入期间拒绝调用。\n" },
+      { id: "v0.67 report consumer", view: "current", roles: ["ancestor"],
+        text: "## 读者使用方式\n" + command + "## 读者使用的 Node 接口\n" + method(signature, "| 行为 | 保留条目次序。 |") +
+          "## 读者依赖的类型\n" + types + nested + "### 读者约束\n记录所请求的版本。\n" },
+      { id: "v0.67 automation usage", view: "current", roles: ["dependency"],
+        text: "## 自动化调用\n" + method(commandUsage, "| 调用条件 | 先确定待归档版本。 |") },
+      { id: "v0.66 report reader", view: "before", roles: ["dependency"],
+        text: "## 旧版调用\r\n" + command.replace(commandUsage, oldUsage).replace("REPORT_MISSING", "REPORT_RETIRED") +
+          "## 旧版 Node 契约\n" + method(oldSignature, overload, historicalError) + oldNested },
+    ];
+    const model = discussionSources.buildModelInput(sources);
+    expectExactModelSources(model, sources);
+    for (const clause of [command, commandUsage, signature, typeRow, nested, oldUsage, oldSignature, overload,
+      currentError, historicalError, oldNested, "写入期间拒绝调用。", "记录所请求的版本。"]) {
+      expect(model.text.split(clause), clause).toHaveLength(2);
+    }
+  });
+
+  it("keeps the current target file and the tested file continuous under their artifact sources", () => {
+    const existing: discussionSources.ModelInputSource = {
+      id: "Current target artifact: tests/report.unit.test.ts", view: "current", roles: ["target"], preserveWhole: true,
+      text: '// 现有单测 🧪\r\nexpect(readReport({ version: "v0.67" })).toEqual({ version: "v0.67", entries: [] });\r\n',
+    };
+    const tested: discussionSources.ModelInputSource = {
+      id: "Current tested artifact: src/report.ts", view: "current", roles: ["test"], preserveWhole: true,
+      text: '// 被测制品 📘\nexport function readReport(input: ReportRequest): Report { return { version: input.version, entries: [] }; }\n',
+    };
+    const references: discussionSources.ModelInputSource[] = [existing, tested].map(({ id, text }) => ({
+      id: `Reference for ${id}`, view: "current", roles: ["ancestor"], text,
+    }));
+    const sources = [...references, existing, tested];
+    const model = discussionSources.buildModelInput(sources);
+    expectExactModelSources(model, sources);
+    for (const artifact of [existing, tested]) {
+      expect(model.text).toContain(`Roles: ${artifact.roles.join(", ")}\n\n${artifact.text}`);
+      expect(model.sources.find(({ id }) => id === artifact.id)?.ranges).toHaveLength(1);
+    }
+  });
+
+  it("shares unchanged PRD requirement bytes through a before document that already uses current ranges", () => {
+    const prd = "[PRD]-notifications";
+    const requirement = `${prd}:receipt`;
+    const design = "[FSD]-notifications";
+    const artifact = "tests/notifications.module.test.ts";
+    const prdRoot = chunkRaw(prd, "通知需求", "通知模块在操作完成后提供可追溯的结果，供调用方核对已提交的数据。\n");
+    const requirementPrefix = chunkRaw(requirement, "结果通知", [
+      "**用户故事:** 作为调用方，我希望通知保留本次提交的完整标签和结果，以便在界面上核对处理顺序。📩",
+      "",
+      "#### 验收标准",
+      "",
+    ].join("\n"));
+    const before = requirementPrefix + "1. WHEN 提交春季标签 THEN 系统 SHALL 返回春季处理结果。\n";
+    const current = requirementPrefix + "1. WHEN 提交冬季标签 THEN 系统 SHALL 返回冬季处理结果。\n";
+    const designText = chunkRaw(design, "通知模块", "通知模块封装消息生成与交付。消息保留调用方提交的标签并按处理顺序交付。\n");
+    const artifactText = 'expect(announce("冬季")).toEqual({ label: "冬季", state: "sent" });\r\n';
+    const sources: discussionSources.ModelInputSource[] = [
+      { id: "original-request", view: "current", roles: ["user-request"], text: "更新通知的处理示例。", preserveWhole: true },
+      { id: prd, view: "current", roles: ["requirement", "ancestor"], text: prdRoot + current },
+      { id: prd, view: "before", roles: ["requirement", "ancestor"], text: prdRoot + before },
+      { id: design, view: "current", roles: ["target", "ancestor"], text: designText, preserveWhole: true },
+      { id: design, view: "before", roles: ["target", "ancestor"], text: designText },
+      { id: requirement, view: "before", roles: ["upstream-change"], text: before },
+      { id: requirement, view: "current", roles: ["upstream-change"], text: current },
+      { id: artifact, view: "current", roles: ["current-test-artifact"], text: artifactText, preserveWhole: true },
+    ];
+
+    const model = discussionSources.buildModelInput(sources);
+    expectExactModelSources(model, sources);
+    const ranges = (id: string, view: discussionSources.SourceView) =>
+      model.sources.find((source) => source.id === id && source.view === view)!.ranges;
+    const bytes = Buffer.from(model.text, "utf8");
+    const sharedBeforeAndCurrent = (id: string) => {
+      const excerpts: Buffer[] = [];
+      for (const [leftStart, leftEnd] of ranges(id, "before")) {
+        for (const [rightStart, rightEnd] of ranges(id, "current")) {
+          const start = Math.max(leftStart, rightStart);
+          const end = Math.min(leftEnd, rightEnd);
+          if (start < end) excerpts.push(bytes.subarray(start, end));
+        }
+      }
+      return Buffer.concat(excerpts).toString("utf8");
+    };
+    expect(ranges(prd, "before").length).toBeGreaterThan(1);
+    expect(sharedBeforeAndCurrent(prd)).toBe(prdRoot + requirementPrefix);
+    expect(sharedBeforeAndCurrent(requirement)).toBe(requirementPrefix);
+    expect(model.text.split(requirementPrefix)).toHaveLength(2);
+    for (const id of [design, artifact]) expect(ranges(id, "current")).toHaveLength(1);
+  });
+
+  it("shares short complete contracts and keeps short fragments inline when references cost more", () => {
+    const declaration = "export function formatAmount(value: number): string;\n";
+    const providers: discussionSources.ModelInputSource[] = [
+      { id: "[FSD]-invoices:currency", view: "current", roles: ["dependency"], text: declaration },
+      { id: "[FSD]-estimates:currency", view: "current", roles: ["ancestor", "dependency"], text: declaration },
+    ];
+    const shared = discussionSources.buildModelInput(providers);
+    expectExactModelSources(shared, providers);
+    expect(shared.text.split(declaration)).toHaveLength(2);
+    for (const { id } of providers) expect(shared.text).toContain(id);
+    expect(shared.sources[0]!.ranges).toHaveLength(1);
+    expect(shared.sources[1]!.ranges).toEqual(shared.sources[0]!.ranges);
+
+    const fragment = "### 返回数量\n返回条目总数。\n";
+    const sources: discussionSources.ModelInputSource[] = [
+      { id: "count provider", view: "current", roles: ["dependency"], text: "## 提供报告\n" + fragment },
+      { id: "count consumer", view: "current", roles: ["ancestor"], text: "## 使用报告\n" + fragment },
+    ];
+    const model = discussionSources.buildModelInput(sources);
+    const inline = discussionSources.buildModelInput(sources.map((source) => ({ ...source, preserveWhole: true })));
+    expectExactModelSources(model, sources);
+    expect(model.text.split(fragment)).toHaveLength(3);
+    expect(Buffer.byteLength(JSON.stringify(model), "utf8")).toBeLessThanOrEqual(Buffer.byteLength(JSON.stringify(inline), "utf8"));
   });
 
   it("selects direct file design and child module design for different responsibilities in the same FSD", () => {

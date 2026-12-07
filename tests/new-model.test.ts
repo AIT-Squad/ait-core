@@ -5040,7 +5040,11 @@ function v048BirthDecisions(changes: Specs.ChangeSet): Decision[] {
   });
 }
 
-async function v048CreateFsdFixture(auditMode?: "decompose" | "details"): Promise<E2Fixture> {
+async function v048CreateFsdFixture(auditMode?: "decompose" | "details", interfaces?: {
+  parent: string;
+  child: string;
+  review: (context: InterfaceReviewContext) => InterfaceReviewSubmission;
+}): Promise<E2Fixture> {
   const fixture = await e2OpenFixture({ graph: "ait-specgraph/2" });
   const prd = e2PrdChanges();
   prd.graph.nodes.set.push(e2Node(V050_AUDIT_REQUIREMENT, E2_PRD_FILE, "prd", E2_PRD_ROOT, "responsibility"));
@@ -5063,7 +5067,7 @@ async function v048CreateFsdFixture(auditMode?: "decompose" | "details"): Promis
   const root = e2RootFsdChanges();
   const rootResponsibility = root.decisions.find(({ id }) => id === E2_FSD_RESPONSIBILITY);
   if (rootResponsibility?.action !== "add") throw new Error("Missing real parent clause");
-  rootResponsibility.content = e2FsdChunk(E2_FSD_RESPONSIBILITY, "批次协调", V048_PARENT_CLAUSE);
+  rootResponsibility.content = e2FsdChunk(E2_FSD_RESPONSIBILITY, "批次协调", V048_PARENT_CLAUSE, interfaces?.parent);
   if (auditMode !== undefined) {
     root.graph.nodes.set.push(e2Node(V050_AUDIT_PARENT, E2_FSD_FILE, "fsd", E2_FSD_ROOT, "responsibility"));
     root.decisions.push(e2AddDecision(V050_AUDIT_PARENT, E2_FSD_FILE,
@@ -5080,7 +5084,7 @@ async function v048CreateFsdFixture(auditMode?: "decompose" | "details"): Promis
   const child = e2ChildFsdChanges();
   const childResponsibility = child.decisions.find(({ id }) => id === E2_CHILD_RESPONSIBILITY);
   if (childResponsibility?.action !== "add") throw new Error("Missing initial child design");
-  childResponsibility.content = e2FsdChunk(E2_CHILD_RESPONSIBILITY, "回执保留", V048_CHILD_DEVIATION);
+  childResponsibility.content = e2FsdChunk(E2_CHILD_RESPONSIBILITY, "回执保留", V048_CHILD_DEVIATION, interfaces?.child);
   const childGraph = v048Graph();
   childGraph.add = child.graph.add;
   childGraph.artifacts.set = [{ owner_chunk: E2_CHILD_TEST, target_file: V048_LEAF_TEST_FILE }];
@@ -5109,11 +5113,108 @@ async function v048CreateFsdFixture(auditMode?: "decompose" | "details"): Promis
       { ...rootTest, child_tests: [E2_CHILD_TEST, auditTest] }];
     await applyBirth("fsd.decompose", V050_AUDIT_SCOPE, { graph, decisions }, auditGraph);
   }
-  expect(await executeOperation(fixture.project.cwd, "fsd.confirm", {})).toMatchObject({ phase: "fsd-confirm" });
+  const review = interfaces === undefined ? undefined : interfaces.review((await e2ReviewContext(fixture)).context);
+  expect(await executeOperation(fixture.project.cwd, "fsd.confirm", review === undefined ? {} : { review }))
+    .toMatchObject({ phase: "fsd-confirm" });
   return fixture;
 }
 
 describe("unit_model_manager | module TEST discussion and child correction", () => {
+  it("rejects complete command rewrites at FSD and TDD consumers using only their actual provider sources", { timeout: 120_000 }, async () => {
+    const parentCommand = "ait model dispatch", childCommand = "ait model read";
+    const contract = (command: string) => [
+      `#### \`${command}\``,
+      "| 项目 | 规约 |",
+      "| --- | --- |",
+      `| CLI 用法 | \`${command} <key> --format <format>\` |`,
+      "| 参数与缺省 | `key` 必填，`format` 默认为 `json`。 |",
+      "| 返回 | 输出对应键的值。 |",
+      "| 错误与副作用 | 缺少键时报告 USAGE_ERROR，找不到键时报告 SOURCE_MISSING，无写入。 |",
+      "| 行为 | 以原键查询。 |",
+    ].join("\n");
+    const review = (context: InterfaceReviewContext): InterfaceReviewSubmission => ({
+      protocol: "interface-review/1",
+      mutationId: e2ChangeId("v067-command-review"),
+      requestFingerprint: context.request_fingerprint,
+      reviewer: { kind: "model", identity: "command-provider-fixture" },
+      items: context.targets.map((target) => {
+        const api = target.target_chunk === E2_FSD_RESPONSIBILITY ? parentCommand : childCommand;
+        const anchor = e2Anchor(context, target.target_chunk, api);
+        return {
+          targetChunk: target.target_chunk, sourceFingerprint: target.source_fingerprint,
+          checks: E2_CRITERIA.map((criterion) => ({ criterion, verdict: "supported",
+            rationale: "核对提供方命令、参数、输出与只读失败条款。", anchors: [anchor] })),
+          scenarios: target.required_scenario_kinds.map((kind) => ({
+            id: kind, kind, api, inputJson: JSON.stringify({ args: kind === "invalid_input" ? [] : ["sample"] }),
+            expectedResultJson: JSON.stringify(kind === "invalid_input" ? { code: "USAGE_ERROR" } : { stdout: "sample value" }),
+            continuation: "读取实际结果或按错误码停止，保留当前状态。", basis: [anchor],
+          })),
+        };
+      }),
+    });
+    const fixture = await v048CreateFsdFixture("decompose", { parent: contract(parentCommand), child: contract(childCommand), review });
+    const { cwd } = fixture.project;
+    const absoluteSpec = (file: string) => e2ProjectPath(fixture, `project-docs/versions/${fixture.version}/${file}`);
+
+    const tryConsumerChange = async (operation: "fsd.decompose" | "tdd.create", scope: typeof V048_CHILD_SCOPE | typeof V048_TDD_SCOPE,
+      consumer: string, provider: string, command: string) => {
+      const current = (await v028Current(fixture)).semantic;
+      const source = current.chunks.find(({ id }) => id === provider)!;
+      const target = current.chunks.find(({ id }) => id === consumer)!;
+      const discussion = await v048Analyze(fixture, operation, scope);
+      expect(discussion.evolution.sources).toContainEqual(expect.objectContaining({
+        id: provider, file: source.file, view: "current", hash: source.source.sha256, content: source.content,
+      }));
+      expect(discussion.evolution.sources.some(({ file }) => file === V050_AUDIT_FILE)).toBe(false);
+      const before = treeSnapshot(fixture.root);
+      const rewritten = contract(command).replace("以原键查询。", "查询前将键转为小写。");
+      const rejected = v048Modify(discussion, consumer, `${target.content}\n### 重写命令规约\n${rewritten}\n`);
+      const readBytes = vi.spyOn(atomicIo, "readBytes");
+      try {
+        await expect(v048Apply(fixture, operation, scope, discussion, [rejected])).rejects.toMatchObject({
+          code: "MUTATION_CONFLICT", details: { effect: "none", issues: expect.arrayContaining([expect.objectContaining({
+            file: scope.file, chunk: consumer, field: "changes.decisions.content", message: expect.stringContaining(provider),
+          })]) },
+        });
+        const opened = readBytes.mock.calls.map(([input]) => path.resolve(input.scope.root, input.path));
+        expect(opened).toContain(absoluteSpec(source.file));
+        expect(opened).not.toContain(absoluteSpec(V050_AUDIT_FILE));
+      } finally {
+        readBytes.mockRestore();
+      }
+      expect(treeSnapshot(fixture.root)).toEqual(before);
+
+      const example = ["", "### 本地用法", `以本模块的原始键调用 \`${command}\`。`, "```sh", `${command} sample --format json`, "```", ""].join("\n");
+      const valid = v048Modify(discussion, consumer, target.content + example);
+      expect(await v048Apply(fixture, operation, scope, discussion, [valid])).toMatchObject({
+        mode: "written", file: scope.file, evolution: { decisions: [{ id: consumer, action: "modify" }] },
+      });
+      const after = (await v028Current(fixture)).semantic;
+      expect(after.chunks.find(({ id }) => id === consumer)?.content).toContain(example.trim());
+      expect(after.chunks.find(({ id }) => id === provider)).toEqual(source);
+    };
+
+    await executeOperation(cwd, "fsd.revert", {});
+    await tryConsumerChange("fsd.decompose", V048_CHILD_SCOPE, E2_CHILD_RESPONSIBILITY, E2_FSD_RESPONSIBILITY, parentCommand);
+    for (const scope of [C21_ROOT_SCOPE, C21_CHILD_SCOPE, {
+      kind: "decompose", file: V050_AUDIT_FILE, parent: V050_AUDIT_PARENT, childRoot: V050_AUDIT_ROOT,
+    }] as const) await c21DecideFile({ fixture, layer: "fsd", scope });
+    expect(await executeOperation(cwd, "fsd.confirm", { review: review((await e2ReviewContext(fixture)).context) }))
+      .toMatchObject({ phase: "fsd-confirm" });
+
+    const tdd = e2TddChanges(), graph = v048Graph();
+    graph.nodes.set = tdd.graph.nodes.set.map(({ containingChunk, ...node }) => ({ ...node, containing_chunk: containingChunk }));
+    graph.add = tdd.graph.add;
+    graph.artifacts.set = [{ owner_chunk: E2_TDD_ROOT, target_file: E2_ARTIFACT },
+      { owner_chunk: E2_TDD_TEST, target_file: V048_UNIT_TEST_FILE }];
+    graph.tests.set = [v048TestBinding(E2_TDD_TEST, "unit", E2_TDD_ROOT, "v067_command_unit"),
+      { ...v048TestBinding(E2_CHILD_TEST, "module", E2_CHILD_RESPONSIBILITY, "v048_leaf_module"), unit_targets: [E2_TDD_TEST] }];
+    const birth = await v048Analyze(fixture, "tdd.create", V048_TDD_SCOPE);
+    expect(await v048Apply(fixture, "tdd.create", V048_TDD_SCOPE, birth, v048BirthDecisions(tdd), graph))
+      .toMatchObject({ mode: "written", file: E2_TDD_FILE });
+    await tryConsumerChange("tdd.create", V048_TDD_SCOPE, E2_TDD_ROOT, E2_CHILD_RESPONSIBILITY, childCommand);
+  });
+
   it("uses the exact responsibility for mixed sibling decomposition and detail discussions", { timeout: 90_000 }, async () => {
     const fixture = await v048CreateFsdFixture("details");
     const opening = (await v028Current(fixture)).semantic;
