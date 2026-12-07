@@ -5355,6 +5355,7 @@ type DiscussionChangeSource<T extends LayerConfirmedGraph | LayerConfirmedSource
   "batchIds" | "beforeRevision" | "afterRevision" | "before" | "after">;
 
 interface ConfirmedDiscussionBatch {
+  reconfirmedBySource?: ReadonlyMap<Protocol.ChunkId, Protocol.Sha256>;
   impact: ConfirmedImpactBatch;
   record: DiscussionChangeSource<LayerConfirmedGraph>;
   parent?: { batchId: string; file: Protocol.SpecFile; afterIndex: number };
@@ -5379,7 +5380,9 @@ async function readConfirmedDiscussionBatches(input: {
   const history = observed.history;
   const incoming = layer === "fsd" ? "prd" : "fsd";
   if (!(state.confirmations ?? []).some((entry) => entry.layer === incoming && !entry.invalidated)) return lifecycleSuccess([]);
-  const confirmations = await readLayerConfirmations({ project, version: state.version, layer: incoming, projection: "graph" }, observed);
+  const recoverTddSources = layer === "tdd" && graph.graphSchema === "ait-specgraph/2" &&
+    state.pending.some(issue => issue.code === "IMPACT_PENDING" && issue.file?.startsWith("tdd/"));
+  const confirmations = await readLayerConfirmations({ project, version: state.version, layer: incoming, projection: "graph" }, observed, recoverTddSources);
   if (!confirmations.ok) return confirmations;
   const byId = new Map((history?.batches ?? []).map((batch) => [batch.id, batch] as const));
   const current = incoming === "prd" ? new Map(graph.chunks.map(({ content: _content, ...chunk }) => [chunk.id, chunk] as const))
@@ -5394,7 +5397,8 @@ async function readConfirmedDiscussionBatches(input: {
     const sourceIds = new Set([...before.chunks, ...after.chunks].filter((chunk) => chunk.layer === incoming).map(({ id }) => id));
     const sources = [...effective.data].filter(([id]) => sourceIds.has(id)).map(([source_id, batch_id]) =>
       ({ source_id, batch_id, confirmation_id: record.id }));
-    if (sources.length > 0) values.push({ record, impact: { before, after, capturedIds, sources } });
+    if (sources.length > 0) values.push({ record, impact: { before, after, capturedIds, sources },
+      ...(record.reconfirmedBySource === undefined ? {} : { reconfirmedBySource: record.reconfirmedBySource }) });
   }
   return lifecycleSuccess(values);
 }
@@ -5474,6 +5478,8 @@ function selectDownstreamScope(graph: DiscussionGraph, scope: DownstreamScope, s
 ): Protocol.Result<DownstreamSelection> {
   const prior = state.acceptedFiles.find(({ file }) => file === scope.file);
   const consumed = new Set(prior?.confirmationSources?.map(discussionSourceIdentity));
+  const pending = new Set(state.pending.filter(issue => issue.code === "IMPACT_PENDING" && issue.file === scope.file).map(issue => issue.chunk));
+  if (pending.size === 0) batches = batches.filter(entry => entry.reconfirmedBySource === undefined);
   const recordBySource = new Map(batches.flatMap((entry) => entry.impact.sources.map((source) =>
     [JSON.stringify([source.confirmation_id, source.batch_id, source.source_id]), entry] as const)));
   const carried = batches.flatMap((entry) => entry.impact.sources);
@@ -5486,7 +5492,9 @@ function selectDownstreamScope(graph: DiscussionGraph, scope: DownstreamScope, s
   const keyFor = (target: Protocol.ChunkId, fact: ConfirmedImpactTarget["sources"][number]): DiscussionSourceKey[] => {
     if (fact.confirmation_id === null) return [];
     const record = recordBySource.get(JSON.stringify([fact.confirmation_id, fact.batch_id, fact.source_id]));
-    return [{ confirmationId: fact.confirmation_id, source: fact.source_id, target,
+    const reconfirmed = record?.reconfirmedBySource?.get(fact.source_id);
+    if (reconfirmed !== undefined && !pending.has(target)) return [];
+    return [{ confirmationId: reconfirmed ?? fact.confirmation_id, source: fact.source_id, target,
       ...(record?.parent === undefined ? {} : { parentBatchId: record.parent.batchId }) }];
   };
   const targetStates: ConfirmedImpactTarget[] = [];
@@ -5519,13 +5527,18 @@ function selectDownstreamScope(graph: DiscussionGraph, scope: DownstreamScope, s
     if (target.targetChunks.length !== 0 || target.batchId === null) continue;
     for (const fact of carried) {
       if (fact.batch_id !== target.batchId || (fact.parent ?? fact.source_id) !== target.source || fact.confirmation_id === null) continue;
-      const parentBatch = recordBySource.get(JSON.stringify([fact.confirmation_id, fact.batch_id, fact.source_id]))?.parent;
+      const entry = recordBySource.get(JSON.stringify([fact.confirmation_id, fact.batch_id, fact.source_id]));
+      if (entry?.reconfirmedBySource !== undefined) continue;
+      const parentBatch = entry?.parent;
       planning.push({ confirmationId: fact.confirmation_id, source: fact.source_id,
         ...(parentBatch === undefined ? {} : { parentBatchId: parentBatch.batchId }) });
     }
   }
   const targets = selection.data.targets.flatMap((target) => {
-    if (target.targetChunks.length === 0 || target.batchId === null) return [target];
+    if (target.targetChunks.length === 0 || target.batchId === null) {
+      const record = recordBySource.get(JSON.stringify([target.confirmationId, target.batchId, target.source]));
+      return record?.reconfirmedBySource === undefined ? [target] : [];
+    }
     const targetChunks = target.targetChunks.filter((id) => {
       const evidence = selection.data.targetStates?.find(({ id: candidate }) => candidate === id);
       return evidence?.sources.some((fact) => fact.source_id === target.source && fact.batch_id === target.batchId &&
@@ -5731,7 +5744,8 @@ async function readSelectedDiscussionChanges(input: {
   if (links.length === 0) return lifecycleSuccess([]);
   const read = input.prdMaterial === undefined
     ? await readLayerConfirmations({ project, version: state.version, layer: scope.kind === "tdd" ? "fsd" : "prd",
-        sources: [...sources].map(([confirmationId, ids]) => ({ confirmationId, sourceIds: [...ids] })) }, observed)
+        sources: [...sources].map(([confirmationId, ids]) => ({ confirmationId, sourceIds: [...ids] })) }, observed,
+      batches.some(entry => entry.reconfirmedBySource !== undefined))
     : lifecycleSuccess(input.prdMaterial);
   if (!read.ok) return read;
   const material = new Map(read.data.map((entry) => [entry.id, entry] as const));

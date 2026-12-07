@@ -31,7 +31,8 @@ import * as Evidence from "../evidence/registry.js";
 import { readConfiguration } from "../foundation/config.js";
 import { fingerprint } from "../foundation/hash.js";
 import {
-  createSourceResolver, resolveSources, type Bundle as GenerationSources, type CorrectedTestBefore, type ResolveInput,
+  createSourceResolver, readGenerationSources, resolveSources,
+  type Bundle as GenerationSources, type CorrectedTestBefore, type ResolveInput,
 } from "../context/sources.js";
 import { normalizePath, readBytes } from "../foundation/io.js";
 import type * as Foundation from "../foundation/types.js";
@@ -1563,54 +1564,71 @@ async function readIndexedGenerationSource(input: {
   const changeSelection = artifactAction === "write"
     ? await readIndexedPrdSelection(view, active.version) : success<PrdChanges>([]);
   if (!changeSelection.ok) return changeSelection;
-  const range = resolveSources({ mode: "generation-selection", view, owner: artifact.owner,
-    target: file, prdChanges: changeSelection.data, artifactAction,
-    ...(correctionBefore === undefined ? {} : { correctionBefore }) });
-  if (!range.ok) return range;
-  const needed = new Set(range.data.chunks);
-  const files = new Set(range.data.files);
-  const upper = new Map((correctionBefore === undefined ? view.graph.nodes : []).filter(({ id, file, layer }) =>
-    layer !== "tdd" && (needed.has(id) || files.has(file))).map(({ id, file }) => [id, file]));
-  const issues = state.pending.filter(({ code, chunk, file: source }) =>
-    code === "IMPACT_PENDING" && chunk !== undefined && upper.get(chunk) === source);
+  const request = { view, owner: artifact.owner, target: file, prdChanges: changeSelection.data, artifactAction,
+    ...(correctionBefore === undefined ? {} : { correctionBefore }) };
+  const changes = upstreamChanges(history);
   const verifiedFiles = new Map<Protocol.SpecFile, boolean>();
-  for (const { chunk, batch } of upstreamChanges(history).values()) {
-    const upstream = upper.get(chunk);
-    if (upstream === undefined || committed.has(batch) || issues.some((issue) => issue.chunk === chunk && issue.file === upstream)) continue;
-    if (!verifiedFiles.has(upstream)) {
-      const latest = state.confirmations?.slice().reverse().find((row) => row.layer === (upstream.startsWith("prd/") ? "prd" : "fsd") && !row.invalidated);
-      const matched = latest === undefined ? success(false) : await indexedConfirmationMatches(view, active.version, upstream, latest.afterRevision);
-      if (!matched.ok) return matched;
-      verifiedFiles.set(upstream, matched.data);
+  const read = async (range: GenerationReadSelection): Protocol.AsyncResult<SelectedGenerationView> => {
+    const needed = new Set(range.chunks);
+    const files = new Set(range.files);
+    const upper = new Map((correctionBefore === undefined ? view.graph.nodes : []).filter(({ id, file, layer }) =>
+      layer !== "tdd" && (needed.has(id) || files.has(file))).map(({ id, file }) => [id, file]));
+    const issues = state.pending.filter(({ code, chunk, file: source }) =>
+      code === "IMPACT_PENDING" && chunk !== undefined && upper.get(chunk) === source);
+    for (const { chunk, batch } of changes.values()) {
+      const upstream = upper.get(chunk);
+      if (upstream === undefined || committed.has(batch) || issues.some((issue) => issue.chunk === chunk && issue.file === upstream)) continue;
+      if (!verifiedFiles.has(upstream)) {
+        const latest = state.confirmations?.slice().reverse().find((row) => row.layer === (upstream.startsWith("prd/") ? "prd" : "fsd") && !row.invalidated);
+        const matched = latest === undefined ? success(false) : await indexedConfirmationMatches(view, active.version, upstream, latest.afterRevision);
+        if (!matched.ok) return matched;
+        verifiedFiles.set(upstream, matched.data);
+      }
+      if (!verifiedFiles.get(upstream)) issues.push({ code: "TDD_NOT_CONFIRMED", severity: "block", file: upstream, chunk,
+        message: "Necessary upstream source has an unconfirmed current change: " + chunk });
     }
-    if (!verifiedFiles.get(upstream)) issues.push({ code: "TDD_NOT_CONFIRMED", severity: "block", file: upstream, chunk,
-      message: "Necessary upstream source has an unconfirmed current change: " + chunk });
-  }
-  if (issues.length > 0) return blockedGate("Necessary upstream sources are not confirmed: " + file, issues);
+    if (issues.length > 0) return blockedGate("Necessary upstream sources are not confirmed: " + file, issues);
 
-  let readSelection = range.data;
-  if (correctionBefore !== undefined) {
-    readSelection = { files: [], chunks: [] };
-  } else if (artifactAction === "delete") {
-    const currentIds = new Set(view.graph.nodes.map(({ id }) => id));
-    const currentFiles = new Set(view.index.documents.map(({ file }) => file));
-    readSelection = {
-      files: range.data.files.filter((file) => currentFiles.has(file)),
-      chunks: range.data.chunks.filter((id) => currentIds.has(id)),
-    };
+    let selection = range;
+    if (correctionBefore !== undefined) {
+      selection = { files: [], chunks: [] };
+    } else if (artifactAction === "delete") {
+      const currentIds = new Set(view.graph.nodes.map(({ id }) => id));
+      const currentFiles = new Set(view.index.documents.map(({ file }) => file));
+      selection = {
+        files: range.files.filter((source) => currentFiles.has(source)),
+        chunks: range.chunks.filter((id) => currentIds.has(id)),
+      };
+    }
+    const loaded = await readMutationSnapshot({ project, version, selection, expectedMutationRevision: mutationRevision });
+    if (!loaded.ok) return loaded;
+    if (artifactAction === "write" && artifact.ownerKind !== "fsd-test" && files.has(file)) {
+      const confirmed = await verifyCurrentTddFile({ mutation: indexedGenerationMutation(loaded.data), state: active, tdd: file,
+        working, committed, invalidated, owner: artifact.owner, observation: loaded.data.view });
+      if (!confirmed.ok) return confirmed;
+    }
+    return loaded;
+  };
+
+  let range: GenerationReadSelection;
+  let material: SelectedGenerationView;
+  if (artifactAction === "write") {
+    const captured = await readGenerationSources({ ...request, read });
+    if (!captured.ok) return captured;
+    ({ selection: range, selected: material } = captured.data);
+  } else {
+    const retirement = resolveSources({ ...request, mode: "generation-selection" });
+    if (!retirement.ok) return retirement;
+    const captured = await read(retirement.data);
+    if (!captured.ok) return captured;
+    range = retirement.data;
+    material = captured.data;
   }
-  const loaded = await readMutationSnapshot({ project, version, selection: readSelection, expectedMutationRevision: mutationRevision });
-  if (!loaded.ok) return loaded;
-  const mutation = indexedGenerationMutation(loaded.data);
-  if (artifactAction === "write" && artifact.ownerKind !== "fsd-test") {
-    const confirmed = await verifyCurrentTddFile({ mutation, state: active, tdd: file,
-      working, committed, invalidated, owner: artifact.owner, observation: loaded.data.view });
-    if (!confirmed.ok) return confirmed;
-  }
-  const prdChanges = await readIndexedPrdChanges(loaded.data.view, active.version, changeSelection.data, range.data);
+  const mutation = indexedGenerationMutation(material);
+  const prdChanges = await readIndexedPrdChanges(material.view, active.version, changeSelection.data, range);
   if (!prdChanges.ok) return prdChanges;
   if (artifactAction === "write") {
-    const governance = await evaluateSelectedGenerationGovernance({ view: loaded.data.view, required: [artifact.owner] });
+    const governance = await evaluateSelectedGenerationGovernance({ view: material.view, required: [artifact.owner] });
     if (!governance.ok) return governance;
     if (!governance.data.passed) {
       const { issues } = governance.data;
@@ -1623,17 +1641,18 @@ async function readIndexedGenerationSource(input: {
   }
   if (correctionBefore !== undefined) {
     // The selector returned old files. The active index remains a metadata read.
-    const old = await readVersionChangeSource({ project, version: active.version, current: loaded.data.view, history,
-      revision: correctionBefore.revision, files: range.data.files });
+    const old = await readVersionChangeSource({ project, version: active.version, current: material.view, history,
+      revision: correctionBefore.revision, files: range.files });
     if (!old.ok) return old;
     correctionBefore = { ...correctionBefore, material: { documents: old.data.documents, chunks: old.data.chunks } };
   }
-  const resolver = createSourceResolver({ selected: loaded.data, ...(correctionBefore === undefined ? {} : { correctionBefore }) });
+  const resolver = createSourceResolver({ selected: material, signatureClosure: artifactAction === "write",
+    ...(correctionBefore === undefined ? {} : { correctionBefore }) });
   if (!resolver.ok) return resolver;
   const sources = resolver.data.resolve({ profile: "generation", owner: artifact.owner, target: file, prdChanges: prdChanges.data, artifactAction });
   if (!sources.ok) return sources;
   const retirementSource = sources.data.retirementSource;
-  return success({ project, mutation, artifact, selection, selected: loaded.data, metadata: captured.data,
+  return success({ project, mutation, artifact, selection, selected: material, metadata: captured.data,
     prdChanges: prdChanges.data, selectedSources: sources.data,
     ...(before === undefined ? {} : { before }),
     ...(retirementSource === undefined ? {} : { retirementSource }),

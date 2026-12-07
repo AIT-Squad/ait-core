@@ -4,7 +4,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { parse as parseYaml } from "yaml";
 import type { WriteSet } from "../foundation/types.js";
-import { resolveSources } from "../context/sources.js";
+import { planGenerationSources } from "../context/sources.js";
 import type { ProjectRoot } from "../foundation/root.js";
 import { ConfigUnreadableError, loadConfig } from "../foundation/config.js";
 import { ensureWithin, readBytes } from "../foundation/io.js";
@@ -12,7 +12,7 @@ import { decodeRecord, loadModel } from "../foundation/yaml.js";
 import { runGitSync } from "../git/runner.js";
 import {
   hashHistory, hashReport, VersionMetaSchema, type GenerationReadSelection, type Graph, type Index, type IndexedView,
-  type Scope, type Specs, type VersionMeta,
+  type Scope, type SelectedGenerationView, type Specs, type VersionMeta,
 } from "../doc-model/schemas.js";
 import {
   ChunkParseError, isLegalChunkId, parseFile, type Chunk, type ParsedFile,
@@ -1168,8 +1168,8 @@ function requireLayerProfile(view: Pick<IndexedView, "profileState" | "policy">)
   );
 }
 
-function generationLayerSelection(view: IndexedView, required: readonly Protocol.ChunkId[]):
-  Protocol.Result<GenerationReadSelection> {
+function generationLayerSelection(view: IndexedView, required: readonly Protocol.ChunkId[],
+  material: SelectedGenerationView | undefined): Protocol.Result<GenerationReadSelection> {
   const facts = { ...view.graph, project: view.project, chunks: view.graph.nodes };
   const nodes = new Map(view.graph.nodes.map((node) => [node.id, node] as const));
   const files = new Set<Protocol.SpecFile>();
@@ -1182,18 +1182,32 @@ function generationLayerSelection(view: IndexedView, required: readonly Protocol
     }
     const artifact = directArtifactFacts(facts, node);
     if (!artifact.ok) return artifact;
-    const selected = resolveSources({ mode: "generation-selection", view, owner, target: node.file, prdChanges: [] });
+    const selected = planGenerationSources({ mode: "generation-selection", view, owner, target: node.file, prdChanges: [] }, material);
     if (!selected.ok) return selected;
     for (const file of selected.data.files) files.add(file);
     for (const chunk of selected.data.chunks) chunks.add(chunk);
   }
   return { ok: true, data: {
     files: [...files].sort(compare),
-    chunks: [...chunks].sort(compare),
+    chunks: [...chunks].filter((id) => !files.has(nodes.get(id)!.file)).sort(compare),
   } };
 }
 
-async function evaluateIndexedGenerationLayer(input: {
+function combineGenerationReads(previous: SelectedGenerationView | undefined,
+  part: SelectedGenerationView): SelectedGenerationView {
+  if (previous === undefined) return part;
+  const documents = [...previous.view.documents, ...part.view.documents].sort((a, b) => compare(a.file, b.file));
+  const files = new Set(documents.map(({ file }) => file));
+  const origins = [...previous.view.origins, ...part.view.origins].sort((a, b) => compare(a.file, b.file));
+  const physical = new Map([...previous.view.physical, ...part.view.physical].map((state) => [state.path, state] as const));
+  return {
+    view: { ...part.view, documents, origins, scope: { files: [...files], ids: [] },
+      physical: [...physical.values()].sort((a, b) => compare(a.path, b.path)) },
+    sections: [...previous.sections, ...part.sections].filter(({ source }) => !files.has(source.file)),
+  };
+}
+
+type IndexedGenerationLayerInput = {
   request: LayerGovernanceInput;
   head: IndexedView;
   state: LayerWorkingState;
@@ -1201,26 +1215,11 @@ async function evaluateIndexedGenerationLayer(input: {
   committed: readonly Specs.ChangeBatch[];
   invalidated: ReadonlySet<string>;
   phase: VersionMeta["phase"];
-}): Protocol.AsyncResult<LayerGovernanceReport> {
-  const { request, head, state } = input;
-  const { project, version, required } = request;
-  const active = await readActiveVersionIdentity({ project });
-  if (!active.ok) return active;
-  if (active.data.version !== version) {
-    const message = "Generation must target the unique active version.";
-    return governanceFailure("PHASE_NOT_OPEN", message, [{ code: "PHASE_NOT_OPEN", message, severity: "block", field: "version" }]);
-  }
-  if (input.phase !== "tdd-confirm" && input.phase !== "version-confirmed") {
-    const message = "Generation requires an effective TDD confirmation.";
-    return governanceFailure("TDD_NOT_CONFIRMED", message,
-      [{ code: "TDD_NOT_CONFIRMED", message, severity: "block", field: "version.phase" }]);
-  }
-  const selection = generationLayerSelection(head, required);
-  if (!selection.ok) return selection;
-  const files = new Set(selection.data.files);
-  const ids = new Set([...required, ...selection.data.chunks]);
-  const nodes = head.graph.nodes.filter(({ id, file }) => ids.has(id) || files.has(file));
-  const targets = new Map(nodes.map(({ id, file }) => [id, file] as const));
+};
+
+async function generationConfirmationIssues(input: IndexedGenerationLayerInput, nodes: readonly Specs.NodeFact[],
+  confirmedLayers: Set<Protocol.Layer>): Protocol.AsyncResult<Protocol.Issue[]> {
+  const { request: { project, version }, head, state } = input;
   const layers = new Set<Protocol.Layer>(["tdd", "fsd", ...nodes.map(({ layer }) => layer)]);
   const indexed = new Map(head.index.chunks.map(({ id, range }) => [id, range.sha256] as const));
   const artifacts = new Map(head.graph.artifacts.map(({ owner, target }) => [owner, target] as const));
@@ -1229,9 +1228,14 @@ async function evaluateIndexedGenerationLayer(input: {
   for (const layer of layers) {
     const members = nodes.filter((node) => node.layer === layer);
     const latest = state.confirmations?.filter((record) => record.layer === layer && !record.invalidated).at(-1);
-    const confirmed = await readLayerConfirmations({ project, version, layer, projection: "identities" }, head);
-    if (!confirmed.ok) return confirmed;
-    if (latest === undefined || !confirmed.data.some(({ id, afterRevision }) => id === latest.id && afterRevision === latest.afterRevision)) {
+    if (!confirmedLayers.has(layer)) {
+      const confirmed = await readLayerConfirmations({ project, version, layer, projection: "identities" }, head);
+      if (!confirmed.ok) return confirmed;
+      if (latest !== undefined && confirmed.data.some(({ id, afterRevision }) => id === latest.id && afterRevision === latest.afterRevision)) {
+        confirmedLayers.add(layer);
+      }
+    }
+    if (latest === undefined || !confirmedLayers.has(layer)) {
       const message = `Generation requires an effective ${layer.toUpperCase()} confirmation.`;
       return governanceFailure("TDD_NOT_CONFIRMED", message,
         [{ code: "TDD_NOT_CONFIRMED", message, severity: "block", field: "confirmationSources" }]);
@@ -1258,16 +1262,62 @@ async function evaluateIndexedGenerationLayer(input: {
     if (!inherited.ok) return inherited;
     issues.push(...inherited.data.map((issue) => ({ ...issue, code: "TDD_NOT_CONFIRMED" })));
   }
+  const targets = new Map(nodes.map(({ id, file }) => [id, file] as const));
   issues.push(...state.pending.filter(({ code, chunk, file }) => code === "IMPACT_PENDING" &&
     chunk !== undefined && file === targets.get(chunk) && targets.has(chunk))
     .map((issue) => ({ ...issue, code: "TDD_NOT_CONFIRMED", severity: "block" as const })));
-  if (issues.length !== 0) {
-    return layerReport(head.revision, { stage: "tdd", required, pendingAllowed: false, policy: head.policy }, issues);
+  return { ok: true, data: issues };
+}
+
+async function evaluateIndexedGenerationLayer(input: IndexedGenerationLayerInput): Protocol.AsyncResult<LayerGovernanceReport> {
+  const { request: { project, version, required }, head } = input;
+  const active = await readActiveVersionIdentity({ project });
+  if (!active.ok) return active;
+  if (active.data.version !== version) {
+    const message = "Generation must target the unique active version.";
+    return governanceFailure("PHASE_NOT_OPEN", message, [{ code: "PHASE_NOT_OPEN", message, severity: "block", field: "version" }]);
   }
-  const loaded = await readMutationSnapshot({ project, version: head.version, selection: selection.data,
-    expectedMutationRevision: head.mutationRevision });
-  if (!loaded.ok) return loaded;
-  return evaluateSelectedGenerationGovernance({ view: loaded.data.view, required });
+  if (input.phase !== "tdd-confirm" && input.phase !== "version-confirmed") {
+    const message = "Generation requires an effective TDD confirmation.";
+    return governanceFailure("TDD_NOT_CONFIRMED", message,
+      [{ code: "TDD_NOT_CONFIRMED", message, severity: "block", field: "version.phase" }]);
+  }
+  const confirmedLayers = new Set<Protocol.Layer>();
+  const checked = new Set<Protocol.ChunkId>();
+  let material: SelectedGenerationView | undefined;
+  for (;;) {
+    const selection = generationLayerSelection(head, required, material);
+    if (!selection.ok) return selection;
+    const files = new Set(selection.data.files);
+    const ids = new Set([...required, ...selection.data.chunks]);
+    const nodes = head.graph.nodes.filter(({ id, file }) => !checked.has(id) && (ids.has(id) || files.has(file)));
+    // The first plan is metadata-only. Check newly discovered declarations against their confirmations before reading them.
+    if (material === undefined || nodes.length > 0) {
+      const issues = await generationConfirmationIssues(input, nodes, confirmedLayers);
+      if (!issues.ok) return issues;
+      if (issues.data.length !== 0) {
+        return layerReport(head.revision, { stage: "tdd", required, pendingAllowed: false, policy: head.policy }, issues.data);
+      }
+      for (const { id } of nodes) checked.add(id);
+    }
+
+    const loadedFiles = new Set(material?.view.documents.map(({ file }) => file));
+    const loadedChunks = new Set([
+      ...(material?.sections.map(({ source }) => source.chunk) ?? []),
+      ...(material?.view.documents.flatMap(({ chunks }) => chunks.map(({ id }) => id)) ?? []),
+    ]);
+    const missing = {
+      files: selection.data.files.filter((file) => !loadedFiles.has(file)),
+      chunks: selection.data.chunks.filter((id) => !loadedChunks.has(id)),
+    };
+    if (material !== undefined && missing.files.length === 0 && missing.chunks.length === 0) {
+      return evaluateSelectedGenerationGovernance({ view: material.view, required });
+    }
+    const loaded = await readMutationSnapshot({ project, version: head.version, selection: missing,
+      expectedMutationRevision: head.mutationRevision });
+    if (!loaded.ok) return loaded;
+    material = combineGenerationReads(material, loaded.data);
+  }
 }
 
 /** Report graph and artifact findings after the caller has checked the selected version and confirmations. */

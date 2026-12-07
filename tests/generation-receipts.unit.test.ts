@@ -1491,9 +1491,10 @@ describe("unit_generation_receipts | indexed migration retirement", () => {
 });
 
 describe("unit_generation_receipts | direct module TEST reuse", () => {
-  const checkDirectModuleReuse = async (scenario: "reviewed-sources" | "leaf-interface" | "named-clause" | "tdd-reopen" | "same-version-tdd-reopen" | "checkout-handoff") => {
+  const checkDirectModuleReuse = async (scenario: "reviewed-sources" | "leaf-interface" | "named-clause" | "projection-generation" | "tdd-reopen" | "same-version-tdd-reopen" | "checkout-handoff") => {
     const verifyLeafInterface = scenario === "leaf-interface";
-    const namedClause = scenario === "named-clause";
+    const projectionGeneration = scenario === "projection-generation";
+    const namedClause = scenario === "named-clause" || projectionGeneration;
     const checkoutHandoff = scenario === "checkout-handoff";
     const workspace = await initializeManagedGeneration("direct");
     const { project } = workspace;
@@ -1571,7 +1572,9 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
     }
     const tddCriterion = "1. WHEN 输入零 THEN 单测 SHALL 核对 stage:0。";
     const fsdInterface = "\n\n### 对外接口\n";
-    const formatDeclaration = "export function format(value: string): string;";
+    const formatDeclaration = "export function format(value: string): " + (projectionGeneration ? "FormatResult;" : "string;");
+    const resultType = "export type FormatResult = string;";
+    const resultClause = "#### `Display.FormatResult`\n" + resultType + "\nThe formatted stage value.\n\n";
     const formatContract = "#### `Display.format`\n" + formatDeclaration + "\nReturns the value with the stage prefix.\n\n";
     const siblingContract = "#### `Display.siblingOnly`\nexport function siblingOnly(value: string): string;\nReturns the input unchanged.";
     await applyGenerationDesign(project, "prd", prdScope, design("prd", prdFile, prd, [
@@ -1584,7 +1587,8 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       { id: parent, role: "root", title: "Receipt module",
         body: "组合展示。" + fsdInterface + "export function format(value: string): string;" },
       { id: parentDuty, role: "responsibility", title: "Display results",
-        body: "子模块提供显示值。" + fsdInterface + (namedClause ? "Exposes `format` to callers." : formatDeclaration) },
+        body: "子模块提供显示值。" + fsdInterface + (namedClause ? "Exposes `format` to callers." +
+          (projectionGeneration ? " It returns `FormatResult`." : "") : formatDeclaration) },
       { id: parentTest, role: "test", title: "TEST root module",
         body: "1. WHEN 显示两个值 THEN 验收 SHALL 核对值与顺序。" + fsdInterface },
     ]);
@@ -1595,7 +1599,7 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
     const leafDesign = design("fsd", leafFile, leaf, [
       { id: leaf, role: "root", title: "Display leaf", body: "生成显示值。" + fsdInterface },
       { id: leafDuty, role: "responsibility", title: "Format value",
-        body: "拼接阶段前缀。" + fsdInterface + (namedClause ? formatContract + siblingContract : "") },
+        body: "拼接阶段前缀。" + fsdInterface + (namedClause ? formatContract + (projectionGeneration ? resultClause : "") + siblingContract : "") },
       ...(namedClause ? [] : [{ id: widthDuty, role: "responsibility" as const, title: "Measure width", body: "测量输入宽度。" + fsdInterface }]),
       { id: leafTest, role: "test", title: "TEST leaf module",
         body: "1. WHEN 传入 leaf THEN 验收 SHALL 核对 stage:leaf。" + fsdInterface },
@@ -1610,10 +1614,11 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
         "系统 SHALL 返回完整值。\n2. WHEN 输入为 null THEN 系统 SHALL 抛出 TypeError。");
       await confirmGenerationLayer(project, "prd");
       const exposure = emptyGenerationChanges();
-      exposure.graph.interfaceExports.set = [{ boundary: parentDuty, symbol: "format", definition: leafDuty, implementation: leafDuty }];
+      exposure.graph.interfaceExports.set = (projectionGeneration ? ["format", "FormatResult"] : ["format"])
+        .map(symbol => ({ boundary: parentDuty, symbol, definition: leafDuty, implementation: leafDuty }));
       await changeChunk(E3_WORKING, "fsd", parentScope, parentDuty, "子模块提供显示值。", "子模块提供显示值并拒绝 null 输入。", exposure);
       await changeChunk(E3_WORKING, "fsd", leafScope, leafDuty, "Returns the value with the stage prefix.",
-        "Returns the value with the stage prefix. Throws TypeError when the value is null.");
+        "Returns the value with the stage prefix.\nThrows TypeError when the value is null.");
     }
     await confirmGenerationLayer(project, "fsd");
     const tddDesign = design("tdd", tddFile, implementation, [
@@ -1642,10 +1647,46 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
     if (!namedClause) await applyGenerationDesign(project, "tdd", widthScope, emptyGenerationChanges());
     await confirmGenerationLayer(project, "tdd");
 
+    const namedInterface = async (signatureClosure: boolean, version: Protocol.VersionRef = E3_WORKING) => {
+      const snapshot = await readDesign(version);
+      const resolver = e3Data(SourceSelection.createSourceResolver({ current: snapshot, signatureClosure }), "read the actual interface projection");
+      const sources = e3Data(resolver.resolve({ profile: "generation", owner: leafTest, target: leafFile, prdChanges: [] }),
+        "resolve the leaf TEST interface");
+      return sources.items.filter(item => item.view === "current" && item.projection === "public-interface" && item.source.chunk === leafDuty)
+        .map(({ text }) => text);
+    };
+    const generationClosure = (precise: boolean) => (precise ? "generation-precise-effective-closure:" : "generation-effective-closure:") + leafTest;
+    const isProviderProjection = ({ id, projection }: Evidence.SourceEntry) => id === leafDuty && projection === "public-interface";
     let parentToken = "", leafToken = "";
     for (const { owner, ownerFile, target, bytes } of artifacts) {
-      const result = e3Data(await prepareGeneration({ project, version: E3_VERSION, owner,
-        output: "memory", contentMode: "references" }), "deliver " + owner);
+      const prepare = () => prepareGeneration({ project, version: E3_VERSION, owner, output: "memory", contentMode: "references" });
+      let delivered: Awaited<ReturnType<typeof prepare>>;
+      if (projectionGeneration && owner === leafTest) {
+        const legacy = await namedInterface(false);
+        expect(legacy).toEqual([expect.stringContaining(resultType)]);
+        const precise = await namedInterface(true);
+        expect(precise).toHaveLength(2);
+        const propose = Evidence.proposeTransition;
+        // Use a real delivery's identity and storage proposal, replacing only the old projection at issuance.
+        const issuer = vi.spyOn(Evidence, "proposeTransition").mockImplementationOnce(request => propose({ ...request,
+          append: request.append.map(record => {
+            expect(record.manifest.sources).toContainEqual(expect.objectContaining({ id: generationClosure(true) }));
+            const sources = record.manifest.sources.map(source => source.id === generationClosure(true)
+              ? { ...source, id: generationClosure(false) }
+              : isProviderProjection(source) ? { ...source, sha256: sha256(legacy[0]!) } : source);
+            return { ...record, manifest: e3Data(Evidence.bindSources({ policyVersion: record.manifest.policyVersion, sources }), "bind old projection") };
+          }),
+        }));
+        try {
+          delivered = await prepare();
+          expect(issuer).toHaveBeenCalledTimes(1);
+        } finally {
+          issuer.mockRestore();
+        }
+      } else {
+        delivered = await prepare();
+      }
+      const result = e3Data(delivered, "deliver " + owner);
       if (result.mode !== "prepare") throw new Error("Expected a real direct delivery");
       const { delivery } = result;
       expect(delivery.record).toMatchObject({ owner, ownerFile, target });
@@ -1666,7 +1707,7 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
     if (parentReceipt === undefined) throw new Error("Expected the parent's actual write receipt");
     expect(parentReceipt).toMatchObject({ owner: parentTest, ownerFile: parentFile, target: parentTarget,
       artifactAction: "write", artifactSha256: sha256(parentBytes), active: true });
-    if (namedClause) {
+    if (scenario === "named-clause") {
       const snapshot = await readDesign(E3_WORKING);
       expect(snapshot.interfaceExports.filter(({ boundary }) => boundary === parentDuty)).toEqual([
         expect.objectContaining({ symbol: "format", definition: leafDuty }),
@@ -1684,7 +1725,7 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       const receipt = original.receipts.find(({ owner }) => owner === leafTest);
       const records = original.ledger.records.filter(({ id }) => id === receipt?.id || id === receipt?.deliveryId);
       if (receipt?.artifactAction !== "write" || records.length !== 2) throw new Error("Expected actual module receipt and delivery");
-      const proof = { kind: "chunk", id: leafDuty, view: "current", projection: "public-interface",
+      const proof: Evidence.SourceEntry = { kind: "chunk", id: leafDuty, view: "current", projection: "public-interface",
         version: E3_WORKING, state: "loaded", sha256: sha256(selectedClause!) };
       expect(proof.sha256).not.toBe(sha256(provider.content));
       const isProviderProof = ({ id, projection }: Evidence.SourceEntry) => id === leafDuty && projection === "public-interface";
@@ -1699,11 +1740,19 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
 
       // Supply inconsistent proofs at the registry's read boundary. Both returned records still agree
       // with each other, so only the independent indexed comparison can reject the changed projection.
-      const changedSignature = selectedText.replace("value: string", "value: number");
+      const exportLine = selectedText.indexOf(formatDeclaration);
+      const missingLine = selectedText.replace(/^Throws TypeError when the value is null\.\r?\n/mu, "");
+      expect(exportLine).toBeGreaterThan(0);
+      expect(missingLine).not.toBe(selectedText);
+      const withBytes = (text: string): Evidence.SourceEntry => ({ ...proof, sha256: sha256(text) });
       for (const [reason, replacement, issueSource] of [
-        ["substituted sibling", sha256(siblingClause!), leafDuty],
+        ["substituted sibling", withBytes(siblingClause!.toString("utf8")), leafDuty],
         ["missing clause", null, parentDuty],
-        ["stale signature", sha256(changedSignature), leafDuty],
+        ["same clause at another provider", { ...withBytes(selectedText), id: leaf }, leaf],
+        ["half of the selected clause", withBytes(selectedText.slice(0, exportLine)), leafDuty],
+        ["one missing contract line", withBytes(missingLine), leafDuty],
+        ["stale signature", withBytes(selectedText.replace("value: string", "value: number")), leafDuty],
+        ["whole provider interface", withBytes(provider.content), leafDuty],
       ] as const) {
         const registry = vi.spyOn(Evidence, "readRecords").mockResolvedValueOnce({
           ok: true,
@@ -1711,7 +1760,7 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
             if (!records.includes(record)) return record;
             const sources = replacement === null
               ? record.manifest.sources.filter(source => !isProviderProof(source))
-              : record.manifest.sources.map(source => isProviderProof(source) ? { ...source, sha256: replacement } : source);
+              : record.manifest.sources.map(source => isProviderProof(source) ? replacement : source);
             return { ...record, manifest: e3Data(Evidence.bindSources({ policyVersion: record.manifest.policyVersion, sources }), reason) };
           }) },
         });
@@ -1730,6 +1779,151 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       expect(historical.receipts).toEqual([receipt]);
       expect(historical.ledger.records).toEqual(original.ledger.records);
       expect(e3Image(workspace)).toEqual(beforeRead);
+
+      const leafPath = path.join(workspace.root, leafTarget);
+      const oldContract = "Throws TypeError when the value is null.";
+      const currentContract = "Throws TypeError when the value is null, before concatenating.";
+      e3Data(await reopenLayer({ project, layer: "fsd" }), "reopen the confirmed interface");
+      await changeChunk(E3_WORKING, "fsd", leafScope, leafDuty, oldContract, currentContract);
+      await applyGenerationDesign(project, "fsd", parentScope, emptyGenerationChanges());
+      await confirmGenerationLayer(project, "fsd");
+      await applyGenerationDesign(project, "tdd", tddScope, emptyGenerationChanges());
+      const currentDesign = await readDesign(E3_WORKING);
+      const plan = e3Data(await planArtifactReuses({ snapshot: currentDesign, mutationId: "receipt-reconfirmed-named-clause",
+        recordedAt: "2026-12-06T12:00:00.000Z" }), "plan generation with the reconfirmed named source");
+      expect(plan.targets?.find(({ owner }) => owner === leafTest)).toMatchObject({ state: "generate", target: leafTarget });
+      expect(plan.records.some(({ target }) => target === leafTarget)).toBe(false);
+      await confirmGenerationLayer(project, "tdd");
+      expect(await resolveGenerationToken({ project, generationToken: leafToken })).toMatchObject({ ok: false, code: "STALE_INPUT" });
+      expect(fs.readFileSync(leafPath, "utf8")).toBe(leafBytes);
+
+      const reissued = e3Data(await prepareGeneration({ project, version: E3_VERSION, owner: leafTest, output: "memory",
+        contentMode: "references" }), "deliver the current TEST from the reconfirmed clause");
+      if (reissued.mode !== "prepare") throw new Error("Expected a new write delivery for the reconfirmed clause");
+      const { delivery } = reissued;
+      expect(delivery.record).toMatchObject({ owner: leafTest, ownerFile: leafFile, version: E3_WORKING,
+        target: leafTarget, beforeArtifactSha256: receipt.artifactSha256 });
+      expect(delivery.record.id).not.toBe(receipt.deliveryId);
+      const newBytes = Buffer.from(leafBytes + "// Null is rejected before concatenating.\r\n");
+      fs.writeFileSync(leafPath, newBytes);
+      const completed = e3Data(await completeGeneration({ project, generationToken: delivery.token, changedFiles: [leafTarget] }),
+        "record the new TEST bytes");
+      if (completed.mode !== "result") throw new Error("Expected a new receipt for the reconfirmed clause");
+      expect(completed.receipt).toMatchObject({ deliveryId: delivery.record.id, artifactAction: "write", artifactSha256: sha256(newBytes), active: true });
+      const current = e3Data(await readGenerationRecords({ project, version: E3_WORKING, owner: leafTest, target: leafTarget }),
+        "verify the current write and preserved history");
+      expect(current.check).toMatchObject({ passed: true, issues: [] });
+      expect(current.receipts).toEqual(expect.arrayContaining([{ ...receipt, active: false }, completed.receipt]));
+      expect(current.receipts).toHaveLength(2);
+      for (const originalRecord of records) expect(current.ledger.records.find(({ id }) => id === originalRecord.id)).toEqual(originalRecord);
+      const currentProof = withBytes(selectedText.replace(oldContract, currentContract));
+      expect(currentProof.sha256).not.toBe(proof.sha256);
+      for (const id of [delivery.record.id, completed.receipt.id]) {
+        expect(current.ledger.records.find(record => record.id === id)?.manifest.sources.filter(isProviderProof)).toEqual([currentProof]);
+      }
+      const updated = e3Data(await readMutationSnapshot({ project, version: E3_WORKING, selection: { files: [], chunks: [] } }),
+        "capture the reconfirmed TEST index").view;
+      const checked = e3Data(await readIndexedAcceptanceGeneration(updated), "verify the reconfirmed TEST source and artifact bytes");
+      expect(checked.check.issues.filter(({ file, chunk }) => file === leafFile || file === leafTarget || chunk === leafTest)).toEqual([]);
+      expect(checked.receipts).toContainEqual(completed.receipt);
+      fs.writeFileSync(leafPath, leafBytes);
+      try {
+        const drifted = e3Data(await readIndexedAcceptanceGeneration(updated), "reject the old bytes under the new receipt");
+        expect(drifted.check.issues).toContainEqual(expect.objectContaining({ code: "GENERATION_ARTIFACT_CHANGED",
+          file: leafTarget, chunk: leafTest }));
+        expect(drifted.ledger.records).toEqual(checked.ledger.records);
+      } finally {
+        fs.writeFileSync(leafPath, newBytes);
+      }
+      return;
+    }
+
+    if (projectionGeneration) {
+      const moduleReceipt = original.receipts.find(({ owner }) => owner === leafTest);
+      if (moduleReceipt?.artifactAction !== "write") throw new Error("Expected the original module receipt");
+      const historicalPair = original.ledger.records.filter(({ id }) => id === moduleReceipt.id || id === moduleReceipt.deliveryId);
+      expect(historicalPair).toHaveLength(2);
+      for (const record of historicalPair) {
+        expect(record.manifest.sources).toContainEqual(expect.objectContaining({ id: generationClosure(false) }));
+      }
+      expect(original.ledger.records.find(({ id }) => id === parentReceipt.id)?.manifest.sources)
+        .toContainEqual(expect.objectContaining({ id: "generation-precise-effective-closure:" + parentTest }));
+      const indexed = async (version: Protocol.VersionRef) => {
+        const { view } = e3Data(await readMutationSnapshot({ project, version, selection: { files: [], chunks: [] } }), "capture the mixed projection index");
+        return e3Data(await readIndexedAcceptanceGeneration(view), "verify the indexed projections");
+      };
+      expect(await indexed(E3_WORKING)).toMatchObject({ check: { passed: true, issues: [] }, receipts: original.receipts });
+      const runs = ([[unitCoverage, unitTarget], [leafCoverage, leafTarget], [parentCoverage, parentTarget]] as const)
+        .map(([row, target]) => ({ id: row.requiredRuns[0]!.id, testChunkId: row.test, after: [], timeoutMs: 10_000,
+          command: '"' + process.execPath + '" "' + target + '"' }));
+      e3Data(await Acceptance.configureAcceptance({ project, command: "node", publicPlan: { protocol: "spec-evolution/1", version: E3_VERSION, runs } }),
+        "configure the predecessor's actual TESTs");
+      const confirmed = e3Data(await confirmVersion({ project, version: E3_VERSION, accepted: true }), "confirm mixed evidence in its own version");
+      expect(confirmed.acceptance).toMatchObject({ ran: true, passed: true, exitCode: 0 });
+      e3Data(await mergeVersion({ project, version: E3_VERSION, accepted: true, confirmationToken: confirmed.confirmationToken }), "merge the mixed evidence");
+
+      const successor = { kind: "version", id: "v1.1" } as const;
+      expect(e3Data(await openVersion({ project, version: successor.id }), "open the successor of the mixed ledger").basedOn).toBe(E3_VERSION);
+      await applyGenerationDesign(project, "prd", prdScope, emptyGenerationChanges());
+      await confirmGenerationLayer(project, "prd");
+      await applyGenerationDesign(project, "fsd", parentScope, emptyGenerationChanges());
+      await applyGenerationDesign(project, "fsd", leafScope, emptyGenerationChanges());
+      await confirmGenerationLayer(project, "fsd");
+      await applyGenerationDesign(project, "tdd", tddScope, emptyGenerationChanges());
+      await confirmGenerationLayer(project, "tdd");
+      const full = e3Data(await readGenerationRecords({ project, version: successor }), "verify the successor's full generation sources");
+      expect(full.check).toMatchObject({ passed: true, issues: [] });
+      const inherited = full.reuses.find(({ owner }) => owner === leafTest);
+      expect(inherited).toMatchObject({ version: successor.id, owner: leafTest, target: leafTarget, artifactSha256: moduleReceipt.artifactSha256,
+        source: { version: E3_VERSION, owner: leafTest, target: leafTarget, artifactFingerprint: moduleReceipt.artifactSha256,
+          designFingerprint: historicalPair.find(({ id }) => id === moduleReceipt.id)?.manifest.fingerprint } });
+      expect(full.ledger.records.find(({ id }) => id === inherited?.id)?.manifest.sources)
+        .toContainEqual(expect.objectContaining({ id: generationClosure(true) }));
+      expect(await indexed(successor)).toMatchObject({ check: { passed: true, issues: [] }, reuses: full.reuses });
+      const historical = e3Data(await readGenerationRecords({ project, version: E3_WORKING, mode: "historical" }), "read the original mixed ledger");
+      expect(historical.ledger.records).toEqual(original.ledger.records);
+
+      const issued = e3Data(await prepareGeneration({ project, version: successor.id, owner: leafTest }), "issue under the current projection");
+      if (issued.mode !== "prepare") throw new Error("Expected a current leaf TEST delivery");
+      const modulePath = path.join(workspace.root, leafTarget);
+      fs.appendFileSync(modulePath, "// Verify the current result type.\r\n");
+      const written = e3Data(await completeGeneration({ project, generationToken: issued.delivery.token, changedFiles: [leafTarget] }),
+        "record the current leaf TEST");
+      if (written.mode !== "result") throw new Error("Expected a current leaf TEST receipt");
+      const selection = { project, version: successor, owner: leafTest, target: leafTarget };
+      const current = e3Data(await readGenerationRecords(selection), "verify the current write and its actual provider types");
+      expect(current.check).toMatchObject({ passed: true, issues: [] });
+      expect(await indexed(successor)).toMatchObject({ check: { passed: true, issues: [] }, receipts: [written.receipt] });
+      const clauses = await namedInterface(true, successor);
+      expect(clauses.filter(clause => clause.includes(resultType))).toHaveLength(1);
+      const projectionHash = (parts: string[]) => sha256(JSON.stringify(parts.map(sha256).sort()));
+      const currentHash = projectionHash(clauses);
+      const staleTypeHash = projectionHash(clauses.map(clause => clause.replace(resultType, "export type FormatResult = number;")));
+      expect(staleTypeHash).not.toBe(currentHash);
+      const pair = new Set([issued.delivery.record.id, written.receipt.id]);
+      const staleRecords = current.ledger.records.map(record => {
+        if (!pair.has(record.id)) return record;
+        expect(record.manifest.sources.filter(isProviderProjection)).toEqual([expect.objectContaining({ sha256: currentHash })]);
+        const sources = record.manifest.sources.map(source => isProviderProjection(source) ? { ...source, sha256: staleTypeHash } : source);
+        return { ...record, manifest: e3Data(Evidence.bindSources({ policyVersion: record.manifest.policyVersion, sources }), "bind the stale type proof") };
+      });
+      const staleLedger = { ok: true, data: { ...current.ledger, records: staleRecords } } as const;
+      const registry = vi.spyOn(Evidence, "readRecords").mockResolvedValueOnce(staleLedger).mockResolvedValueOnce(staleLedger);
+      try {
+        const staleFull = e3Data(await readGenerationRecords(selection), "reject the stale type in a current receipt");
+        expect(staleFull.check).toMatchObject({ passed: false, issues: expect.arrayContaining([
+          expect.objectContaining({ code: "GENERATION_SPEC_CHANGED", file: leafFile }),
+        ]) });
+        const staleIndexed = await indexed(successor);
+        expect(staleIndexed.check).toMatchObject({ passed: false, issues: expect.arrayContaining([
+          expect.objectContaining({ code: "GENERATION_SPEC_CHANGED", file: leafFile, chunk: leafTest,
+            message: "Generation source changed: " + leafDuty }),
+        ]) });
+      } finally {
+        registry.mockRestore();
+      }
+      expect(e3Data(await readGenerationRecords({ ...selection, mode: "historical" }), "read immutable current ledger records").ledger)
+        .toEqual(current.ledger);
       return;
     }
 
@@ -2410,6 +2604,8 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
     () => checkDirectModuleReuse("reviewed-sources"));
   it("authenticates the selected named public clause in ordinary module TEST receipts", { timeout: 180_000 },
     () => checkDirectModuleReuse("named-clause"));
+  it("verifies coexisting projection generations and inherits their actual parent evidence", { timeout: 180_000 },
+    () => checkDirectModuleReuse("projection-generation"));
   it("retains a leaf module TEST after parent prose changes and rejects a changed public signature", { timeout: 180_000 },
     () => checkDirectModuleReuse("leaf-interface"));
   it("renews a verified baseline module TEST after reopening only TDD and still runs all TESTs", { timeout: 180_000 },

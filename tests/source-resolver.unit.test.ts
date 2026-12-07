@@ -3343,7 +3343,349 @@ function captureDirectSources(snapshot: Specs.Snapshot,
   return { view: { ...view, ...expectOk(hashIndexedRevisions(view), "bind indexed generation revisions") }, sections };
 }
 
+
+const SIGNATURE_API = "[FSD]-product:public_api";
+const SIGNATURE_REPORT = "[FSD]-product:report";
+const SIGNATURE_DETAIL = "[FSD]-product-report:detail";
+const SIGNATURE_SHADOW = "[FSD]-product:shadow";
+const SIGNATURE_CONSUMER = "[FSD]-product:consumer";
+const SIGNATURE_MODULE = "[FSD]-product-public_api";
+const SIGNATURE_MODULE_TEST = SIGNATURE_MODULE + ":TEST";
+const SIGNATURE_METHODS = SIGNATURE_MODULE + ":methods";
+const SIGNATURE_REPORT_TYPE = "[FSD]-product-report:result";
+const SIGNATURE_DETAIL_TYPE = "[FSD]-product-report-detail:payload";
+const SIGNATURE_TDD = "[TDD]-signature_consumer";
+const SIGNATURE_TDD_TEST = SIGNATURE_TDD + ":TEST";
+const SIGNATURE_MODULE_FILE = "fsd/" + SIGNATURE_MODULE + ".md";
+const SIGNATURE_DETAIL_FILE = "fsd/[FSD]-product-report-detail.md";
+const SIGNATURE_TDD_FILE = "tdd/" + SIGNATURE_TDD + ".md";
+
+function signatureTypeClosureFixture(damage?: "missing nested export" | "stale nested declaration" | "scalar payload", options: {
+  overload?: "Node 返回重载" | "示例" | "foreign result";
+  localPublication?: "registered" | "different provider" | "unnamed declaration";
+  adjacentBoundaryClause?: boolean;
+} = {}) {
+  const version = DIRECT_CONTEXT_VERSION;
+  const responsibility = (id: string, layer: Protocol.Layer, containingChunk: string | null, role: Specs.Chunk["role"], body: string): FixtureChunkDefinition =>
+    ({ id, layer, containingChunk, role, raw: chunkRaw(id, id, body) });
+  const module = (root: string, members: Array<[string, string]>) => fixtureDocument("fsd/" + root + ".md", version, "# Public design\n", [
+    responsibility(root, "fsd", null, "root", "Navigation root " + root + "\n### 对外接口\n"),
+    ...members.map(([id, body]) => responsibility(id, "fsd", root, "responsibility", body)),
+    responsibility(root + ":TEST", "fsd", root, "test", "Black-box criteria for " + root + "\n### 对外接口\n"),
+  ]);
+  const clause = (symbol: string, declaration: string, semantics: string) => [
+    "#### `" + symbol + "`", "| 项目 | 规约 |", "| --- | --- |",
+    "| 完整声明 | `" + declaration + "` |", "| 行为 | " + semantics + " |", "",
+  ].join("\n");
+  const expose = (symbol: string) => "#### `" + symbol + "`\n短声明，仅公开真实提供方的契约。\n";
+  const methodSymbol = (name: string) => (options.overload === undefined ? "Public." : "core.reports.") + name;
+  const method = (name: string, parameter: string, semantics: string) => {
+    const symbol = methodSymbol(name);
+    if (options.overload === undefined) return clause(symbol, "export function " + name + "(" + parameter + "): Report.Result;", semantics);
+    const result = options.overload === "foreign result" ? "Shadow.Result" : "Result";
+    const row = options.overload === "示例" ? "示例" : "Node 返回重载";
+    return clause(symbol, "core.reports." + name + "(" + parameter + "): R<unknown>", semantics) +
+      "| " + row + ' | `WithReportMode<ReportInput,"references"> → R<' + result + '>`；' +
+        '模式变量返回 `ReportInput → R<' + result + '>`。 |\n';
+  };
+  const alpha = method("readReport", "input: string", "已发布的结果包含数据、空值和失败分支。") +
+    "| 示例 | `exampleReport(): Shadow.ExamplePayload` |\n";
+  const beta = method("inspectReport", "id: string", "返回与 readReport 相同的公开结果格式。");
+  const payloadType = damage === "scalar payload" ? "string" : "Detail.Payload";
+  const reportType = clause("Report.Result", "export interface Result { readonly payload: " + payloadType + "; }",
+    "公开结果包含完整的数据字段。");
+  const originalDetail = clause("Detail.Payload", "export interface Payload { entries: readonly string[]; }", "保留顺序和空数组。");
+  const detailType = damage === "stale nested declaration"
+    ? clause("Detail.Payload", "export interface Payload { entries: readonly number[]; }", "保留顺序和空数组。")
+    : originalDetail;
+  const localDetail = options.localPublication === undefined ? SIGNATURE_DETAIL_TYPE : SIGNATURE_DETAIL;
+  const localDetailBody = options.localPublication === "unnamed declaration"
+    ? "export interface Payload { entries: readonly string[]; }\n"
+    : detailType;
+  const other = clause("Public.readInternal", "export function readInternal(): Shadow.InternalPayload;", "相邻条款无公开绑定。");
+  const shadowPayload = clause("Shadow.Payload", "export interface Payload { shadowToken: string; }", "同短名的另一类型。");
+  const shadowInternal = clause("Shadow.InternalPayload", "export interface InternalPayload { internalToken: string; }", "内部调用返回类型。");
+  const shadowExample = clause("Shadow.ExamplePayload", "export interface ExamplePayload { exampleToken: string; }", "示例的类型。");
+  const adjacentBoundary = options.adjacentBoundaryClause ? expose("Public.readStatus") : "";
+  const apiExposure = expose(methodSymbol("readReport")) + expose(methodSymbol("inspectReport")) + adjacentBoundary;
+  const reportExposure = expose("Report.Result");
+  const detailExposure = expose("Detail.Payload");
+  const upperReportExposure = options.localPublication === undefined ? reportExposure : reportExposure + detailExposure;
+  const shadowInterface = shadowPayload + shadowInternal + shadowExample;
+  const privateWork = "Private cache implementation marker for signature methods.";
+  const privateReport = "Private report provider implementation marker.";
+  const privateDetail = "Private nested type provider marker.";
+  const front = module(FSD_ROOT, [
+    [SIGNATURE_API, "### 对外接口\n" + apiExposure],
+    [SIGNATURE_REPORT, "### 对外接口\n" + upperReportExposure],
+    [SIGNATURE_SHADOW, "### 对外接口\n" + shadowInterface],
+    [SIGNATURE_CONSUMER, "Consumes the published report.\n### 对外接口\n"],
+  ]);
+  const api = module(SIGNATURE_MODULE, [[SIGNATURE_METHODS,
+    privateWork + "\n### 对外接口\n" + alpha + beta + other + "### Internal\nexport function callCache(): Shadow.InternalPayload;\n"]]);
+  const report = module("[FSD]-product-report", [
+    [SIGNATURE_REPORT_TYPE, privateReport + "\n### 对外接口\n" + reportType],
+    [SIGNATURE_DETAIL, options.localPublication === undefined ? "### 对外接口\n" + detailExposure
+      : privateDetail + "\n### 对外接口\n" + localDetailBody],
+  ]);
+  const detail = module("[FSD]-product-report-detail", [[SIGNATURE_DETAIL_TYPE,
+    privateDetail + "\n### 对外接口\n" + detailType]]);
+  const prd = fixtureDocument(PRD_FILE, version, "# Product requirements\n", [
+    responsibility(PRD_ROOT, "prd", null, "root", "Requirements for shared public data.\n"),
+  ]);
+  const tdd = fixtureDocument(SIGNATURE_TDD_FILE, version, "# Complete file design\n", [
+    responsibility(SIGNATURE_TDD, "tdd", null, "root", "Compose the published report in a file.\n"),
+    responsibility(SIGNATURE_TDD_TEST, "tdd", SIGNATURE_TDD, "test", "Verify nested payload values.\n"),
+  ]);
+  const dependency = (src: string, dst: string): Specs.Edge => ({ src, dst, rel: "depends_on" });
+  const reportEdge = dependency(SIGNATURE_API, SIGNATURE_REPORT);
+  const detailEdge = dependency(SIGNATURE_REPORT_TYPE, SIGNATURE_DETAIL);
+  const shadowEdge = dependency(SIGNATURE_API, SIGNATURE_SHADOW);
+  const publicBindings = (boundary: string, definition: string, text: string, symbols: string[]) => symbols.map((symbol) =>
+    ({ boundary, definition, implementation: definition, contractSha256: sha256(text), symbol }));
+  const snapshot = snapshotFromParts({
+    graphSchema: "ait-specgraph/2", project: defaultProject(), version, documents: [prd, front, api, report, ...(options.localPublication === undefined ? [detail] : []), tdd],
+    edges: [
+      { src: PRD_ROOT, dst: FSD_ROOT, rel: "derives" },
+      { src: SIGNATURE_API, dst: SIGNATURE_MODULE, rel: "decomposes" },
+      { src: SIGNATURE_REPORT, dst: "[FSD]-product-report", rel: "decomposes" },
+      ...(options.localPublication === undefined
+        ? [{ src: SIGNATURE_DETAIL, dst: "[FSD]-product-report-detail", rel: "decomposes" as const }] : []),
+      { src: SIGNATURE_CONSUMER, dst: SIGNATURE_TDD, rel: "details" },
+      dependency(SIGNATURE_CONSUMER, SIGNATURE_REPORT), reportEdge, detailEdge, shadowEdge,
+    ],
+    artifacts: [
+      { owner: SIGNATURE_MODULE_TEST, target: "tests/signature-module.test.ts" },
+      { owner: SIGNATURE_TDD, target: "src/signature-consumer.ts" },
+      { owner: SIGNATURE_TDD_TEST, target: "tests/signature-consumer.test.ts" },
+    ],
+    testCoverage: [
+      { test: SIGNATURE_MODULE_TEST, kind: "module", subjects: [SIGNATURE_METHODS], testTdds: [], childTests: [], unitTargets: [],
+        requiredRuns: [{ id: "signature_module", scenario: SIGNATURE_MODULE_TEST }] },
+      { test: SIGNATURE_TDD_TEST, kind: "unit", subjects: [SIGNATURE_TDD], testTdds: [], childTests: [], unitTargets: [],
+        requiredRuns: [{ id: "signature_unit", scenario: null }] },
+    ],
+    interfaceExports: [
+      ...publicBindings(SIGNATURE_API, SIGNATURE_METHODS, apiExposure, [methodSymbol("readReport"), methodSymbol("inspectReport")]),
+      ...publicBindings(SIGNATURE_REPORT, SIGNATURE_REPORT_TYPE, upperReportExposure, ["Report.Result"]),
+      ...(damage === "missing nested export" ? [] : publicBindings(options.localPublication === undefined ? SIGNATURE_DETAIL : SIGNATURE_REPORT,
+        options.localPublication === "different provider" ? SIGNATURE_SHADOW : localDetail, originalDetail, ["Detail.Payload"])),
+      ...publicBindings(SIGNATURE_SHADOW, SIGNATURE_SHADOW, shadowInterface, ["Shadow.Payload", "Shadow.InternalPayload", "Shadow.ExamplePayload"]),
+    ],
+    dependencyUses: [
+      { consumer: SIGNATURE_CONSUMER, provider: SIGNATURE_REPORT_TYPE, boundaryConsumer: SIGNATURE_CONSUMER,
+        boundaryProvider: SIGNATURE_REPORT, symbols: ["Report.Result"] },
+      { consumer: SIGNATURE_METHODS, provider: SIGNATURE_REPORT_TYPE, boundaryConsumer: SIGNATURE_API,
+        boundaryProvider: SIGNATURE_REPORT, symbols: ["Report.Result"] },
+      { consumer: SIGNATURE_REPORT_TYPE, provider: localDetail, boundaryConsumer: SIGNATURE_REPORT_TYPE,
+        boundaryProvider: SIGNATURE_DETAIL, symbols: ["Detail.Payload"] },
+      { consumer: SIGNATURE_METHODS, provider: SIGNATURE_SHADOW, boundaryConsumer: SIGNATURE_API,
+        boundaryProvider: SIGNATURE_SHADOW, symbols: ["Shadow.Payload", "Shadow.InternalPayload", "Shadow.ExamplePayload"] },
+    ],
+  });
+  return { snapshot, alpha, beta, apiExposure, adjacentBoundary, reportType, detailType, reportEdge, detailEdge, shadowEdge,
+    reportFile: report.document.file,
+    privateText: [privateWork, privateReport, privateDetail, other, shadowPayload, shadowInternal, shadowExample],
+  };
+}
+
+async function readSignatureTypeSources(snapshot: Specs.Snapshot, target: string, owner: string) {
+  const reads: GenerationReadSelection[] = [];
+  const result = await discussionSources.readGenerationSources({ view: captureDirectSources(snapshot).view,
+    target, owner, prdChanges: [], async read(selection) {
+      reads.push(structuredClone(selection));
+      return { ok: true, data: captureDirectSources(snapshot, selection) };
+    },
+  });
+  return { result, reads };
+}
+
+const SIGNATURE_TARGETS = [
+  { label: "module TEST", target: SIGNATURE_MODULE_FILE, owner: SIGNATURE_MODULE_TEST, roles: ["type", "test"] },
+  { label: "ordinary TDD", target: SIGNATURE_TDD_FILE, owner: SIGNATURE_TDD, roles: ["type"] },
+  { label: "TDD unit TEST", target: SIGNATURE_TDD_FILE, owner: SIGNATURE_TDD_TEST, roles: ["type"] },
+];
+
 describe("unit_source_resolver | direct TEST owner sources", () => {
+  it.each(SIGNATURE_TARGETS)("reads only the declared signature closure for $label", async ({ target, owner, roles }) => {
+    const nested = signatureTypeClosureFixture();
+    const scalar = signatureTypeClosureFixture("scalar payload");
+    const headers = (snapshot: Specs.Snapshot) => captureDirectSources(snapshot).view.graph;
+    expect(headers(scalar.snapshot)).toEqual(headers(nested.snapshot));
+    const moduleTest = owner === SIGNATURE_MODULE_TEST;
+    const expectedFiles = moduleTest ? [] : [SIGNATURE_TDD_FILE];
+    const commonChunks = moduleTest
+      ? [SIGNATURE_MODULE, SIGNATURE_MODULE_TEST, SIGNATURE_API, SIGNATURE_METHODS, SIGNATURE_REPORT, SIGNATURE_REPORT_TYPE]
+      : [SIGNATURE_CONSUMER, SIGNATURE_REPORT, SIGNATURE_REPORT_TYPE];
+    for (const [fixture, includeNested] of [[nested, true], [scalar, false]] as const) {
+      const { snapshot, alpha, beta, reportType, detailType, reportEdge, detailEdge, shadowEdge, privateText } = fixture;
+      const request = { profile: "generation" as const, target, owner, prdChanges: [] };
+      const { result, reads } = await readSignatureTypeSources(snapshot, target, owner);
+      const { selected, selection } = expectOk(result, "read the selected signature sources progressively");
+      const fileReads = reads.flatMap(({ files }) => files);
+      const chunkReads = reads.flatMap(({ chunks }) => chunks);
+      const expectedChunks = [...commonChunks, ...(includeNested ? [SIGNATURE_DETAIL_TYPE] : [])].sort();
+      expect(fileReads.sort()).toEqual(expectedFiles);
+      expect([...chunkReads].sort()).toEqual(expectedChunks);
+      expect(selection).toEqual({ files: expectedFiles, chunks: expectedChunks });
+      expect(reads.every(({ migrationPrdChunks }) => migrationPrdChunks === undefined)).toBe(true);
+      expect(reads.findIndex(({ chunks }) => chunks.includes(SIGNATURE_REPORT_TYPE)))
+        .toBeLessThan(includeNested ? reads.findIndex(({ chunks }) => chunks.includes(SIGNATURE_DETAIL_TYPE)) : reads.length);
+      if (moduleTest) {
+        expect(reads.findIndex(({ chunks }) => chunks.includes(SIGNATURE_METHODS)))
+          .toBeLessThan(reads.findIndex(({ chunks }) => chunks.includes(SIGNATURE_REPORT_TYPE)));
+      }
+
+      const resolver = expectOk(createSourceResolver({ selected, signatureClosure: true }), "bind the selected signature sources");
+      const indexed = expectOk(resolver.resolve(request), "resolve types from the selected ranges");
+      const full = expectOk(resolveSources({ ...request, current: snapshot }), "resolve the same typed sources from the full snapshot");
+      expect(indexed.items).toEqual(full.items);
+      expect(indexed.edges).toEqual(full.edges);
+      const definitions = [[SIGNATURE_REPORT_TYPE, reportType], ...(includeNested ? [[SIGNATURE_DETAIL_TYPE, detailType]] : [])];
+      for (const [id, contract] of definitions) {
+        const actualSource = snapshot.chunks.find((chunk) => chunk.id === id)!.source;
+        expect(selected.sections).toContainEqual(expect.objectContaining({ source: actualSource }));
+        expect(indexed.items.filter((item) => item.source.chunk === id)).toEqual([
+          expect.objectContaining({ view: "current", source: actualSource, text: contract, roles, projection: "public-interface" }),
+        ]);
+      }
+      if (moduleTest) {
+        const methodSource = snapshot.chunks.find((chunk) => chunk.id === SIGNATURE_METHODS)!.source;
+        const methodItems = indexed.items.filter((item) => item.source.chunk === SIGNATURE_METHODS);
+        expect(methodItems).toHaveLength(2);
+        expect(methodItems).toEqual(expect.arrayContaining([alpha, beta].map((methodText) => expect.objectContaining({
+          view: "current", source: methodSource, text: methodText, roles: ["dependency", "test"], projection: "public-interface",
+        }))));
+        expect(indexed.edges).toContainEqual({ view: "current", edge: reportEdge });
+      } else {
+        expectFullSelectedTdd(indexed, snapshot, target);
+      }
+      expect(indexed.edges.some(({ edge }) => edge.src === detailEdge.src && edge.dst === detailEdge.dst)).toBe(includeNested);
+      expect(indexed.edges).not.toContainEqual({ view: "current", edge: shadowEdge });
+      expect(indexed.items.some((item) => item.source.chunk === SIGNATURE_SHADOW)).toBe(false);
+      const model = discussionSources.buildModelInput(indexed.items.map(({ key, view, roles, text }) => ({ id: key, view, roles, text })));
+      const bytes = Buffer.from(model.text, "utf8");
+      for (const item of indexed.items) {
+        const ranges = model.sources.find(({ id }) => id === item.key)!.ranges;
+        expect(Buffer.concat(ranges.map(([start, end]) => bytes.subarray(start, end))).toString("utf8")).toBe(item.text);
+      }
+      expect(model.text.split(reportType)).toHaveLength(2);
+      expect(model.text.split(detailType)).toHaveLength(includeNested ? 2 : 1);
+      for (const excluded of privateText) expect(model.text).not.toContain(excluded);
+      expect(model.text).not.toContain("export function callCache");
+    }
+  });
+
+  it("reproduces the recorded module projection with both shared-definition clauses in their original delivery order", async () => {
+    const { snapshot, alpha, beta, apiExposure, adjacentBoundary, reportEdge, detailEdge } =
+      signatureTypeClosureFixture(undefined, { adjacentBoundaryClause: true });
+    const request = { profile: "generation" as const, target: SIGNATURE_MODULE_FILE, owner: SIGNATURE_MODULE_TEST, prdChanges: [] };
+    const { target, owner, prdChanges } = request;
+    const legacySelection = expectOk(resolveSources({ mode: "generation-selection", view: captureDirectSources(snapshot).view,
+      target, owner, prdChanges }), "select the recorded module ranges without following new signature types");
+    expect(legacySelection).toEqual({ files: [], chunks: [SIGNATURE_MODULE, SIGNATURE_MODULE_TEST, SIGNATURE_API, SIGNATURE_METHODS].sort() });
+    const archivedView = captureDirectSources(snapshot, legacySelection);
+    const archived = expectOk(createSourceResolver({ selected: archivedView, signatureClosure: false }), "open recorded indexed evidence");
+    const legacy = expectOk(archived.resolve(request), "rebuild the earlier indexed module projection");
+    const previousFull = expectOk(createSourceResolver({ current: snapshot, signatureClosure: false }), "open recorded module evidence");
+    const fullLegacy = expectOk(previousFull.resolve(request), "rebuild the earlier full module projection");
+    expect(legacy.items).toEqual(fullLegacy.items);
+    expect(legacy.edges).toEqual(fullLegacy.edges);
+    const methodItems = (bundle: SelectedSourceBundle) => bundle.items.filter((item) => item.source.chunk === SIGNATURE_METHODS);
+    const boundaryItems = (bundle: SelectedSourceBundle) => bundle.items.filter((item) => item.source.chunk === SIGNATURE_API);
+    const methodSource = snapshot.chunks.find((chunk) => chunk.id === SIGNATURE_METHODS)!.source;
+    expect(methodItems(legacy)).toEqual([expect.objectContaining({ source: methodSource, roles: ["dependency", "test"],
+      projection: "public-interface", view: "current", text: beta + alpha })]);
+    expect(boundaryItems(legacy).map(({ text }) => text)).toEqual([apiExposure]);
+    for (const edge of [reportEdge, detailEdge]) expect(legacy.edges).not.toContainEqual({ view: "current", edge });
+    const legacyMaterial = expectOk(materializeSources({ bundle: legacy }), "render the reconstructed legacy evidence");
+    const fullMaterial = expectOk(materializeSources({ bundle: fullLegacy }), "render legacy evidence from the full snapshot");
+    expect(legacyMaterial.content).toContain(beta + alpha);
+    expect(fullMaterial.content).toContain(beta + alpha);
+    expect(legacyMaterial.content).toContain(adjacentBoundary);
+
+    const { result } = await readSignatureTypeSources(snapshot, target, owner);
+    const { selected } = expectOk(result, "read the current signature closure");
+    const currentResolver = expectOk(createSourceResolver({ selected, signatureClosure: true }), "open the current progressive selection");
+    const current = expectOk(currentResolver.resolve(request), "resolve two independently projected public clauses");
+    expect(methodItems(current)).toHaveLength(2);
+    expect(methodItems(current).map(({ text }) => text).sort()).toEqual([alpha, beta].sort());
+    expect(boundaryItems(current)).toHaveLength(2);
+    expect(boundaryItems(current).map(({ text }) => text).sort()).toEqual(apiExposure.replace(adjacentBoundary, "").split(/(?=#### )/u).sort());
+    for (const edge of [reportEdge, detailEdge]) expect(current.edges).toContainEqual({ view: "current", edge });
+    const currentMaterial = expectOk(materializeSources({ bundle: current }), "render the current exact projections");
+    expect(currentMaterial.content).not.toContain(adjacentBoundary);
+    expect(currentMaterial.content).not.toContain(beta + alpha);
+  });
+
+  it.each([
+    { label: "Node return overload and direct provider published by its parent", overload: "Node 返回重载", publication: "registered", result: "closure" },
+    { label: "same return text in example rows", overload: "示例", publication: "registered", result: "methods only" },
+    { label: "qualified return from another namespace with the same short name", overload: "foreign result", publication: "registered", result: "methods only" },
+    { label: "upper publication names a different definition", overload: "Node 返回重载", publication: "different provider", result: "different provider" },
+    { label: "upper publication points at an unnamed declaration", overload: "Node 返回重载", publication: "unnamed declaration", result: "unnamed declaration" },
+  ] as const)("checks public contract ownership for $label", async ({ overload, publication, result }) => {
+    const { snapshot, alpha, beta, reportType, detailType, reportEdge, detailEdge, shadowEdge, reportFile, privateText } =
+      signatureTypeClosureFixture(undefined, { overload, localPublication: publication });
+    const request = { profile: "generation" as const, target: SIGNATURE_MODULE_FILE, owner: SIGNATURE_MODULE_TEST, prdChanges: [] };
+    const { result: progressive, reads } = await readSignatureTypeSources(snapshot, request.target, request.owner);
+    const full = resolveSources({ ...request, current: snapshot });
+    const methods = [SIGNATURE_MODULE, SIGNATURE_MODULE_TEST, SIGNATURE_API, SIGNATURE_METHODS];
+    const expectedChunks = result === "methods only" ? methods : [...methods, SIGNATURE_REPORT, SIGNATURE_REPORT_TYPE];
+    if (result === "closure" || result === "unnamed declaration") expectedChunks.push(SIGNATURE_DETAIL);
+    expect(reads.flatMap(({ files }) => files)).toEqual([]);
+    expect(reads.flatMap(({ chunks }) => chunks).sort()).toEqual(expectedChunks.sort());
+    if (result === "different provider" || result === "unnamed declaration") {
+      const failure = expectFailure(full, result);
+      expect(failure).toMatchObject({ code: "SOURCE_INVALID", details: { issues: [expect.objectContaining({
+        file: reportFile, chunk: SIGNATURE_DETAIL, field: "current.interfaceExports.symbol",
+      })] } });
+      expect(failure.error).toContain(result === "different provider" ? "different provider definition" : "absent from its owning declaration");
+      expect(expectFailure(progressive, "reject the same contract in indexed material")).toEqual(failure);
+      return;
+    }
+
+    const { selected } = expectOk(progressive, "read only the providers required by the declarations");
+    const resolver = expectOk(createSourceResolver({ selected, signatureClosure: true }), "bind the selected overload contracts");
+    const indexed = expectOk(resolver.resolve(request), "resolve the selected overload contracts");
+    const expected = expectOk(full, "resolve the same contracts from the full snapshot");
+    expect(indexed.items).toEqual(expected.items);
+    expect(indexed.edges).toEqual(expected.edges);
+    const closure = result === "closure";
+    expect(indexed.edges.some(({ edge }) => edge.src === reportEdge.src && edge.dst === reportEdge.dst)).toBe(closure);
+    expect(indexed.edges.some(({ edge }) => edge.src === detailEdge.src && edge.dst === detailEdge.dst)).toBe(closure);
+    expect(indexed.edges).not.toContainEqual({ view: "current", edge: shadowEdge });
+    const text = expectOk(materializeSources({ bundle: indexed }), "materialize selected overload contracts").content;
+    expect(text).toContain(alpha);
+    expect(text).toContain(beta);
+    for (const [id, contract] of [[SIGNATURE_REPORT_TYPE, reportType], [SIGNATURE_DETAIL, detailType]] as const) {
+      const delivered = indexed.items.filter((item) => item.source.chunk === id);
+      const source = snapshot.chunks.find((chunk) => chunk.id === id)!.source;
+      expect(delivered).toEqual(closure ? [expect.objectContaining({ source, text: contract,
+        roles: ["type", "test"], projection: "public-interface", view: "current" })] : []);
+    }
+    for (const excluded of privateText) expect(text).not.toContain(excluded);
+  });
+
+  it.each([
+    { damage: "missing nested export", code: "SOURCE_MISSING", chunk: SIGNATURE_DETAIL, field: "current.interfaceExports.symbol" },
+    { damage: "stale nested declaration", code: "SOURCE_INVALID", chunk: SIGNATURE_DETAIL_TYPE,
+      field: "current.interfaceExports.contractSha256" },
+  ] as const)("reports the exact provider and field for $damage during progressive reads", async ({ damage, code, chunk, field }) => {
+    const { snapshot, reportFile } = signatureTypeClosureFixture(damage);
+    const request = { profile: "generation" as const, target: SIGNATURE_MODULE_FILE, owner: SIGNATURE_MODULE_TEST, prdChanges: [] };
+    const { result, reads } = await readSignatureTypeSources(snapshot, request.target, request.owner);
+    const full = expectFailure(resolveSources({ ...request, current: snapshot }), "reject invalid full-snapshot contract material");
+    const file = damage === "missing nested export" ? reportFile : SIGNATURE_DETAIL_FILE;
+    expect(full).toMatchObject({ code, details: { issues: [expect.objectContaining({ file, chunk, field })] } });
+    expect(full.error).toContain("Detail.Payload");
+    expect(expectFailure(result, "reject invalid material during indexed reads")).toEqual(full);
+    expect(reads.flatMap(({ files }) => files)).toEqual([]);
+    const beforeFailure = [SIGNATURE_MODULE, SIGNATURE_MODULE_TEST, SIGNATURE_API, SIGNATURE_METHODS, SIGNATURE_REPORT, SIGNATURE_REPORT_TYPE];
+    const expectedChunks = damage === "missing nested export" ? beforeFailure : [...beforeFailure, SIGNATURE_DETAIL_TYPE, SIGNATURE_DETAIL];
+    expect(reads.flatMap(({ chunks }) => chunks).sort()).toEqual(expectedChunks.sort());
+  });
+
   it("reconstructs complete UTF-8 model sources while sharing identical text and retaining changed public clauses", () => {
     const sharedLine = "共同说明：保留字节 📘  \r\n";
     const sharedContract = "#### `Processing.Result`\r\n| 公共返回 | 字符串结果 Ω |\r\n";
