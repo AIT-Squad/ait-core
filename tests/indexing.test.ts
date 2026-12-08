@@ -1454,45 +1454,47 @@ function e1ExpectWholeSpecRead(accesses: E1SpecAccess[], file: string, bytes: Bu
     : { file, kind: "range", startByte: 0, endByte: bytes.length });
 }
 
-describe("unit_keyword_search | fixed project snapshot", () => {
-  it("reads exact hit locations from a stored version and keeps the fixed project read-only", async () => {
-    const src = ordinaryCorpusProjectDocs();
-    const { project } = corpusSource(src);
-    const before = e1TreeDigests(src);
-    const version = { kind: "version", id: "v0.1" } as const;
-    const file = "tdd/[TDD]-greeting.md";
-    const original = fs.readFileSync(path.join(src, "versions", version.id, file), "utf8");
-    const snapshot = e1Data(await readSpecSnapshot({ project, version }), "read fixed version search inputs");
-    const source = e1Data(readChunk({ snapshot, chunk: "[TDD]-greeting", projection: "full" }), "read stored TDD bytes");
-    const hitText = original.split(/\r?\n/)[8]!;
-    expect(hitText).toContain("When run directly");
-    expect(source.content).toContain(hitText);
-    expect(source.source).toMatchObject({ file, version });
-    expect(e1Data(searchSpecContent({ snapshot, query: "When\\s+run directly", regexp: true, layers: ["tdd"] }), "search stored text").hits)
-      .toEqual([{ source: source.source, line: 9, text: hitText }]);
-    expect(e1Data(searchSpecContent({ snapshot, query: "When run directly", layers: ["prd"] }), "search outside the source layer").hits).toEqual([]);
-    expect(searchSpecContent({ snapshot, query: "[", regexp: true })).toMatchObject({ ok: false, code: "USAGE_ERROR" });
-    expect(e1TreeDigests(src)).toEqual(before);
+describe("module_specgraph_store_search_tests", () => {
+  describe("unit_keyword_search | fixed project snapshot", () => {
+    it("reads exact hit locations from a stored version and keeps the fixed project read-only", async () => {
+      const src = ordinaryCorpusProjectDocs();
+      const { project } = corpusSource(src);
+      const before = e1TreeDigests(src);
+      const version = { kind: "version", id: "v0.1" } as const;
+      const file = "tdd/[TDD]-greeting.md";
+      const original = fs.readFileSync(path.join(src, "versions", version.id, file), "utf8");
+      const snapshot = e1Data(await readSpecSnapshot({ project, version }), "read fixed version search inputs");
+      const source = e1Data(readChunk({ snapshot, chunk: "[TDD]-greeting", projection: "full" }), "read stored TDD bytes");
+      const hitText = original.split(/\r?\n/)[8]!;
+      expect(hitText).toContain("When run directly");
+      expect(source.content).toContain(hitText);
+      expect(source.source).toMatchObject({ file, version });
+      expect(e1Data(searchSpecContent({ snapshot, query: "When\\s+run directly", regexp: true, layers: ["tdd"] }), "search stored text").hits)
+        .toEqual([{ source: source.source, line: 9, text: hitText }]);
+      expect(e1Data(searchSpecContent({ snapshot, query: "When run directly", layers: ["prd"] }), "search outside the source layer").hits).toEqual([]);
+      expect(searchSpecContent({ snapshot, query: "[", regexp: true })).toMatchObject({ ok: false, code: "USAGE_ERROR" });
+      expect(e1TreeDigests(src)).toEqual(before);
+    });
   });
-});
 
-describe("unit_baseline_summary | fixed project snapshot", () => {
-  it("keeps baseline summary attached to the selected revision and its stored source", async () => {
-    const src = ordinaryCorpusProjectDocs();
-    const { project } = corpusSource(src);
-    const before = e1TreeDigests(src);
-    const version = { kind: "baseline" } as const;
-    const scope = { ids: [], files: [] };
-    const snapshot = e1Data(await readSpecSnapshot({ project, version }), "read fixed baseline summary source");
-    const baseline = e1Data(await readMutationSnapshot({ project, version, scope }), "read the fixed baseline revision");
-    const historical = e1Data(await readMutationSnapshot({ project, version: { kind: "version", id: "v0.1" }, scope }),
-      "read the separately bound version revision");
-    const summary = e1Data(summarizeSpecs({ snapshot, layers: ["prd"] }), "summarize the fixed baseline PRD");
-    expect(snapshot.revision).toBe(baseline.revision);
-    expect(snapshot.revision).not.toBe(historical.revision);
-    expect(summary).toEqual({ revision: snapshot.revision, counts: { prd: 1, fsd: 0, tdd: 0 },
-      items: [{ id: "[PRD]-greeting", title: "Greeting program", summary: null }] });
-    expect(e1TreeDigests(src)).toEqual(before);
+  describe("unit_baseline_summary | fixed project snapshot", () => {
+    it("keeps baseline summary attached to the selected revision and its stored source", async () => {
+      const src = ordinaryCorpusProjectDocs();
+      const { project } = corpusSource(src);
+      const before = e1TreeDigests(src);
+      const version = { kind: "baseline" } as const;
+      const scope = { ids: [], files: [] };
+      const snapshot = e1Data(await readSpecSnapshot({ project, version }), "read fixed baseline summary source");
+      const baseline = e1Data(await readMutationSnapshot({ project, version, scope }), "read the fixed baseline revision");
+      const historical = e1Data(await readMutationSnapshot({ project, version: { kind: "version", id: "v0.1" }, scope }),
+        "read the separately bound version revision");
+      const summary = e1Data(summarizeSpecs({ snapshot, layers: ["prd"] }), "summarize the fixed baseline PRD");
+      expect(snapshot.revision).toBe(baseline.revision);
+      expect(snapshot.revision).not.toBe(historical.revision);
+      expect(summary).toEqual({ revision: snapshot.revision, counts: { prd: 1, fsd: 0, tdd: 0 },
+        items: [{ id: "[PRD]-greeting", title: "Greeting program", summary: null }] });
+      expect(e1TreeDigests(src)).toEqual(before);
+    });
   });
 });
 

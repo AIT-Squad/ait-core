@@ -1,4 +1,6 @@
+import assert from "node:assert/strict";
 import { execFile, execFileSync, spawnSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -491,4 +493,249 @@ export async function prepareOfflineNpmInstall(input: {
     await fs.promises.mkdir(path.dirname(consumerLockPath), { recursive: true });
     await fs.promises.writeFile(consumerLockPath, `${JSON.stringify({ lockfileVersion: 3, requires: true, packages: consumerPackages }, null, 2)}\n`, { flag: "wx" });
   }
+}
+
+interface PackagePack {
+  filename: string;
+  version: string;
+  integrity: string;
+  files: { path: string }[];
+}
+
+interface RoundPackage {
+  roundId: string;
+  version: string;
+  buildFingerprint: string;
+  tarball: string;
+  packageRoot: string;
+  pack: PackagePack;
+}
+
+interface RoundPackageManifest {
+  name: string;
+  version: string;
+  dependencies?: Record<string, string>;
+  main?: string;
+  types?: string;
+  exports?: Record<string, { types?: string; import?: string }>;
+  bin?: Record<string, string>;
+}
+
+const PACKAGE_BUILD_NAME = /^build-[a-zA-Z0-9]{6}$/u;
+const PACKAGE_IMPORT = "dist/src/index.js";
+const PACKAGE_TYPES = "dist/src/index.d.ts";
+const PACKAGE_BIN = "dist/src/bin.js";
+const PACKAGE_RUNTIME_FILES = [PACKAGE_IMPORT, PACKAGE_TYPES, PACKAGE_BIN, "dist/src/api/worker.js"];
+const PACKAGE_REFERENCE_FILES = ["package.json", "README.md", "docs/node-api.md", "docs/cli.md"];
+
+function buildArtifacts(projectRoot: string, relative = ""): string[] {
+  const sources = path.join(projectRoot, "src", relative);
+  return fs.readdirSync(sources, { withFileTypes: true }).flatMap((entry) => {
+    const name = path.join(relative, entry.name);
+    if (entry.isDirectory()) return buildArtifacts(projectRoot, name);
+    if (!entry.isFile() || !name.endsWith(".ts") || name.endsWith(".d.ts")) return [];
+    const sourceTime = fs.statSync(path.join(sources, entry.name)).mtimeMs;
+    return [".js", ".d.ts"].map((extension) => {
+      const artifact = path.join("dist", "src", name.slice(0, -3) + extension);
+      const file = path.join(projectRoot, artifact);
+      const stat = fs.statSync(file, { throwIfNoEntry: false });
+      assert(stat?.isFile() && stat.size > 0 && stat.mtimeMs >= sourceTime, `Missing or stale build output: ${file}`);
+      return artifact.split(path.sep).join("/");
+    });
+  });
+}
+
+function buildFingerprint(projectRoot: string, artifacts: readonly string[]): string {
+  const hash = createHash("sha256");
+  for (const artifact of artifacts) {
+    const contents = fs.readFileSync(path.join(projectRoot, artifact));
+    hash.update(JSON.stringify([artifact, contents.length])).update(contents);
+  }
+  return hash.digest("hex");
+}
+
+function verifyPackIdentity(pack: PackagePack, manifest: RoundPackageManifest): void {
+  assert.equal(pack.filename, `${manifest.name}-${manifest.version}.tgz`, "Unexpected package tarball filename");
+  assert.equal(pack.version, manifest.version, "Unexpected packed package version");
+}
+
+function visitPackageTree(file: string, visit: (file: string, stat: fs.Stats) => void): void {
+  const stat = fs.lstatSync(file);
+  if (stat.isSymbolicLink()) return;
+  visit(file, stat);
+  if (stat.isDirectory()) {
+    for (const child of fs.readdirSync(file)) visitPackageTree(path.join(file, child), visit);
+  }
+}
+
+function verifyRoundPackage(
+  record: RoundPackage,
+  input: {
+    projectRoot: string;
+    directory: string;
+    roundId: string;
+    fingerprint: string;
+    artifacts: readonly string[];
+    manifest: RoundPackageManifest;
+  },
+): void {
+  const { projectRoot, directory, roundId, fingerprint, artifacts, manifest } = input;
+  assert.equal(record.roundId, roundId, "Package marker belongs to a different acceptance round");
+  assert.equal(record.version, manifest.version, "Unexpected package marker version");
+  assert.equal(record.buildFingerprint, fingerprint, "Package marker does not match the current build fingerprint");
+  verifyPackIdentity(record.pack, manifest);
+
+  const fixture = fs.realpathSync(directory);
+  for (const file of [record.tarball, record.packageRoot]) {
+    assert(path.isAbsolute(file), `Package marker path must be absolute: ${file}`);
+    const real = fs.realpathSync(file);
+    assert(real !== fixture && isWithin(fixture, real), `Package marker path leaves ${fixture}: ${file}`);
+  }
+  assert.equal(path.basename(record.tarball), record.pack.filename, "Package marker tarball and pack filenames differ");
+  const modules = path.join(path.dirname(record.tarball), "install", "node_modules");
+  assert.equal(path.relative(path.join(modules, manifest.name), record.packageRoot), "", "Package marker installation must belong to the tarball build");
+  assert(fs.lstatSync(record.packageRoot).isDirectory(), `Expected a package directory: ${record.packageRoot}`);
+  const tarballStat = fs.lstatSync(record.tarball);
+  assert(tarballStat.isFile() && tarballStat.size > 0 && (tarballStat.mode & 0o222) === 0, `Expected a read-only package tarball: ${record.tarball}`);
+  const digest = createHash("sha512").update(fs.readFileSync(record.tarball)).digest("base64");
+  assert.equal(record.pack.integrity, `sha512-${digest}`, `Package tarball integrity changed: ${record.tarball}`);
+
+  visitPackageTree(modules, (file, stat) => {
+    assert((stat.mode & 0o222) === 0, `Package installation must be read-only: ${file}`);
+  });
+  const required = new Set([...artifacts, ...PACKAGE_REFERENCE_FILES]);
+  const packed = new Set(record.pack.files.map((file) => file.path));
+  assert.equal(packed.size, record.pack.files.length, "Package listing contains duplicate files");
+  for (const artifact of required) assert(packed.has(artifact), `Missing packed file: ${artifact}`);
+  for (const artifact of packed) {
+    const parts = artifact.split("/");
+    assert(parts.every((part) => part !== "" && part !== "." && part !== ".." && !/[:\\\0]/u.test(part)), `Invalid packed path: ${artifact}`);
+    const installedFile = path.join(record.packageRoot, ...parts);
+    const stat = fs.lstatSync(installedFile);
+    assert(stat.isFile() && (!required.has(artifact) || stat.size > 0), `Invalid installed package file: ${installedFile}`);
+    const sourceBytes = fs.readFileSync(path.join(projectRoot, ...parts));
+    assert(fs.readFileSync(installedFile).equals(sourceBytes), `Installed package bytes differ from ${artifact}: ${installedFile}`);
+  }
+
+  const installed = JSON.parse(fs.readFileSync(path.join(record.packageRoot, "package.json"), "utf8")) as RoundPackageManifest;
+  assert.equal(installed.name, manifest.name, "Unexpected installed package name");
+  assert.equal(installed.version, manifest.version, "Unexpected installed package version");
+  assert.deepEqual(installed.dependencies, manifest.dependencies, "Installed runtime dependencies differ from the manifest");
+  assert.equal(installed.main, `./${PACKAGE_IMPORT}`, "Unexpected package main entry");
+  assert.equal(installed.types, `./${PACKAGE_TYPES}`, "Unexpected package declarations entry");
+  assert.equal(installed.exports?.["."]?.import, `./${PACKAGE_IMPORT}`, "Unexpected public import entry");
+  assert.equal(installed.exports?.["."]?.types, `./${PACKAGE_TYPES}`, "Unexpected public declarations entry");
+  assert.equal(installed.bin?.ait, `./${PACKAGE_BIN}`, "Unexpected ait bin entry");
+}
+
+function removePackageBuild(directory: string, name: string): void {
+  assert(PACKAGE_BUILD_NAME.test(name), `Unexpected package fixture name: ${name}`);
+  const build = path.join(directory, name);
+  assert(fs.lstatSync(build).isDirectory() && path.dirname(fs.realpathSync(build)) === fs.realpathSync(directory), `Package fixture must be a direct directory under ${directory}`);
+  visitPackageTree(build, (file, stat) => fs.chmodSync(file, stat.mode | 0o200));
+  fs.rmSync(build, { recursive: true, force: true, maxRetries: 3 });
+}
+
+async function prepareRoundPackage(projectRoot: string): Promise<void> {
+  const requestedRound = process.env.AIT_ACCEPTANCE_ROUND_ID;
+  const requestedDirectory = process.env.AIT_ACCEPTANCE_PACKAGE_DIR;
+  const explicit = requestedRound !== undefined || requestedDirectory !== undefined;
+  if (explicit && (!requestedRound || !requestedDirectory || !path.isAbsolute(requestedDirectory))) {
+    throw new Error("The acceptance package requires a round ID and an absolute package directory");
+  }
+  const directory = path.resolve(requestedDirectory ?? path.join(projectRoot, "dist", ".ait-acceptance-package"));
+  const roundId = requestedRound ?? `round-${randomUUID()}`;
+  const manifest = JSON.parse(fs.readFileSync(path.join(projectRoot, "package.json"), "utf8")) as RoundPackageManifest;
+  const artifacts = buildArtifacts(projectRoot).sort();
+  for (const artifact of PACKAGE_RUNTIME_FILES) assert(artifacts.includes(artifact), `Missing runtime build output: ${artifact}`);
+  const fingerprint = buildFingerprint(projectRoot, artifacts);
+  const verification = { projectRoot, directory, roundId, fingerprint, artifacts, manifest };
+  const readyFile = path.join(directory, "package.json");
+  const directoryStat = fs.lstatSync(directory, { throwIfNoEntry: false });
+  assert(!directoryStat || directoryStat.isDirectory(), `Package fixture root is not a directory: ${directory}`);
+  const readyStat = fs.lstatSync(readyFile, { throwIfNoEntry: false });
+  if (explicit && readyStat) {
+    assert(readyStat.isFile() && (readyStat.mode & 0o222) === 0, `Expected a read-only package marker: ${readyFile}`);
+    const existing = JSON.parse(fs.readFileSync(readyFile, "utf8")) as RoundPackage;
+    verifyRoundPackage(existing, verification);
+    return;
+  }
+
+  const npm = npmCliPath();
+  fs.mkdirSync(directory, { recursive: true });
+  const tempRoot = fs.realpathSync(tmpdir());
+  const home = fs.mkdtempSync(path.join(tempRoot, "ait-package-build-"));
+  const cacheDir = path.join(home, "cache");
+  const env = isolatedGitEnvironment(home);
+  const npmSettings = new Set(["npm_config_cache", "npm_config_userconfig", "npm_config_globalconfig", "npm_config_prefix"]);
+  for (const name of Object.keys(env)) {
+    if (npmSettings.has(name.toLowerCase())) delete env[name];
+  }
+  Object.assign(env, {
+    npm_config_cache: cacheDir,
+    npm_config_userconfig: path.join(home, "user.npmrc"),
+    npm_config_globalconfig: path.join(home, "global.npmrc"),
+    GIT_CONFIG_SYSTEM: path.join(home, "gitconfig"),
+  });
+  const runNpm = promisify(execFile);
+  const offlineFlags = ["--offline", "--no-audit", "--no-fund", "--no-update-notifier"];
+  let contents: string | undefined;
+  let published = false;
+  try {
+    contents = fs.mkdtempSync(path.join(directory, "build-"));
+    const installation = path.join(contents, "install");
+    fs.mkdirSync(installation);
+    fs.writeFileSync(path.join(installation, "package.json"), '{"private":true,"type":"module"}\n');
+    const { stdout } = await runNpm(
+      process.execPath, [npm, ...offlineFlags, "pack", "--ignore-scripts", "--json", "--pack-destination", contents],
+      { cwd: projectRoot, env, encoding: "utf8", windowsHide: true },
+    );
+    const packs = JSON.parse(stdout) as PackagePack[];
+    const pack = packs[0];
+    assert(packs.length === 1 && pack, `Expected one packed npm package from ${projectRoot}`);
+    verifyPackIdentity(pack, manifest);
+    const tarball = path.join(contents, pack.filename);
+    await prepareOfflineNpmInstall({ projectRoot, cacheDir, consumer: { directory: installation, tarball } });
+    await runNpm(process.execPath, [npm, ...offlineFlags, "install", tarball], {
+      cwd: installation, env, encoding: "utf8", windowsHide: true,
+    });
+
+    const modules = path.join(installation, "node_modules");
+    const packageRoot = path.join(modules, manifest.name);
+    visitPackageTree(modules, (file, stat) => fs.chmodSync(file, stat.mode & ~0o222));
+    fs.chmodSync(tarball, fs.lstatSync(tarball).mode & ~0o222);
+    const record: RoundPackage = { roundId, version: manifest.version, buildFingerprint: fingerprint, tarball, packageRoot, pack };
+    verifyRoundPackage(record, verification);
+
+    const ready = path.join(contents, "package.json");
+    // The default marker must stay replaceable on Windows.
+    fs.writeFileSync(ready, JSON.stringify(record) + "\n", { mode: explicit ? 0o444 : 0o644 });
+    fs.renameSync(ready, readyFile);
+    published = true;
+    if (!explicit) {
+      const current = path.basename(contents);
+      for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+        if (entry.name !== current && entry.isDirectory() && PACKAGE_BUILD_NAME.test(entry.name)) {
+          removePackageBuild(directory, entry.name);
+        }
+      }
+    }
+  } finally {
+    try {
+      if (!published && contents !== undefined) removePackageBuild(directory, path.basename(contents));
+    } finally {
+      if (path.dirname(fs.realpathSync(home)) === tempRoot && path.basename(home).startsWith("ait-package-build-")) {
+        fs.rmSync(home, { recursive: true, force: true, maxRetries: 3 });
+      }
+    }
+  }
+}
+
+const entry = process.argv[1];
+if (process.argv[2] === "prepare-round-package" && entry && path.extname(entry) === ".js" &&
+    path.relative(fileURLToPath(import.meta.url), entry) === "") {
+  prepareRoundPackage(process.cwd()).catch((error: unknown) => {
+    console.error(error);
+    process.exitCode = 1;
+  });
 }

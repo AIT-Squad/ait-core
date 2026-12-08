@@ -27,7 +27,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "pretest": "npm run build",
-    "test": "vitest run",
+    "test": "node dist/tests/fixtures/lifecycle.js prepare-round-package && node node_modules/vitest/vitest.mjs run",
     "typecheck": "tsc --noEmit",
     "prepack": "npm run build"
   },

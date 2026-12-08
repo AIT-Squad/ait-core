@@ -1,12 +1,13 @@
 // [TDD]-lifecycle_test_fixtures:TEST
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Script } from "node:vm";
 import { gzipSync } from "node:zlib";
+import ts from "typescript";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { LifecycleWorkspace } from "./fixtures/lifecycle.js";
 
@@ -107,7 +108,7 @@ async function offlineNpmFixture() {
   writeFileSync(join(sourceCache, "unrelated-history.txt"), "local npm history");
   return {
     prepareOfflineNpmInstall, projectRoot, sourceCache, cacheDir, lockPath, lockBytes,
-    base: workspace.base, manifest, runtime, nested, build, unrelated,
+    base: workspace.base, env: workspace.env, manifest, runtime, nested, build, unrelated,
   };
 }
 
@@ -317,7 +318,10 @@ describe("unit-lifecycle_test_fixtures", () => {
   });
 
   it("prepares only the applicable, locked npm tarballs and preserves the source inputs", async () => {
-    const { prepareOfflineNpmInstall, projectRoot, sourceCache, cacheDir, lockPath, lockBytes, runtime, nested, build, unrelated } = await offlineNpmFixture();
+    const { writeFile } = await import("./fixtures/lifecycle.js");
+    const {
+      prepareOfflineNpmInstall, base, env, projectRoot, sourceCache, cacheDir, lockPath, lockBytes, runtime, nested, build, unrelated,
+    } = await offlineNpmFixture();
     const sourceBefore = cacheFiles(sourceCache);
 
     await expect(prepareOfflineNpmInstall({ projectRoot, sourceCache, cacheDir })).resolves.toBeUndefined();
@@ -328,6 +332,40 @@ describe("unit-lifecycle_test_fixtures", () => {
     expect(existsSync(join(cacheDir, unrelated.file))).toBe(false);
     expect(existsSync(join(cacheDir, "unrelated-history.txt"))).toBe(false);
     expect(cacheFiles(sourceCache)).toEqual(sourceBefore);
+    expect(readFileSync(lockPath)).toEqual(lockBytes);
+
+    // The independently selected unit file prepares its own executable copy of the fixture.
+    const fixtureSource = readFileSync(new URL("./fixtures/lifecycle.ts", import.meta.url), "utf8");
+    const { outputText } = ts.transpileModule(fixtureSource, {
+      fileName: "lifecycle.ts",
+      compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+    });
+    writeFile(base, "compiled fixture/package.json", '{"type":"module"}\n');
+    writeFile(base, "compiled fixture/lifecycle.js", outputText);
+
+    const packageDir = join(base, "round package");
+    const oldMarker = Buffer.from('{"roundId":"previous-round"}\n');
+    writeFile(packageDir, "package.json", oldMarker);
+    const sourceBytes = Buffer.from("export const ready = true;\n");
+    writeFile(projectRoot, "src/index.ts", sourceBytes);
+    const manifestPath = join(projectRoot, "package.json");
+    const manifestBytes = readFileSync(manifestPath);
+
+    const result = spawnSync(process.execPath, [join(base, "compiled fixture", "lifecycle.js"), "prepare-round-package"], {
+      cwd: projectRoot,
+      env: { ...env, AIT_ACCEPTANCE_ROUND_ID: "next-round", AIT_ACCEPTANCE_PACKAGE_DIR: packageDir },
+      encoding: "utf8",
+      timeout: 10_000,
+      windowsHide: true,
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.status ?? 0).not.toBe(0);
+    expect(result.stderr).toContain("Missing or stale build output");
+    expect(result.stderr).toContain(join(projectRoot, "dist", "src", "index.js"));
+    expect(readdirSync(packageDir)).toEqual(["package.json"]);
+    expect(readFileSync(join(packageDir, "package.json"))).toEqual(oldMarker);
+    expect(readFileSync(join(projectRoot, "src", "index.ts"))).toEqual(sourceBytes);
+    expect(readFileSync(manifestPath)).toEqual(manifestBytes);
     expect(readFileSync(lockPath)).toEqual(lockBytes);
   });
 
