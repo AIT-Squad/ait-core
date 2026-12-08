@@ -9,8 +9,9 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { createCoreApi } from "../src/index.js";
 import type {
-  ApiResult, CoreApi, Decision, EvolutionWrittenResult, GenerationItemStatus, GenerationReceipt,
-  GenerationVerification, GraphChanges, MemoryDelivery, ModelInput, ModelInterfaceReviewContext, TestBinding,
+  AcceptanceConfigResult, AcceptanceSetInput, ApiResult, CoreApi, Decision, EvolutionWrittenResult,
+  GenerationItemStatus, GenerationReceipt, GenerationVerification, GraphChanges, MemoryDelivery, ModelInput,
+  ModelInterfaceReviewContext, TestBinding, VersionConfirmResult, VersionMergeResult,
 } from "../src/index.js";
 import { ordinaryProjectRoot } from "./fixtures/lifecycle.js";
 
@@ -341,18 +342,46 @@ type PrepareReferencedBundle = (
   delivery: { generation_token: string; bundle_path?: string };
 }>;
 
+function loadNodeExample(
+  exports: Record<string, unknown>, fragment: string, expose = "",
+  requireModule: (id: string) => unknown = createRequire(import.meta.url),
+): void {
+  const compiled = ts.transpileModule(exampleContaining(fragment), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+    reportDiagnostics: true,
+  });
+  expect(compiled.diagnostics).toEqual([]);
+  new Function("exports", "require", "readResult", "readTextRef", "checkDelivery", compiled.outputText + expose)(
+    exports, requireModule, unwrap, exports.readTextRef, exports.checkDelivery,
+  );
+}
+
+type ProjectRunner = NonNullable<AcceptanceSetInput["runner"]>;
+
+function documentedRunner(text: string): ProjectRunner {
+  const examples = fences(text).filter(({ language, text: body }) =>
+    language === "json" && /"protocol"\s*:\s*"ait-test-runner\/1"/u.test(body));
+  expect(examples, "one shared project runner JSON example").toHaveLength(1);
+  return JSON.parse(examples[0]!.text) as ProjectRunner;
+}
+
+function acceptanceExamples(core: CoreApi) {
+  const exports: Record<string, unknown> = {};
+  const requireModule = createRequire(import.meta.url);
+  loadNodeExample(exports, "export async function configureProjectRunner(", "",
+    (id) => id === "ait-core" ? { createCoreApi: () => core } : requireModule(id));
+  return {
+    configureProjectRunner: exports.configureProjectRunner as (core: CoreApi, runner: ProjectRunner) => Promise<AcceptanceConfigResult>,
+    confirmConfiguredVersion: exports.confirmConfiguredVersion as (version: string) => Promise<
+      | { stage: "configuration" | "confirmation" }
+      | { stage: "merged"; confirmed: VersionConfirmResult; merged: VersionMergeResult }
+    >,
+  };
+}
+
 function generationExamples() {
   const exports: Record<string, unknown> = {};
-  const load = (signature: string, expose = ""): void => {
-    const compiled = ts.transpileModule(exampleContaining(signature), {
-      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
-      reportDiagnostics: true,
-    });
-    expect(compiled.diagnostics).toEqual([]);
-    new Function("exports", "require", "readResult", "readTextRef", "checkDelivery", compiled.outputText + expose)(
-      exports, createRequire(import.meta.url), unwrap, exports.readTextRef, exports.checkDelivery,
-    );
-  };
+  const load = (signature: string, expose = ""): void => loadNodeExample(exports, signature, expose);
   load("export function readTextRef(");
   load("export async function prepareReferencedBundle(");
   load("export async function generateFileAndTests(", "\nexports.checkDelivery = checkDelivery;");
@@ -410,6 +439,38 @@ const exampleTargets = {
   "tdd-test": "tests/greeting-unit.cjs",
   "fsd-test": "tests/greeting-module.cjs",
 } as const;
+const exampleUnitRun = { id: "greeting-unit", scenario_chunk: null, execution: { select: "file" as const } };
+const exampleGroupRuns = [
+  { id: "greeting-module", scenario_chunk: exampleModule,
+    execution: { select: { group: "greeting-text" }, prepare: ["fixtures"] } },
+  { id: "greeting-module-invalid", scenario_chunk: null,
+    execution: { select: { group: "greeting-invalid" }, after: [{ test: exampleModule, run: "greeting-module" }],
+      prepare: ["fixtures"], timeoutMs: 90_000 } },
+] satisfies TestBinding["runs"];
+const exampleModuleInventory = [
+  { file: exampleTargets["fsd-test"], name: "greeting-text > returns the visitor's greeting" },
+  { file: exampleTargets["fsd-test"], name: "greeting-invalid > rejects non-string input" },
+] as const;
+const fixtureArgument = "示例 数据/输入 & 输出.json";
+
+function exampleModuleProgram(inventory: readonly { file: string; name: string }[]): string {
+  return [
+    "const assert = require('node:assert/strict');",
+    "const greet = require('../src/greeting.cjs');",
+    "const entry = process.argv[2];",
+    "if (entry === '--list') {",
+    "  console.log(JSON.stringify(" + JSON.stringify(inventory) + "));",
+    "} else {",
+    "  const pattern = new RegExp(entry);",
+    "  const groups = { 'greeting-text': () => assert.equal(greet('访问者'), '你好，访问者'),",
+    "    'greeting-invalid': () => assert.throws(() => greet(1), TypeError) };",
+    "  const selected = Object.keys(groups).filter(name => pattern.test(name));",
+    "  assert.equal(selected.length, 1);",
+    "  groups[selected[0]]();",
+    "}",
+    "",
+  ].join("\n");
+}
 
 async function writeExampleDesign(core: CoreApi, examples: ReturnType<typeof generationExamples>): Promise<string> {
   const protocol = "spec-evolution/1" as const;
@@ -476,7 +537,7 @@ async function writeExampleDesign(core: CoreApi, examples: ReturnType<typeof gen
   );
   const moduleCoverage = (unit_targets: string[]): TestBinding => ({
     test_chunk: exampleModule, kind: "module", subjects: [exampleLeaf], child_tests: [], unit_targets,
-    test_tdd_roots: [], runs: [{ id: "greeting-module", scenario_chunk: exampleModule }],
+    test_tdd_roots: [], runs: exampleGroupRuns,
   });
   fsdGraph.add.push({ src: examplePrd, dst: exampleFsd, rel: "derives" });
   fsdGraph.artifacts.set.push({ owner_chunk: exampleModule, target_file: exampleTargets["fsd-test"] });
@@ -545,7 +606,7 @@ async function writeExampleDesign(core: CoreApi, examples: ReturnType<typeof gen
   );
   tddGraph.tests.set.push({
     test_chunk: exampleUnit, kind: "unit", subjects: [exampleRoot], child_tests: [], unit_targets: [],
-    test_tdd_roots: [], runs: [{ id: "greeting-unit", scenario_chunk: null }],
+    test_tdd_roots: [], runs: [exampleUnitRun],
   }, moduleCoverage([exampleUnit]));
   const tddToken = token(await core.tdd.create({ ...tddIntent, evolution: analyze }));
   const written = unwrap(await core.tdd.create({ ...tddIntent, contextToken: tddToken, evolution: {
@@ -678,20 +739,63 @@ describe("unit_api_docs", () => {
     expect(modelGuide).toMatch(/ranges:\[\][^。]*空正文[^。]*before_ref:null[^。]*after_ref:null/u);
 
     const acceptanceSet = "core.acceptance.set";
-    expect(documentedMethodRow(NODE_REFERENCE, acceptanceSet, "参数与默认")).toMatch(/plan\.version.*"current".*唯一活动版本/u);
+    const setInput = documentedMethodRow(NODE_REFERENCE, acceptanceSet, "参数与默认");
+    expect(setInput).toMatch(/\{runner\}[^。]*。[^。]*\{command,plan\?\}[^。]*。两个分支互斥/u);
+    expect(setInput).toMatch(/plan\.version.*"current".*唯一活动版本/u);
+    expect(documentedMethodRow(NODE_REFERENCE, acceptanceSet, "项目配置")).toMatch(/共享配置[^。]*后续版本/u);
+    expect(documentedMethodRow(NODE_REFERENCE, acceptanceSet, "runner.file")).toMatch(/\{file\}[^。]*完整参数/u);
+    expect(documentedMethodRow(NODE_REFERENCE, acceptanceSet, "runner.group / runner.list"))
+      .toMatch(/group[^。]*\{file\}[^。]*\{group\}[^。]*\{groupPattern\}[^。]*。list[^。]*绑定文件[^。]*\{file\}/u);
+    expect(documentedMethodRow(NODE_REFERENCE, acceptanceSet, "runner.prepare")).toMatch(/Record<string,string\[\]>.*execution\.prepare/u);
+    expect(documentedMethodRow(NODE_REFERENCE, acceptanceSet, "runner.timeoutMs")).toMatch(/600000.*1\.\.2147483647/u);
+    expect(documentedMethodRow(NODE_REFERENCE, "core.generation.registerReceipt", "图模式 TEST 入口核验"))
+      .toMatch(/绑定文件.*list[^。]*唯一非空组[^。]*。[^。]*错文件[^。]*空组[^。]*GENERATION_INVALID/u);
     expect(documentedMethodRow(NODE_REFERENCE, acceptanceSet, "run.command")).toMatch(/argv.*互斥/u);
     expect(documentedMethodRow(NODE_REFERENCE, acceptanceSet, "run.argv")).toMatch(/string\[\].*工具名.*逐项原样传递.*项目根/u);
     expect(documentedMethodRow(NODE_REFERENCE, acceptanceSet, "返回分支")).toMatch(/layered\.plan\.version.*实际版本号/u);
 
     const documentedTypes = ts.createSourceFile(NODE_REFERENCE, referenceTypes(NODE_REFERENCE), ts.ScriptTarget.Latest, true);
     const publicTypes = ast("src/api/types.ts");
-    for (const name of ["AcceptanceRun", "AcceptancePlan"]) {
+    for (const name of ["AcceptanceRun", "AcceptancePlan", "TestRunExecution"]) {
       const declaration = (tree: ts.SourceFile) => tree.statements
         .find((node) => ts.isInterfaceDeclaration(node) && node.name.text === name)?.getText(tree).replace(/\s+/gu, " ");
       const expected = declaration(publicTypes);
       expect(expected, "public declaration for " + name).toBeDefined();
       expect(declaration(documentedTypes), "documented declaration for " + name).toBe(expected);
     }
+
+    const setUnion = (tree: ts.SourceFile) => tree.statements.filter(ts.isTypeAliasDeclaration)
+      .find((node) => node.name.text === "AcceptanceSetInput")?.type.getText(tree).replace(/\s+/gu, "");
+    const publicSetUnion = setUnion(publicTypes);
+    expect(publicSetUnion).toBeDefined();
+    expect(setUnion(documentedTypes)?.replace("ProjectTestRunner", 'NonNullable<ConfigurationSnapshot["testRunner"]>'))
+      .toBe(publicSetUnion);
+
+    expect(documentedRunner(text)).toEqual({
+      protocol: "ait-test-runner/1",
+      file: ["node", "node_modules/vitest/vitest.mjs", "run", "{file}"],
+      group: ["node", "node_modules/vitest/vitest.mjs", "run", "{file}", "-t", "{groupPattern}"],
+      list: ["node", "node_modules/vitest/vitest.mjs", "list", "{file}", "--json"],
+      prepare: { fixtures: ["node", "scripts/prepare test fixtures.mjs", fixtureArgument] },
+      timeoutMs: 120_000,
+    } satisfies ProjectRunner);
+    const bindings: Record<string, unknown> = {};
+    loadNodeExample(bindings, "const unitTest: TestBinding", "\nObject.assign(exports, { unitArtifact, unitTest, moduleArtifact, moduleTest });");
+    expect(bindings).toMatchObject({
+      unitArtifact: { owner_chunk: "[TDD]-orders:TEST", target_file: "tests/订单 单测.test.ts" },
+      unitTest: { test_chunk: "[TDD]-orders:TEST", kind: "unit", test_tdd_roots: [],
+        runs: [{ id: "orders-unit", scenario_chunk: null, execution: { select: "file" } }] },
+      moduleArtifact: { owner_chunk: "[FSD]-orders:TEST", target_file: "tests/订单 验收.test.ts" },
+      moduleTest: { test_chunk: "[FSD]-orders:TEST", kind: "module", test_tdd_roots: [], runs: [
+        { id: "orders-read", scenario_chunk: null, execution: { select: { group: "orders-read" }, prepare: ["fixtures"] } },
+        { id: "orders-write", scenario_chunk: null, execution: { select: { group: "orders-write" },
+          after: [{ test: "[FSD]-orders:TEST", run: "orders-read" }], prepare: ["fixtures"], timeoutMs: 90_000 } },
+      ] },
+    });
+    const workflow = exampleContaining("export async function twoGraphRounds(");
+    expect(workflow).toMatch(/core\.acceptance\.set\(\{\s*runner\s*\}\)/u);
+    expect(workflow).toMatch(/twoGraphRounds[^]*?await evolve\(host,'v0\.1',[^\n]*,undefined,runner\)/u);
+    expect(workflow).toMatch(/twoGraphRounds[^]*?return evolve\(host,'v0\.2',[^\n]*,undefined,undefined,true\)/u);
 
     const portablePlan = fences(text).filter(({ language, text: body }) =>
       language === "json" && /"version"\s*:\s*"current"/u.test(body));
@@ -715,7 +819,7 @@ describe("unit_api_docs", () => {
     expect(testDiscussion).toMatch(/background_refs[^。]*同一段/u);
     expect(testDiscussion).toMatch(/不存在[^。；]*省略/u);
     expect(testDiscussion).toMatch(/不可读[^。]*失败/u);
-    for (const capability of ["chunk_readiness", "context_references", "direct_test_artifacts", "model_input"]) {
+    for (const capability of ["chunk_readiness", "context_references", "direct_test_artifacts", "model_input", "graph_test_execution"]) {
       expect(documentedMethodRow(NODE_REFERENCE, "core.governance.getPolicy", "data.capabilities." + capability)).toMatch(/1.*可省略/u);
     }
     expect(text).toMatch(/data\.by_action[^\n]*当前普通写入仅计 `add`、`modify`[^\n]*历史 `add`、`modify`、`delete`、`keep`/u);
@@ -783,15 +887,31 @@ describe("unit_api_docs", () => {
       expect(() => readModelSource(shared, 2)).toThrow(RangeError);
       expect(() => readModelSource(shared, 3)).toThrow(RangeError);
       const { generateFileAndTests, prepareReferencedBundle, generationRepairCandidates, regenerateCandidate } = examples;
+      const { configureProjectRunner, confirmConfiguredVersion } = acceptanceExamples(core);
       const version = "v0.1";
       const generated: MemoryDelivery[] = [];
       const bodyByKind = {
         "tdd-root": "module.exports = name => {\n  if (typeof name !== 'string') throw new TypeError('expected a name');\n  return '你好，' + name;\n};\n",
         "tdd-test": "const assert = require('node:assert/strict');\nconst greet = require('../src/greeting.cjs');\nassert.equal(greet('世界'), '你好，世界');\nassert.throws(() => greet(null), TypeError);\n",
-        "fsd-test": "const assert = require('node:assert/strict');\nconst greet = require('../src/greeting.cjs');\nassert.equal(greet('访问者'), '你好，访问者');\nassert.throws(() => greet(1), TypeError);\n",
+        "fsd-test": exampleModuleProgram(exampleModuleInventory),
       };
       const verification = await generateFileAndTests(core, version, async (openedCore, activeVersion) => {
         expect(activeVersion).toBe(version);
+        const { capabilities } = unwrap(await openedCore.governance.getPolicy());
+        if (capabilities === undefined) throw new Error("The documented runner requires the policy capabilities");
+        expect(capabilities.graph_test_execution).toBe(1);
+        // The isolated project uses Node scripts for the same four runner entries as the JSON example.
+        const runner: ProjectRunner = {
+          ...documentedRunner(document(NODE_REFERENCE)),
+          file: ["node", "{file}"],
+          group: ["node", "{file}", "{groupPattern}"],
+          list: ["node", "{file}", "--list"],
+          prepare: { fixtures: ["node", "-e",
+            "require('node:assert/strict').deepEqual(process.argv.slice(1), " + JSON.stringify([fixtureArgument]) + ")",
+            fixtureArgument] },
+        };
+        const configured = await configureProjectRunner(openedCore, runner);
+        expect(configured).toMatchObject({ command: null, layered: { version, plan: null, evidence: [], complete: false } });
         const root = await writeExampleDesign(openedCore, examples);
         const beforeRejections = metadataBytes(cwd);
         expect(await openedCore.delivery.prepare({ tddRootId: root })).toMatchObject({ ok: false, code: "TDD_NOT_CONFIRMED" });
@@ -822,6 +942,20 @@ describe("unit_api_docs", () => {
         generated.push(delivery);
         const file = path.join(cwd, target);
         fs.mkdirSync(path.dirname(file), { recursive: true });
+        if (kind === "fsd-test") {
+          const [firstCase, secondCase] = exampleModuleInventory;
+          for (const { inventory, reason } of [
+            { inventory: [{ ...firstCase, file: exampleTargets["tdd-test"] }, secondCase],
+              reason: "different file" },
+            { inventory: [firstCase], reason: "missing or empty: greeting-invalid" },
+          ]) {
+            fs.writeFileSync(file, exampleModuleProgram(inventory), "utf8");
+            expect(await core.generation.registerReceipt({ generationToken: delivery.generation_token }))
+              .toMatchObject({ ok: false, code: "GENERATION_INVALID", details: { issues: expect.arrayContaining([
+                expect.objectContaining({ file: target, chunk_id: exampleModule, message: expect.stringContaining(reason) }),
+              ]) } });
+          }
+        }
         fs.writeFileSync(file, bodyByKind[kind], "utf8");
       });
       expect(verification).toMatchObject({ passed: true, findings: [] });
@@ -908,6 +1042,48 @@ describe("unit_api_docs", () => {
       expect(modelReceipt).toMatchObject({ version, owner_chunk_id: exampleUnit, owner_kind: "tdd-test",
         target_file: unitTarget, bundle_sha256: hash(expectedBytes), artifact_sha256: hash(replacement) });
       expect(unwrap(await core.generation.verifyReceipts({ version }))).toMatchObject({ passed: true, findings: [] });
+
+      const shown = unwrap(await core.acceptance.show());
+      expect(shown).toMatchObject({ command: null, layered: { version, evidence: [], complete: false } });
+      const layered = shown.layered;
+      if (layered === undefined || layered.plan === null) throw new Error("The shared runner must derive the current plan");
+      const { plan, required_runs: requiredRuns } = layered;
+      expect(plan).toMatchObject({ version });
+      expect(requiredRuns).toHaveLength(3);
+      expect(requiredRuns).toEqual(expect.arrayContaining([
+        expect.objectContaining({ ...exampleUnitRun, file: unitTarget, test_chunk: exampleUnit }),
+        ...exampleGroupRuns.map((run) => expect.objectContaining({ ...run, file: exampleTargets["fsd-test"], test_chunk: exampleModule })),
+      ]));
+      expect(plan.runs).toEqual(expect.arrayContaining([
+        expect.objectContaining({ id: "greeting-unit", argv: ["node", unitTarget] }),
+        expect.objectContaining({ id: "greeting-module", after: ["greeting-unit"] }),
+        expect.objectContaining({ id: "greeting-module-invalid", timeoutMs: 90_000,
+          after: expect.arrayContaining(["greeting-unit", "greeting-module"]) }),
+      ]));
+      const result = await confirmConfiguredVersion(version);
+      expect(result.stage).toBe("merged");
+      if (result.stage !== "merged") throw new Error("The documented workflow did not merge the configured version");
+      expect(result.confirmed).toMatchObject({ version, passed: true, acceptance: {
+        ran: true, passed: true, exitCode: 0, layered: { complete: true, uncovered_runs: [] },
+      } });
+      const evidence = result.confirmed.acceptance.layered!.evidence;
+      expect(evidence.map(({ run_id, test_chunk }) => ({ id: run_id, testChunkId: test_chunk })))
+        .toEqual(plan.runs.map(({ id, testChunkId }) => ({ id, testChunkId })));
+      for (const entry of evidence) expect(entry).toMatchObject({ status: "passed", exit_code: 0, log_ref: null,
+        started_at: expect.any(String), finished_at: expect.any(String) });
+      expect(result.merged).toMatchObject({ version, git: "committed", tag_created: true,
+        generation_receipts: { passed: true, findings: [] } });
+      expect(unwrap(await core.version.inspect({ version }))).toMatchObject({ phase: "merged",
+        acceptance: { complete: true, evidence: expect.arrayContaining(evidence) } });
+
+      const nextVersion = "v0.2";
+      expect(unwrap(await core.version.create({ version: nextVersion }))).toMatchObject({
+        based_on: version, graph_schema: "ait-specgraph/2",
+      });
+      const inherited = unwrap(await core.acceptance.show());
+      expect(inherited).toMatchObject({ command: null, layered: { version: nextVersion, evidence: [], complete: false } });
+      expect(inherited.layered!.required_runs).toHaveLength(requiredRuns.length);
+      expect(inherited.layered!.required_runs).toEqual(expect.arrayContaining(requiredRuns));
     } finally {
       for (const [key, value] of originalEnvironment) {
         if (value === undefined) delete process.env[key];

@@ -1710,6 +1710,14 @@ describe("unit_generation_coordinator | E4 unchanged first completion", () => {
 });
 
 const e48UnitArtifact = "tests/e4_engine.unit.test.cjs";
+const e48UnitGroup = "unit_generation_impl";
+const e48GroupListLog = "e48-group-list.log";
+const e48Runner = {
+  protocol: "ait-test-runner/1" as const,
+  file: ["node", "{file}", e4IMPL_ARTIFACT, "{runId}"],
+  group: ["node", "{file}", e4IMPL_ARTIFACT, "{runId}", "{group}"],
+  list: ["node", "{file}", "--list-groups"],
+};
 
 const e48Owners = [
   { owner: e3IMPL_ROOT, ownerFile: e3IMPL_FILE, target: e4IMPL_ARTIFACT },
@@ -1730,7 +1738,10 @@ const e48ChildClause = (result: number) => `This file implements sum(2, 3) as ${
 
 function e48ModuleCoverage(unitTargets: string[]): Specs.TestCoverage {
   return { test: e3FSD_TEST, kind: "module", subjects: [e3FSD_RESP], testTdds: [], childTests: [], unitTargets,
-    requiredRuns: [{ id: "module_generation", scenario: null }, { id: "quality_generation_test", scenario: null }] };
+    requiredRuns: [
+      { id: "module_generation", scenario: null, execution: { select: "file" } },
+      { id: "quality_generation_test", scenario: null, execution: { select: "file" } },
+    ] };
 }
 
 function e48FsdBirth(): Specs.ChangeSet {
@@ -1760,7 +1771,7 @@ function e48TddBirth(sum: number): Specs.ChangeSet {
     { owner: e3IMPL_TEST, target: e48UnitArtifact }];
   changes.graph.testCoverage.set = [
     { test: e3IMPL_TEST, kind: "unit", subjects: [e3IMPL_ROOT], testTdds: [], childTests: [], unitTargets: [],
-      requiredRuns: [{ id: "unit_generation_impl", scenario: null }] },
+      requiredRuns: [{ id: "unit_generation_impl", scenario: null, execution: { select: { group: e48UnitGroup } } }] },
     e48ModuleCoverage([e3IMPL_TEST]),
   ];
   for (const decision of changes.decisions) {
@@ -1897,8 +1908,18 @@ async function e48WriteArtifacts(project: Protocol.ProjectContext, version: stri
       .replace(/const implementation = \{\};\nnew Function[^\n]+\n[^\n]+;/,
         "const implementation = require(path.join(process.cwd(), process.argv[2]));")
       .replace("assert.equal(implementation.value, 42);\n", "");
+    const unitProgram = testProgram.replace("const implementation = {};", String.raw`
+const group = ${JSON.stringify(e48UnitGroup)};
+if (process.argv[2] === '--list-groups') {
+  const file = path.relative(process.cwd(), __filename).split(path.sep).join('/');
+  fs.appendFileSync(${JSON.stringify(e48GroupListLog)}, JSON.stringify(file) + '\n');
+  process.stdout.write(JSON.stringify({ groups: [{ id: group, cases: ['checks sum and rejects invalid input'] }] }));
+  process.exit(0);
+}
+assert.match(group, new RegExp(process.argv[4], 'u'));
+const implementation = {};`);
     const program = identity.owner === e3IMPL_ROOT ? e4Implementation + "// /2 managed implementation\n"
-      : identity.owner === e3FSD_TEST ? moduleProgram : testProgram;
+      : identity.owner === e3FSD_TEST ? moduleProgram : unitProgram;
     const { receipt, token, deliveryId } = identity.owner === e3IMPL_ROOT
       ? await e48WriteModelArtifact(project, version, implementation.content, program)
       : {
@@ -1924,7 +1945,7 @@ async function e48WriteArtifacts(project: Protocol.ProjectContext, version: stri
   expect(records.check).toMatchObject({ passed: true, issues: [] });
   expect(records.receipts.filter(({ active }) => active)).toHaveLength(e48Owners.length);
   expect(records.receipts.filter(({ active }) => active)).toEqual(expect.arrayContaining(completed.map(({ receipt }) => receipt)));
-  return completed;
+  return { files: completed, records };
 }
 
 describe("unit_generation_coordinator | unit_version_manager | v034_reuse_regeneration", () => {
@@ -2912,6 +2933,7 @@ describe("unit_generation_coordinator | direct TEST owner lifecycle", () => {
       await expectGenerationGate(project, "NO_ACTIVE_VERSION",
         () => prepareGeneration({ project, owner: e3IMPL_ROOT, contentMode: "model" }));
       e4Data(await openVersion({ project, version: version.id }), "open the direct TEST version");
+      e4Data(await E4Acceptance.configureAcceptance({ project, runner: e48Runner }), "configure the direct TEST runner");
       await expectGenerationGate(project, "PHASE_NOT_OPEN",
         () => prepareGeneration({ project, version: "baseline", tdd: e3IMPL_FILE }));
       await expectGenerationGate(project, "VERSION_NOT_FOUND",
@@ -2992,7 +3014,7 @@ describe("unit_generation_coordinator | direct TEST owner lifecycle", () => {
       await expectGenerationGate(project, "USAGE_ERROR", () => prepareGeneration({
         project, version: version.id, owner: e3IMPL_ROOT, contentMode: "unknown" as never,
       }));
-      const files = await e48WriteArtifacts(project, version.id, async (delivery) => {
+      const { files, records } = await e48WriteArtifacts(project, version.id, async (delivery) => {
         const state = e4Data(await readVersionSnapshot({ project, version: version.id }), "current confirmed version");
         const mutation = e4Data(await readMutationSnapshot({ project, version }), "current module TEST design");
         const working = e4Data(await readLayerWorkingState({ project, version: version.id }), "confirmed source references");
@@ -3042,6 +3064,52 @@ describe("unit_generation_coordinator | direct TEST owner lifecycle", () => {
       await expectGenerationGate(project, "GENERATION_INVALID", () => registerGenerationReceiptForDelivery({
         project, generationToken: implementation.token, artifactAction: "delete",
       }));
+      const unit = files.find(({ owner }) => owner === e3IMPL_TEST);
+      if (unit === undefined) throw new Error("Expected a real grouped unit TEST receipt");
+      const listingLog = path.join(project.cwd, e48GroupListLog);
+      const listedOnce = JSON.stringify(unit.target) + "\n";
+      const unitReceipt = { project, generationToken: unit.token };
+      const repeated = e4Data(await registerGenerationReceiptForDelivery(unitReceipt), "reuse the current grouped receipt");
+      expect(repeated).toMatchObject({ receipt: unit.receipt, repeated: true });
+      expect(fs.readFileSync(listingLog, "utf8")).toBe(listedOnce);
+
+      const updatedRunner = { ...e48Runner, group: [...e48Runner.group.slice(0, -1), "{groupPattern}"] };
+      e4Data(await E4Acceptance.configureAcceptance({ project, runner: updatedRunner }), "change the project group rule");
+      const stale = e4Failure(await registerGenerationReceiptForDelivery(unitReceipt), "GENERATION_INVALID");
+      expect(stale.details?.issues).toEqual(expect.arrayContaining([expect.objectContaining({
+        code: "GENERATION_SPEC_CHANGED", message: expect.stringContaining("TEST entrypoint evidence"),
+      })]));
+      expect(fs.readFileSync(listingLog, "utf8")).toBe(listedOnce);
+
+      const renewed = e4Data(await prepareGeneration({ project, owner: unit.owner, version: version.id }),
+        "prepare the same unit TEST under the changed rule");
+      if (renewed.mode !== "prepare") throw new Error("Expected a new managed unit TEST delivery");
+      expect(renewed.delivery.token).not.toBe(unit.token);
+      expect(renewed.delivery.record.beforeArtifactSha256).toBe(e3Sha256(unit.bytes));
+      const signed = e4Data(await registerGenerationReceiptForDelivery({ project, generationToken: renewed.delivery.token }),
+        "recheck the unchanged unit TEST with its new token");
+      expect(signed).toMatchObject({ repeated: false, receipt: { owner: unit.owner, target: unit.target,
+        deliveryId: renewed.delivery.record.id, artifactSha256: e3Sha256(unit.bytes), active: true } });
+      expect(fs.readFileSync(listingLog, "utf8")).toBe(listedOnce.repeat(2));
+      expect(fs.existsSync(path.join(project.cwd, "e4-process-events.jsonl"))).toBe(false);
+      for (const { target, bytes } of files) expect(fs.readFileSync(path.join(project.cwd, target))).toEqual(bytes);
+      const current = e4Data(await readGenerationRecords({ project, version }), "verify the renewed TEST proof");
+      expect(current.check).toMatchObject({ passed: true, issues: [] });
+      expect(current.receipts).toContainEqual({ ...unit.receipt, active: false });
+      expect(current.receipts).toContainEqual(signed.receipt);
+      for (const { receipt } of files.filter(({ owner }) => owner !== unit.owner)) expect(current.receipts).toContainEqual(receipt);
+      const originalSources = records.ledger.records.find(({ id }) => id === unit.receipt.id)?.manifest.sources;
+      const renewedSources = current.ledger.records.find(({ id }) => id === signed.receipt.id)?.manifest.sources;
+      const sourceHash = (sources: typeof originalSources, id: string) => sources?.find((source) => source.id === id)?.sha256;
+      const originalSelection = sourceHash(originalSources, "generation-test-entrypoints");
+      const renewedSelection = sourceHash(renewedSources, "generation-test-entrypoints");
+      expect(originalSelection).toMatch(/^[a-f0-9]{64}$/);
+      expect(renewedSelection).toMatch(/^[a-f0-9]{64}$/);
+      expect(renewedSelection).not.toBe(originalSelection);
+      const originalCases = sourceHash(originalSources, "generation-test-cases");
+      expect(originalCases).toMatch(/^[a-f0-9]{64}$/);
+      expect(sourceHash(renewedSources, "generation-test-cases")).toBe(originalCases);
+
       await withGenerationWorkspace(async (otherBase) => {
         const { context: otherProject } = e4Data(await initializeProject({ cwd: otherBase, name: "other_generation",
           entrypoint: versioningEntrypoint() }), "initialize the other project");

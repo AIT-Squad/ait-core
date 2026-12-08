@@ -1,4 +1,5 @@
 /** Generation delivery identity, receipt registration, and read-only verification. */
+import { execFile } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -42,6 +43,8 @@ import {
 } from "../context/sources.js";
 import {
   ConfigUnreadableError,
+  DEFAULT_ACCEPTANCE_RUNNER_TIMEOUT_MS,
+  expandAcceptanceRunnerArgv,
   loadConfig,
   readConfiguration,
 } from "../foundation/config.js";
@@ -1227,6 +1230,20 @@ function sourceProjectionForItem(
 }
 
 type GenerationPolicy = Pick<Configuration.Snapshot, "profile" | "strictCore" | "configuredPolicy">;
+type TestRunnerConfiguration = Pick<Configuration.Snapshot, "shared" | "testRunner">;
+type ReadGenerationConfiguration = () => Protocol.AsyncResult<Configuration.Snapshot>;
+
+function generationConfigurationReader(project: Protocol.ProjectContext, profile: Specs.Snapshot["profile"],
+  expectedFingerprint?: Protocol.Sha256): ReadGenerationConfiguration {
+  let observed: ReturnType<ReadGenerationConfiguration> | undefined;
+  return () => observed ??= (async () => {
+    const configuration = await readConfiguration({ project, profile });
+    if (!configuration.ok) return configuration;
+    if (expectedFingerprint !== undefined && configuration.data.fingerprint !== expectedFingerprint)
+      return resultFailure("STALE_INPUT", "Generation configuration differs from the observed specification view");
+    return configuration;
+  })();
+}
 
 function generationPolicyFingerprint(
   configuration: GenerationPolicy,
@@ -1840,6 +1857,7 @@ interface ArtifactReuseCandidate {
   tddRoot: Protocol.ChunkId;
   manifest: Evidence.Manifest;
   artifact?: LoadedGenerationArtifact;
+  originalTestProof?: Evidence.Manifest;
   state: Pick<MigrationArtifactState, "status" | "evidenceId">;
   values: Omit<ArtifactReuseRecord, "id" | "createdAt" | "active">;
 }
@@ -2149,6 +2167,7 @@ async function artifactReuseCandidates(
       kind: "migration",
       tddRoot: targetOwner,
       manifest: manifest.data,
+      artifact: fact.data,
       state: states[0]!,
       values: {
         version: snapshot.version.id,
@@ -2212,6 +2231,10 @@ function normalBinding(snapshot:GenerationOwnershipFacts,binding:Specs.ArtifactB
   const bindings=snapshot.artifacts.filter(entry=>entry.owner===binding.owner || entry.target===binding.target || entry.tdd===binding.tdd);
   return roots.length===1 && roots[0]!.id===binding.owner && bindings.length===1 && canonical(bindings[0])===canonical(binding);
 }
+const GENERATION_INDEXED_DESIGN = "generation-indexed-design";
+const GENERATION_INDEXED_INTERFACE = "generation-indexed-interface:";
+const GENERATION_TEST_ENTRYPOINTS = "generation-test-entrypoints";
+const GENERATION_TEST_CASES = "generation-test-cases";
 const GENERATION_ARTIFACT_MODE = "generation-artifact-mode";
 const GENERATION_TEXT_NORMALIZATION = "generation-text-normalization";
 const GENERATION_ACCEPTED_ANALYSIS = "generation-accepted-analysis";
@@ -2238,12 +2261,309 @@ function artifactModeSource(version: Protocol.VersionRef, mode: number): Evidenc
     state: "loaded", version, sha256: digest(canonical({ mode })) };
 }
 
+interface TestEntrypointPlan {
+  owner: Protocol.ChunkId;
+  target: Protocol.ProjectPath;
+  runs: { id: string; select: Specs.TestRunExecution["select"] }[];
+  list?: string[];
+  timeoutMs: number;
+  selectionSha256: Protocol.Sha256;
+}
+
+function testEntrypointFailure(
+  owner: Protocol.ChunkId, target: Protocol.ProjectPath, runs: TestEntrypointPlan["runs"], message: string,
+): Protocol.Failure {
+  return resultFailure("GENERATION_INVALID", message, {
+    file: target, chunk: owner,
+    ...(runs.length === 0 ? {} : { issues: runs.map(run => generationIssue("GENERATION_INVALID", message, {
+      file: target, chunk: owner, field: run.id,
+    })) }),
+  });
+}
+
+type IndexedResultDesign = GenerationGraphFacts & Pick<Specs.Snapshot, "version" | "migration">;
+
+function indexedDesignSource(snapshot: IndexedResultDesign, record: GenerationOwnerFields & { target: Protocol.ProjectPath },
+  manifest: Evidence.Manifest): Evidence.SourceEntry {
+  const file = recordSpecFile(record);
+  const current = new Set(manifest.sources.filter(source => source.kind === "chunk" && source.view === "current").map(source => source.id));
+  if (record.owner !== undefined) current.add(record.owner);
+  const module = isModuleAcceptance(snapshot, file);
+  const chunks = snapshot.chunks.filter(chunk => current.has(chunk.id))
+    .map(({ id, file, layer, role, containingChunk }) => ({ id, file, layer, role, containingChunk }));
+  const structuralRoots = new Set(chunks.flatMap(chunk => chunk.containingChunk === null ? [chunk.id] : [chunk.containingChunk]));
+  const edges = snapshot.edges.filter(edge => {
+    if (edge.rel === "depends_on") return current.has(edge.src);
+    if (edge.rel === "decomposes") return structuralRoots.has(edge.dst);
+    return !module && current.has(edge.dst);
+  });
+  const definitions = snapshot.interfaceExports.filter(entry => current.has(entry.boundary));
+  const uses = snapshot.dependencyUses.filter(entry => current.has(entry.consumer) || current.has(entry.boundaryConsumer));
+  const bindings = snapshot.artifacts.filter(binding => binding.owner === record.owner || binding.target === record.target);
+  const ownChunks = new Set(chunks.filter(chunk => chunk.file === file).map(chunk => chunk.id));
+  const coverage = snapshot.testCoverage.filter(row => row.test === record.owner || !module && (current.has(row.test) ||
+    [...row.subjects, ...row.unitTargets].some(id => ownChunks.has(id)))).map(row =>
+    module ? { test: row.test, kind: row.kind } : { ...row, requiredRuns: row.requiredRuns.map(({ execution: _execution, ...run }) => run) });
+  const identities = (values: readonly unknown[]) => values.map(canonical).sort(compare);
+  return testResultSource(GENERATION_INDEXED_DESIGN, snapshot.version, digest(canonical({ owner: record.owner, file,
+    target: record.target, chunks: identities(chunks), edges: identities(edges), definitions: identities(definitions),
+    uses: identities(uses), bindings: identities(bindings), coverage: identities(coverage),
+  })));
+}
+
+function indexedInterfaceSource(version: Protocol.VersionRef, source: Evidence.SourceEntry, chunk: IndexedGenerationChunk): Evidence.SourceEntry {
+  return testResultSource(GENERATION_INDEXED_INTERFACE + source.id, version,
+    digest(canonical({ file: chunk.file, raw: chunk.source.sha256, projected: source.sha256 })));
+}
+
+function bindIndexedResultDesign(snapshot: Specs.Snapshot, record: GenerationOwnerFields & { target: Protocol.ProjectPath },
+  manifest: Evidence.Manifest, stored?: Evidence.Manifest): Protocol.Result<Evidence.Manifest> {
+  if (snapshot.graphSchema !== "ait-specgraph/2" || snapshot.migration !== undefined || record.owner === undefined) return resultSuccess(manifest);
+  const original = stored?.sources.filter(isIndexedDesignSource);
+  if (original?.length === 0) return resultSuccess(manifest);
+  const design = indexedDesignSource(snapshot, record, manifest);
+  if (original !== undefined && !original.some(source => canonical(source) === canonical(design)))
+    return resultFailure("STALE_INPUT", "Registered generation design has changed", { file: record.target, chunk: record.owner });
+  const sources = [design];
+  if (original !== undefined) sources.push(...original.filter(source => source.id !== GENERATION_INDEXED_DESIGN));
+  else if (isModuleAcceptance(snapshot, recordSpecFile(record))) {
+    const nodes = new Map(snapshot.chunks.map(chunk => [chunk.id, chunk]));
+    for (const source of manifest.sources) {
+      if (source.kind !== "chunk" || source.view !== "current" || source.projection !== "public-interface") continue;
+      const node = nodes.get(source.id);
+      if (node !== undefined) sources.push(indexedInterfaceSource(snapshot.version, source, node));
+    }
+  }
+  return Evidence.bindSources({ policyVersion: manifest.policyVersion,
+    sources: [...manifest.sources.filter(source => !isIndexedDesignSource(source)), ...sources] });
+}
+
+function needsTestEntrypointConfiguration(snapshot: GenerationGraphFacts, owner: Protocol.ChunkId | undefined,
+  stored?: Evidence.Manifest): boolean {
+  return snapshot.graphSchema === "ait-specgraph/2" && owner !== undefined &&
+    (stored?.sources.some(isTestEntrypointSource) === true ||
+      snapshot.testCoverage.some(row => row.test === owner && row.requiredRuns.some(run => run.execution !== undefined)));
+}
+
+function testEntrypointPlan(
+  snapshot: GenerationGraphFacts, record: GenerationOwnerFields & { target: Protocol.ProjectPath },
+  artifactSha256: Protocol.Sha256, configuration: TestRunnerConfiguration,
+): Protocol.Result<TestEntrypointPlan | null> {
+  const { owner, target } = record;
+  const runner = configuration.testRunner;
+  if (snapshot.graphSchema !== "ait-specgraph/2" || owner === undefined || runner === undefined) return resultSuccess(null);
+  const coverage = snapshot.testCoverage.find(entry => entry.test === owner);
+  if (coverage === undefined) return resultSuccess(null);
+  const legacy = coverage.requiredRuns.every(run => run.execution === undefined);
+  if (legacy) return resultSuccess(null);
+  const runs: TestEntrypointPlan["runs"] = [];
+  for (const { id, execution } of coverage.requiredRuns) {
+    if (execution === undefined) return resultFailure("GENERATION_INVALID", "TEST run has no graph execution definition", {
+      file: target, chunk: owner, field: id,
+    });
+    runs.push({ id, select: execution.select });
+  }
+  runs.sort((left, right) => compare(left.id, right.id));
+  const groups = runs.filter(run => run.select !== "file");
+  if (!snapshot.artifacts.some(binding => binding.target === target && binding.owner === owner))
+    return testEntrypointFailure(owner, target, runs, "TEST entrypoints require the owner's actual bound artifact");
+  const fileRuns = runs.filter(run => run.select === "file");
+  if (fileRuns.length > 0 && !runner.file.includes("{file}"))
+    return testEntrypointFailure(owner, target, fileRuns, "acceptance_runner.file must pass the bound {file}");
+  let list: string[] | undefined;
+  if (groups.length > 0) {
+    if (!runner.group?.includes("{file}") || !runner.group.some(arg => arg === "{group}" || arg === "{groupPattern}") ||
+        !runner.list?.includes("{file}")) {
+      return testEntrypointFailure(owner, target, groups, "Grouped TEST runs require acceptance_runner.group and acceptance_runner.list for the bound {file}");
+    }
+    const command = expandAcceptanceRunnerArgv(runner.list, { file: target }, { file: configuration.shared.file, field: "acceptance_runner.list" });
+    if (!command.ok) return testEntrypointFailure(owner, target, groups, command.error);
+    list = command.data;
+  }
+  return resultSuccess({ owner, target, runs, ...(list === undefined ? {} : { list }),
+    timeoutMs: runner.timeoutMs ?? DEFAULT_ACCEPTANCE_RUNNER_TIMEOUT_MS,
+    selectionSha256: digest(canonical({ owner, target, artifact: artifactSha256, runs, protocol: runner.protocol,
+      ...(fileRuns.length === 0 ? {} : { file: runner.file }),
+      ...(groups.length === 0 ? {} : { group: runner.group, list }) })),
+  });
+}
+
+function testResultSource(id: string, version: Protocol.VersionRef, sha256: Protocol.Sha256): Evidence.SourceEntry {
+  return { kind: "graph", id, view: "current", projection: "record", state: "loaded", version, sha256 };
+}
+
+function storedTestResultSource(manifest: Evidence.Manifest | undefined, id: string, version?: Protocol.VersionRef): Evidence.SourceEntry | undefined {
+  const matches = manifest?.sources.filter(source => source.id === id) ?? [];
+  const [entry] = matches;
+  return matches.length === 1 && entry !== undefined && entry.version !== null &&
+      (version === undefined || sameProtocolVersion(entry.version, version)) && isGenerationSha(entry.sha256) &&
+      canonical(entry) === canonical(testResultSource(id, entry.version, entry.sha256)) ? entry : undefined;
+}
+
+function reusableTestCases(plan: TestEntrypointPlan, original: Evidence.Manifest | undefined): Protocol.Sha256 | undefined {
+  const selection = storedTestResultSource(original, GENERATION_TEST_ENTRYPOINTS);
+  if (selection?.sha256 !== plan.selectionSha256 || selection.version === null) return undefined;
+  return storedTestResultSource(original, GENERATION_TEST_CASES, selection.version)?.sha256 ?? undefined;
+}
+
+function parseListedTestCases(project: Protocol.ProjectContext, plan: TestEntrypointPlan, output: string): Protocol.Result<Protocol.Sha256> {
+  const runs = plan.runs.filter(run => run.select !== "file");
+  const invalid = (message: string, affected = runs) => testEntrypointFailure(plan.owner, plan.target, affected, message);
+  let listed: unknown;
+  try { listed = JSON.parse(output) as unknown; }
+  catch { return invalid("TEST list did not produce valid JSON"); }
+  const cases = new Map<string, string[]>();
+  if (Array.isArray(listed)) {
+    const target = path.resolve(project.cwd, plan.target);
+    const selectors = new Map<string, { pattern: RegExp; runs: TestEntrypointPlan["runs"] }>();
+    for (const run of runs) {
+      if (run.select === "file") continue;
+      const { group } = run.select;
+      const existing = selectors.get(group);
+      if (existing !== undefined) {
+        existing.runs.push(run);
+        continue;
+      }
+      const expanded = expandAcceptanceRunnerArgv(["vitest", "{groupPattern}"], { group }, {
+        file: plan.target, field: run.id,
+      });
+      if (!expanded.ok) return invalid(expanded.error, [run]);
+      selectors.set(group, { pattern: new RegExp(expanded.data[1]!), runs: [run] });
+    }
+    for (const item of listed) {
+      const row = plainRecord(item);
+      if (typeof row?.name !== "string" || row.name.trim().length === 0 || typeof row.file !== "string" ||
+          row.file.trim().length === 0 || row.file.includes("\0")) return invalid("TEST list has an invalid case or file");
+      if (!sameAbsolutePath(path.resolve(project.cwd, row.file), target)) return invalid("TEST list returned a case from a different file");
+      // The Vitest list uses a display delimiter. The runner filters the space-joined title path.
+      const name = row.name.replaceAll(" > ", " ");
+      const delimiter = row.name.lastIndexOf(" > ");
+      const suite = delimiter < 0 ? "" : row.name.slice(0, delimiter).replaceAll(" > ", " ");
+      const matched: string[] = [];
+      for (const [group, selector] of selectors) {
+        if (!selector.pattern.test(name)) continue;
+        if (!selector.pattern.test(suite)) return invalid("TEST list group matches outside the suite path: " + group, selector.runs);
+        matched.push(group);
+      }
+      if (matched.length > 1) return invalid("TEST list case matches multiple groups: " + matched.join(", "),
+        matched.flatMap(group => selectors.get(group)!.runs));
+      const [group] = matched;
+      if (group === undefined) continue;
+      const members = cases.get(group) ?? [];
+      members.push(row.name);
+      cases.set(group, members);
+    }
+  } else {
+    const data = plainRecord(listed);
+    if (data === null || !exactKeys(data, ["groups"]) || !Array.isArray(data.groups)) return invalid("TEST list has no valid group inventory");
+    for (const item of data.groups) {
+      const group = plainRecord(item);
+      if (group === null || !exactKeys(group, ["id", "cases"]) || typeof group.id !== "string" || group.id.trim().length === 0)
+        return invalid("TEST list has an invalid group identity");
+      const matching = runs.filter(run => run.select !== "file" && run.select.group === group.id);
+      const affected = matching.length > 0 ? matching : runs;
+      if (cases.has(group.id)) return invalid("TEST list group is ambiguous: " + group.id, affected);
+      const members = denseStringArray(group.cases);
+      if (members === null || members.some(member => member.trim().length === 0))
+        return invalid("TEST list returned an invalid case in group " + group.id, affected);
+      cases.set(group.id, members);
+    }
+  }
+  const missing = runs.filter(run => run.select !== "file" && !cases.get(run.select.group)?.length);
+  if (missing.length > 0) return resultFailure("GENERATION_INVALID", "TEST list is missing declared groups or cases", {
+    issues: missing.map(run => generationIssue("GENERATION_INVALID", "TEST list group is missing or empty: " +
+      (run.select === "file" ? "" : run.select.group), { file: plan.target, chunk: plan.owner, field: run.id })),
+  });
+  const groups = [...new Set(runs.flatMap(run => run.select === "file" ? [] : [run.select.group]))].sort(compare);
+  return resultSuccess(digest(canonical(groups.map(id => ({ id, cases: [...cases.get(id)!].sort(compare) })))));
+}
+
+async function listTestCases(project: Protocol.ProjectContext, plan: TestEntrypointPlan): Protocol.AsyncResult<Protocol.Sha256> {
+  const [tool, ...args] = plan.list!;
+  const executable = /^node(?:\.exe)?$/i.test(tool!) && /^node(?:\.exe)?$/i.test(path.basename(process.execPath))
+    ? process.execPath : tool!;
+  return new Promise(resolve => execFile(executable, args, {
+    cwd: project.cwd, timeout: plan.timeoutMs, encoding: "utf8", windowsHide: true,
+  }, (error, stdout) => {
+    const groups = plan.runs.filter(run => run.select !== "file");
+    resolve(error === null ? parseListedTestCases(project, plan, stdout) :
+      testEntrypointFailure(plan.owner, plan.target, groups, "TEST list command failed for the bound file"));
+  }));
+}
+
+function testResultEntries(plan: TestEntrypointPlan, version: Protocol.VersionRef, cases?: Protocol.Sha256): Evidence.SourceEntry[] {
+  return [testResultSource(GENERATION_TEST_ENTRYPOINTS, version, plan.selectionSha256),
+    ...(cases === undefined ? [] : [testResultSource(GENERATION_TEST_CASES, version, cases)])];
+}
+
+async function bindTestEntrypoints(input: {
+  snapshot: Specs.Snapshot; record: GenerationOwnerFields & { target: Protocol.ProjectPath }; fact: LoadedGenerationArtifact;
+  manifest: Evidence.Manifest; configuration: TestRunnerConfiguration; original?: Evidence.Manifest;
+}): Protocol.AsyncResult<Evidence.Manifest> {
+  const { snapshot, record, fact, manifest, configuration, original } = input;
+  if (fact.target !== record.target) return resultFailure("GENERATION_INVALID", "TEST entrypoints require the actual bound artifact", { file: record.target });
+  const plan = testEntrypointPlan(snapshot, record, fact.sha256, configuration);
+  if (!plan.ok || plan.data === null) return plan.ok ? resultSuccess(manifest) : plan;
+  let cases: Protocol.Sha256 | undefined;
+  if (plan.data.list !== undefined) {
+    cases = reusableTestCases(plan.data, original);
+    if (cases === undefined) {
+      const listed = await listTestCases(snapshot.project, plan.data);
+      if (!listed.ok) return listed;
+      cases = listed.data;
+    }
+  }
+  return Evidence.bindSources({ policyVersion: manifest.policyVersion,
+    sources: [...manifest.sources, ...testResultEntries(plan.data, snapshot.version, cases)] });
+}
+
+function checkedTestEntrypoints(input: {
+  snapshot: GenerationGraphFacts & Pick<Specs.Snapshot, "version">;
+  record: GenerationOwnerFields & { target: Protocol.ProjectPath }; artifactSha256: Protocol.Sha256;
+  manifest: Evidence.Manifest; configuration: TestRunnerConfiguration;
+}): Protocol.Result<Evidence.SourceEntry[]> {
+  const { snapshot, record, artifactSha256, manifest, configuration } = input;
+  const plan = testEntrypointPlan(snapshot, record, artifactSha256, configuration);
+  if (!plan.ok) return plan;
+  const stored = manifest.sources.filter(isTestEntrypointSource);
+  if (plan.data === null && stored.length === 0) return resultSuccess([]);
+  if (plan.data !== null) {
+    const cases = plan.data.list === undefined ? undefined : reusableTestCases(plan.data, manifest);
+    const expected = testResultEntries(plan.data, snapshot.version, cases);
+    if ((plan.data.list === undefined || cases !== undefined) &&
+        canonical([...stored].sort((a, b) => compare(a.id, b.id))) === canonical(expected.sort((a, b) => compare(a.id, b.id)))) {
+      return resultSuccess(expected);
+    }
+  }
+  return resultFailure("STALE_INPUT", "TEST entrypoint evidence does not match the current file or runner selection", {
+    file: record.target, ...(record.owner === undefined ? {} : { chunk: record.owner }),
+    ...(plan.data === null ? {} : { issues: plan.data.runs.map(run => generationIssue("GENERATION_SPEC_CHANGED",
+      "TEST entrypoint evidence changed", { file: record.target, chunk: plan.data!.owner, field: run.id })) }),
+  });
+}
+
 function hasArtifactMode(manifest: Evidence.Manifest): boolean {
   return manifest.sources.some(source => source.id === GENERATION_ARTIFACT_MODE);
 }
 
+function isTestEntrypointSource(source: Evidence.SourceEntry): boolean {
+  return source.id === GENERATION_TEST_ENTRYPOINTS || source.id === GENERATION_TEST_CASES;
+}
+
+function isIndexedDesignSource(source: Evidence.SourceEntry): boolean {
+  return source.id === GENERATION_INDEXED_DESIGN || source.id.startsWith(GENERATION_INDEXED_INTERFACE);
+}
+
+function migrationOriginDesignFingerprint(manifest: Evidence.Manifest): Protocol.Result<Protocol.Sha256> {
+  const sources = manifest.sources.filter(source => !isTestEntrypointSource(source));
+  if (sources.length === manifest.sources.length) return resultSuccess(manifest.fingerprint);
+  const original = Evidence.bindSources({ policyVersion: manifest.policyVersion, sources });
+  return original.ok ? resultSuccess(original.data.fingerprint) : original;
+}
+
 function isArtifactResultSource(source: Evidence.SourceEntry): boolean {
-  return source.id === GENERATION_ARTIFACT_MODE || source.id === GENERATION_TEXT_NORMALIZATION;
+  return source.id === GENERATION_ARTIFACT_MODE || source.id === GENERATION_TEXT_NORMALIZATION ||
+    isTestEntrypointSource(source) || isIndexedDesignSource(source);
 }
 
 function hasArtifactNormalization(manifest: Evidence.Manifest): boolean {
@@ -2271,6 +2591,15 @@ function withArtifactResultSources(manifest: Evidence.Manifest, version: Protoco
     else if (stored !== undefined) return resultFailure("STALE_INPUT", "Generation text normalization changed", { file: fact.target });
   }
   return sources.length === manifest.sources.length ? resultSuccess(manifest) : Evidence.bindSources({ policyVersion: manifest.policyVersion, sources });
+}
+
+function currentArtifactResultSources(manifest: Evidence.Manifest, version: Protocol.VersionRef, registeredSha256: Protocol.Sha256,
+  fact: RawArtifactFact, stored: Evidence.Manifest): Protocol.Result<Evidence.Manifest> {
+  if (fact.state === "loaded" && fact.sha256 === registeredSha256) return withArtifactResultSources(manifest, version, fact, stored);
+  // The caller separately reports byte drift. Keep byte-derived metadata from adding a second diagnosis.
+  const metadata = stored.sources.filter(source => source.id === GENERATION_ARTIFACT_MODE || source.id === GENERATION_TEXT_NORMALIZATION);
+  return metadata.length === 0 ? resultSuccess(manifest) :
+    Evidence.bindSources({ policyVersion: manifest.policyVersion, sources: [...manifest.sources, ...metadata] });
 }
 
 function matchesArtifactNormalization(manifest: Evidence.Manifest, version: Protocol.VersionRef, bytes: Uint8Array): boolean {
@@ -2301,7 +2630,8 @@ async function currentRoundReuseCandidates(
   snapshot:Specs.Snapshot,decoded:DecodedGenerationLedger,
   round:{instanceId:string;epochs:{tdd:number}},baselineFingerprint:string,
   observed:Map<string,RawArtifactFact>=new Map(),targets?:ReadonlySet<string>,
-  reads?: { resolver?: SourceResolver; configuration?: GenerationPolicy; validatedSnapshot?: true; analysis: AcceptedReuseReads },
+  reads?: { resolver?: SourceResolver; configuration?: GenerationPolicy; validatedSnapshot?: true; analysis: AcceptedReuseReads;
+    verificationConfiguration?: ReadGenerationConfiguration },
 ):Protocol.AsyncResult<ArtifactReuseCandidate[]> {
   if(snapshot.version.kind!=="version" || round.epochs.tdd===0)return resultSuccess([]);
   const version=snapshot.version.id;
@@ -2416,9 +2746,13 @@ async function currentRoundReuseCandidates(
       return resultFailure("SOURCE_INVALID","Current-round reuse has no ordinary reuse source",{file:specFile});
     const source:ArtifactReuseSource={version,...generationOwnerProjection(generationResult(original.payload)),target:binding.target,
       designFingerprint:original.record.manifest.fingerprint,artifactFingerprint:artifactHash};
-    const reuseManifest = withArtifactResultSources(manifest.data, snapshot.version, artifact, retainedEntry?.record.manifest);
+    let reuseManifest = withArtifactResultSources(manifest.data, snapshot.version, artifact, retainedEntry?.record.manifest);
+    if (reuseManifest.ok && reads?.verificationConfiguration !== undefined && retainedEntry !== undefined)
+      reuseManifest = await currentTestResultManifest(snapshot, { ...ownerFields, target: binding.target }, artifact.sha256, reuseManifest.data,
+        retainedEntry.record.manifest, reads.verificationConfiguration);
     if (!reuseManifest.ok) return reuseManifest;
     result.push({kind:"normal-baseline",tddRoot:binding.owner,manifest:reuseManifest.data,artifact:fact.data,
+      originalTestProof: retainedEntry?.record.manifest ?? original.record.manifest,
       state:{status:retained===undefined?"pending":"verified",evidenceId:retained?.id ?? null},
       values:{version,...ownerFields,target:binding.target,sourcePath:binding.target,baselineFingerprint,
         originFingerprint:digest(canonical(source)),beforeSha256:artifactHash,artifactSha256:artifactHash,
@@ -3396,6 +3730,7 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
   targets: ReadonlySet<string>;
   resolver: SourceResolver;
   configuration: GenerationPolicy;
+  readRunnerConfiguration: ReadGenerationConfiguration;
   validatedSnapshot: true;
   artifactFor: (target: Protocol.ProjectPath) => Protocol.AsyncResult<RawArtifactFact>;
   analysis?: AcceptedReuseReads;
@@ -3756,9 +4091,13 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
     const analyzed = acceptedAnalysis !== undefined && analysisRequired ? Evidence.bindSources({ policyVersion: manifest.data.policyVersion,
       sources: [...confirmationBound.data.sources, acceptedAnalysisSource(snapshot.version, acceptedAnalysis)] }) : confirmationBound;
     if (!analyzed.ok) return analyzed;
-    const reuseManifest = withArtifactResultSources(analyzed.data, snapshot.version, fact.data, retained?.record.manifest);
+    let reuseManifest = withArtifactResultSources(analyzed.data, snapshot.version, fact.data, retained?.record.manifest);
+    if (reuseManifest.ok && observed !== undefined && retained !== undefined)
+      reuseManifest = await currentTestResultManifest(snapshot, { ...ownerFields, target: binding.target }, fact.data.sha256, reuseManifest.data,
+        retained.record.manifest, observed.readRunnerConfiguration);
     if (!reuseManifest.ok) return reuseManifest;
     result.push({kind:"normal-baseline",tddRoot:binding.owner,manifest:reuseManifest.data,
+      artifact:fact.data, originalTestProof: retained?.record.manifest ?? original.record.manifest,
       state:{status:retained === undefined ? "pending" : "verified",evidenceId:retained?.record.id ?? null},
       values:{version:snapshot.version.id,...ownerFields,target:binding.target,sourcePath:binding.target,
         baselineFingerprint:base.revision,originFingerprint:digest(canonical(sourceIdentity)),beforeSha256:fact.data.sha256,
@@ -4330,7 +4669,7 @@ function qualifyReopenedMigrationNewCompletion(input: {
       !sameGenerationOwner(delivery, receipt) || delivery.target !== receipt.target || delivery.artifactAction !== "write" ||
       delivery.beforeArtifactSha256 !== null || delivery.retirementSource !== undefined ||
       !sameProtocolVersion(delivery.version, receipt.version) ||
-      canonical(parent.record.manifest) !== canonical(entry.record.manifest) ||
+      !matchesReceiptDelivery(entry.record.manifest, parent.record.manifest) ||
       canonical(entry.payload.changedFiles) !== canonical([receipt.target]) ||
       canonical(parent.payload.expected.artifacts) !== canonical([{ path: receipt.target, sha256: null }]) ||
       receipt.id !== stableId("grc", { deliveryId: delivery.id, action: "write", targetSha256: receipt.artifactSha256 }) ||
@@ -4424,8 +4763,10 @@ async function qualifyReopenedMigrationCompletion(input: {
       ...(input.indexed === true ? { readIndexedOrigin: input.readIndexedReuseOrigin } : {}) });
     const source = await readSelectedMigrationArtifactSource({ project: snapshot.project, version: snapshot.version.id, path: reuse.sourcePath }, fact, input.sourceReads);
     if (!source.ok) return source;
+    const designFingerprint = migrationOriginDesignFingerprint(entry.record.manifest);
+    if (!designFingerprint.ok) return designFingerprint;
     return resultSuccess(source.data.originalBytesMatch && reuse.originFingerprint === digest(canonical({ protocol: "ait-unowned-artifact-reuse/2",
-      originFingerprint: source.data.originFingerprint, disposition, designFingerprint: reuse.designFingerprint })));
+      originFingerprint: source.data.originFingerprint, disposition, designFingerprint: designFingerprint.data })));
   }
   const receipt = entry.payload.receipt;
   const originalsForTarget = originals.entries.filter((original) => original.target === result.target), original = originalsForTarget[0];
@@ -4442,7 +4783,8 @@ async function qualifyReopenedMigrationCompletion(input: {
       !sameGenerationOwner(delivery, receipt) || delivery.target !== receipt.target || delivery.artifactAction !== receipt.artifactAction ||
       !sameProtocolVersion(delivery.version, receipt.version) || !sameProtocolVersion(receipt.version, snapshot.version) ||
       !sameRetirementSource(delivery.retirementSource, receipt.artifactAction === "delete" ? receipt.retirementSource : undefined) ||
-      canonical(parent.record.manifest) !== canonical(entry.record.manifest) ||
+      !(receipt.artifactAction === "write" ? matchesReceiptDelivery(entry.record.manifest, parent.record.manifest) :
+        canonical(parent.record.manifest) === canonical(entry.record.manifest)) ||
       canonical(entry.payload.changedFiles) !== canonical([receipt.target]) ||
       canonical(parent.payload.expected.artifacts) !== canonical([{ path: receipt.target, sha256: delivery.beforeArtifactSha256 }]) ||
       receipt.id !== stableId("grc", { deliveryId: delivery.id, action: receipt.artifactAction,
@@ -5014,7 +5356,8 @@ export async function readIndexedAcceptanceGeneration(view: IndexedView): Protoc
   const sourceReads: MigrationSourceReads | undefined = migration === undefined ? undefined :
     { project, version: versionId, instanceId: round.instanceId, migration };
   const indexed = { view, snapshot, chunks, documents, round, policy, prdChanges: prdChanges.data,
-    artifactFor, retirementGraphs: retiredGraphs.data, predecessorIndex };
+    artifactFor, retirementGraphs: retiredGraphs.data, predecessorIndex,
+    readRunnerConfiguration: generationConfigurationReader(project, snapshot.profile, policy.fingerprint) };
   const activeEntries = new Map<string, IndexedGenerationEntry[]>();
   for (const entry of records.selected) {
     if (!entry.active) continue;
@@ -5108,6 +5451,15 @@ export async function readIndexedAcceptanceGeneration(view: IndexedView): Protoc
         payload.reuse.beforeSha256 !== payload.reuse.artifactSha256 : receipt?.artifactAction === "write" ?
         fact.data.state !== "loaded" || fact.data.sha256 !== receipt.artifactSha256 : fact.data.state !== "absent") {
       flag("GENERATION_ARTIFACT_CHANGED", "Actual artifact differs from its recorded generation result", record, target);
+      const registeredSha256 = completedGenerationHash(entry);
+      if (registeredSha256 !== null && needsTestEntrypointConfiguration(snapshot, record.owner, stored.manifest)) {
+        const configuration = await indexed.readRunnerConfiguration();
+        if (!configuration.ok) return configuration;
+        const selection = checkedTestEntrypoints({ snapshot, record, artifactSha256: registeredSha256,
+          manifest: stored.manifest, configuration: configuration.data });
+        if (!selection.ok) issues.push(...selection.details?.issues ??
+          [generationIssue("GENERATION_SPEC_CHANGED", selection.error, { file: target, ...(record.owner === undefined ? {} : { chunk: record.owner }) })]);
+      }
       continue;
     }
     if (fact.data.state === "loaded" && !matchesArtifactMode(stored.manifest, version, fact.data.mode)) {
@@ -5238,7 +5590,9 @@ export async function readIndexedAcceptanceGeneration(view: IndexedView): Protoc
     });
     if (!verified.ok) {
       if (verified.code !== "STALE_INPUT" && verified.code !== "GENERATION_INVALID") return verified;
-      flag("GENERATION_SPEC_CHANGED", verified.error, record);
+      const runIssues = verified.details?.issues.filter(issue => issue.chunk === record.owner && issue.field !== undefined) ?? [];
+      if (runIssues.length > 0) issues.push(...runIssues);
+      else flag("GENERATION_SPEC_CHANGED", verified.error, record);
       continue;
     }
     if (qualifyPriorReceipt || verified.data.fingerprint !== stored.manifest.fingerprint || !entry.active) {
@@ -5266,7 +5620,7 @@ export async function readIndexedAcceptanceGeneration(view: IndexedView): Protoc
     if (payload.type === "reuse" && fact.data.state === "loaded" && sourceReads !== undefined && !qualified.has(stored.id)) {
       const original = await readVersionOriginals();
       if (!original.ok) return original;
-      const current = await checkIndexedMigrationReuse(snapshot, payload.reuse, fact.data, round, original.data,
+      const current = await checkIndexedMigrationReuse(snapshot, payload.reuse, stored.manifest, fact.data, round, original.data,
         state.base.configurationRevision, sourceReads, readIndexedReuseOrigin);
       if (!current.ok) return current;
       if (!current.data) {
@@ -5445,6 +5799,7 @@ interface IndexedGenerationSources {
   documents: ReadonlyMap<Protocol.SpecFile, Protocol.Sha256>;
   round: { instanceId: string; tddEpoch: number };
   policy: GenerationPolicy;
+  readRunnerConfiguration: ReadGenerationConfiguration;
   prdChanges: readonly PrdChange[];
   artifactFor: IndexedArtifactReader;
   retirementGraphs: readonly RetirementClosureGraph[];
@@ -5527,7 +5882,7 @@ async function checkIndexedChunkSource(input: IndexedGenerationSources, source: 
   retired: IndexedRetiredSources | undefined,
   moduleInterfaceGraph: (file: Protocol.SpecFile, source: Evidence.SourceEntry) => Protocol.AsyncResult<{
     chunks: readonly IndexedGenerationChunk[];
-  } | null>): Protocol.AsyncResult<boolean> {
+  } | null>, requiresProjectionProof = false): Protocol.AsyncResult<boolean> {
   const node = input.chunks.get(source.id);
   const retiredNode = retired?.chunks.find(item => item.id === source.id);
   const usable = source.view === "current" ? node : retiredNode;
@@ -5553,12 +5908,14 @@ async function checkIndexedChunkSource(input: IndexedGenerationSources, source: 
   if (exports.length > 0) return resultSuccess(exports.every(item => item.contractSha256 === source.sha256));
   if (source.view !== "current") return resultSuccess(false);
   // Preserve the existing proof for evidence bound to an unchanged raw chunk.
-  const original = await moduleInterfaceGraph(usable.file, source);
-  if (!original.ok) return original;
-  const prior = original.data?.chunks.find(chunk => chunk.id === usable.id && chunk.file === usable.file);
-  if (prior !== undefined && prior.layer === usable.layer && prior.role === usable.role &&
-      prior.containingChunk === usable.containingChunk && prior.source.chunk === usable.id && prior.source.file === usable.file &&
-      prior.source.sha256 === usable.source.sha256) return resultSuccess(true);
+  if (!requiresProjectionProof) {
+    const original = await moduleInterfaceGraph(usable.file, source);
+    if (!original.ok) return original;
+    const prior = original.data?.chunks.find(chunk => chunk.id === usable.id && chunk.file === usable.file);
+    if (prior !== undefined && prior.layer === usable.layer && prior.role === usable.role &&
+        prior.containingChunk === usable.containingChunk && prior.source.chunk === usable.id && prior.source.file === usable.file &&
+        prior.source.sha256 === usable.source.sha256) return resultSuccess(true);
+  }
   if (retired !== undefined || input.snapshot.migration !== undefined) return resultSuccess(false);
   // Ordinary module evidence records the interface body, even when the graph has no exports for it.
   const projected = await readIndexedModulePublicInterface(input.view, usable);
@@ -5631,11 +5988,27 @@ async function checkIndexedGenerationManifest(input: IndexedGenerationSources, s
   const moduleRoot = module && !retiring ? owner?.containingChunk ?? undefined : undefined;
   const boundary = moduleRoot === undefined ? undefined :
     snapshot.edges.find(edge => edge.rel === "decomposes" && edge.dst === moduleRoot)?.src ?? moduleRoot;
+  const indexedDesign = storedTestResultSource(stored, GENERATION_INDEXED_DESIGN, version);
+  const indexedResult = indexedDesign !== undefined;
+  if (stored.sources.some(isIndexedDesignSource) && (!indexedResult || retiring || snapshot.migration !== undefined))
+    return stale(GENERATION_INDEXED_DESIGN);
+  const matchesIndexedInterface = (source: Evidence.SourceEntry): boolean => {
+    const node = input.chunks.get(source.id);
+    const proof = storedTestResultSource(stored, GENERATION_INDEXED_INTERFACE + source.id, version);
+    return node !== undefined && proof !== undefined && source.state === "loaded" && source.version !== null &&
+      sameProtocolVersion(source.version, node.source.version) && canonical(proof) === canonical(indexedInterfaceSource(version, source, node));
+  };
+  const moduleInterfaces = module && !retiring ? stored.sources.filter(source => source.kind === "chunk" &&
+    source.view === "current" && source.projection === "public-interface") : [];
+  const interfaceProofs = stored.sources.filter(source => source.id.startsWith(GENERATION_INDEXED_INTERFACE));
+  const incompleteInterfaces = moduleInterfaces.length !== interfaceProofs.length ||
+    moduleInterfaces.some(source => !matchesIndexedInterface(source)) ||
+    boundary !== undefined && boundary !== moduleRoot && !moduleInterfaces.some(source => source.id === boundary);
   const wholeBoundary = stored.sources.find(source => source.kind === "chunk" && source.view === "current" &&
     source.projection === "public-interface" && source.id === boundary);
   // Exported signatures can require definitions beyond the boundary's own public text.
   const requiresProjection = boundary !== undefined && snapshot.interfaceExports.some(row => row.boundary === boundary);
-  const moduleProjection = requiresProjection && owner !== undefined
+  const moduleProjection = (!indexedResult || incompleteInterfaces) && requiresProjection && owner !== undefined
     ? await readIndexedGenerationItems(input, owner.id, file, precise) : resultSuccess(undefined);
   if (!moduleProjection.ok) return moduleProjection.code === "INTERFACE_MISSING" || moduleProjection.code === "SOURCE_MISSING"
     ? stale(boundary ?? file) : moduleProjection;
@@ -5678,9 +6051,10 @@ async function checkIndexedGenerationManifest(input: IndexedGenerationSources, s
   for (const source of stored.sources) {
     if (source.kind === "chunk") {
       const publicModuleSource = module && !retiring && source.view === "current" && source.projection === "public-interface";
-      if (publicModuleSource && moduleItems === undefined && (source.id !== boundary || boundary === moduleRoot)) return stale(source.id);
-      if (!publicModuleSource || moduleItems === undefined) {
-        const checked = await checkIndexedChunkSource(input, source, module, retired, evidence.moduleInterfaceGraph);
+      if (!indexedResult && publicModuleSource && moduleItems === undefined && (source.id !== boundary || boundary === moduleRoot)) return stale(source.id);
+      const indexedInterface = publicModuleSource && indexedResult && matchesIndexedInterface(source);
+      if (!indexedInterface && (!publicModuleSource || moduleItems === undefined)) {
+        const checked = await checkIndexedChunkSource(input, source, module, retired, evidence.moduleInterfaceGraph, indexedResult);
         if (!checked.ok) return checked;
         if (!checked.data) return stale(source.id);
       }
@@ -5740,7 +6114,9 @@ async function checkIndexedGenerationManifest(input: IndexedGenerationSources, s
     const transitions = prdTransitionIdentities(input, id);
     if (transitions.length > 0 && !transitions.some(change => change.after.sha256 === node.source.sha256)) return stale(id);
   }
-  const chosen = moduleItems !== undefined || retiring || owner === undefined
+  if (indexedResult && canonical(indexedDesign) !== canonical(indexedDesignSource(snapshot, record, stored)))
+    return stale(GENERATION_INDEXED_DESIGN);
+  const chosen = indexedResult || moduleItems !== undefined || retiring || owner === undefined
     ? resultSuccess({ sourceIds: ids, items: moduleItems }) : await indexedGenerationClosureIds(input, owner.id, file, ids, precise);
   if (!chosen.ok) return chosen.code === "INTERFACE_MISSING" || chosen.code === "SOURCE_MISSING" ? stale(file) : chosen;
   const items = chosen.data.items;
@@ -5753,18 +6129,26 @@ async function checkIndexedGenerationManifest(input: IndexedGenerationSources, s
     const changed = registered.find(source => !expected.has(identity(source.id, source.version, source.sha256)));
     if (changed !== undefined || registered.length !== expected.size) return stale(changed?.id ?? file);
   }
-  const expanded = generationClosureProjection({
+  const expanded = indexedResult ? null : generationClosureProjection({
     snapshot, context: items === undefined ? context : { ...context, items },
     ...(items === undefined ? { sourceIds: chosen.data.sourceIds } : {}),
     validatedSnapshot: true, retirementGraphs: input.retirementGraphs,
     ...(compact === undefined ? {} : { indexedRetirement: compact }),
     ...(effective ? { effective: true as const } : {}),
   });
-  if (!expanded.ok) return expanded;
-  const captured = stored.sources.find(source => source.id === closureId);
-  const closureHash = digest(canonical(expanded.data));
-  if (captured?.sha256 !== closureHash) return stale(closureId);
-  add(graphEntry(closureId, closureHash));
+  if (expanded !== null && !expanded.ok) return expanded;
+  const captured = storedTestResultSource(stored, closureId, version);
+  if (captured === undefined || expanded !== null && captured.sha256 !== digest(canonical(expanded.data))) return stale(closureId);
+  add(captured);
+  if (indexedDesign !== undefined) {
+    add(indexedDesign);
+    for (const source of stored.sources.filter(entry => entry.id.startsWith(GENERATION_INDEXED_INTERFACE))) {
+      const id = source.id.slice(GENERATION_INDEXED_INTERFACE.length);
+      if (!module || storedTestResultSource(stored, source.id, version) === undefined || !stored.sources.some(entry =>
+        entry.kind === "chunk" && entry.id === id && entry.view === "current" && entry.projection === "public-interface")) return stale(source.id);
+      add(source);
+    }
+  }
   add(graphEntry("generation-instance", digest(canonical(round))));
   add({ kind: "policy", id: "generation-policy", view: "current", projection: "record", version: null,
     state: "loaded", sha256: generationPolicyFingerprint(input.policy, record.target) });
@@ -5781,6 +6165,13 @@ async function checkIndexedGenerationManifest(input: IndexedGenerationSources, s
     if (evidence.selection === undefined) return stale(GENERATION_ACCEPTED_ANALYSIS);
     add(acceptedAnalysisSource(version, evidence.selection));
   }
+  if (evidence.artifact !== undefined && needsTestEntrypointConfiguration(snapshot, record.owner, stored)) {
+    const configuration = await input.readRunnerConfiguration();
+    if (!configuration.ok) return configuration;
+    const test = checkedTestEntrypoints({ snapshot, record, artifactSha256: evidence.artifact.sha256, manifest: stored, configuration: configuration.data });
+    if (!test.ok) return test;
+    for (const entry of test.data) add(entry);
+  } else if (stored.sources.some(isTestEntrypointSource)) return stale(GENERATION_TEST_ENTRYPOINTS);
   if (hasArtifactMode(stored)) {
     if (evidence.artifact === undefined) return stale(GENERATION_ARTIFACT_MODE);
     add(artifactModeSource(version, evidence.artifact.mode));
@@ -5939,7 +6330,7 @@ function indexedOwnedMigrationReuseOrigin(view: IndexedView, baseline: IndexedVi
 }
 
 async function checkIndexedMigrationReuse(snapshot: Pick<Specs.Snapshot, "migration" | "version" | "project">, reuse: Omit<ArtifactReuseRecord, "active">,
-  fact: Extract<RawArtifactFact, { state: "loaded" }>, round: { instanceId: string; tddEpoch: number }, originals: ArtifactOriginalIndex,
+  manifest: Evidence.Manifest, fact: Extract<RawArtifactFact, { state: "loaded" }>, round: { instanceId: string; tddEpoch: number }, originals: ArtifactOriginalIndex,
   openingConfigurationRevision: string | undefined, reads: MigrationSourceReads, readIndexedOrigin: IndexedMigrationReuseOrigin):
 Protocol.AsyncResult<boolean> {
   const { migration, version } = snapshot;
@@ -5957,9 +6348,12 @@ Protocol.AsyncResult<boolean> {
     return resultSuccess(false);
   if (origin.owner === null) {
     const source = await readSelectedMigrationArtifactSource({ project: snapshot.project, version: version.id, path: reuse.sourcePath }, fact, reads);
-    return source.ok ? resultSuccess(source.data.originalBytesMatch &&
+    if (!source.ok) return source;
+    const designFingerprint = migrationOriginDesignFingerprint(manifest);
+    if (!designFingerprint.ok) return designFingerprint;
+    return resultSuccess(source.data.originalBytesMatch &&
       digest(canonical({ protocol: "ait-unowned-artifact-reuse/2", originFingerprint: source.data.originFingerprint, disposition,
-        designFingerprint: reuse.designFingerprint })) === reuse.originFingerprint) : source;
+        designFingerprint: designFingerprint.data })) === reuse.originFingerprint);
   }
   const original = await migrationReuseOriginal({ snapshot, round, originals, fact, tdd: recordSpecFile(reuse), target: reuse.target, owner: reuse.owner, reads });
   if (!original.ok) return original;
@@ -6100,6 +6494,18 @@ async function checkIndexedRetirementOriginal(project: Protocol.ProjectContext, 
   return bytes.ok ? resultSuccess(sha256Bytes(bytes.data) === original.sha256) : bytes;
 }
 
+async function currentTestResultManifest(snapshot: Specs.Snapshot,
+  record: GenerationOwnerFields & { target: Protocol.ProjectPath }, artifactSha256: Protocol.Sha256,
+  manifest: Evidence.Manifest, stored: Evidence.Manifest, readConfiguration: ReadGenerationConfiguration): Protocol.AsyncResult<Evidence.Manifest> {
+  const design = bindIndexedResultDesign(snapshot, record, manifest, stored);
+  if (!design.ok || !needsTestEntrypointConfiguration(snapshot, record.owner, stored)) return design;
+  const configuration = await readConfiguration();
+  if (!configuration.ok) return configuration;
+  const tested = checkedTestEntrypoints({ snapshot, record, artifactSha256, manifest: stored, configuration: configuration.data });
+  return !tested.ok ? tested : tested.data.length === 0 ? design :
+    Evidence.bindSources({ policyVersion: design.data.policyVersion, sources: [...design.data.sources, ...tested.data] });
+}
+
 async function readSelectedGenerationRecords(
   input: GenerationRecordSelection & {
     project: Protocol.ProjectContext;
@@ -6137,9 +6543,9 @@ async function readSelectedGenerationRecords(
     if (!resolver.ok) return resolver;
     const manifestReads = receiptObservation?.manifestReads;
     const observedPolicy = manifestReads?.configuration ?? captured?.policy;
-    const configuration = observedPolicy === undefined
-      ? await readConfiguration({ project: input.project, profile: snapshot.data.profile })
-      : resultSuccess(observedPolicy);
+    const readRunnerConfiguration = receiptObservation?.readRunnerConfiguration ??
+      generationConfigurationReader(input.project, snapshot.data.profile, captured?.policy.fingerprint);
+    const configuration = observedPolicy === undefined ? await readRunnerConfiguration() : resultSuccess(observedPolicy);
     if (!configuration.ok) return configuration;
     const round = manifestReads?.round !== undefined ? resultSuccess(manifestReads.round)
       : version.kind === "version" ? await readLayerRound({ project: input.project, version: version.id }) : null;
@@ -6155,7 +6561,8 @@ async function readSelectedGenerationRecords(
     };
     const analysis: AcceptedReuseReads = { ...(receiptObservation?.analysis ?? receiptAnalysisReads(snapshot.data, captured)),
       accepted: new Map() };
-    const reads={resolver:resolver.data,configuration:configuration.data,validatedSnapshot:true as const,artifactFor:factFor,analysis};
+    const reads = { resolver: resolver.data, configuration: configuration.data, validatedSnapshot: true as const,
+      artifactFor: factFor, analysis, readRunnerConfiguration };
     const qualified = new Set<string>(), manifests = new Map<string, Protocol.Result<Evidence.Manifest>>();
     if (receiptObservation !== undefined) {
       const { entry, manifest } = receiptObservation;
@@ -6196,6 +6603,13 @@ async function readSelectedGenerationRecords(
             stored: entry.record.manifest, round: round.data, ...reads });
         } else current = resultFailure("SOURCE_INVALID", "Completed migration receipt has no delivery");
         manifests.set(entry.record.id, current);
+        if (current.ok && entry.record.manifest.sources.some(isTestEntrypointSource)) {
+          const artifact = await factFor(result.target);
+          if (!artifact.ok) return artifact;
+          if (artifact.data.state === "loaded") current = await currentTestResultManifest(snapshot.data, result,
+            completedGenerationHash(entry) ?? artifact.data.sha256, current.data,
+            entry.record.manifest, readRunnerConfiguration);
+        }
         if (current.ok) {
           const strict = Evidence.compareSources({ stored: entry.record.manifest, current: current.data });
           if (!strict.ok) return strict;
@@ -6250,8 +6664,11 @@ async function readSelectedGenerationRecords(
         current=manifests.get(entry.record.id) ?? await currentManifestForDelivery({snapshot:snapshot.data,delivery:parent.payload.delivery,stored:entry.record.manifest,
           ...reads,...(round?.ok?{round:round.data}:{})});
         const fact=await factFor(target);if(!fact.ok)return fact;
-        if (receipt.artifactAction === "write" && current.ok && fact.data.state === "loaded")
-          current = withArtifactResultSources(current.data, version, fact.data, entry.record.manifest);
+        if (receipt.artifactAction === "write" && current.ok) {
+          current = currentArtifactResultSources(current.data, version, receipt.artifactSha256, fact.data, entry.record.manifest);
+          if (current.ok) current = await currentTestResultManifest(snapshot.data, receipt, receipt.artifactSha256, current.data,
+            entry.record.manifest, readRunnerConfiguration);
+        }
         if(receipt.artifactAction==="write"?fact.data.state!=="loaded" || fact.data.sha256!==receipt.artifactSha256:fact.data.state!=="absent")
           issues.push(generationIssue("GENERATION_ARTIFACT_CHANGED","Actual artifact differs from its receipt",{file:target}));
       } else {
@@ -6272,8 +6689,11 @@ async function readSelectedGenerationRecords(
           manifests.set(entry.record.id, current);
         }
         const fact=await factFor(target);if(!fact.ok)return fact;
-        if (current.ok && fact.data.state === "loaded")
-          current = withArtifactResultSources(current.data, version, fact.data, entry.record.manifest);
+        if (current.ok) {
+          current = currentArtifactResultSources(current.data, version, reuse.artifactSha256, fact.data, entry.record.manifest);
+          if (current.ok) current = await currentTestResultManifest(snapshot.data, reuse, reuse.artifactSha256, current.data,
+            entry.record.manifest, readRunnerConfiguration);
+        }
         if(fact.data.state!=="loaded" || fact.data.sha256!==reuse.artifactSha256 || reuse.beforeSha256!==reuse.artifactSha256)
           issues.push(generationIssue("GENERATION_ARTIFACT_CHANGED","Actual artifact differs from explicit reuse",{file:target}));
         if(reuses.filter(other=>other.active && other.target===target).length!==1 ||
@@ -6295,10 +6715,12 @@ async function readSelectedGenerationRecords(
             const source=await readSelectedMigrationArtifactSource({
               project:input.project,version:version.id,path:reuse.sourcePath,
             },fact.data,sourceReads);
+            const designFingerprint = migrationOriginDesignFingerprint(entry.record.manifest);
+            if (!designFingerprint.ok) return designFingerprint;
             if(!source.ok)issues.push(generationIssue("MIGRATION_STALE",source.error,{file:tdd}));
             else if(!source.data.originalBytesMatch ||
               digest(canonical({protocol:"ait-unowned-artifact-reuse/2",originFingerprint:source.data.originFingerprint,
-                disposition:dispositions[0]!,designFingerprint:entry.record.manifest.fingerprint}))!==reuse.originFingerprint)
+                disposition:dispositions[0]!,designFingerprint:designFingerprint.data}))!==reuse.originFingerprint)
               issues.push(generationIssue("MIGRATION_STALE","Unowned reuse bytes or mode differ from the selected baseline source",{file:target}));
           } else if(origins[0]!.owner!==null && round?.ok && !qualified.has(entry.record.id)) {
             if(originals===undefined){
@@ -6312,7 +6734,7 @@ async function readSelectedGenerationRecords(
           }
         }
       }
-      if(!current.ok)issues.push(generationIssue("GENERATION_SPEC_CHANGED",current.error,{file:tdd}));
+      if (!current.ok) issues.push(generationIssue("GENERATION_SPEC_CHANGED", current.error, { file: tdd }));
       else{
         const stored = entry.payload.type === "reuse" && entry.record.manifest.sources.some(source => source.id === GENERATION_ACCEPTED_ANALYSIS)
           ? Evidence.bindSources({ policyVersion: entry.record.manifest.policyVersion,
@@ -6326,7 +6748,9 @@ async function readSelectedGenerationRecords(
     }
     if (snapshot.data.migration === undefined && version.kind === "version") {
       const versionId = version.id;
-      const inherited = reuses.filter(reuse => reuse.active && reuse.source !== undefined && reuse.source.version !== versionId);
+      const invalidArtifactTargets = new Set(issues.filter(issue => issue.code === "GENERATION_ARTIFACT_CHANGED").map(issue => issue.file));
+      const inherited = reuses.filter(reuse => reuse.active && reuse.source !== undefined && reuse.source.version !== versionId &&
+        !invalidArtifactTargets.has(reuse.target));
       if (inherited.length > 0) {
         const identity = await readVersionIdentity({ project: input.project, version: versionId });
         if (!identity.ok) return identity;
@@ -6342,11 +6766,12 @@ async function readSelectedGenerationRecords(
         }
       }
     }
-    const roundReuses=reuses.filter(reuse=>reuse.active && version.kind==="version" && reuse.source?.version===version.id);
+    const roundReuses = reuses.filter(reuse => reuse.active && version.kind === "version" && reuse.source?.version === version.id &&
+      !issues.some(issue => issue.code === "GENERATION_ARTIFACT_CHANGED" && issue.file === reuse.target));
     if(roundReuses.length>0 && version.kind==="version"){
       const lifecycle=await readLayerLifecycleState({project:input.project,version:version.id});if(!lifecycle.ok)return lifecycle;
       const candidates=await currentRoundReuseCandidates(snapshot.data,decoded,lifecycle.data.state,
-        lifecycle.data.state.base.semantic.revision,facts,new Set(roundReuses.map(reuse=>reuse.target)),reads);
+        lifecycle.data.state.base.semantic.revision,facts,new Set(roundReuses.map(reuse=>reuse.target)),{ ...reads, verificationConfiguration: readRunnerConfiguration });
       if(!candidates.ok)return candidates;
       for(const reuse of roundReuses){
         const matches=candidates.data.filter(candidate=>sameGenerationOwner(candidate.values,reuse) && candidate.values.target===reuse.target);
@@ -6390,6 +6815,7 @@ interface ReceiptObservationData extends ReceiptSourceObservation {
   payload: Extract<GenerationEvidencePayload, { type: "delivery" }>;
   manifest: Evidence.Manifest;
   manifestReads: GenerationManifestReads;
+  readRunnerConfiguration: ReadGenerationConfiguration;
   analysis: GenerationAnalysisReads;
   artifactFor: (target: Protocol.ProjectPath) => Protocol.AsyncResult<RawArtifactFact>;
 }
@@ -6515,7 +6941,8 @@ Protocol.AsyncResult<GenerationReceiptObservation> {
   if (freshness.data.status !== "fresh") return resultFailure("STALE_INPUT", "Token source or working round changed");
   return resultSuccess(new ReceiptObservation(receiptObservationAccess, { project: input.project, generationToken: input.generationToken,
     ...read.data, mutation, ...observedSources, ...(material === undefined ? {} : { selected: material.selected }),
-    manifest: current.data, manifestReads, analysis, artifactFor }));
+    manifest: current.data, manifestReads, analysis, artifactFor,
+    readRunnerConfiguration: generationConfigurationReader(input.project, mutation.semantic.profile, mutation.policy.fingerprint) }));
 }
 
 function projectProjection(value: Protocol.ProjectContext): Foundation.JsonValue {
@@ -6598,8 +7025,10 @@ async function reviewedMigrationReuse(input: {
   if (origin.owner === null) {
     const source = await readSelectedMigrationArtifactSource({ project: snapshot.project, version: snapshot.version.id, path: reuse.sourcePath }, fact, input.sourceReads);
     if (!source.ok) return source;
+    const designFingerprint = migrationOriginDesignFingerprint(entry.record.manifest);
+    if (!designFingerprint.ok) return designFingerprint;
     if (!source.data.originalBytesMatch || reuse.originFingerprint !== digest(canonical({ protocol: "ait-unowned-artifact-reuse/2",
-      originFingerprint: source.data.originFingerprint, disposition, designFingerprint: reuse.designFingerprint }))) return resultSuccess(false);
+      originFingerprint: source.data.originFingerprint, disposition, designFingerprint: designFingerprint.data }))) return resultSuccess(false);
   } else {
     const chunks = migration.sourceChunks.filter(chunk => chunk.id === origin.owner), chunk = chunks[0];
     const documents = chunk === undefined ? [] : migration.sourceDocuments.filter(document =>
@@ -7209,6 +7638,7 @@ export async function planArtifactReuses(input: {
     evidenceRecord: Evidence.Record<Protocol.VersionId> | null;
   }[] = [];
   let originals: ArtifactOriginalIndex | undefined, openingConfigurationRevision: string | undefined;
+  const readRunnerConfiguration = generationConfigurationReader(snapshot.project, snapshot.profile);
   const reviewedReads: AcceptedReuseReads = { accepted: new Map() };
   for (const candidate of candidates.data) {
     if (candidate.kind !== kind) return resultFailure("SOURCE_INVALID", "Artifact reuse candidates mix origin kinds");
@@ -7235,8 +7665,8 @@ export async function planArtifactReuses(input: {
             !matchesReceiptDelivery(entry.record.manifest, delivery.record.manifest) ||
             entry.record.manifest.policyVersion !== candidate.manifest.policyVersion ||
             canonical(receiptSources) !== canonical(candidateSources) ||
-            entry.record.manifest.sources.filter(isArtifactResultSource).some(source =>
-              !candidate.manifest.sources.some(other => canonical(other) === canonical(source))) ||
+            entry.record.manifest.sources.filter(source => source.id === GENERATION_ARTIFACT_MODE || source.id === GENERATION_TEXT_NORMALIZATION)
+              .some(source => !candidate.manifest.sources.some(other => canonical(other) === canonical(source))) ||
             decoded.data.entries.some((item) => item.active && item.payload.type === "reuse" && item.payload.reuse.target === receipt.target)) {
           return resultFailure("SOURCE_INVALID", "Current write receipt conflicts with normal reuse", { file: candidate.values.target });
         }
@@ -7252,6 +7682,21 @@ export async function planArtifactReuses(input: {
         `Artifact target has multiple active reuse records: ${candidate.values.target}`,
         { file: candidate.values.target },
       );
+    }
+    const indexedManifest = bindIndexedResultDesign(snapshot, candidate.values, candidate.manifest);
+    if (!indexedManifest.ok) return indexedManifest;
+    candidate.manifest = indexedManifest.data;
+    candidate.values.designFingerprint = candidate.manifest.fingerprint;
+    const previous = candidate.state.evidenceId === null ? undefined : existingById.get(candidate.state.evidenceId);
+    const original = previous?.record.manifest ?? candidate.originalTestProof;
+    if (candidate.artifact !== undefined && needsTestEntrypointConfiguration(snapshot, candidate.values.owner, original)) {
+      const testConfiguration = await readRunnerConfiguration();
+      if (!testConfiguration.ok) return testConfiguration;
+      const proof = await bindTestEntrypoints({ snapshot, record: candidate.values, fact: candidate.artifact,
+        manifest: candidate.manifest, configuration: testConfiguration.data, ...(original === undefined ? {} : { original }) });
+      if (!proof.ok) return proof;
+      candidate.manifest = proof.data;
+      candidate.values.designFingerprint = proof.data.fingerprint;
     }
     let renew = false;
     if (candidate.state.status === "verified") {
@@ -7341,6 +7786,10 @@ export async function planArtifactReuses(input: {
           }
         }
       }
+      if (!renew && kind === "normal-baseline" && existing.active && record.createdAt === existing.record.recordedAt &&
+          reuseMatchesCandidate({ ...record, designFingerprint: candidate.manifest.fingerprint }, candidate) &&
+          canonical(existing.record.manifest.sources.filter(entry => !isTestEntrypointSource(entry) && !isIndexedDesignSource(entry))) ===
+            canonical(candidate.manifest.sources.filter(entry => !isTestEntrypointSource(entry) && !isIndexedDesignSource(entry)))) renew = true;
       if (!renew) return resultFailure("MIGRATION_STALE", `Verified reuse sources changed: ${candidate.values.target}`,
         { file: candidate.values.target });
     }
@@ -8311,8 +8760,18 @@ async function planVerifiedGenerationResult(observed: ReceiptObservationData, sn
   const receiptManifest = snapshot.migration === undefined && action === "write" && fact.data.state === "loaded"
     ? withArtifactResultSources(manifest, delivery.version, fact.data) : resultSuccess(manifest);
   if (!receiptManifest.ok) return receiptManifest;
+  const index = action === "write" ? bindIndexedResultDesign(snapshot, delivery, receiptManifest.data) : receiptManifest;
+  if (!index.ok) return index;
+  let completed = index.data;
+  if (action === "write" && fact.data.state === "loaded" && needsTestEntrypointConfiguration(snapshot, delivery.owner)) {
+    const read = await observed.readRunnerConfiguration();
+    if (!read.ok) return read;
+    const proof = await bindTestEntrypoints({ snapshot, record: delivery, fact: fact.data, manifest: completed, configuration: read.data });
+    if (!proof.ok) return proof;
+    completed = proof.data;
+  }
   const evidenceRecord: Evidence.Record<Evidence.EvidenceVersion> = { id, kind: "generation", schema: "generation/1",
-    version: evidenceVersion(delivery.version), recordedAt, payload: bytes, payloadHash: sha256Bytes(bytes), manifest: receiptManifest.data };
+    version: evidenceVersion(delivery.version), recordedAt, payload: bytes, payloadHash: sha256Bytes(bytes), manifest: completed };
   const writes = Evidence.proposeRecord({ project, record: evidenceRecord, existing: decoded.ledger });
   if (!writes.ok) return writes;
   return resultSuccess({ mode: "prepared", prepared: { project, version: delivery.version, sourceRevision: snapshot.revision,
@@ -8351,6 +8810,17 @@ export async function recordGenerationResult(input:{prepared:PreparedGenerationR
     canonical(decoded.data.changedFiles)!==canonical([prepared.receipt.target]) ||
     prepared.receipt.artifactAction==="delete" && payload.delivery.beforeArtifactSha256!==prepared.receipt.beforeArtifactSha256)
     return resultFailure("SOURCE_INVALID","Prepared receipt does not match its delivery");
+  if (prepared.receipt.artifactAction === "write" && fact.data.state === "loaded") {
+    const indexed = bindIndexedResultDesign(observed.mutation.semantic, prepared.receipt, entry.manifest, prepared.evidenceRecord.manifest);
+    if (!indexed.ok) return indexed;
+    if (needsTestEntrypointConfiguration(observed.mutation.semantic, prepared.receipt.owner, prepared.evidenceRecord.manifest)) {
+      const configuration = await observed.readRunnerConfiguration();
+      if (!configuration.ok) return configuration;
+      const proof = checkedTestEntrypoints({ snapshot: observed.mutation.semantic, record: prepared.receipt,
+        artifactSha256: fact.data.sha256, manifest: prepared.evidenceRecord.manifest, configuration: configuration.data });
+      if (!proof.ok) return proof;
+    }
+  }
   const writes=Evidence.proposeRecord({project:prepared.project,record:prepared.evidenceRecord,existing:observed.decoded.ledger});
   if(!writes.ok)return writes;
   if(canonical(writeSetProjection(writes.data))!==canonical(writeSetProjection(prepared.writes)))

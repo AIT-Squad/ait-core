@@ -26,6 +26,7 @@ import * as VersionOwner from "../src/versioning/version-manager.js";
 
 import { buildInterfaceReviewContext, readInterfaceReviewRecords, type InterfaceReviewSubmission } from "../src/evidence/interface-review.js";
 
+import type { Snapshot as ConfigurationSnapshot } from "../src/foundation/config-types.js";
 import type * as Protocol from "../src/protocol/types.js";
 
 import { encodeIndexedGraph, type Specs } from "../src/doc-model/schemas.js";
@@ -282,6 +283,11 @@ async function apply(fixture: Fixture, layer: Protocol.Layer, scope: Parameters<
 
 type FixtureGraph = "ait-specgraph/1" | "ait-specgraph/2";
 
+interface FixtureGraphRunner {
+  configuration: NonNullable<ConfigurationSnapshot["testRunner"]>;
+  preparationsByRun: Readonly<Record<string, string[]>>;
+}
+
 async function initialize(sandbox: Sandbox, format: FixtureGraph = "ait-specgraph/2"): Promise<Specs.MutationSnapshot> {
   const initialized = data(await initializeProject({ cwd: sandbox.project.cwd,
     entrypoint: { nodePath: process.execPath, binPath: path.join(ORIGINAL_ROOT, "dist", "src", "bin.js") } }), "initialize actual project owner");
@@ -422,8 +428,22 @@ else process.stdout.write('scenario=' + runId + ' assertions=passed\n');
 }
 `;
 
-async function openFixtureDesign(sandbox: Sandbox, depth: 1 | 3, rootRuns: string[], format: FixtureGraph): Promise<Fixture> {
+async function openFixtureDesign(sandbox: Sandbox, depth: 1 | 3, rootRuns: string[], format: FixtureGraph,
+  graphRunner?: FixtureGraphRunner): Promise<Fixture> {
   const baseline = await initialize(sandbox, format);
+  if (graphRunner !== undefined) {
+    const configurationFile = path.join(sandbox.project.metaRoot, "config.yaml");
+    fs.appendFileSync(configurationFile, "\nacceptance_runner: " + JSON.stringify(graphRunner.configuration) + "\n");
+  }
+  const moduleCoverage = (owner: Module, childTests: string[] = []): Specs.TestCoverage => {
+    const coverage = directModuleCoverage(owner, childTests);
+    if (graphRunner !== undefined) {
+      coverage.requiredRuns = coverage.requiredRuns.map((run) => ({ ...run,
+        execution: { select: "file", prepare: graphRunner.preparationsByRun[run.id] ?? [] },
+      }));
+    }
+    return coverage;
+  };
   const modules = moduleDefinitions(depth, rootRuns);
   const fixture = { ...sandbox, baseline, modules };
   expect(data(await openVersion({ project: fixture.project, version: VERSION }), "open actual version").phase).toBe("empty");
@@ -445,8 +465,8 @@ async function openFixtureDesign(sandbox: Sandbox, depth: 1 | 3, rootRuns: strin
     }
     if (format === "ait-specgraph/2") {
       change.artifactBindings.set.push({ owner: current.test, target: current.artifact });
-      change.testCoverage.set.push(directModuleCoverage(current));
-      if (parent !== undefined) change.testCoverage.set.push(directModuleCoverage(parent, [current.test]));
+      change.testCoverage.set.push(moduleCoverage(current));
+      if (parent !== undefined) change.testCoverage.set.push(moduleCoverage(parent, [current.test]));
     }
     const api = `export function layer${index}(input: string): Promise<string>;`;
     await apply(fixture, "fsd", parent === undefined ? { kind: "fsd", file: current.file, parent: prdRoot } : { kind: "decompose", file: current.file, parent: parent.responsibility, childRoot: current.root }, {
@@ -505,8 +525,8 @@ async function makeFixture(sandbox: Sandbox, depth: 1 | 3 = 3,
   return fixture;
 }
 
-async function makeDirectFixture(sandbox: Sandbox, moduleRuns: string[]): Promise<Fixture> {
-  const fixture = await openFixtureDesign(sandbox, 1, moduleRuns, "ait-specgraph/2");
+async function makeDirectFixture(sandbox: Sandbox, moduleRuns: string[], graphRunner?: FixtureGraphRunner): Promise<Fixture> {
+  const fixture = await openFixtureDesign(sandbox, 1, moduleRuns, "ait-specgraph/2", graphRunner);
   const root = fixture.modules[0]!;
   const unitArtifact = "tests/engine.unit.test.cjs";
   const tddScope = { kind: "tdd", file: IMPL_FILE, parent: root.responsibility } as const;
@@ -514,8 +534,13 @@ async function makeDirectFixture(sandbox: Sandbox, moduleRuns: string[]): Promis
   change.nodes.set.push(node(IMPL_ROOT, IMPL_FILE, "tdd", null, "root"), node(IMPL_TEST, IMPL_FILE, "tdd", IMPL_ROOT, "test"));
   change.add.push({ src: root.responsibility, dst: IMPL_ROOT, rel: "details" });
   change.artifactBindings.set.push({ owner: IMPL_ROOT, target: IMPL_ARTIFACT }, { owner: IMPL_TEST, target: unitArtifact });
+  const version = { kind: "version", id: VERSION } as const;
+  const admittedDesign = data(await readMutationSnapshot({ project: fixture.project, version }), "read admitted FSD coverage");
+  const moduleCoverage = admittedDesign.semantic.testCoverage.find(({ test }) => test === root.test);
+  if (moduleCoverage === undefined) throw new Error("The admitted FSD has no module TEST coverage");
   change.testCoverage.set.push({ test: IMPL_TEST, kind: "unit", subjects: [IMPL_ROOT], testTdds: [], childTests: [], unitTargets: [],
-    requiredRuns: [{ id: "unit_engine", scenario: null }] }, directModuleCoverage(root, [], [IMPL_TEST]));
+    requiredRuns: [{ id: "unit_engine", scenario: null, ...(graphRunner === undefined ? {} : { execution: { select: "file" } }) }],
+  }, { ...moduleCoverage, unitTargets: [...moduleCoverage.unitTargets, IMPL_TEST] });
   await apply(fixture, "tdd", tddScope, { graph: change, decisions: [
     add(IMPL_ROOT, IMPL_FILE, tddChunk(IMPL_ROOT, IMPL_ARTIFACT, "普通制品完整设计"), null),
     add(IMPL_TEST, IMPL_FILE, tddChunk(IMPL_TEST, unitArtifact, "TEST 文件级单元验证"), IMPL_ROOT),
@@ -525,7 +550,6 @@ async function makeDirectFixture(sandbox: Sandbox, moduleRuns: string[]): Promis
   data(await reopenLayer({ project: fixture.project, layer: "fsd" }), "reopen FSD for direct unit coverage");
   const retainedDesign = { graph: graph(), decisions: [] };
   await apply(fixture, "fsd", { kind: "fsd", file: root.file, parent: "[PRD]-acceptance_fixture" }, retainedDesign);
-  const version = { kind: "version", id: VERSION } as const;
   const current = data(await readMutationSnapshot({ project: fixture.project, version }), "current direct TEST design").semantic;
   expect(current.graphSchema).toBe("ait-specgraph/2");
   const reviews = data(await readInterfaceReviewRecords({ project: fixture.project, version: VERSION }), "direct interface review records");
@@ -709,7 +733,7 @@ async function assertPublicConfirmation(fixture: Fixture, plan: Acceptance.Plan,
 
 interface ResultPayload { schema: "ait-acceptance-result/1"; evidence: Acceptance.Evidence; command: Acceptance.Command;
   materialFingerprint: string; roundBinding: Acceptance.AcceptanceRecordReference;
-  prerequisites: Acceptance.AcceptancePrerequisiteReference[]; }
+  prerequisites: Acceptance.AcceptancePrerequisiteReference[]; preparations?: Acceptance.AcceptancePreparationReference[]; }
 
 type RoundPurpose = "acceptance.run" | "version.confirm";
 
@@ -1080,6 +1104,123 @@ describe("unit_acceptance_engine", () => {
         expect(revisedSaved.round.codeFingerprint).not.toBe(incompleteSaved.round.codeFingerprint);
         expect(revised.evidence.map(({ id }) => id).filter((id) => incompleteSaved.ledger.records.some((record) => record.id === id))).toEqual([]);
         assertAcceptanceWrites(revisedWrites, revisedSaved.ledger.index.path, [revisedSaved.binding.id, ...revised.evidence.map(({ id }) => id)]);
+      } finally {
+        processorTopology.cores = undefined;
+      }
+    });
+  });
+
+  it("shares one preparation between its consumers and retries only unfinished branches", { timeout: 240_000 }, async () => {
+    const preparation = "shared_fixture";
+    const [failsThenPasses, secondConsumer] = ["root_a_consumer", "root_b_consumer"] as const;
+    const [firstIndependent, secondIndependent] = ["root_c_independent", "root_d_independent"] as const;
+    const consumers = [failsThenPasses, secondConsumer];
+    const independents = [firstIndependent, secondIndependent];
+    const moduleRuns = [...consumers, ...independents];
+    const preparationScript = "tests/prepare-fixture.cjs";
+    const preparationArgs = [preparationScript, preparation, "{}", "--schedule-control"];
+    await withSandbox(async (sandbox) => {
+      const fixture = await makeDirectFixture(sandbox, moduleRuns, {
+        configuration: { protocol: "ait-test-runner/1", file: ["node", "{file}", "{runId}", "{}", "--schedule-control"],
+          prepare: { [preparation]: ["node", ...preparationArgs] }, timeoutMs: 60_000 },
+        preparationsByRun: Object.fromEntries(consumers.map((runId) => [runId, [preparation]])),
+      });
+      const { project } = fixture;
+      writeFile(project.cwd, preparationScript, TEST_PROGRAM);
+      const configuration = data(await Acceptance.readAcceptanceConfiguration({ project }), "read graph-owned TEST plan");
+      const plan = configuration.plan;
+      if (plan === null) throw new Error("Graph TEST plan is missing: " + JSON.stringify(configuration.check.issues));
+      expect(plan.runs.map(({ id }) => id)).toEqual(["unit_engine", ...moduleRuns]);
+
+      const ledger = async () => data(await Registry.readRecords({ project, version: VERSION, kind: "acceptance" }), "read preparation and TEST results");
+      const preparations = (saved: Registry.LedgerSnapshot) => saved.records.flatMap((record) => {
+        const payload = JSON.parse(Buffer.from(record.payload).toString("utf8")) as Acceptance.AcceptancePreparationResult;
+        return payload.schema === "ait-acceptance-preparation/1" ? [{ record, payload }] : [];
+      });
+      const resultFor = (outcome: Acceptance.Outcome, runId: string) => outcome.evidence.find((entry) => entry.runId === runId)!;
+      const storedResult = (saved: Registry.LedgerSnapshot, outcome: Acceptance.Outcome, runId: string) =>
+        resultPayload(saved.records.find(({ id }) => id === resultFor(outcome, runId).id)!);
+      const runRound = async (expected: string[], drive: (control: ScheduleControl) => Promise<void>) => {
+        const before = events(fixture);
+        const result = await withSchedule(fixture, () => Acceptance.executeAcceptance({ project, plan, purpose: "version.confirm" }), drive);
+        assertRunEvents(fixture, plan, before, expected, "parallel");
+        assertChildCompletions(fixture, events(fixture).slice(before.length));
+        return data(result, "execute graph TEST round");
+      };
+      const reference = (record: Registry.Record) => ({ name: preparation, recordId: record.id, payloadHash: digest(record.payload) });
+
+      processorTopology.cores = 2;
+      try {
+        const first = await runRound(["unit_engine", preparation, ...independents], async ({ ready, complete }) => {
+          await complete("unit_engine");
+          await Promise.all([ready(preparation), ready(firstIndependent)]);
+          await complete(firstIndependent);
+          await complete(secondIndependent);
+          await complete(preparation, "fail");
+        });
+        expect(first).toMatchObject({ ran: true, passed: false });
+        const firstLedger = await ledger();
+        const firstPreparations = preparations(firstLedger);
+        expect(firstPreparations).toHaveLength(1);
+        const failedPreparation = firstPreparations[0]!;
+        const { roundBinding } = failedPreparation.payload;
+        const round = firstLedger.records.find(({ id }) => id === roundBinding.recordId)!;
+        expect(roundBinding.payloadHash).toBe(digest(round.payload));
+        expect(failedPreparation.payload).toMatchObject({ name: preparation, status: "failed", exitCode: 7, signal: null,
+          startedAt: expect.any(String), finishedAt: expect.any(String), reason: "Process exited with 7",
+          command: { executable: process.execPath, args: preparationArgs, cwd: project.cwd, timeoutMs: 60_000 },
+          sourceFingerprint: expect.stringMatching(/^[0-9a-f]{64}$/) });
+        expect(failedPreparation.record.manifest.sources).toContainEqual(expect.objectContaining({
+          kind: "command", id: "acceptance-preparation:" + preparation, sha256: failedPreparation.payload.sourceFingerprint,
+        }));
+        for (const runId of consumers) {
+          expect(resultFor(first, runId)).toMatchObject({ status: "not-run", startedAt: null, finishedAt: null, exitCode: null,
+            reason: expect.stringContaining("Required preparation " + preparation) });
+          expect(storedResult(firstLedger, first, runId)).toMatchObject({ roundBinding, preparations: [reference(failedPreparation.record)] });
+        }
+        for (const runId of independents) {
+          const evidence = resultFor(first, runId);
+          expect(evidence).toMatchObject({ status: "passed", exitCode: 0 });
+          expect(Date.parse(evidence.finishedAt!)).toBeLessThanOrEqual(Date.parse(failedPreparation.payload.finishedAt!));
+          expect(storedResult(firstLedger, first, runId)).not.toHaveProperty("preparations");
+        }
+        const realIntervals = [failedPreparation.payload, ...first.evidence.filter(({ startedAt }) => startedAt !== null)]
+          .map(({ startedAt, finishedAt }) => ({ start: Date.parse(startedAt!), finish: Date.parse(finishedAt!) }));
+        expect(peakRunning(realIntervals)).toBe(2);
+
+        const second = await runRound([preparation, ...consumers], async ({ ready, complete }) => {
+          await complete(preparation);
+          await Promise.all(consumers.map((runId) => ready(runId)));
+          await complete(failsThenPasses, "fail");
+          await complete(secondConsumer);
+        });
+        expect(second).toMatchObject({ ran: true, passed: false, exitCode: 7 });
+        expect(resultFor(second, failsThenPasses)).toMatchObject({ status: "failed", exitCode: 7, reason: "Process exited with 7" });
+        expect(resultFor(second, secondConsumer)).toMatchObject({ status: "passed", exitCode: 0 });
+        const secondLedger = await ledger();
+        const secondPreparations = preparations(secondLedger);
+        expect(secondPreparations).toHaveLength(2);
+        const passedPreparation = secondPreparations.find(({ payload }) => payload.status === "passed")!;
+        expect(passedPreparation.payload).toMatchObject({ name: preparation, roundBinding, exitCode: 0, signal: null, reason: null,
+          sourceFingerprint: failedPreparation.payload.sourceFingerprint });
+        expect(passedPreparation.record.id).not.toBe(failedPreparation.record.id);
+        expect(secondLedger.records).toContainEqual(failedPreparation.record);
+        for (const runId of consumers) {
+          const evidence = resultFor(second, runId);
+          expect(evidence.id).not.toBe(resultFor(first, runId).id);
+          expect(Date.parse(evidence.startedAt!)).toBeGreaterThanOrEqual(Date.parse(passedPreparation.payload.finishedAt!));
+          expect(storedResult(secondLedger, second, runId)).toMatchObject({ roundBinding, preparations: [reference(passedPreparation.record)] });
+        }
+        for (const evidence of first.evidence.filter(({ status }) => status === "passed")) expect(resultFor(second, evidence.runId)).toEqual(evidence);
+
+        const final = await runRound([failsThenPasses], async ({ complete }) => { await complete(failsThenPasses); });
+        assertRealEvidence(final, plan, second.evidence.filter(({ status }) => status === "passed"));
+        const retried = resultFor(final, failsThenPasses);
+        expect(retried.id).not.toBe(resultFor(second, failsThenPasses).id);
+        const finalLedger = await ledger();
+        expect(finalLedger.records.filter(({ id }) => !secondLedger.records.some((record) => record.id === id)).map(({ id }) => id)).toEqual([retried.id]);
+        for (const record of secondLedger.records) expect(finalLedger.records).toContainEqual(record);
+        expect(storedResult(finalLedger, final, failsThenPasses)).toMatchObject({ roundBinding, preparations: [reference(passedPreparation.record)] });
       } finally {
         processorTopology.cores = undefined;
       }

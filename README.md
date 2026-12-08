@@ -395,13 +395,32 @@ Invoke-Ait @('codegen', 'verify', '--version', $Version)
 | FSD TEST | 本模块的对外行为及组合场景。模块自己的验收在直属 TDD 单测和直接子 FSD 验收两类必需前置均通过后运行。 |
 | 根模块 TEST | 根模块自身的端到端验收，按同一前置规则独立运行。 |
 
-TEST 覆盖、测试制品与固定 run 身份通过 SpecGraph 保存。新图的每个 run 按 `test_chunk` 定位该 TEST 直接绑定的文件，旧图按实际 `test_tdd_root` 读取。先 `acceptance show` 取得本轮 `layered.required_runs`，再按实际测试制品配置完整 `AcceptancePlan`，每个 run 精确匹配真实 `id/testChunkId`。CLI 使用 `acceptance set <command> --plan-file <UTF-8 JSON>`，Node 使用 `core.acceptance.set({command,plan})`。保存计划后可用 `acceptance run` 做独立验收。跨平台使用共享计划时，可将 `plan.version` 写为 `"current"`，登记结果返回实际活动版本。每项 `argv` 的首元素为本机 PATH 中的工具名，后续参数原样传递，路径以项目根解析。`argv` 与该运行项的显式 `command` 互斥。
+**配置项目运行器。** 首次开版后，从项目根为当前 `ait-specgraph/2` 工作版本配置共享运行器。下面使用项目已安装的 Vitest。将 JSON 对象保存为 UTF-8 的 `test-runner.json`。
 
-`acceptance run` 和 `version confirm` 分别计算验收覆盖。每个新轮次都按依赖顺序运行该版完整计划。最终确认以物理 CPU 核心数为并发上限，逐项启动各自前置已通过的运行。同一入口失败或超时后，产品与测试代码未变且证据仍适用时，可用同一入口补验。比如单元已通过、模块超时、根 TEST 等待模块，单元的证据 ID 与起止时间沿用，重新执行模块，模块通过后执行根 TEST。只调整失败项的超时可承接其他通过项。产品或测试代码变化、新版本、成功后主动重验都开启全量新轮次。
+```json
+{
+  "protocol": "ait-test-runner/1",
+  "file": ["node", "node_modules/vitest/vitest.mjs", "run", "{file}"],
+  "group": ["node", "node_modules/vitest/vitest.mjs", "run", "{file}", "-t", "{groupPattern}"],
+  "list": ["node", "node_modules/vitest/vitest.mjs", "list", "{file}", "--json"]
+}
+```
+
+```sh
+ait acceptance set --runner-file test-runner.json
+```
+
+Node 使用 `core.acceptance.set({runner})`，其中 `runner` 是同一个 JSON 对象。AIT 将它保存为项目共享的 `acceptance_runner`。后续版本沿用该配置，从当版有效图推导运行清单。合法配置可在 TEST 绑定尚未齐全时先保存。`set` 和 `acceptance show` 的 `layered.required_runs` 列出已知运行项，`layered.uncovered_runs` 显示缺少当前有效通过证据的项。必要定义缺失时 `layered.plan` 可为 `null`。`set` 只配置，`show` 只读。
+
+**在设计时绑定 TEST。** 在所属 FSD 或 TDD 的 `apply` 中用 `graph.artifacts.set` 绑定 TEST 文件，用 `graph.tests.set` 记录覆盖及 `runs`。每个 run 用自己的稳定 `id`，通过 `test_chunk` 定位 TEST 直接绑定的文件。`execution` 可写 `{"select":"file"}` 运行整文件，或写 `{"select":{"group":"orders-read"}}` 运行稳定组。以示例的 Vitest 配置为例，测试文件用 `describe("orders-read", ...)` 声明含实际用例的组。`execution.after` 可按真实 TEST 与 run 的 ID 添加前置，`execution.prepare` 引用共享配置中的准备项。将旧显式计划迁入图模式时，逐项把文件、选择、前置和准备等运行意图落实到实际图绑定及共享模板，沿用已有稳定身份。
+
+**生成并签收。** 各层确认后，按前一节分别生成受管文件并用各自的令牌登记回执。分组 TEST 签收时，AIT 通过共享 `list` 命令列举该文件的实际用例，核对所有已声明组。缺失、空组、歧义或错绑会阻止签收。整版回执核验后，运行 `ait acceptance show` 或调用 `core.acceptance.show()`，核对当前版本和推导出的清单。完整图绑定、模板参数与签收约定见 [Node API 参考](docs/node-api.md#绑定整文件与分组运行项)。
+
+`acceptance run` 用于独立验收，`version confirm` 为最终确认运行自己的验收轮。每个新轮次都按依赖顺序运行该版完整清单。最终确认以物理 CPU 核心数为并发上限，逐项启动各自前置已通过的运行。同一入口失败或超时后，产品与测试代码未变且证据仍适用时，可用同一入口补验。比如单元已通过、模块超时、根 TEST 等待模块，单元的证据 ID 与起止时间沿用，重新执行模块，模块通过后执行根 TEST。只调整失败项的超时可承接其他通过项。产品或测试代码变化、新版本、成功后主动重验都开启全量新轮次。
 
 按结构化结果判断业务状态。成功须 `ran:true`、`passed:true`、`exitCode:0`、`layered.complete:true`，且每个必需 run 都有本轮实际通过证据。`not_run`、`skipped`、`stale`、缺配置和非零退出都不能记为通过。新执行的 `log_ref` 为 `null`，控制台输出用于当次排错。通过 `version status <version> --inspect` 或 `core.version.inspect({version})` 可读取结构化结果、退出码、原因与时间，包括异地取得的历史版本。
 
-制品、回执和 TEST 计划就绪后，执行最终确认。确认通过后才能合入。
+制品、回执和当版 TEST 清单就绪后，执行首次最终确认。检查实际验收结果后再合入。
 
 ```sh
 ait version confirm "<实际版本>"
@@ -413,6 +432,8 @@ ait version merge "<实际版本>"
 `version merge` 消费仍有效的最终确认，无须重新运行 TEST。确认依据变化时先重新确认。合入按受理记录取每个 ID 最后仍有效的正文和图差异，写入 `project-docs/docs/` 的完整新基线，同步索引与图并提交文档仓。`project-docs/versions/<version>/` 保存该轮改动文件和记录，未变规格从基线继承。下一轮承接这次实际合入形成的基线，各自记录增量。
 
 合入不推送远端；`ait push` 单独发布，先代码仓、后文档仓及明确绑定标签。检查各仓和各 ref 的实际结果；双远端不原子，已发布侧不会自动撤回，也不 force。`--dry-run` 只查看本地计划，不证明远端代码前置已验证。
+
+**旧显式验收入口。** 沿用旧显式配置的项目可使用 `ait acceptance set <command> --plan-file <UTF-8 JSON>` 或 `core.acceptance.set({command,plan})`。从同版 `layered.required_runs` 按真实 `id` 和 `test_chunk` 填写 `id/testChunkId`，旧图按实际 `test_tdd_root` 定位测试制品。`plan.version` 可用 `"current"` 在登记时绑定活动版本。每项 `argv` 的首元素为本机工具名，参数原样传递，路径相对项目根解析。`argv` 与该项的 `command` 互斥。已启用共享运行器的直接 TEST 图使用图推导的清单。
 
 ### 返工与主动回退
 

@@ -6,19 +6,18 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 
-import type { IndexedView } from "../doc-model/schemas.js";
 import { commitWriteSet } from "../foundation/io.js";
 import type * as Protocol from "../protocol/types.js";
 import { readMutationSnapshot } from "../specgraph/snapshot.js";
 import { readVersionHeader } from "../versioning/version-manager.js";
 import {
-  DEFAULT_TIMEOUT, buildRunManifests, bytes, fail, inputObject, issue, materialFingerprints,
+  DEFAULT_TIMEOUT, GRAPH_RUNNER_SOURCE, buildRunManifests, bytes, commandSchema, fail, inputObject, issue, materialFingerprints,
   parsedPlan, projectCheck, readAcceptanceMetadata, safeData, same, sha, strictJson, success,
-  type Evidence, type ExecutionSources, type Plan, type TestRun,
+  type Command, type Evidence, type ExecutionSources, type IndexedRunSource, type Plan, type PlannedPreparation, type TestRun,
 } from "./acceptance-planning.js";
 import {
   manifestWithRound, readCurrentAcceptanceFacts, readIndexedAcceptanceFacts, selectRound, verifyAcceptance,
-  type AcceptancePurpose, type CurrentAcceptanceFacts, type LedgerPayload, type RoundIdentity,
+  type AcceptancePurpose, type CurrentAcceptanceFacts, type IndexedAcceptanceFacts, type LedgerPayload, type RoundIdentity,
 } from "./acceptance-results.js";
 import * as Registry from "./registry.js";
 
@@ -112,12 +111,66 @@ function redactProcessMessage(value: string): string {
   return redacted.replace(/((?:password|token|secret|credential|authorization)\s*[:=]\s*)[^\s,;]+/gi, "$1[redacted]")
     .replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 500);
 }
-async function runProcess(run: TestRun, evidenceId: string, plan: Plan, onStarted: () => void): Promise<{ evidence: Evidence; issues: Protocol.Issue[] }> {
-  const evidence: Evidence = { id: evidenceId, planId: plan.id, runId: run.id, target: run.target,
-    status: "failed", sourceFingerprint: plan.runFingerprints.find(entry => entry.runId === run.id)!.fingerprint,
-    startedAt: null, finishedAt: null, exitCode: null, signal: null, logRef: null, reason: null };
-  let timeout = false;
-  let processError: string | null = null;
+type ProcessExecution = Pick<Evidence, "startedAt" | "finishedAt" | "exitCode" | "signal"> & {
+  timedOut: boolean;
+  error: string | null;
+};
+type ProcessStream = "stdout" | "stderr";
+
+async function executeCommand(command: Command, onStarted: () => void,
+  capture?: (stream: ProcessStream, chunk: Buffer) => void): Promise<ProcessExecution> {
+  const processResult: ProcessExecution = {
+    startedAt: null, finishedAt: null, exitCode: null, signal: null, timedOut: false, error: null,
+  };
+  await new Promise<void>((resolve) => {
+    let child: ReturnType<typeof spawn>;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const windowsCommand = process.platform === "win32" && path.basename(command.executable).toLowerCase() === "cmd.exe" &&
+        command.args.length === 4 && same(command.args.slice(0, 3).map((arg) => arg.toLowerCase()), ["/d", "/s", "/c"]);
+      const args = windowsCommand ? [...command.args.slice(0, 3), `"${command.args[3]!}"`] : command.args;
+      child = spawn(command.executable, args, { cwd: command.cwd, env: { ...process.env, ...command.env }, shell: false,
+        windowsHide: true, ...(windowsCommand ? { windowsVerbatimArguments: true } : {}),
+        stdio: capture === undefined ? "ignore" : ["ignore", "pipe", "pipe"] });
+    } catch (error) {
+      processResult.error = error instanceof Error ? error.message : String(error);
+      resolve();
+      return;
+    }
+    child.once("spawn", () => { processResult.startedAt = new Date().toISOString(); onStarted(); });
+    child.stdout?.on("data", (chunk: Buffer) => capture?.("stdout", chunk));
+    child.stderr?.on("data", (chunk: Buffer) => capture?.("stderr", chunk));
+    child.once("error", (error) => { processResult.error = error.message; });
+    const timer = setTimeout(() => {
+      processResult.timedOut = true;
+      child.kill("SIGTERM");
+      killTimer = setTimeout(() => child.kill("SIGKILL"), 1000);
+      killTimer.unref();
+    }, command.timeoutMs ?? DEFAULT_TIMEOUT);
+    child.once("close", (code, signal) => {
+      clearTimeout(timer);
+      if (killTimer !== undefined) clearTimeout(killTimer);
+      if (processResult.startedAt !== null) {
+        processResult.exitCode = code;
+        processResult.signal = signal;
+        processResult.finishedAt = new Date().toISOString();
+      }
+      resolve();
+    });
+  });
+  return processResult;
+}
+
+function executionFailure(execution: ProcessExecution): string | null {
+  if (execution.startedAt === null)
+    return execution.error === null ? "Process did not emit a real start event" : `Process could not start: ${redactProcessMessage(execution.error)}`;
+  if (execution.timedOut) return "Process exceeded its configured timeout";
+  if (execution.error !== null) return `Process execution failed: ${redactProcessMessage(execution.error)}`;
+  if (execution.signal !== null) return `Process exited with signal ${execution.signal}`;
+  return null;
+}
+
+async function runProcess(run: TestRun, evidenceId: string, plan: Plan, onStarted: () => void): Promise<ProcessResult> {
   let reporterFailure: string | null = null;
   let tapDetected = false;
   let tapSkipped = false;
@@ -148,27 +201,8 @@ async function runProcess(run: TestRun, evidenceId: string, plan: Plan, onStarte
     if (/^\s*\{/.test(structured) && /"numTotalTests"\s*:/.test(structured) && /"(?:numPendingTests|testResults)"\s*:/.test(structured)) structuredRecognized = true;
     if (structured.length > MAX_REPORT_CHARS) { structured = ""; structuredTooLarge = true; }
   };
-  await new Promise<void>((resolve) => {
-    let child: ReturnType<typeof spawn>; let killTimer: ReturnType<typeof setTimeout> | undefined;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const windowsCommand = process.platform === "win32" && path.basename(run.command.executable).toLowerCase() === "cmd.exe" &&
-        run.command.args.length === 4 && same(run.command.args.slice(0, 3).map((arg) => arg.toLowerCase()), ["/d", "/s", "/c"]);
-      const args = windowsCommand ? [...run.command.args.slice(0, 3), `"${run.command.args[3]!}"`] : run.command.args;
-      child = spawn(run.command.executable, args, { cwd: run.command.cwd, env: { ...process.env, ...run.command.env }, shell: false,
-        windowsHide: true, ...(windowsCommand ? { windowsVerbatimArguments: true } : {}), stdio: ["ignore", "pipe", "pipe"] });
-    } catch (error) { processError = error instanceof Error ? error.message : String(error); resolve(); return; }
-    child.once("spawn", () => { evidence.startedAt = new Date().toISOString(); onStarted(); });
-    child.stdout?.on("data", (chunk: Buffer) => captureText("stdout", decoders.stdout.write(chunk)));
-    child.stderr?.on("data", (chunk: Buffer) => captureText("stderr", decoders.stderr.write(chunk)));
-    child.once("error", (error) => { processError = error.message; });
-    timer = setTimeout(() => { timeout = true; child.kill("SIGTERM"); killTimer = setTimeout(() => child.kill("SIGKILL"), 1000); killTimer.unref(); }, run.command.timeoutMs ?? DEFAULT_TIMEOUT);
-    child.once("close", (code, signal) => {
-      if (timer !== undefined) clearTimeout(timer); if (killTimer !== undefined) clearTimeout(killTimer);
-      if (evidence.startedAt !== null) { evidence.exitCode = code; evidence.signal = signal; evidence.finishedAt = new Date().toISOString(); }
-      resolve();
-    });
-  });
+  const execution = await executeCommand(run.command, onStarted,
+    (stream, chunk) => captureText(stream, decoders[stream].write(chunk)));
   for (const stream of ["stdout", "stderr"] as const) {
     captureText(stream, decoders[stream].end());
     line(lineCarry[stream], stream);
@@ -183,16 +217,16 @@ async function runProcess(run: TestRun, evidenceId: string, plan: Plan, onStarte
       if (report.status === "skipped") tapSkipped = true;
     } catch { reporterFailure = "Recognized structured runner output is corrupt and cannot be verified"; }
   }
-  if (evidence.startedAt === null) {
-    evidence.status = "not-run";
-    evidence.reason = processError === null ? "Process did not emit a real start event" : `Process could not start: ${redactProcessMessage(processError)}`;
-  } else if (timeout) evidence.reason = "Process exceeded its configured timeout";
-  else if (processError !== null) evidence.reason = `Process execution failed: ${redactProcessMessage(processError)}`;
-  else if (evidence.signal !== null) evidence.reason = `Process exited with signal ${evidence.signal}`;
-  else if (reporterFailure !== null) evidence.reason = reporterFailure;
-  else if (evidence.exitCode !== 0) evidence.reason = `Process exited with ${String(evidence.exitCode)}`;
-  else if (tapSkipped) { evidence.status = "skipped"; evidence.reason = "The runner explicitly reported skipped, pending or todo tests"; }
-  else { evidence.status = "passed"; evidence.reason = null; }
+  const { startedAt, finishedAt, exitCode, signal } = execution;
+  const evidence: Evidence = { id: evidenceId, planId: plan.id, runId: run.id, target: run.target,
+    status: startedAt === null ? "not-run" : "failed",
+    sourceFingerprint: plan.runFingerprints.find(entry => entry.runId === run.id)!.fingerprint,
+    startedAt, finishedAt, exitCode, signal, logRef: null, reason: executionFailure(execution) ?? reporterFailure };
+  if (evidence.reason === null) {
+    if (exitCode !== 0) evidence.reason = `Process exited with ${String(exitCode)}`;
+    else if (tapSkipped) { evidence.status = "skipped"; evidence.reason = "The runner explicitly reported skipped, pending or todo tests"; }
+    else evidence.status = "passed";
+  }
   const issues: Protocol.Issue[] = [];
   if (evidence.reason !== null) {
     const code = `ACCEPTANCE_${evidence.status.toUpperCase().replace("-", "_")}`;
@@ -254,24 +288,76 @@ async function physicalCoreCount(): Protocol.AsyncResult<number> {
   }
 }
 
-type ProcessResult = Awaited<ReturnType<typeof runProcess>>;
-
-function prerequisiteBlocked(run: TestRun, id: string, plan: Plan, sourceFingerprint: string): ProcessResult {
-  const reason = "A required prerequisite did not pass";
-  return { evidence: { id, planId: plan.id, runId: run.id, target: run.target, status: "not-run", sourceFingerprint,
-    startedAt: null, finishedAt: null, exitCode: null, signal: null, logRef: null, reason },
-    issues: [issue("ACCEPTANCE_NOT_RUN", reason, run.id)] };
+interface ProcessResult {
+  evidence: Evidence;
+  issues: Protocol.Issue[];
+  preparations?: AcceptancePreparationReference[];
 }
 
-async function scheduleConfirmation(plan: Plan, evidenceByRun: Map<string, Evidence>, existing: Evidence[], coreCount: number,
-  onStarted: () => void): Promise<ProcessResult[]> {
+function prerequisiteBlocked(run: TestRun, id: string, plan: Plan, sourceFingerprint: string,
+  preparation?: PreparationExecution): ProcessResult {
+  const reason = preparation === undefined ? "A required prerequisite did not pass" :
+    `Required preparation ${preparation.reference.name} did not pass: ${preparation.reason}`;
+  return { evidence: { id, planId: plan.id, runId: run.id, target: run.target, status: "not-run", sourceFingerprint,
+    startedAt: null, finishedAt: null, exitCode: null, signal: null, logRef: null, reason },
+    issues: [issue("ACCEPTANCE_NOT_RUN", reason, run.id)],
+    ...(preparation === undefined ? {} : { preparations: [preparation.reference] }) };
+}
+
+interface PreparationExecution {
+  reference: AcceptancePreparationReference;
+  reason: string | null;
+}
+
+interface ScheduledPreparation {
+  name: string;
+  command: Command;
+  sourceFingerprint: Protocol.Sha256;
+  manifest: Registry.Manifest;
+}
+
+async function runPreparation(preparation: ScheduledPreparation, version: Protocol.VersionId,
+  roundBinding: AcceptanceRecordReference, onStarted: () => void): Promise<{ record: Registry.Record; result: PreparationExecution }> {
+  const { name, command, sourceFingerprint, manifest } = preparation;
+  const execution = await executeCommand(command, onStarted);
+  const { startedAt, finishedAt, exitCode, signal } = execution;
+  const reason = executionFailure(execution) ?? (exitCode === 0 ? null : `Process exited with ${String(exitCode)}`);
+  const payload: AcceptancePreparationResult = { schema: "ait-acceptance-preparation/1", name, command, sourceFingerprint,
+    roundBinding, status: reason === null ? "passed" : startedAt === null ? "not-run" : "failed",
+    startedAt, finishedAt, exitCode, signal, reason };
+  const payloadBytes = bytes(payload);
+  const payloadHash = sha(payloadBytes);
+  const id = `preparation-${randomUUID()}`;
+  return { record: { id, kind: "acceptance", schema: "acceptance/1", version,
+    recordedAt: finishedAt ?? new Date().toISOString(), payload: payloadBytes, payloadHash, manifest },
+    result: { reference: { name, recordId: id, payloadHash }, reason } };
+}
+
+async function scheduleAcceptance(plan: Plan, evidenceByRun: Map<string, Evidence>, existing: Evidence[], coreCount: number,
+  preparationInputs: {
+    byRun: ReadonlyMap<string, ScheduledPreparation[]>;
+    retained: ReadonlyMap<string, AcceptancePreparationReference>;
+    roundBinding: AcceptanceRecordReference;
+  }, onStarted: () => void): Promise<{ results: ProcessResult[]; preparationRecords: Registry.Record[] }> {
   const runs = plan.runs.filter((run) => !evidenceByRun.has(run.id));
   const ids = resultIds(existing, runs.length);
   const pending = new Map(runs.map((run, index) => [run.id, { run, evidenceId: ids[index]! }]));
   const prerequisites = new Map(plan.after.map((entry) => [entry.run, entry.prerequisites]));
   const fingerprints = new Map(plan.runFingerprints.map((entry) => [entry.runId, entry.fingerprint]));
   const results = new Map<string, ProcessResult>();
-  const active = new Map<string, Promise<void>>();
+  const active = new Set<Promise<void>>();
+  const startedPreparations = new Set<string>();
+  const preparationResults = new Map<string, PreparationExecution>();
+  const preparationRecords: Registry.Record[] = [];
+  for (const [name, reference] of preparationInputs.retained)
+    preparationResults.set(name, { reference, reason: null });
+  const start = <T>(execution: Promise<T>, finish: (result: T) => void): void => {
+    const task: Promise<void> = execution.then((result) => {
+      finish(result);
+      active.delete(task);
+    });
+    active.add(task);
+  };
   const finish = (result: ProcessResult): void => {
     const { runId } = result.evidence;
     results.set(runId, result);
@@ -282,29 +368,48 @@ async function scheduleConfirmation(plan: Plan, evidenceByRun: Map<string, Evide
       for (const [runId, { run, evidenceId }] of pending) {
         if (active.size >= coreCount) break;
         const required = prerequisites.get(runId)!;
-        if (required.some((id) => {
-          const prerequisite = evidenceByRun.get(id);
-          return prerequisite !== undefined && prerequisite.status !== "passed";
-        })) {
+        if (required.some((id) => evidenceByRun.has(id) && evidenceByRun.get(id)!.status !== "passed")) {
           pending.delete(runId);
           finish(prerequisiteBlocked(run, evidenceId, plan, fingerprints.get(runId)!));
-        } else if (required.every((id) => evidenceByRun.get(id)?.status === "passed")) {
-          pending.delete(runId);
-          active.set(runId, runProcess(run, evidenceId, plan, onStarted).then((result) => {
-            finish(result);
-            active.delete(runId);
-          }));
+          continue;
         }
+        if (!required.every((id) => evidenceByRun.get(id)?.status === "passed")) continue;
+        const preparations = preparationInputs.byRun.get(runId) ?? [];
+        const available = preparations.map(({ name }) => preparationResults.get(name));
+        const failed = available.find(result => result !== undefined && result.reason !== null);
+        if (failed !== undefined) {
+          pending.delete(runId);
+          finish(prerequisiteBlocked(run, evidenceId, plan, fingerprints.get(runId)!, failed));
+          continue;
+        }
+        if (available.some(result => result === undefined)) {
+          for (const preparation of preparations) {
+            if (active.size >= coreCount) break;
+            const { name } = preparation;
+            if (preparationResults.has(name) || startedPreparations.has(name)) continue;
+            startedPreparations.add(name);
+            start(runPreparation(preparation, plan.version, preparationInputs.roundBinding, onStarted), ({ record, result }) => {
+              preparationRecords.push(record);
+              preparationResults.set(name, result);
+            });
+          }
+          continue;
+        }
+        pending.delete(runId);
+        start(runProcess(run, evidenceId, plan, onStarted), (result) => {
+          const references = available.map(preparation => preparation!.reference);
+          finish(references.length === 0 ? result : { ...result, preparations: references });
+        });
       }
-      if (active.size > 0) await Promise.race(active.values());
+      if (active.size > 0) await Promise.race(active);
       else if (pending.size > 0) throw new Error("No remaining TEST can satisfy its prerequisites");
     }
   } catch (error) {
     // Keep awaiting processes that already started if the scheduler itself fails.
-    await Promise.allSettled(active.values());
+    await Promise.allSettled(active);
     throw error;
   }
-  return runs.map((run) => results.get(run.id)!);
+  return { results: runs.map((run) => results.get(run.id)!), preparationRecords };
 }
 
 function makeOutcome(plan: Plan, evidence: Evidence[], executed: Evidence[], issues: Protocol.Issue[]): Outcome {
@@ -321,18 +426,7 @@ function makeOutcome(plan: Plan, evidence: Evidence[], executed: Evidence[], iss
   return { ran: actual.length > 0, passed, exitCode: nonzero?.exitCode ?? actual.at(-1)?.exitCode ?? null,
     evidence: ordered, changedFiles: [], issues: allIssues };
 }
-type RunSource = {
-  runId: string;
-  materialFingerprint: Protocol.Sha256;
-  manifest: Registry.Manifest;
-};
-
-type IndexedExecutionFacts = Omit<CurrentAcceptanceFacts, "snapshot"> & {
-  view: IndexedView;
-  runSources: readonly RunSource[];
-};
-
-type AcceptanceExecutionFacts = CurrentAcceptanceFacts | IndexedExecutionFacts;
+type AcceptanceExecutionFacts = CurrentAcceptanceFacts | IndexedAcceptanceFacts;
 
 export interface AcceptanceRecordReference {
   recordId: string;
@@ -341,6 +435,28 @@ export interface AcceptanceRecordReference {
 
 export interface AcceptancePrerequisiteReference extends AcceptanceRecordReference {
   runId: string;
+}
+
+export interface AcceptancePreparationReference extends AcceptanceRecordReference {
+  name: string;
+}
+
+export interface AcceptancePreparationResult {
+  schema: "ait-acceptance-preparation/1";
+  name: string;
+  command: Command;
+  sourceFingerprint: Protocol.Sha256;
+  roundBinding: AcceptanceRecordReference;
+  status: "passed" | "failed" | "not-run";
+  startedAt: Protocol.Timestamp | null;
+  finishedAt: Protocol.Timestamp | null;
+  exitCode: number | null;
+  signal: string | null;
+  reason: string | null;
+}
+
+export function preparationFingerprint(preparation: Pick<PlannedPreparation, "name" | "command">): Protocol.Sha256 {
+  return sha(bytes({ name: preparation.name, command: preparation.command }));
 }
 
 export interface AcceptanceRoundBinding extends RoundIdentity {
@@ -390,6 +506,40 @@ function bindRunRecord(plan: Plan, manifest: Registry.Manifest, identity: RoundI
   return sources.ok ? manifestWithRound(sources.data, plan.version, identity) : sources;
 }
 
+function bindPreparations(plan: Plan, preparations: readonly PlannedPreparation[], identity: RoundIdentity,
+  manifests: ReadonlyMap<string, Registry.Manifest>, project: Protocol.ProjectContext): Protocol.Result<Map<string, ScheduledPreparation[]>> {
+  const expected = new Map(plan.targets.flatMap(target => target.requiredRuns.map(run => [run.id, run.execution?.prepare ?? []] as const)));
+  const missing = new Map([...manifests].map(([runId, manifest]) => [runId, new Set(
+    manifest.sources.some(source => source.kind === "policy" && source.id === GRAPH_RUNNER_SOURCE) ? expected.get(runId) : [],
+  )]));
+  const byRun = new Map<string, ScheduledPreparation[]>();
+  const names = new Set<string>();
+  for (const preparation of preparations) {
+    const { name, command, runIds } = preparation;
+    if (names.has(name) || !commandSchema.safeParse(command).success || !path.isAbsolute(command.executable) ||
+        command.cwd !== project.cwd || command.env !== undefined || !Array.isArray(runIds) || runIds.length === 0 ||
+        runIds.some(runId => missing.get(runId)?.delete(name) !== true))
+      return fail("SOURCE_INVALID", "Acceptance preparation sources do not match their graph consumers");
+    names.add(name);
+    const sourceFingerprint = preparationFingerprint(preparation);
+    const sources = Registry.bindSources({ policyVersion: "spec-evolution/1", sources: [{ kind: "command",
+      id: `acceptance-preparation:${name}`, view: "current", projection: "record", version: { kind: "version", id: plan.version },
+      state: "loaded", sha256: sourceFingerprint }] });
+    if (!sources.ok) return sources;
+    const manifest = manifestWithRound(sources.data, plan.version, identity);
+    if (!manifest.ok) return manifest;
+    const bound: ScheduledPreparation = { name, command, sourceFingerprint, manifest: manifest.data };
+    for (const runId of runIds) {
+      const assigned = byRun.get(runId);
+      if (assigned === undefined) byRun.set(runId, [bound]);
+      else assigned.push(bound);
+    }
+  }
+  if ([...missing.values()].some(names => names.size > 0))
+    return fail("SOURCE_INVALID", "Acceptance preparation sources do not cover the current plan");
+  return success(byRun);
+}
+
 async function readExecutionFacts(project: Protocol.ProjectContext, version: Protocol.VersionId, purpose: AcceptancePurpose):
   Protocol.AsyncResult<AcceptanceExecutionFacts> {
   const metadata = await readAcceptanceMetadata(project, version); if (!metadata.ok) return metadata;
@@ -429,11 +579,13 @@ export async function executeAcceptance(input: { project: Protocol.ProjectContex
       return fail("ACCEPTANCE_PLAN_STALE", "Acceptance plan is not the saved current plan");
     if (!observed.configuration.check.passed || plan.issues.some((entry) => entry.severity === "block"))
       return fail("ACCEPTANCE_PLAN_INVALID", "Acceptance plan has unresolved inputs", observed.configuration.check.issues);
-    let runSources: readonly RunSource[];
+    let runSources: readonly IndexedRunSource[];
+    let preparations: readonly PlannedPreparation[] = [];
     if ("view" in observed) {
-      if (!Array.isArray(observed.runSources))
-        return fail("SOURCE_INVALID", "Indexed acceptance facts are missing their run sources");
+      if (!Array.isArray(observed.runSources) || !Array.isArray(observed.preparations))
+        return fail("SOURCE_INVALID", "Indexed acceptance facts are missing their run or preparation sources");
       runSources = observed.runSources;
+      preparations = observed.preparations;
     } else {
       const { snapshot } = observed;
       if (snapshot.graphSchema === "ait-specgraph/2")
@@ -448,9 +600,10 @@ export async function executeAcceptance(input: { project: Protocol.ProjectContex
         plan.runs.some(run => !sourcesByRun.has(run.id)))
       return fail("SOURCE_INVALID", "Acceptance run sources do not cover the current plan");
     const manifestByRun = new Map(runSources.map(({ runId, manifest }) => [runId, manifest]));
-    const fingerprints = new Map(plan.runFingerprints.map(entry => [entry.runId, entry.fingerprint]));
     const prerequisitesByRun = new Map(plan.after.map(entry => [entry.run, entry.prerequisites]));
-    const round = selectRound(plan, input.purpose, observed.records, manifestByRun); if (!round.ok) return round;
+    const round = selectRound(plan, input.purpose, observed.records, manifestByRun, preparations); if (!round.ok) return round;
+    const preparationSources = bindPreparations(plan, preparations, round.data.identity, manifestByRun, project.data);
+    if (!preparationSources.ok) return preparationSources;
     const ledger = observed.records.ledger;
     const binding = prepareRoundBinding(plan, round.data.identity, ledger.records); if (!binding.ok) return binding;
     const evidenceByRun = round.data.retained;
@@ -466,31 +619,17 @@ export async function executeAcceptance(input: { project: Protocol.ProjectContex
     progressId = "acceptance-" + randomUUID();
     progress(input.onProgress, progressId, input.purpose, "started");
     const onStarted = (): void => { started = true; };
-    let results: ProcessResult[];
-    if (input.purpose === "version.confirm") {
-      results = await scheduleConfirmation(plan, evidenceByRun, observed.records.evidence, cores.data, onStarted);
-    } else {
-      const previous = [...observed.records.evidence];
-      results = [];
-      for (const run of plan.runs) {
-        if (evidenceByRun.has(run.id)) continue;
-        const id = resultIds(previous, 1)[0]!;
-        const prerequisites = prerequisitesByRun.get(run.id)!;
-        const result = prerequisites.some((prerequisite) => evidenceByRun.get(prerequisite)?.status !== "passed")
-          ? prerequisiteBlocked(run, id, plan, fingerprints.get(run.id)!)
-          : await runProcess(run, id, plan, onStarted);
-        previous.push(result.evidence);
-        results.push(result);
-        evidenceByRun.set(run.id, result.evidence);
-      }
-    }
+    const { results, preparationRecords } = await scheduleAcceptance(plan, evidenceByRun, observed.records.evidence, cores.data, {
+      byRun: preparationSources.data, retained: round.data.retainedPreparations, roundBinding: binding.data.reference,
+    }, onStarted);
     const executed = results.map((result) => result.evidence);
     const issues = results.flatMap((result) => result.issues);
     const outcome = makeOutcome(plan, [...evidenceByRun.values()], executed, issues);
     const runsById = new Map(plan.runs.map(run => [run.id, run]));
     const payloadHashes = new Map(ledger.records.map(record => [record.id, record.payloadHash]));
-    const records: Registry.Record[] = executed.length === 0 || binding.data.append === null ? [] : [binding.data.append];
-    for (const item of executed) {
+    const records = [...preparationRecords];
+    if ((executed.length > 0 || records.length > 0) && binding.data.append !== null) records.push(binding.data.append);
+    for (const { evidence: item, preparations: usedPreparations } of results) {
       const run = runsById.get(item.runId)!;
       const source = sourcesByRun.get(run.id)!;
       const prerequisites: AcceptancePrerequisiteReference[] = [];
@@ -503,7 +642,8 @@ export async function executeAcceptance(input: { project: Protocol.ProjectContex
       }
       const payload: LedgerPayload & { roundBinding: AcceptanceRecordReference; prerequisites: AcceptancePrerequisiteReference[] } = {
         schema: "ait-acceptance-result/1", evidence: item, command: run.command, materialFingerprint: source.materialFingerprint,
-        roundBinding: binding.data.reference, prerequisites };
+        roundBinding: binding.data.reference, prerequisites,
+        ...(usedPreparations === undefined ? {} : { preparations: usedPreparations }) };
       const payloadBytes = bytes(payload);
       const payloadHash = sha(payloadBytes);
       records.push({ id: item.id, kind: "acceptance", schema: "acceptance/1", version: plan.version,

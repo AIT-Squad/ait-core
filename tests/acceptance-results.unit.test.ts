@@ -432,7 +432,17 @@ else process.stdout.write('scenario=' + runId + ' assertions=passed\n');
 }
 `;
 
-async function openFixtureDesign(sandbox: Sandbox, depth: 1 | 3, rootRuns: string[], format: FixtureGraph): Promise<Fixture> {
+const HISTORY_PREPARATION = "historical_fixture";
+
+function graphHistoryCoverage(coverage: Specs.TestCoverage): Specs.TestCoverage {
+  return { ...coverage, requiredRuns: coverage.requiredRuns.map(run => ({ ...run,
+    execution: run.id === "root_dogfood" ? { select: "file",
+      after: [{ test: coverage.test, run: "module_leaf_contract" }], prepare: [HISTORY_PREPARATION] } : { select: "file" },
+  })) };
+}
+
+async function openFixtureDesign(sandbox: Sandbox, depth: 1 | 3, rootRuns: string[], format: FixtureGraph,
+  graphHistory = false): Promise<Fixture> {
   const baseline = await initialize(sandbox, format);
   const modules = moduleDefinitions(depth, rootRuns);
   if (format === "ait-specgraph/2") modules.at(-1)!.runs.push("module_leaf_contract");
@@ -456,7 +466,8 @@ async function openFixtureDesign(sandbox: Sandbox, depth: 1 | 3, rootRuns: strin
     }
     if (format === "ait-specgraph/2") {
       change.artifactBindings.set.push({ owner: current.test, target: current.artifact });
-      change.testCoverage.set.push(directModuleCoverage(current));
+      const coverage = directModuleCoverage(current);
+      change.testCoverage.set.push(graphHistory ? graphHistoryCoverage(coverage) : coverage);
       if (parent !== undefined) change.testCoverage.set.push(directModuleCoverage(parent, [current.test]));
     }
     const api = `export function layer${index}(input: string): Promise<string>;`;
@@ -668,17 +679,19 @@ async function writeIndexedArtifact(fixture: Fixture, owner: string, target: str
   });
 }
 
-async function makeIndexedFixture(sandbox: Sandbox): Promise<Fixture> {
-  const fixture = await openFixtureDesign(sandbox, 3, ["root_dogfood", "root_system_contract"], "ait-specgraph/2");
+async function makeIndexedFixture(sandbox: Sandbox, graphHistory = false): Promise<Fixture> {
+  const fixture = await openFixtureDesign(sandbox, graphHistory ? 1 : 3,
+    graphHistory ? ["root_dogfood"] : ["root_dogfood", "root_system_contract"], "ait-specgraph/2", graphHistory);
   const leaf = fixture.modules.at(-1)!;
   const scope = { kind: "tdd", file: IMPL_FILE, parent: leaf.responsibility } as const;
   const design = graph();
   design.nodes.set = [node(IMPL_ROOT, IMPL_FILE, "tdd", null, "root"), node(IMPL_TEST, IMPL_FILE, "tdd", IMPL_ROOT, "test")];
   design.add = [{ src: leaf.responsibility, dst: IMPL_ROOT, rel: "details" }];
   design.artifactBindings.set = [{ owner: IMPL_ROOT, target: IMPL_ARTIFACT }, { owner: IMPL_TEST, target: INDEXED_UNIT_TARGET }];
-  design.testCoverage.set = [directModuleCoverage(leaf, [], [IMPL_TEST]), {
+  const moduleCoverage = directModuleCoverage(leaf, [], [IMPL_TEST]);
+  design.testCoverage.set = [graphHistory ? graphHistoryCoverage(moduleCoverage) : moduleCoverage, {
     test: IMPL_TEST, kind: "unit", subjects: [IMPL_ROOT], testTdds: [], childTests: [], unitTargets: [],
-    requiredRuns: [{ id: "unit_engine", scenario: null }],
+    requiredRuns: [{ id: "unit_engine", scenario: null, ...(graphHistory ? { execution: { select: "file" as const } } : {}) }],
   }];
   await apply(fixture, "tdd", scope, { graph: design, decisions: [
     add(IMPL_ROOT, IMPL_FILE, tddChunk(IMPL_ROOT, IMPL_ARTIFACT, "实际运算接口设计"), null),
@@ -698,6 +711,12 @@ async function makeIndexedFixture(sandbox: Sandbox): Promise<Fixture> {
   expect(data(await confirmLayer({ project: fixture.project, layer: "fsd", review: reviewSubmission(context) }), "confirm the new unit coverage").phase).toBe("fsd-confirm");
   await apply(fixture, "tdd", scope, { graph: graph(), decisions: [] });
   expect(data(await confirmLayer({ project: fixture.project, layer: "tdd" }), "confirm the direct TEST graph").phase).toBe("tdd-confirm");
+  if (graphHistory) {
+    data(await Acceptance.configureAcceptance({ project: fixture.project, runner: { protocol: "ait-test-runner/1",
+      file: ["node", "{file}", "{runId}", "{}", "--continuity-control"], timeoutMs: 60_000,
+      prepare: { [HISTORY_PREPARATION]: ["node", "-e", "process.exitCode = 0"] },
+    } }), "configure the shared graph runner before generating TEST entrypoints");
+  }
   await writeIndexedArtifact(fixture, IMPL_ROOT, IMPL_ARTIFACT, IMPLEMENTATION);
   await writeIndexedArtifact(fixture, IMPL_TEST, INDEXED_UNIT_TARGET, INDEXED_TEST_PROGRAM);
   for (const module of fixture.modules) await writeIndexedArtifact(fixture, module.test, module.artifact, INDEXED_TEST_PROGRAM);
@@ -941,7 +960,7 @@ function useLegacyIndex(project: Protocol.ProjectContext, ledger: Registry.Ledge
 // Adapt an isolated copy of genuine merged results to the historical storage format.
 // Preserve the actual execution and material sources while removing the round binding.
 function replaceArchivedPayload(project: Protocol.ProjectContext, ledger: Registry.LedgerSnapshot<string>, recordId: string,
-  payload: unknown, legacy = true): { payloadHash: string; restore: () => void } {
+  payload: unknown, legacy = true, sourceHashes: Readonly<Record<string, string>> = {}): { payloadHash: string; restore: () => void } {
   const file = archivedRecordFile(project, ledger, recordId), indexFile = path.join(project.cwd, ledger.index.path);
   const recordBytes = fs.readFileSync(file), indexBytes = fs.readFileSync(indexFile);
   const envelope = JSON.parse(recordBytes.toString("utf8")) as {
@@ -953,10 +972,11 @@ function replaceArchivedPayload(project: Protocol.ProjectContext, ledger: Regist
   const payloadHash = digest(payloadBytes);
   envelope.record.payloadBase64 = payloadBytes.toString("base64");
   envelope.record.payloadHash = payloadHash;
-  if (legacy) {
+  if (legacy || Object.keys(sourceHashes).length > 0) {
     const { policyVersion, sources } = envelope.record.manifest;
     envelope.record.manifest = data(Registry.bindSources({ policyVersion,
-      sources: sources.filter(({ id }) => !id.startsWith(ROUND_SOURCE_PREFIX)),
+      sources: sources.filter(({ id }) => !legacy || !id.startsWith(ROUND_SOURCE_PREFIX))
+        .map(source => Object.hasOwn(sourceHashes, source.id) ? { ...source, sha256: sourceHashes[source.id]! } : source),
     }), "bind archived execution sources");
   }
   const updated = Buffer.from(Planning.canonical(envelope) + "\n");
@@ -1240,6 +1260,132 @@ describe("unit_acceptance_results | unit_acceptance_engine", () => {
       expect(invalidated.records.evidence).toHaveLength(confirmationPlan.runs.length);
       expect(invalidated.records.evidence.every(item => item.status === "stale")).toBe(true);
       expect(events(fixture)).toEqual(recordedEvents);
+    });
+  });
+
+  it("selects the confirmed graph round from real run bindings without a local plan", { timeout: 180_000 }, async () => {
+    await withSandbox(async (sandbox) => {
+      const fixture = await makeIndexedFixture(sandbox, true);
+      const { project } = fixture;
+      const localPlan = path.join(project.metaRoot, "acceptance", VERSION, "plan.local.json");
+      expect(fs.existsSync(localPlan)).toBe(false);
+
+      const readFacts = async (purpose: Acceptance.AcceptancePurpose = "version.confirm") => {
+        const snapshot = data(await readMutationSnapshot({ project, version: { kind: "version", id: VERSION },
+          selection: { files: [], chunks: [] } }), "read the graph runner's indexed snapshot");
+        const facts = data(await readIndexedAcceptanceFacts(snapshot.view, purpose), "read indexed graph run results");
+        const plan = facts.currentPlan;
+        if (plan === null) throw new Error("Missing graph run plan " + JSON.stringify(facts.records.check.issues));
+        return { ...facts, currentPlan: plan };
+      };
+      const choose = (facts: Awaited<ReturnType<typeof readFacts>>, purpose: Acceptance.AcceptancePurpose) =>
+        data(selectRound(facts.currentPlan, purpose, facts.records,
+          new Map(facts.runSources.map(({ runId, manifest }) => [runId, manifest])), facts.preparations), "select the graph run round");
+      const initial = await readFacts();
+      const runId = "root_dogfood";
+      const failControl = path.join(project.cwd, "fail-" + runId);
+      fs.writeFileSync(failControl, "fail the first graph confirmation attempt\n");
+      const partial = data(await Acceptance.executeAcceptance({ project, plan: initial.currentPlan,
+        purpose: "version.confirm", facts: initial }), "record real incomplete graph results");
+      expect(partial).toMatchObject({ ran: true, passed: false });
+      const failed = partial.evidence.find(item => item.runId === runId)!;
+      expect(failed).toMatchObject({ status: "failed", exitCode: 7 });
+      fs.unlinkSync(failControl);
+
+      const incomplete = await readFacts();
+      const chosen = choose(incomplete, "version.confirm");
+      const retained = partial.evidence.filter(item => item.status === "passed");
+      expect(retained.map(item => item.runId)).toEqual(["unit_engine", "module_leaf_contract"]);
+      expect(chosen.identity).toEqual(indexedRound(incomplete, failed));
+      expect([...chosen.retained.values()]).toEqual(retained);
+      expect(incomplete.currentPlan.reusableEvidenceIds.sort()).toEqual(retained.map(item => item.id).sort());
+      const preparationReference = chosen.retainedPreparations.get(HISTORY_PREPARATION)!;
+      const preparationRecord = incomplete.records.ledger.records.find(({ id }) => id === preparationReference.recordId)!;
+      expect(preparationReference).toEqual({ name: HISTORY_PREPARATION, recordId: preparationRecord.id,
+        payloadHash: digest(preparationRecord.payload) });
+      const preparation = decodePayload<Acceptance.AcceptancePreparationResult>(preparationRecord);
+      expect(preparation).toMatchObject({ name: HISTORY_PREPARATION, status: "passed", exitCode: 0,
+        roundBinding: { recordId: chosen.identity.roundId }, sourceFingerprint: expect.stringMatching(/^[0-9a-f]{64}$/) });
+      const otherPurpose = choose(await readFacts("acceptance.run"), "acceptance.run");
+      expect(otherPurpose).toMatchObject({ identity: { purpose: "acceptance.run", codeFingerprint: chosen.identity.codeFingerprint },
+        retained: new Map(), retainedPreparations: new Map() });
+      expect(otherPurpose.identity.roundId).not.toBe(chosen.identity.roundId);
+
+      const confirmed = data(await confirmVersion({ project, version: VERSION, accepted: true }), "confirm the graph round");
+      const completed = await readFacts();
+      assertRealEvidence(confirmed.acceptance, completed.currentPlan, retained);
+      expect(completed.records.check).toMatchObject({ passed: true, issues: [] });
+      const final = confirmed.acceptance.evidence.find(item => item.runId === runId)!;
+      expect(final.id).not.toBe(failed.id);
+      expect(final.sourceFingerprint).toBe(failed.sourceFingerprint);
+      expect(indexedRound(completed, final)).toEqual(chosen.identity);
+      const fresh = choose(completed, "version.confirm");
+      expect(fresh.identity.roundId).not.toBe(chosen.identity.roundId);
+      expect(fresh.retained.size + fresh.retainedPreparations.size).toBe(0);
+      const current = data(await Acceptance.readAcceptanceView({ project, version: VERSION }), "read the current graph result view");
+      expect(current).toMatchObject({ mode: "current", plan: { fingerprint: completed.currentPlan.fingerprint },
+        publicPlan: completed.publicPlan, check: { passed: true } });
+      expect(current.evidence).toEqual(expect.arrayContaining(confirmed.acceptance.evidence));
+
+      expect(data(await mergeVersion({ project, version: VERSION, accepted: true, confirmationToken: confirmed.confirmationToken }),
+        "merge the confirmed graph history").merged).toBe(true);
+      expect(fs.existsSync(localPlan)).toBe(false);
+      const archivedInput = { project, version: VERSION, mode: "historical" } as const;
+      const beforeReads = tree(project.metaRoot);
+      const historical = data(await Acceptance.readAcceptanceView(archivedInput), "read graph history without a local plan");
+      expect(historical).toMatchObject({ mode: "historical", version: VERSION, plan: { fingerprint: completed.currentPlan.fingerprint },
+        evidence: confirmed.acceptance.evidence, check: { passed: true, issues: [] } });
+      expect(historical.publicPlan?.runs.find(run => run.id === runId)).toMatchObject({
+        testChunkId: final.target, after: ["module_leaf_contract", "unit_engine"], timeoutMs: 60_000,
+        argv: [expect.stringMatching(/^node(?:\.exe)?$/i), fixture.modules[0]!.artifact, runId, "{}", "--continuity-control"],
+      });
+      const ledger = data(await Registry.readRecords({ project, version: VERSION, kind: "acceptance" }), "read the archived acceptance ledger");
+      expect(ledger.records.map(({ id }) => id)).toContain(failed.id);
+      expect(historical.evidence.map(({ id }) => id)).not.toContain(failed.id);
+      const record = ledger.records.find(({ id }) => id === final.id)!;
+      const payload = decodePayload<LedgerPayload>(record);
+      const command = payload.command!;
+      const selectedSource = completed.runSources.find(source => source.runId === runId)!;
+      expect(final.sourceFingerprint).toBe(completed.currentPlan.runFingerprints.find(entry => entry.runId === runId)?.fingerprint);
+      expect(record.manifest.sources).toContainEqual(expect.objectContaining({ id: "acceptance-run:" + runId, sha256: final.sourceFingerprint }));
+      expect(payload).toMatchObject({ evidence: final, roundBinding: preparation.roundBinding,
+        preparations: [preparationReference], materialFingerprint: selectedSource.materialFingerprint });
+      expect(payload.prerequisites).toEqual(["module_leaf_contract", "unit_engine"].map(prerequisiteRun => {
+        const prerequisite = confirmed.acceptance.evidence.find(item => item.runId === prerequisiteRun)!;
+        const prior = ledger.records.find(({ id }) => id === prerequisite.id)!;
+        return { runId: prerequisiteRun, recordId: prior.id, payloadHash: digest(prior.payload) };
+      }));
+      expect(tree(project.metaRoot)).toEqual(beforeReads);
+
+      const verifyArchivedPayload = async (changed: LedgerPayload, error?: string, bindCommand = false) => {
+        const sourceHashes = bindCommand ? { ["acceptance-command:" + runId]: digest(Planning.canonical(changed.command)) } : {};
+        const { restore } = replaceArchivedPayload(project, ledger, record.id, changed, false, sourceHashes);
+        try {
+          const before = tree(project.metaRoot);
+          const read = await Acceptance.readAcceptanceView(archivedInput);
+          if (error === undefined) expect(data(read, "read equivalent empty command environment")).toEqual(historical);
+          else {
+            failure(read, "SOURCE_INVALID");
+            if (!read.ok) expect(read.error).toContain(error);
+          }
+          expect(tree(project.metaRoot)).toEqual(before);
+        } finally { restore(); }
+      };
+      const mismatchedHash = "f".repeat(64);
+      await verifyArchivedPayload({ ...payload, command: { ...command, env: {} } }, undefined, true);
+      await verifyArchivedPayload({ ...payload, command: { ...command, args: [...command.args, "--other-command"] } }, record.id, true);
+      await verifyArchivedPayload({ ...payload, evidence: { ...final, sourceFingerprint: mismatchedHash } }, record.id);
+      await verifyArchivedPayload({ ...payload, preparations: [{ ...preparationReference, payloadHash: mismatchedHash }] }, HISTORY_PREPARATION);
+      const prerequisite = payload.prerequisites![0]!;
+      await verifyArchivedPayload({ ...payload, prerequisites: [{ ...prerequisite, payloadHash: mismatchedHash }, ...payload.prerequisites!.slice(1)] }, prerequisite.runId);
+
+      const confirmationFile = archivedConfirmation(project, VERSION);
+      const originalConfirmation = fs.readFileSync(confirmationFile);
+      try {
+        replaceArchivedConfirmationEvidence(project, VERSION, failed);
+        failure(await Acceptance.readAcceptanceView(archivedInput), "SOURCE_INVALID");
+      } finally { fs.writeFileSync(confirmationFile, originalConfirmation); }
+      expect(tree(project.metaRoot)).toEqual(beforeReads);
     });
   });
 

@@ -13,6 +13,9 @@ import type * as T from "../src/index.js";
 
 const owned = new Set<string>(), version = "v1.0", prd = "[PRD]-consumer", file = "prd/[PRD]-consumer.md";
 const request = "Maintain and evolve one coherent product requirement";
+const fileRunner: NonNullable<T.AcceptanceSetInput["runner"]> = {
+  protocol: "ait-test-runner/1", file: ["node", "--test", "{file}"], timeoutMs: 30_000,
+};
 const failureRequest = "Explain what happens when the requested output is unavailable.\nKeep the existing behavior for a successful request.";
 const retainedDispatchFixtures = new Set<string>();
 let dispatchTestTimedOut = false;
@@ -605,6 +608,17 @@ describe("unit_api_operations", () => {
     expect(bytes(root)).toEqual(before);
     await expect(executeOperation(root, "version.create", { version: "v2.0", migration: { protocol: "spec-migration/1", baselineFingerprint: "0".repeat(64) } })).rejects.toMatchObject({ code: "ACTIVE_VERSION_EXISTS" });
     expect(bytes(root)).toEqual(before);
+
+    const client = publicClient(root);
+    expect(publicData(await client.governance.getPolicy(), "discover graph TEST execution").capabilities)
+      .toMatchObject({ graph_test_execution: 1 });
+    const registered = publicData(await client.acceptance.set({ runner: fileRunner }), "configure a runner on the empty first version");
+    expect(registered).toMatchObject({ command: null, layered: { version, plan: null, plan_fingerprint: null,
+      required_runs: [], evidence: [], complete: false } });
+    const metaRoot = path.join(root, "project-docs", ".meta");
+    expect(parseYaml(fs.readFileSync(path.join(metaRoot, "config.yaml"), "utf8"))).toMatchObject({ acceptance_runner: fileRunner });
+    expect(fs.existsSync(path.join(metaRoot, "acceptance", version, "plan.local.json"))).toBe(false);
+    expect(publicData(await client.acceptance.show(), "read the first-version runner status")).toEqual(registered);
   }, 120_000);
   it("reads an inherited graph without writes and registers current argv plans through Node and CLI", () => withDispatchRepositories(async ({ fixture: { root }, project, client, git }) => {
     copyOrdinaryProjectFiles(root, [
@@ -650,15 +664,18 @@ describe("unit_api_operations", () => {
     const module = { id: "greeting-cli", testChunkId: "[FSD]-greeting:TEST" };
     const plan: T.AcceptancePlan = { protocol: "spec-evolution/1", version: "current", runs: [unit, module] };
     const planFile = path.join(directory(), "portable acceptance plan.json");
-    const registerViaCli = async (plan: T.AcceptancePlan) => {
-      fs.writeFileSync(planFile, JSON.stringify(plan), "utf8");
+    const setViaCli = async (args: string[]) => {
       const previous = process.cwd();
       process.chdir(root);
       try {
-        return await dispatch(["acceptance", "set", command, "--plan-file", planFile]);
+        return await dispatch(["acceptance", "set", ...args]);
       } finally {
         process.chdir(previous);
       }
+    };
+    const registerViaCli = (plan: T.AcceptancePlan) => {
+      fs.writeFileSync(planFile, JSON.stringify(plan), "utf8");
+      return setViaCli([command, "--plan-file", planFile]);
     };
     const invalidPlans = [
       { plan: { ...plan, version: "v0.1" }, code: "ACCEPTANCE_PLAN_INVALID" },
@@ -690,6 +707,41 @@ describe("unit_api_operations", () => {
     const saved = publicData(await client.acceptance.show(), "read the plan registered through CLI");
     expect(saved).toEqual(cli);
     expect(saved.layered?.plan?.runs[0]).not.toHaveProperty("command");
+    const legacyRuns = [unit, module].map(({ id, testChunkId }) => ({ id, test_chunk: testChunkId, scenario_chunk: null }));
+    expect(saved.layered?.required_runs).toHaveLength(legacyRuns.length);
+    expect(saved.layered?.required_runs).toEqual(expect.arrayContaining(legacyRuns));
+
+    const beforeRunner = bytes(root);
+    const runnerFile = path.join(path.dirname(planFile), "shared runner.json");
+    fs.writeFileSync(runnerFile, JSON.stringify(fileRunner), "utf8");
+    const rejected = { ok: false, code: "USAGE_ERROR", details: { effect: "none" } };
+    for (const input of [{ runner: fileRunner, command }, { runner: fileRunner, plan },
+      { runner: { ...fileRunner, unexpected: true } }]) {
+      expect(await client.acceptance.set(input as unknown as T.AcceptanceSetInput)).toMatchObject(rejected);
+    }
+    const rejectedCli = { ok: false, code: "USAGE_ERROR" };
+    expect(await setViaCli([command, "--runner-file", runnerFile])).toMatchObject(rejectedCli);
+    expect(await setViaCli(["--plan-file", planFile, "--runner-file", runnerFile])).toMatchObject(rejectedCli);
+    expect(bytes(root)).toEqual(beforeRunner);
+
+    const adopted = publicData(await setViaCli(["--runner-file", runnerFile]),
+      "adopt the shared runner on the inherited graph") as unknown as T.AcceptanceConfigResult;
+    const graphRuns = [{ ...legacyRuns[0], file: "tests/main.test.mjs" }, { ...legacyRuns[1], file: "tests/cli.test.mjs" }];
+    expect(adopted.layered?.required_runs).toHaveLength(graphRuns.length);
+    expect(adopted.layered?.required_runs).toEqual(expect.arrayContaining(graphRuns));
+    expect(adopted).toMatchObject({ layered: { version, plan: null, plan_fingerprint: null, complete: false } });
+    expect([...(adopted.layered?.uncovered_runs ?? [])].sort()).toEqual([unit.id, module.id].sort());
+    expect([...(adopted.layered?.uncovered_targets ?? [])].sort()).toEqual([unit.testChunkId, module.testChunkId].sort());
+    const afterRunner = bytes(root);
+    expect(publicData(await client.acceptance.show(), "read the inherited TEST definitions still missing execution")).toEqual(adopted);
+    expect(await client.acceptance.run()).toMatchObject({ ok: false, code: "ACCEPTANCE_PLAN_REQUIRED", details: {
+      effect: "none", issues: expect.arrayContaining(graphRuns.map(({ id, test_chunk, file }) => expect.objectContaining({
+        code: "ACCEPTANCE_RUN_NOT_CONFIGURED", chunk_id: test_chunk,
+        message: expect.stringContaining(`run ${id} (${file})`),
+      }))),
+    } });
+    expect(await client.acceptance.set({ command, plan })).toMatchObject({ ok: false, code: "ACCEPTANCE_PLAN_INVALID", details: { effect: "none" } });
+    expect(bytes(root)).toEqual(afterRunner);
   }), 60_000);
 
   it("delivers model discussion, interface review and generation through the public Node client", async () => {
@@ -914,6 +966,9 @@ describe("unit_api_operations", () => {
     const value = "answer=雪\n";
     const fixtureOwner = "[TDD]-consumer_test_input", fixtureTest = fixtureOwner + ":TEST";
     const fixtureFile = "tdd/" + fixtureOwner + ".md", fixtureRun = "unit_value";
+    const unitRun = "direct_unit", moduleRun = "direct_module";
+    const unitExecution = { select: "file" as const, after: [], prepare: [], timeoutMs: 20_000 };
+    const moduleExecution = { select: "file" as const, timeoutMs: 20_000 };
     const inputFile = "fixtures/consumer_test_input.txt", testFile = "tests/consumer_test_input.unit.mjs";
     const rejectPrepare = (code: string, input: T.DeliveryPrepareInput) =>
       rejectGeneration(root, code, "delivery.prepare", input, () => client.delivery.prepare(input));
@@ -946,7 +1001,16 @@ describe("unit_api_operations", () => {
       }), "write " + id));
     };
     const moduleCoverage: T.TestBinding = { test_chunk: moduleTest, kind: "module", subjects: [responsibility],
-      test_tdd_roots: [], child_tests: [], unit_targets: [], runs: [{ id: "direct_module", scenario_chunk: null }] };
+      test_tdd_roots: [], child_tests: [], unit_targets: [], runs: [{ id: moduleRun, scenario_chunk: null, execution: moduleExecution }] };
+    const invalidCoverage = emptyGraph();
+    invalidCoverage.tests.set.push({ ...moduleCoverage, test_tdd_roots: [tdd],
+      runs: [{ id: moduleRun, scenario_chunk: null, test_tdd_root: tdd, execution: moduleExecution }],
+    } as unknown as T.TestBinding);
+    const beforeMixedCoverage = bytes(root);
+    expect(await client.fsd.create({ id: fsd, parent: prd, file: fsdFile, contextToken: "unused",
+      evolution: { protocol: "spec-evolution/1", kind: "apply", decisions: [], graph: invalidCoverage },
+    })).toMatchObject({ ok: false, code: "USAGE_ERROR", details: { effect: "none" } });
+    expect(bytes(root)).toEqual(beforeMixedCoverage);
     const moduleGraph = emptyGraph();
     moduleGraph.add.push({ src: prd, dst: fsd, rel: "derives" });
     moduleGraph.artifacts.set.push({ owner_chunk: moduleTest, target_file: moduleTarget });
@@ -957,6 +1021,10 @@ describe("unit_api_operations", () => {
       { id: moduleTest, role: "test", title: "TEST module", text: "1. WHEN the module test runs THEN read the delivered file and compare the full UTF-8 bytes." },
     ]);
     const beforeReview = bytes(root);
+    const moduleDiscussion = publicDiscussion(publicData(await client.fsd.create({ id: fsd, parent: prd, file: fsdFile,
+      evolution: { protocol: "spec-evolution/1", kind: "analyze" },
+    }), "read the applied module TEST definition"));
+    expect(moduleDiscussion.evolution.bindings.tests.find(({ test_chunk }) => test_chunk === moduleTest)).toEqual(moduleCoverage);
     const inspection = publicData(await client.version.inspect({ version }), "inspect without review material");
     expect(inspection).toMatchObject({ version, phase: "fsd-creating" });
     expect(inspection).not.toHaveProperty("review_context");
@@ -969,7 +1037,7 @@ describe("unit_api_operations", () => {
     fileGraph.add.push({ src: responsibility, dst: tdd, rel: "details" });
     fileGraph.artifacts.set.push({ owner_chunk: tdd, target_file: valueTarget }, { owner_chunk: unitTest, target_file: unitTarget });
     fileGraph.tests.set.push({ test_chunk: unitTest, kind: "unit", subjects: [tdd], test_tdd_roots: [], child_tests: [], unit_targets: [],
-      runs: [{ id: "direct_unit", scenario_chunk: null }] }, { ...moduleCoverage, unit_targets: [unitTest] });
+      runs: [{ id: unitRun, scenario_chunk: null, execution: unitExecution }] }, { ...moduleCoverage, unit_targets: [unitTest] });
     await write("tdd", tdd, responsibility, tddFile, fileGraph, [
       { id: tdd, role: "root", title: "Unicode file", text: "Write answer=雪 and exactly one LF in UTF-8." },
       { id: unitTest, role: "test", title: "TEST file bytes", text: "1. WHEN the file is present THEN its bytes SHALL equal answer=雪 and one LF." },
@@ -1014,6 +1082,8 @@ describe("unit_api_operations", () => {
       { owner_chunk: fixtureOwner, target_file: inputFile }, { owner_chunk: fixtureTest, target_file: testFile },
     ]));
     const other = publicDiscussion(publicData(await client.tdd.create({ id: tdd, parent: responsibility, file: tddFile, evolution: analyze }), "discuss the independent implementation"));
+    expect(other.evolution.bindings.tests.find(({ test_chunk }) => test_chunk === unitTest)?.runs)
+      .toEqual([{ id: unitRun, scenario_chunk: null, execution: unitExecution }]);
     const evolution = {
       protocol: "spec-evolution/1", kind: "apply", decisions: [],
       graph: { nodes: { set: [], remove: [] }, add: [], remove: [], artifacts: { set: [], remove: [] },
@@ -1044,7 +1114,10 @@ describe("unit_api_operations", () => {
     expect(correctedSpecs.has(fixtureOwner)).toBe(false);
     expect(correctedSpecs.has(fixtureTest)).toBe(false);
     expect(correctedSpecs.get(tdd)?.artifact_binding).toMatchObject({ owner: tdd, target: valueTarget });
-    expect(correctedSpecs.get(moduleTest)?.test_coverage).toMatchObject({ unitTargets: [unitTest] });
+    expect(correctedSpecs.get(moduleTest)?.test_coverage).toMatchObject({ unitTargets: [unitTest],
+      requiredRuns: [{ id: moduleRun, scenario: null, execution: moduleExecution }] });
+    expect(correctedSpecs.get(unitTest)?.test_coverage).toMatchObject({
+      requiredRuns: [{ id: unitRun, scenario: null, execution: unitExecution }] });
     publicData(await client.tdd.confirm(), "confirm the corrected TDD graph");
     expect(fs.readFileSync(path.join(root, inputFile))).toEqual(inputBytes);
     expect(fs.readFileSync(path.join(root, testFile))).toEqual(testBytes);
@@ -1213,7 +1286,6 @@ describe("unit_api_operations", () => {
     expect(fs.existsSync(path.join(root, testFile))).toBe(false);
 
     const probe = publicWorkerProbe(root, [unitTarget, moduleTarget]);
-    const unitRun = "direct_unit", moduleRun = "direct_module";
     const commandFor = (target: string) => `"${process.execPath}" --test "${target}"`;
     const command = commandFor(unitTarget);
     const runs = [
@@ -1290,6 +1362,7 @@ describe("unit_api_operations", () => {
     expect(valid.confirmation).toMatchObject({ state: "valid", planned_operations: confirmed.planned_operations,
       plan_fingerprint: confirmed.plan_fingerprint });
     expect(valid.acceptance?.evidence).toEqual(layered.evidence);
+    expect(valid.acceptance?.required_runs).toEqual(layered.required_runs);
     expect(confirmed.code_result).toBe(valid.bindings.code_result);
     const confirmationPath = path.join(project.metaRoot, "spec-confirmations", version + ".json");
     const confirmationBytes = fs.readFileSync(confirmationPath);
@@ -1315,6 +1388,93 @@ describe("unit_api_operations", () => {
     expect(activeConfirmation.confirmation).toEqual(valid.confirmation);
     expect(activeConfirmation.bindings).toEqual(valid.bindings);
     expect(fs.readFileSync(confirmationPath)).toEqual(confirmationBytes);
+
+    const oldPlanPath = path.join(project.metaRoot, "acceptance", version, "plan.local.json");
+    const oldPlanBytes = fs.readFileSync(oldPlanPath);
+    const graphRuns = [
+      { id: unitRun, test_chunk: unitTest, scenario_chunk: null, file: unitTarget, execution: unitExecution },
+      { id: moduleRun, test_chunk: moduleTest, scenario_chunk: null, file: moduleTarget, execution: moduleExecution },
+    ];
+    const assertGraphScope = (scope: T.AcceptanceStatus | undefined): void => {
+      expect(scope?.required_runs).toHaveLength(graphRuns.length);
+      expect(scope?.required_runs).toEqual(expect.arrayContaining(graphRuns));
+      expect([...(scope?.required_targets ?? [])].sort()).toEqual([unitTest, moduleTest].sort());
+    };
+    const executionsBeforeRunner = recordedRuns();
+    const runnerSet = await probe("acceptance.set", () => client.acceptance.set({ runner: fileRunner }));
+    expect(runnerSet.events).toEqual([{ kind: "worker-started" }]);
+    const graphConfiguration = publicData(runnerSet.result, "configure the shared runner for the real TEST bindings");
+    assertGraphScope(graphConfiguration.layered);
+    const graphPlan = graphConfiguration.layered?.plan;
+    expect(graphConfiguration.layered).toMatchObject({ version, complete: false,
+      plan_fingerprint: expect.stringMatching(/^[a-f0-9]{64}$/) });
+    expect(graphConfiguration.layered?.plan_fingerprint).not.toBe(configured.plan_fingerprint);
+    for (const prior of layered.evidence) {
+      expect(graphConfiguration.layered?.evidence.find(({ evidence_id }) => evidence_id === prior.evidence_id))
+        .toMatchObject({ status: "stale" });
+    }
+    expect(graphPlan).toEqual({ protocol: "spec-evolution/1", version, runs: [
+      { id: unitRun, testChunkId: unitTest, argv: ["node", "--test", unitTarget], after: [], timeoutMs: unitExecution.timeoutMs },
+      { id: moduleRun, testChunkId: moduleTest, argv: ["node", "--test", moduleTarget], after: [unitRun], timeoutMs: moduleExecution.timeoutMs },
+    ] });
+    expect(fs.readFileSync(oldPlanPath)).toEqual(oldPlanBytes);
+    const readyForRunner = bytes(root);
+    expect(publicData(await client.version.status({ version }), "read the current version's graph format"))
+      .toMatchObject({ version, graph_schema: "ait-specgraph/2" });
+    expect(publicData(await client.acceptance.show(), "read the graph-runner configuration")).toEqual(graphConfiguration);
+    assertGraphScope(publicData(await client.version.inspect({ version }), "inspect the graph-runner TEST bindings").acceptance);
+    expect(bytes(root)).toEqual(readyForRunner);
+    expect(recordedRuns()).toEqual(executionsBeforeRunner);
+
+    expect(await client.acceptance.run()).toMatchObject({ ok: false, code: "ACCEPTANCE_PLAN_INVALID", details: {
+      effect: "none", issues: expect.arrayContaining(graphRuns.map(({ test_chunk, file }) => expect.objectContaining({
+        code: "GENERATION_SPEC_CHANGED", chunk_id: test_chunk, file,
+      }))),
+    } });
+    expect(bytes(root)).toEqual(readyForRunner);
+    expect(recordedRuns()).toEqual(executionsBeforeRunner);
+
+    // The shared runner changes the entrypoint evidence for each TEST owner.
+    for (const { test_chunk, file } of graphRuns) {
+      const target = fs.readFileSync(path.join(root, file));
+      const delivery = publicData(await client.delivery.prepare({ version, ownerChunkId: test_chunk }), "prepare " + test_chunk + " for the configured runner");
+      expect(delivery).toMatchObject({ version, owner_chunk_id: test_chunk, target_file: file, target_state: "loaded" });
+      const receipt = publicData(await client.generation.registerReceipt({ generationToken: delivery.generation_token }), "sign off " + test_chunk + " under the configured runner");
+      expect(receipt).toMatchObject({ version, owner_chunk_id: test_chunk, target_file: file, artifact_sha256: createHash("sha256").update(target).digest("hex") });
+      expect(fs.readFileSync(path.join(root, file))).toEqual(target);
+    }
+    expect(publicData(await client.generation.verifyReceipts({ version }), "verify the TEST entrypoint receipts"))
+      .toMatchObject({ passed: true, findings: [] });
+    expect(recordedRuns()).toEqual(executionsBeforeRunner);
+    expect(fs.readFileSync(oldPlanPath)).toEqual(oldPlanBytes);
+
+    const independent = publicData(await client.acceptance.run(), "run the graph TESTs independently");
+    expect(independent).toMatchObject({ ran: true, passed: true, exitCode: 0,
+      layered: { complete: true, uncovered_runs: [], uncovered_targets: [], plan: graphPlan } });
+    assertGraphScope(independent.layered);
+    expect(recordedRuns()).toEqual([...executionsBeforeRunner, unitRun, moduleRun]);
+    const graphObservation = await probe("version.confirm", () => client.version.confirm({ version }));
+    const graphConfirmed = publicData(graphObservation.result, "confirm the actual graph-runner executions");
+    const firstGraphStart = graphObservation.events.findIndex(({ kind }) => kind === "test-started");
+    expect(firstGraphStart).toBeGreaterThan(0);
+    expect(graphObservation.events.slice(0, firstGraphStart)).toEqual([{ kind: "worker-started" }]);
+    expect(graphObservation.events.filter(({ kind }) => kind === "test-started")).toHaveLength(graphRuns.length);
+    expect(recordedRuns()).toEqual([...executionsBeforeRunner, unitRun, moduleRun, unitRun, moduleRun]);
+    expect(graphConfirmed).toMatchObject({ version, passed: true, generation_receipts: generation, acceptance: {
+      ran: true, passed: true, exitCode: 0, layered: { complete: true, uncovered_runs: [], uncovered_targets: [], plan: graphPlan,
+        plan_fingerprint: graphConfiguration.layered?.plan_fingerprint },
+    } });
+    const graphAcceptance = graphConfirmed.acceptance.layered!;
+    assertGraphScope(graphAcceptance);
+    const independentIds = new Set(independent.layered?.evidence.map(({ evidence_id }) => evidence_id));
+    expect(graphAcceptance.evidence.every(({ evidence_id }) => !independentIds.has(evidence_id))).toBe(true);
+    expect(graphAcceptance.evidence.map(({ run_id, test_chunk, status, exit_code }) => ({ run_id, test_chunk, status, exit_code })))
+      .toEqual(graphRuns.map(({ id, test_chunk }) => ({ run_id: id, test_chunk, status: "passed", exit_code: 0 })));
+    const validGraphConfirmation = publicData(await client.version.inspect({ version }), "inspect the confirmed graph-runner evidence");
+    expect(validGraphConfirmation.confirmation).toMatchObject({ state: "valid", plan_fingerprint: graphConfirmed.plan_fingerprint });
+    expect(validGraphConfirmation.acceptance?.evidence).toEqual(expect.arrayContaining(graphAcceptance.evidence));
+    assertGraphScope(validGraphConfirmation.acceptance);
+    expect(fs.readFileSync(oldPlanPath)).toEqual(oldPlanBytes);
     const executionsAtMerge = recordedRuns();
     const observedMerge = await probe("version.merge", () => client.version.merge({ version }));
     const merged = publicData(observedMerge.result, "merge the direct TEST baseline");
@@ -1324,7 +1484,7 @@ describe("unit_api_operations", () => {
     const docsRepo = path.dirname(project.docsRoot), docsCommit = git(docsRepo, ["rev-parse", "HEAD"]);
     expect(git(docsRepo, ["rev-parse", "refs/tags/" + version + "^{commit}"])).toBe(docsCommit);
     const meta = VersionMetaSchema.parse(parseYaml(git(docsRepo, ["show", docsCommit + ":.meta/versions/" + version + ".yaml"])));
-    const codeCommit = activeConfirmation.bindings.code_result;
+    const codeCommit = validGraphConfirmation.bindings.code_result;
     expect(codeCommit).toMatch(/^[a-f0-9]{40}$/);
     expect(git(root, ["rev-parse", "HEAD"])).toBe(codeCommit);
     expect(meta).toMatchObject({ version, phase: "merged", code_result: codeCommit,
@@ -1335,7 +1495,9 @@ describe("unit_api_operations", () => {
     const afterMerge = bytes(root);
     const historical = publicData(await client.version.inspect({ version }), "read merged confirmation history");
     expect(historical.phase).toBe("merged");
-    expect(historical.acceptance?.evidence).toEqual(expect.arrayContaining(layered.evidence));
+    assertGraphScope(historical.acceptance);
+    expect(historical.acceptance).toMatchObject({ complete: true, uncovered_runs: [], uncovered_targets: [] });
+    expect(historical.acceptance?.evidence).toEqual(expect.arrayContaining(graphAcceptance.evidence));
     expect(bytes(root)).toEqual(afterMerge);
   }), 600_000);
 

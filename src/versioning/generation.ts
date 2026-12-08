@@ -113,6 +113,31 @@ interface MigrationReuseReplacement {
   manifest: Evidence.Manifest;
 }
 
+function isTestArtifact(artifact: Specs.ArtifactResolution): boolean {
+  return artifact.ownerKind === "fsd-test" || artifact.ownerKind === "tdd-test";
+}
+
+function sameMigrationReuseDesign(artifact: Specs.ArtifactResolution, reused: Evidence.Manifest,
+  delivered: Evidence.Manifest): Protocol.Result<boolean> {
+  if (!isTestArtifact(artifact)) return success(canonical(reused) === canonical(delivered));
+  // Reuse evidence also describes the entrypoints observed in the original bytes.
+  const sources = reused.sources.filter((entry) => !(entry.kind === "graph" && entry.view === "current" &&
+    entry.projection === "record" && (entry.id === "generation-test-entrypoints" || entry.id === "generation-test-cases")));
+  const design = Evidence.bindSources({ policyVersion: reused.policyVersion, sources });
+  if (!design.ok) return design;
+  const freshness = Evidence.compareSources({ stored: design.data, current: delivered });
+  return freshness.ok ? success(freshness.data.status === "fresh") : freshness;
+}
+
+function testGenerationFailure(result: Protocol.Failure, artifact: Specs.ArtifactResolution): Protocol.Failure {
+  const details: NonNullable<Protocol.Failure["details"]> = result.details ?? { effect: "none", retryable: false, issues: [] };
+  const issues: Protocol.Issue[] = details.issues.length === 0
+    ? [{ code: result.code, message: result.error, severity: "block" }] : details.issues;
+  return { ...result, details: { ...details, issues: issues.map((issue) => ({
+    ...issue, file: issue.file ?? artifact.target, chunk: issue.chunk ?? artifact.owner,
+  })) } };
+}
+
 function success<T>(data: T): Protocol.Result<T> {
   return { ok: true, data };
 }
@@ -1340,13 +1365,19 @@ async function ensureMigrationActionAllowed(
         !sameVersion(delivery.version, source.mutation.semantic.version) ||
         delivery.beforeArtifactSha256 !== reuse.beforeSha256 || activeReuses.length !== 0 ||
         activeReceipts.length !== 0 || deliveryEvidence === undefined ||
-        canonical(deliveryEvidence.manifest) !== canonical(evidence.manifest) ||
         (binding !== undefined && (binding.deliveryId !== delivery.id || binding.tdd !== delivery.tdd ||
           binding.owner !== delivery.owner || binding.ownerFile !== delivery.ownerFile ||
           binding.target !== target || binding.artifactAction !== "write" ||
           !sameVersion(binding.version, delivery.version)))) {
       return failure("GENERATION_INVALID", `inactive reuse has no matching current write delivery: ${target}`, {
         file: target,
+      });
+    }
+    const sameDesign = sameMigrationReuseDesign(source.artifact, evidence.manifest, deliveryEvidence.manifest);
+    if (!sameDesign.ok) return sameDesign;
+    if (!sameDesign.data) {
+      return failure("GENERATION_INVALID", `inactive reuse has no matching current write delivery: ${target}`, {
+        file: target, chunk: source.artifact.owner,
       });
     }
   }
@@ -1845,16 +1876,21 @@ export async function prepareGeneration(input: PrepareGenerationInput): Protocol
       ...(before === undefined ? {} : { before }),
       ...(selectedSources === undefined ? {} : { selectedSources }),
     }) : await planSelectedGeneration(source.data, artifact, output, contentMode, artifactAction);
-    if (!prepared.ok) return prepared;
+    const testWrite = artifactAction === "write" && isTestArtifact(source.data.artifact);
+    if (!prepared.ok) return testWrite ? testGenerationFailure(prepared, source.data.artifact) : prepared;
     if (correction !== undefined && (prepared.data.registration.restore.sha256 !== correction.testSha256 ||
         prepared.data.registration.record.beforeArtifactSha256 !== correction.testSha256)) {
       return failure("STALE_INPUT", "The stored TEST original differs from the approved correction bytes", { file: correction.testFile });
     }
-    if (allowed.data !== null &&
-        canonical(prepared.data.registration.evidenceRecord.manifest) !== canonical(allowed.data.manifest)) {
-      return failure("STALE_INPUT", "current generation design differs from its verified reuse", {
-        file: source.data.artifact.target,
-      });
+    if (allowed.data !== null) {
+      const sameDesign = sameMigrationReuseDesign(source.data.artifact, allowed.data.manifest,
+        prepared.data.registration.evidenceRecord.manifest);
+      if (!sameDesign.ok) return sameDesign;
+      if (!sameDesign.data) {
+        return failure("STALE_INPUT", "current generation design differs from its verified reuse", {
+          file: source.data.artifact.target, chunk: source.data.artifact.owner,
+        });
+      }
     }
     if (selection.tdd !== undefined && prepared.data.registration.record.tdd !== selection.tdd) {
       return failure("SOURCE_INVALID", "Delivery does not identify the selected TDD root", { file: selection.tdd });
@@ -2352,7 +2388,9 @@ async function completeReceipt(input: GenerationReceiptInput, allowRepeat: boole
     if (!sameVersion(mutation.semantic.version, version) || artifact.target !== binding.target || artifact.tdd !== tdd ||
         (owner !== undefined && (artifact.owner !== owner || sourceOwnerFile !== ownerFile)) ||
         !sameRetirementSource(source.data.retirementSource, binding.retirementSource)) {
-      return failure("STALE_INPUT", "generationToken scope no longer matches the lifecycle source");
+      return failure("STALE_INPUT", "generationToken scope no longer matches the lifecycle source", {
+        file: binding.target, chunk: owner ?? artifact.owner, field: "generationToken",
+      });
     }
     const design = before ?? mutation.semantic;
     const file = artifact.ownerFile ?? artifact.tdd;
@@ -2377,7 +2415,7 @@ async function completeReceipt(input: GenerationReceiptInput, allowRepeat: boole
     };
     const { selected: selectedView, selectedSources, prdChanges } = source.data;
     if (selectedView !== undefined && (selectedSources === undefined || prdChanges === undefined)) {
-      return failure("SOURCE_MISSING", "Generation receipt has no selected source material");
+      return failure("SOURCE_MISSING", "Generation receipt has no selected source material", { file: chunk.file, chunk: chunk.id });
     }
     if (testInputCorrection !== undefined) {
       const retained = await verifyCorrectionBytes(project.data, testInputCorrection.inputFile, testInputCorrection.inputSha256);
@@ -2390,7 +2428,8 @@ async function completeReceipt(input: GenerationReceiptInput, allowRepeat: boole
         selected: selectedView, selectedSources, prdChanges, ...(before === undefined ? {} : { before }),
         ...(correctionBefore === undefined ? {} : { correctionBefore }),
       });
-    if (!observed.ok) return observed;
+    const testWrite = artifactAction === "write" && graphSchema === "ait-specgraph/2" && !root;
+    if (!observed.ok) return testWrite ? testGenerationFailure(observed, artifact) : observed;
     const observation = observed.data;
     const allowed = await ensureMigrationActionAllowed(source.data, artifactAction, observation);
     if (!allowed.ok) return allowed;
@@ -2398,7 +2437,7 @@ async function completeReceipt(input: GenerationReceiptInput, allowRepeat: boole
     if (!migration.ok) return migration;
     const planned = await planObservedGenerationResult({ observation, changedFiles, artifactAction, allowRepeat,
       ...(before === undefined ? {} : { before }) });
-    if (!planned.ok) return planned;
+    if (!planned.ok) return testWrite ? testGenerationFailure(planned, artifact) : planned;
     const receipt = planned.data.mode === "repeated" ? planned.data.receipt : planned.data.prepared.receipt;
     if (testInputCorrection !== undefined && (receipt.artifactAction !== "delete" ||
         receipt.beforeArtifactSha256 !== testInputCorrection.testSha256)) {
@@ -2406,7 +2445,8 @@ async function completeReceipt(input: GenerationReceiptInput, allowRepeat: boole
     }
     if (planned.data.mode === "repeated") return success({ ...identity, receipt, repeated: true });
     const { prepared } = planned.data;
-    if (allowed.data !== null && canonical(prepared.evidenceRecord.manifest) !== canonical(allowed.data.manifest)) {
+    // For a TEST, the delivery has already matched the reuse design. The planner binds the new file's entrypoints.
+    if (allowed.data !== null && !testWrite && canonical(prepared.evidenceRecord.manifest) !== canonical(allowed.data.manifest)) {
       return failure("STALE_INPUT", "generation receipt no longer matches its verified reuse design", { file: binding.target });
     }
     const bookkeeping = await migrationReceiptWrites({ source: source.data, binding, prepared,

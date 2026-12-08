@@ -4572,6 +4572,70 @@ describe("module_specgraph_model_doc_model_tests | direct TEST owners", () => {
     expect(before).toEqual(original);
   });
 
+  it("round-trips graph-owned run selections and rejects a batch that closes a structural prerequisite cycle", async ({ onTestFinished }) => {
+    const cwd = mkdtempSync(join(tmpdir(), "ait-doc-model-run-graph-"));
+    onTestFinished(() => rmSync(cwd, { recursive: true, force: true }));
+    const project = { cwd, docsRoot: join(cwd, "project-docs", "docs"), metaRoot: join(cwd, "project-docs", ".meta") };
+    const version = { kind: "version", id: "v0.1" } as const;
+    const snapshot = makeDirectGraphSnapshot(makeCompleteSnapshot(project, version));
+    const before = makeMaterializedMutation(snapshot);
+    seedStorage(cwd, before.storage);
+    mkdirSync(project.docsRoot, { recursive: true });
+    const versions = join(project.metaRoot, "versions");
+    mkdirSync(versions, { recursive: true });
+    writeFileSync(join(versions, `${version.id}.yaml`), dumpModel({ version: version.id, created_at: ISO, phase: "tdd-creating" }), "utf8");
+
+    const parentTest = "[FSD]-product:TEST";
+    const storageTest = "[FSD]-product-storage:TEST";
+    const afterStorage = { test: storageTest, run: "module_storage" };
+    const modelExecution = { select: { group: "model coverage" }, after: [afterStorage] };
+    const validation = validationFor(snapshot, "tdd");
+    const graph = emptyGraphDelta();
+    graph.testCoverage.set = snapshot.testCoverage.map((coverage) => ({
+      ...coverage,
+      requiredRuns: coverage.requiredRuns.map((run) => ({
+        ...run, execution: coverage.test === MODEL_MODULE_TEST ? modelExecution : { select: "file" },
+      })),
+    }));
+    const accepted = expectOk(proposeSpecChange({ before, validation, changes: { decisions: [], graph } }), "propose run selections");
+    expect(accepted.report).toMatchObject({ passed: true, issues: [] });
+    expectOk(await commitWriteSet({ writeSet: accepted.writes }), "persist run selections in the graph");
+    const saved = expectOk(await readSpecSnapshot({ project, version }), "read graph with run selections");
+    const parentScope = expectOk(readTestScope({ snapshot: saved, target: parentTest }), "query the whole-file run");
+    expect(parentScope).toMatchObject({ pending: [], targets: [{
+      id: parentTest, targetFile: "tests/product.test.ts", childTests: [MODEL_MODULE_TEST, storageTest],
+      requiredRuns: [{ id: "module_product", scenario: parentTest, execution: { select: "file" } }],
+    }] });
+    const modelScope = expectOk(readTestScope({ snapshot: saved, target: MODEL_MODULE_TEST }), "query the grouped run");
+    expect(modelScope).toMatchObject({ pending: [], targets: [{
+      id: MODEL_MODULE_TEST, targetFile: "tests/model.test.ts", unitTargets: [MODEL_TEST],
+      requiredRuns: [{ id: "module_model", scenario: MODEL_MODULE_TEST, execution: modelExecution }],
+    }] });
+
+    // The parent already waits for the model. The reverse explicit prerequisite closes that cycle.
+    const cycle = emptyGraphDelta();
+    const parentCoverage = saved.testCoverage.find(({ test }) => test === parentTest)!;
+    const modelCoverage = saved.testCoverage.find(({ test }) => test === MODEL_MODULE_TEST)!;
+    cycle.testCoverage.set = [
+      { ...parentCoverage, requiredRuns: parentCoverage.requiredRuns.map((run) => ({
+        ...run, execution: { select: { group: "product coverage" } },
+      })) },
+      { ...modelCoverage, requiredRuns: modelCoverage.requiredRuns.map((run) => ({
+        ...run, execution: { ...modelExecution, after: [afterStorage, { test: parentTest, run: "module_product" }] },
+      })) },
+    ];
+    const rejected = expectOk(proposeSpecChange({ before: accepted.after, validation, changes: { decisions: [], graph: cycle } }),
+      "reject the cycle together with the proposed whole-file to group change");
+    expect(rejected.report.passed).toBe(false);
+    const issue = rejected.report.issues.find(({ code }) => code === "DEPENDENCY_CYCLE");
+    expect(issue).toMatchObject({ severity: "block", field: "requiredRuns.execution.after" });
+    expect(issue?.message).toContain(`${parentTest}/module_product`);
+    expect(issue?.message).toContain(`${MODEL_MODULE_TEST}/module_model`);
+    expect(rejected.writes.changes).toEqual([]);
+    expect(rejected.history).toEqual(accepted.history);
+    expect(expectOk(await readSpecSnapshot({ project, version }), "read the graph after rejecting the batch")).toEqual(saved);
+  });
+
   it.each([
     { src: "[FSD]-product-model:worker", dst: "[TDD]-missing", rel: "details" },
     { src: "[PRD]-product", dst: "[FSD]-product-model", rel: "derives" },

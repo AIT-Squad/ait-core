@@ -13,17 +13,18 @@ import type * as Protocol from "../protocol/types.js";
 import { readActiveVersionIdentity, readSpecSnapshot, readVersionIdentity } from "../specgraph/snapshot.js";
 import { readFinalAcceptanceSources, readVersionHeader } from "../versioning/version-manager.js";
 import {
-  HASH, POLICY, REUSE_REASON, VERSION,
-  automaticPrerequisites, basePath, bindPlanConfiguration, buildRunManifests, canonical, caught,
+  GRAPH_RUNNER_SOURCE, HASH, POLICY, REUSE_REASON, VERSION,
+  acceptanceRunGraphFingerprint, automaticPrerequisites, basePath, bindPlanConfiguration, buildRunManifests, canonical, caught,
   collectSources, commandSchema, configurationFromObservation, configurationSources, evidenceCheck,
   fail, graphSources, hashSchema, historicalCommandPaths, idSchema, inputObject, issue, latestEvidence,
   matchesGenerationArtifact, materialFingerprints, parse, parsedPlan, planFromIndexedObservation, planFromObservation,
-  planningScope, projectCheck, readPlanningConfiguration, readStoredPlan, runMaterial, runTestSource,
+  planningScope, projectCheck, readAcceptanceMetadata, readPlanningConfiguration, readPlanningGraph, readStoredPlan, runMaterial, runTestSource,
   same, scopeOf, sha, sorted, sourceIdentity, strictJson, success, tddReopenOnlyIds, textSchema, usesWindowsPaths,
   type Command, type Configuration, type Evidence, type ExecutionSources, type IndexedRunSource,
-  type NormalizedPublicAcceptancePlan, type Plan, type RunGraphSources, type StoredPlan, type TestRun,
+  type NormalizedPublicAcceptancePlan, type Plan, type PlannedPreparation, type RunGraphSources, type StoredPlan, type TestRun,
 } from "./acceptance-planning.js";
-import type { AcceptancePrerequisiteReference, AcceptanceRecordReference, AcceptanceRoundBinding } from "./acceptance.js";
+import { preparationFingerprint, type AcceptancePreparationReference, type AcceptancePreparationResult,
+  type AcceptancePrerequisiteReference, type AcceptanceRecordReference, type AcceptanceRoundBinding } from "./acceptance.js";
 import * as Registry from "./registry.js";
 
 export interface Records { evidence: Evidence[]; check: Protocol.CheckReport;
@@ -39,6 +40,7 @@ export interface CurrentAcceptanceFacts {
 export type IndexedAcceptanceFacts = Omit<CurrentAcceptanceFacts, "snapshot"> & {
   view: IndexedView;
   runSources: readonly IndexedRunSource[];
+  preparations: readonly PlannedPreparation[];
 };
 
 export interface AcceptanceView {
@@ -54,7 +56,8 @@ export interface RoundIdentity { roundId: string; purpose: AcceptancePurpose; co
 export interface LedgerPayload { schema: "ait-acceptance-result/1"; evidence: Evidence;
   command?: Command; logSha256?: string | null; materialFingerprint?: string; legacyAttempt?: number;
   roundId?: string; purpose?: AcceptancePurpose; codeFingerprint?: Protocol.Sha256;
-  roundBinding?: AcceptanceRecordReference; prerequisites?: AcceptancePrerequisiteReference[]; }
+  roundBinding?: AcceptanceRecordReference; prerequisites?: AcceptancePrerequisiteReference[];
+  preparations?: AcceptancePreparationReference[]; }
 
 interface RoundExecution {
   round: RoundIdentity;
@@ -71,6 +74,7 @@ interface ReferencePayload { schema: "acceptance-reference/1"; source: RecordPoi
 interface RawRecords { evidence: Evidence[]; ledger: Registry.LedgerSnapshot<Protocol.VersionId>;
   payloads: Map<string, LedgerPayload>; references: Map<string, ReferencePayload>;
   bindings: Map<string, AcceptanceRoundBinding>;
+  preparations: Map<string, AcceptancePreparationResult>;
   inherited: NonNullable<Records["inherited"]>; }
 
 interface ResolvedResult { original: Registry.Record<Protocol.VersionId>; payload: LedgerPayload; }
@@ -87,11 +91,15 @@ const roundBindingSchema = z.lazy(() => z.object({ schema: z.literal("ait-accept
   roundId: idSchema, purpose: z.enum(["acceptance.run", "version.confirm"]), codeFingerprint: hashSchema,
   planId: textSchema, planFingerprint: hashSchema, sourceRevision: hashSchema, configurationFingerprint: hashSchema,
   artifacts: z.array(z.object({ path: textSchema, sha256: hashSchema }).strict()) }).strict());
-const compactReferencesSchema = z.lazy(() => {
-  const recordReferenceSchema = z.object({ recordId: idSchema, payloadHash: hashSchema }).strict();
-  const prerequisiteSchema = recordReferenceSchema.extend({ runId: textSchema });
-  return z.object({ roundBinding: recordReferenceSchema, prerequisites: z.array(prerequisiteSchema) }).strict();
-});
+const recordReferenceSchema = z.lazy(() => z.object({ recordId: idSchema, payloadHash: hashSchema }).strict());
+const compactReferencesSchema = z.lazy(() => z.object({ roundBinding: recordReferenceSchema,
+  prerequisites: z.array(z.object({ recordId: idSchema, payloadHash: hashSchema, runId: textSchema }).strict()),
+  preparations: z.array(z.object({ recordId: idSchema, payloadHash: hashSchema, name: textSchema }).strict()).optional(),
+}).strict());
+const preparationResultSchema = z.lazy(() => z.object({ schema: z.literal("ait-acceptance-preparation/1"), name: textSchema,
+  command: commandSchema, sourceFingerprint: hashSchema, roundBinding: recordReferenceSchema,
+  status: z.enum(["passed", "failed", "not-run"]), startedAt: z.string().datetime().nullable(), finishedAt: z.string().datetime().nullable(),
+  exitCode: z.number().int().nullable(), signal: textSchema.nullable(), reason: textSchema.nullable() }).strict());
 
 const ROUND_SOURCE_PREFIX = "acceptance-round:";
 
@@ -214,6 +222,10 @@ function boundSource(record: Registry.Record, kind: Registry.SourceEntry["kind"]
   return source?.sha256 ?? null;
 }
 
+function isGraphRunnerResult(record: Registry.Record): boolean {
+  return boundSource(record, "policy", GRAPH_RUNNER_SOURCE) === sha("ait-test-runner/1");
+}
+
 function recordedSource(record: Registry.Record, id: string, hash: string): boolean {
   return boundSource(record, "command", id) === hash;
 }
@@ -242,12 +254,31 @@ function decodeRoundBinding(record: Registry.Record, value: unknown, project: Pr
   return success(binding);
 }
 
+function decodePreparation(record: Registry.Record, value: unknown): Protocol.Result<AcceptancePreparationResult> {
+  const checked = parse<AcceptancePreparationResult>(preparationResultSchema, value, "acceptance preparation");
+  if (!checked.ok) return fail("SOURCE_INVALID", `Acceptance preparation ${record.id} has an invalid payload`);
+  const { data } = checked;
+  const round = roundIdentityFromManifest(record);
+  if (!round.ok) return round;
+  const { name, command, sourceFingerprint, status, startedAt, finishedAt, exitCode, signal, reason } = data;
+  if (round.data?.roundId !== data.roundBinding.recordId || !historicalCommandPaths(command) || command.env !== undefined ||
+      sourceFingerprint !== preparationFingerprint(data) || record.manifest.policyVersion !== "spec-evolution/1" ||
+      record.manifest.sources.length !== 2 || !recordedSource(record, `acceptance-preparation:${name}`, sourceFingerprint) ||
+      finishedAt !== null && finishedAt !== record.recordedAt || startedAt !== null && finishedAt !== null && startedAt > finishedAt ||
+      status === "passed" && (startedAt === null || finishedAt === null || exitCode !== 0 || signal !== null || reason !== null) ||
+      status === "not-run" && (startedAt !== null || finishedAt !== null || exitCode !== null || signal !== null) ||
+      status !== "passed" && reason === null)
+    return fail("SOURCE_INVALID", `Acceptance preparation ${record.id} (${name}) has inconsistent execution sources`);
+  return success(data);
+}
+
 function decodeLedger(ledger: Registry.LedgerSnapshot): Protocol.Result<RawRecords> {
   const evidence: Evidence[] = [];
   const payloads = new Map<string, LedgerPayload>();
   const references = new Map<string, ReferencePayload>();
   const rounds = new Map<string, RoundIdentity>();
   const bindings = new Map<string, AcceptanceRoundBinding>();
+  const preparations = new Map<string, AcceptancePreparationResult>();
   const active = new Set(ledger.activeIds);
   for (const record of [...ledger.records].sort(recordOrder)) {
     if (record.schema !== "acceptance/1") return fail("SOURCE_INVALID", `Acceptance record ${record.id} has an invalid schema`);
@@ -260,6 +291,12 @@ function decodeLedger(ledger: Registry.LedgerSnapshot): Protocol.Result<RawRecor
       bindings.set(record.id, binding.data);
       continue;
     }
+    if (value !== null && typeof value === "object" && (value as { schema?: unknown }).schema === "ait-acceptance-preparation/1") {
+      const preparation = decodePreparation(record, value);
+      if (!preparation.ok) return preparation;
+      preparations.set(record.id, preparation.data);
+      continue;
+    }
     if (value !== null && typeof value === "object" && (value as { schema?: unknown }).schema === "acceptance-reference/1") {
       const pointer = z.object({ version: z.string().regex(VERSION), recordId: idSchema, payloadHash: hashSchema }).strict();
       const checked = parse<ReferencePayload>(z.object({ schema: z.literal("acceptance-reference/1"), source: pointer, original: pointer,
@@ -268,7 +305,7 @@ function decodeLedger(ledger: Registry.LedgerSnapshot): Protocol.Result<RawRecor
       references.set(record.id, checked.data); continue;
     }
     if (!inputObject(value, ["schema", "evidence", "command", "logSha256", "materialFingerprint", "executionId", "operationId",
-      "roundId", "purpose", "codeFingerprint", "roundBinding", "prerequisites"], ["schema", "evidence"]) ||
+      "roundId", "purpose", "codeFingerprint", "roundBinding", "prerequisites", "preparations"], ["schema", "evidence"]) ||
         value.schema !== "ait-acceptance-result/1" || value.logSha256 !== undefined && value.logSha256 !== null &&
         (typeof value.logSha256 !== "string" || !HASH.test(value.logSha256)))
       return fail("SOURCE_INVALID", `Acceptance record ${record.id} has an invalid result payload`);
@@ -294,19 +331,23 @@ function decodeLedger(ledger: Registry.LedgerSnapshot): Protocol.Result<RawRecor
     }
     const round = roundIdentityForRecord(record, value);
     if (!round.ok) return round;
-    const compact = Object.hasOwn(value, "roundBinding") || Object.hasOwn(value, "prerequisites");
-    let direct: Pick<LedgerPayload, "roundBinding" | "prerequisites"> = {};
+    const compact = Object.hasOwn(value, "roundBinding") || Object.hasOwn(value, "prerequisites") || Object.hasOwn(value, "preparations");
+    let direct: Pick<LedgerPayload, "roundBinding" | "prerequisites" | "preparations"> = {};
     if (compact) {
-      const parsed = compactReferencesSchema.safeParse({ roundBinding: value.roundBinding, prerequisites: value.prerequisites });
+      const parsed = compactReferencesSchema.safeParse({ roundBinding: value.roundBinding, prerequisites: value.prerequisites,
+        ...(value.preparations === undefined ? {} : { preparations: value.preparations }) });
+      const graphRunner = isGraphRunnerResult(record);
       if (!parsed.success || round.data === null || value.roundId !== undefined || value.purpose !== undefined ||
           value.codeFingerprint !== undefined || checked.data.status === "stale" ||
           !checked.data.planId.startsWith("ap-") || !HASH.test(checked.data.planId.slice(3)) ||
           parsed.data.roundBinding.recordId !== round.data.roundId || record.manifest.policyVersion !== POLICY ||
-          record.manifest.sources.length !== 6 ||
+          !graphRunner && parsed.data.preparations !== undefined ||
+          record.manifest.sources.length !== (graphRunner ? 7 : 6) ||
           boundSource(record, "graph", `acceptance-closure:${checked.data.runId}`) === null ||
           boundSource(record, "configuration", "acceptance-configuration") === null)
         return fail("SOURCE_INVALID", `Acceptance record ${record.id} has invalid direct run sources`);
-      direct = parsed.data;
+      const { preparations: references, ...directSources } = parsed.data;
+      direct = { ...directSources, ...(references === undefined ? {} : { preparations: references }) };
     }
     if (round.data !== null) {
       const original = rounds.get(round.data.roundId);
@@ -330,7 +371,7 @@ function decodeLedger(ledger: Registry.LedgerSnapshot): Protocol.Result<RawRecor
     evidence.push(active.has(record.id) ? item : { ...item, status: "stale", reason: "Evidence was invalidated by a recorded domain decision" });
   }
   const latest = latestEvidence(evidence); if (!latest.ok) return latest;
-  const raw = { evidence, ledger, payloads, references, bindings, inherited: [] };
+  const raw = { evidence, ledger, payloads, references, bindings, preparations, inherited: [] };
   const checked = validateDirectReferences(raw, active);
   return checked.ok ? success(raw) : checked;
 }
@@ -340,6 +381,17 @@ function validateDirectReferences(raw: RawRecords, active: Set<string>): Protoco
   const remaining = new Map<string, number>();
   const dependents = new Map<string, string[]>();
   const unavailable = new Set<string>();
+  for (const [id, preparation] of raw.preparations) {
+    const record = byId.get(id)!;
+    const binding = raw.bindings.get(preparation.roundBinding.recordId);
+    const bindingRecord = byId.get(preparation.roundBinding.recordId);
+    const round = roundIdentityFromManifest(record);
+    if (!round.ok) return round;
+    if (binding === undefined || bindingRecord?.payloadHash !== preparation.roundBinding.payloadHash ||
+        round.data?.purpose !== binding.purpose || round.data.codeFingerprint !== binding.codeFingerprint ||
+        bindingRecord.recordedAt > (preparation.startedAt ?? record.recordedAt))
+      return fail("SOURCE_INVALID", `Acceptance preparation ${id} does not identify its shared round binding`);
+  }
   for (const [id, payload] of raw.payloads) {
     if (payload.roundBinding === undefined) continue;
     const bindingId = payload.roundBinding.recordId;
@@ -353,6 +405,18 @@ function validateDirectReferences(raw: RawRecords, active: Set<string>): Protoco
           boundSource(record, "configuration", "acceptance-configuration") !== binding.configurationFingerprint)
       return fail("SOURCE_INVALID", `Acceptance record ${id} does not identify its shared round binding`);
     if (!active.has(id) || !active.has(bindingId)) unavailable.add(id);
+    const preparationNames = new Set<string>();
+    for (const reference of payload.preparations ?? []) {
+      const preparation = raw.preparations.get(reference.recordId);
+      if (preparationNames.has(reference.name) || preparation?.name !== reference.name ||
+          byId.get(reference.recordId)?.payloadHash !== reference.payloadHash || !same(preparation.roundBinding, payload.roundBinding))
+        return fail("SOURCE_INVALID", `Acceptance record ${id} has an invalid preparation reference for ${reference.name}`);
+      if (payload.evidence.startedAt !== null && (preparation.status !== "passed" ||
+          preparation.finishedAt === null || preparation.finishedAt > payload.evidence.startedAt))
+        return fail("SOURCE_INVALID", `Acceptance record ${id} started before preparation ${reference.name} passed`);
+      if (!active.has(reference.recordId)) unavailable.add(id);
+      preparationNames.add(reference.name);
+    }
     const runIds = new Set<string>();
     const prerequisites = payload.prerequisites!;
     for (const reference of prerequisites) {
@@ -472,7 +536,8 @@ function qualifiedCompactReopenResults(design: ResultDesign, raw: RawRecords, cu
       const binding = raw.bindings.get(bindingId)!;
       if (item.target !== run.target || item.status === "stale" || !same(payload.command, run.command) ||
           item.sourceFingerprint !== fingerprints.get(run.id) || !sameRunManifest(record.manifest, manifest) ||
-          !canQualify(bindingId) || !samePrerequisites(payload.prerequisites!, prerequisites)) continue;
+          !canQualify(bindingId) || !samePrerequisites(payload.prerequisites!, prerequisites) ||
+          payload.preparations?.some(reference => !raw.ledger.activeIds.includes(reference.recordId))) continue;
       if (payload.prerequisites!.some(reference => !compact.has(reference.recordId) ||
           item.status === "passed" && latest.get(bindingId)?.get(reference.runId)?.record.id !== reference.recordId)) continue;
       let boundArtifacts = artifactHashesByRound.get(bindingId);
@@ -508,8 +573,9 @@ function qualifiedCompactReopenResults(design: ResultDesign, raw: RawRecords, cu
 }
 
 async function qualifyMigrationReopenEvidence(design: ResultDesign, generation: Generation.Records,
-  raw: RawRecords, current: Plan | null, configuration: Config.Snapshot, runSources?: readonly IndexedRunSource[]): Protocol.AsyncResult<Evidence[]> {
-  const observed = evidenceForPlan(raw, current, runSources);
+  raw: RawRecords, current: Plan | null, configuration: Config.Snapshot, runSources?: readonly IndexedRunSource[],
+  preparations?: readonly PlannedPreparation[]): Protocol.AsyncResult<Evidence[]> {
+  const observed = evidenceForPlan(raw, current, runSources, preparations);
   if (!observed.ok) return observed;
   const baseline = observed.data;
   const migration = "graph" in design ? design.business.migration : design.migration;
@@ -651,12 +717,6 @@ function referenceProjection(reference: Registry.Record<Protocol.VersionId>, pay
       : { status: "stale" as const, reason: "The baseline reuse reference was invalidated" }) };
 }
 
-function historicalRunGraphFingerprint(target: Specs.TestTarget, closure: RunGraphSources, prerequisites: string[]): string {
-  return sha(canonical({ target,
-    chunks: closure.chunks.map(({ id, file, role, layer }) => ({ id, file, role, layer })),
-    edges: closure.edges, artifacts: closure.artifacts, exports: closure.exports, uses: closure.uses, prerequisites }));
-}
-
 /** Old results are reconstructed from committed business sources, never a local plan file. */
 async function originalMaterial(project: Protocol.ProjectContext, result: ResolvedResult,
   observation: ReferenceObservation): Protocol.AsyncResult<string | null> {
@@ -715,9 +775,9 @@ async function originalMaterial(project: Protocol.ProjectContext, result: Resolv
     const historicalClosure = snapshot.graphSchema === "ait-specgraph/2" ? null : historicalGraphSources(snapshot, target, run);
     const graphHash = source("graph", `acceptance-closure:${run.id}`)?.sha256;
     const prerequisites = [automatic, recorded].find(candidate => automatic.every(id => candidate.includes(id)) &&
-      (graphHash === historicalRunGraphFingerprint(target, closure, candidate) ||
+      (graphHash === acceptanceRunGraphFingerprint(target, closure, candidate) ||
         historicalClosure !== null && completeHistoricalClosure(snapshot, target, run) &&
-        graphHash === historicalRunGraphFingerprint(target, historicalClosure, candidate)));
+        graphHash === acceptanceRunGraphFingerprint(target, historicalClosure, candidate)));
     if (prerequisites === undefined) return success(null);
     const originalRaw = await observedRaw(project, record.version, observation); if (!originalRaw.ok) return originalRaw;
     if (latestPhysical(originalRaw.data, actual.runId)?.id !== record.id ||
@@ -825,23 +885,56 @@ function latestRoundExecutions(raw: RawRecords): Map<string, Map<string, RoundEx
 
 function samePrerequisites(actual: readonly AcceptancePrerequisiteReference[], expected: readonly string[]): boolean {
   const ids = new Set(expected);
-  return actual.length === ids.size && actual.every(reference => ids.has(reference.runId));
+  return actual.length === ids.size && new Set(actual.map(reference => reference.runId)).size === ids.size &&
+    actual.every(reference => ids.has(reference.runId));
 }
 
-function evidenceForPlan(raw: RawRecords, current: Plan | null, runSources?: readonly IndexedRunSource[]): Protocol.Result<Evidence[]> {
+function preparationMatches(references: readonly AcceptancePreparationReference[], names: readonly string[], started: boolean): boolean {
+  const expected = new Set(names);
+  return (!started || references.length === expected.size) && references.every(reference => expected.has(reference.name));
+}
+
+/** Check selected TESTs against the actual preparation records used by their round. */
+export function verifyAcceptancePreparations(plan: Plan, ledger: Records["ledger"], evidence: readonly Evidence[],
+  preparations?: readonly PlannedPreparation[]): Protocol.Result<null> {
+  const raw = decodeLedger(ledger);
+  if (!raw.ok) return raw;
+  const records = new Map(ledger.records.map(record => [record.id, record]));
+  const applicable = new Map(raw.data.evidence.map(item => [item.id, item.status]));
+  const required = new Map(plan.targets.flatMap(target => target.requiredRuns.map(run => [run.id, run.execution?.prepare ?? []] as const)));
+  const fingerprints = preparations === undefined ? undefined
+    : new Map(preparations.map(preparation => [preparation.name, preparationFingerprint(preparation)]));
+  for (const item of evidence) {
+    const record = records.get(item.id);
+    if (record === undefined || !isGraphRunnerResult(record)) continue;
+    const references = raw.data.payloads.get(item.id)?.preparations ?? [];
+    const expected = required.get(item.runId);
+    if (expected === undefined || applicable.get(item.id) !== "passed" || !preparationMatches(references, expected, true) ||
+        fingerprints !== undefined && references.some(({ name, recordId }) =>
+          raw.data.preparations.get(recordId)?.sourceFingerprint !== fingerprints.get(name)))
+      return fail("SOURCE_INVALID", `Acceptance result ${item.id} differs from its passing preparation sources`);
+  }
+  return success(null);
+}
+
+function evidenceForPlan(raw: RawRecords, current: Plan | null, runSources?: readonly IndexedRunSource[],
+  preparations?: readonly PlannedPreparation[]): Protocol.Result<Evidence[]> {
   if (current === null) return success(raw.evidence.map(item => ({ ...item })));
   const fingerprints = new Map(current.runFingerprints.map(entry => [entry.runId, entry.fingerprint]));
   const runs = new Map(current.runs.map(run => [run.id, run]));
   const prerequisites = new Map(current.after.map(entry => [entry.run, entry.prerequisites]));
   const currentManifests = new Map(runSources?.map(entry => [entry.runId, entry.manifest]));
-  const recordedManifests = new Map(raw.ledger.records.map(record => [record.id, record.manifest]));
+  const recordedManifests = new Map(raw.ledger.records.map(record => [record.id, record]));
+  const prepareNames = new Map(current.targets.flatMap(target => target.requiredRuns.map(run => [run.id, run.execution?.prepare ?? []] as const)));
+  const preparationFingerprints = preparations === undefined ? undefined
+    : new Map(preparations.map(preparation => [preparation.name, preparationFingerprint(preparation)]));
   const latest = latestRoundExecutions(raw);
   const evidence: Evidence[] = [];
   for (const item of raw.evidence) {
     const expected = currentManifests.get(item.runId);
     const recorded = recordedManifests.get(item.id);
     const sameFingerprint = fingerprints.get(item.runId) === item.sourceFingerprint;
-    const sameSources = expected === undefined || recorded !== undefined && sameRunManifest(recorded, expected);
+    const sameSources = expected === undefined || recorded !== undefined && sameRunManifest(recorded.manifest, expected);
     const payload = raw.payloads.get(item.id);
     const references = payload?.prerequisites;
     const round = payload?.roundBinding === undefined ? undefined : latest.get(payload.roundBinding.recordId);
@@ -849,6 +942,13 @@ function evidenceForPlan(raw: RawRecords, current: Plan | null, runSources?: rea
     if (payload?.roundBinding !== undefined && references !== undefined && sameFingerprint) {
       if (!sameSources || item.target !== runs.get(item.runId)?.target || !samePrerequisites(references, prerequisites.get(item.runId)!))
         return fail("SOURCE_INVALID", `Acceptance result ${item.id} differs from its identified run sources`);
+      if (recorded !== undefined && isGraphRunnerResult(recorded)) {
+        const prepared = payload.preparations ?? [];
+        if (!preparationMatches(prepared, prepareNames.get(item.runId) ?? [], item.startedAt !== null) ||
+            preparationFingerprints !== undefined && expected !== undefined && prepared.some(({ name, recordId }) =>
+              raw.preparations.get(recordId)?.sourceFingerprint !== preparationFingerprints.get(name)))
+          return fail("SOURCE_INVALID", `Acceptance result ${item.id} differs from its required preparations`);
+      }
       if (item.status === "passed" && references.some(reference => round?.get(reference.runId)?.record.id !== reference.recordId))
         applicable = false;
     }
@@ -890,7 +990,7 @@ function recordsFromObservation(snapshot: Pick<Specs.Snapshot, "revision">, raw:
   if (liveIssues !== undefined && round !== undefined && current !== null && round.codeFingerprint !== codeFingerprint(current))
     staleInputs.push(issue("ACCEPTANCE_STALE", "Managed product or TEST code has changed since this round"));
   const check = current === null ? success<Protocol.CheckReport>({ passed: false,
-    issues: [issue("ACCEPTANCE_PLAN_REQUIRED", "No saved acceptance plan exists")], fingerprint: snapshot.revision })
+    issues: [issue("ACCEPTANCE_PLAN_REQUIRED", "No complete acceptance plan is available")], fingerprint: snapshot.revision })
     : verifyAcceptance({ plan: current, evidence: coverage, currentFingerprint: current.fingerprint });
   if (!check.ok) return check;
   // The final results of this round determine current coverage. Earlier executions remain queryable.
@@ -924,18 +1024,30 @@ export async function readCurrentAcceptanceFacts(input: { project: Protocol.Proj
         snapshot.data.version.kind !== "version" || snapshot.data.version.id !== input.version)
       return fail("SOURCE_INVALID", "Observed acceptance snapshot belongs to another project, version or content revision");
     if (snapshot.data.profile !== "spec-evolution/1") return fail("SOURCE_INVALID", "Current acceptance facts require the new-model snapshot");
-    const generation = input.observed?.generation === undefined ? await Generation.readGenerationRecords({ project: project.data,
-      version: { kind: "version", id: input.version }, mode: "current", observed: { snapshot: snapshot.data } }) : success(input.observed.generation);
-    if (!generation.ok) return generation;
-    if (generation.data?.ledger === undefined || generation.data.ledger.version !== input.version ||
-        generation.data.ledger.kind !== "generation" || !same(generation.data.ledger.project, project.data))
+    const suppliedGeneration = input.observed?.generation;
+    if (suppliedGeneration !== undefined && (suppliedGeneration?.ledger === undefined || suppliedGeneration.ledger.version !== input.version ||
+        suppliedGeneration.ledger.kind !== "generation" || !same(suppliedGeneration.ledger.project, project.data)))
       return fail("SOURCE_INVALID", "Observed generation belongs to another project or version");
+    const configuration = await readConfiguration({ project: project.data, profile: snapshot.data.profile }); if (!configuration.ok) return configuration;
+    if (snapshot.data.graphSchema === "ait-specgraph/2" && snapshot.data.projection === "indexed/1" && configuration.data.testRunner !== undefined) {
+      const graph = await readPlanningGraph(project.data, snapshot.data.version, true); if (!graph.ok) return graph;
+      if (!("view" in graph.data) || graph.data.view.revision !== snapshot.data.revision)
+        return fail("STALE_INPUT", "The indexed acceptance graph differs from the observed snapshot");
+      const facts = await observeIndexedAcceptance(graph.data.view, configuration.data, { purpose,
+        generation: input.observed?.generation, fullHistory: purpose === undefined });
+      if (!facts.ok) return facts;
+      const { version, generation: observedGeneration, configuration: observedConfiguration, records, currentPlan, publicPlan } = facts.data;
+      return success({ version, snapshot: snapshot.data, generation: observedGeneration,
+        configuration: observedConfiguration, records, currentPlan, publicPlan });
+    }
     const raw = purpose === undefined ? await readRawRecords(project.data, input.version)
       : await decodeRawRecords(project.data, input.version, { purpose });
     if (!raw.ok) return raw;
     const stored = await readStoredPlan(project.data, input.version); if (!stored.ok) return stored;
-    const configuration = await readConfiguration({ project: project.data, profile: snapshot.data.profile }); if (!configuration.ok) return configuration;
     const scope = scopeOf(snapshot.data); if (!scope.ok) return scope;
+    const generation = suppliedGeneration === undefined ? await Generation.readGenerationRecords({ project: project.data,
+      version: { kind: "version", id: input.version }, mode: "current", observed: { snapshot: snapshot.data } }) : success(suppliedGeneration);
+    if (!generation.ok) return generation;
     const saved = stored.data.value?.plan ?? null;
     let current: Plan | null = null;
     if (saved !== null) {
@@ -980,11 +1092,12 @@ function indexedArtifactSources(view: IndexedView, generation: Generation.Record
 }
 
 async function indexedRecordsFromObservation(view: IndexedView, generation: Generation.Records, raw: RawRecords,
-  plan: Plan | null, configuration: Config.Snapshot, runSources: readonly IndexedRunSource[]):
+  plan: Plan | null, configuration: Config.Snapshot, runSources: readonly IndexedRunSource[], planningIssues: Protocol.Issue[] = [],
+  preparations?: readonly PlannedPreparation[]):
   Protocol.AsyncResult<{ evidence: Evidence[]; records: Records }> {
-  const qualified = await qualifyMigrationReopenEvidence(view, generation, raw, plan, configuration, runSources);
+  const qualified = await qualifyMigrationReopenEvidence(view, generation, raw, plan, configuration, runSources, preparations);
   if (!qualified.ok) return qualified;
-  const records = recordsFromObservation(view, raw, plan, qualified.data, undefined, []);
+  const records = recordsFromObservation(view, raw, plan, qualified.data, undefined, planningIssues);
   return records.ok ? success({ evidence: qualified.data, records: records.data }) : records;
 }
 
@@ -1013,30 +1126,48 @@ export async function readIndexedAcceptanceFacts(view: IndexedView, purpose?: Ac
     const state = await readVersionIdentity({ project: project.data, version }); if (!state.ok) return state;
     if (state.data.merged || !["tdd-confirm", "version-confirmed"].includes(state.data.phase))
       return fail("TDD_NOT_CONFIRMED", "Indexed acceptance facts require a confirmed TDD design");
-    const observation = { view };
-    const configuration = await readPlanningConfiguration(observation); if (!configuration.ok) return configuration;
-    const scope = planningScope(observation); if (!scope.ok) return scope;
-    const generation = await Generation.readIndexedAcceptanceGeneration(view); if (!generation.ok) return generation;
-    // A current direct TEST round selects its own executions. Legacy references remain in
-    // the ledger for the explicit historical reader, which can resolve the original version.
-    const raw = await decodeRawRecords(project.data, version, purpose === undefined ? {} : { purpose });
-    if (!raw.ok) return raw;
-    const stored = await readStoredPlan(project.data, version); if (!stored.ok) return stored;
-    const artifacts = indexedArtifactSources(view, generation.data);
-    const planned = await planFromIndexedObservation({ view, generation: generation.data, existing: raw.data.evidence,
-      saved: stored.data.value?.plan ?? null, configuration: configuration.data, scope: scope.data,
-      ...(artifacts === undefined ? {} : { artifacts }) });
-    if (!planned.ok) return planned;
-    const { currentPlan: plannedCurrent, runSources } = planned.data;
-    const observed = await indexedRecordsFromObservation(view, generation.data, raw.data, plannedCurrent, configuration.data, runSources);
-    if (!observed.ok) return observed;
-    const reusable = plannedCurrent === null ? success([]) : reusableResultIds(plannedCurrent, observed.data.evidence);
-    if (!reusable.ok) return reusable;
-    const currentPlan = plannedCurrent === null ? null : { ...plannedCurrent, reusableEvidenceIds: reusable.data };
-    return success({ version, view, generation: generation.data, currentPlan, runSources, records: observed.data.records,
-      configuration: configurationFromObservation(configuration.data, scope.data, stored.data.value, currentPlan),
-      publicPlan: stored.data.value?.publicPlan ?? null });
+    const configuration = await readPlanningConfiguration({ view }); if (!configuration.ok) return configuration;
+    return await observeIndexedAcceptance(view, configuration.data, { purpose });
   } catch (error) { return caught(error, "readIndexedAcceptanceFacts"); }
+}
+
+async function observeIndexedAcceptance(view: IndexedView, configuration: Config.Snapshot, options: {
+  purpose?: AcceptancePurpose | undefined; generation?: Generation.Records | undefined; fullHistory?: boolean;
+}): Protocol.AsyncResult<IndexedAcceptanceFacts> {
+  if (view.version.kind !== "version" || configuration.fingerprint !== view.policy.fingerprint)
+    return fail("STALE_INPUT", "The indexed TEST graph and acceptance configuration are from different observations");
+  const { project, version: { id: version } } = view;
+  const scope = planningScope({ view }); if (!scope.ok) return scope;
+  const graphMode = configuration.testRunner !== undefined;
+  const generation = options.generation === undefined ? await Generation.readIndexedAcceptanceGeneration(view) : success(options.generation);
+  if (!generation.ok) return generation;
+  const raw = options.fullHistory === true ? await readRawRecords(project, version)
+    : await decodeRawRecords(project, version, options.purpose === undefined ? {} : { purpose: options.purpose });
+  if (!raw.ok) return raw;
+  const stored = graphMode ? success(null) : await readStoredPlan(project, version);
+  if (!stored.ok) return stored;
+  const saved = stored.data?.value ?? null;
+  const artifacts = indexedArtifactSources(view, generation.data);
+  const planned = await planFromIndexedObservation({ view, generation: generation.data, existing: raw.data.evidence,
+    saved: saved?.plan ?? null, configuration, scope: scope.data,
+    ...(artifacts === undefined ? {} : { artifacts }) });
+  if (!planned.ok) return planned;
+  const { currentPlan: plannedCurrent, runSources, publicPlan, issues, preparations } = planned.data;
+  const observed = await indexedRecordsFromObservation(view, generation.data, raw.data, plannedCurrent, configuration, runSources, issues,
+    graphMode ? preparations : undefined);
+  if (!observed.ok) return observed;
+  let currentPlan = plannedCurrent;
+  if (currentPlan !== null) {
+    const reusable = graphMode
+      ? retainedRound(currentPlan, options.purpose, raw.data, new Map(runSources.map(({ runId, manifest }) => [runId, manifest])))
+      : reusableResultIds(currentPlan, observed.data.evidence);
+    if (!reusable.ok) return reusable;
+    const ids = Array.isArray(reusable.data) ? reusable.data : [...(reusable.data?.retained.values() ?? [])].map(item => item.id);
+    currentPlan = { ...currentPlan, reusableEvidenceIds: ids };
+  }
+  return success({ version, view, generation: generation.data, currentPlan, runSources, preparations, records: observed.data.records,
+    configuration: configurationFromObservation(configuration, scope.data, saved, currentPlan, graphMode ? issues : undefined),
+    publicPlan: graphMode ? publicPlan : saved?.publicPlan ?? null });
 }
 
 /** Report the saved plan with the ledger facts present immediately after registration. */
@@ -1125,7 +1256,8 @@ function qualifyRunArtifactDrift(snapshot: Specs.Snapshot, raw: RawRecords, plan
         scenario: run.scenario, after: planned.after, command: planned.command });
       closures.set(item.runId, closure);
     }
-    const graphHash = historicalRunGraphFingerprint(target, closure, prerequisites.map(({ runId }) => runId));
+    const graphHash = acceptanceRunGraphFingerprint(target, closure, prerequisites.map(({ runId }) => runId),
+      record !== undefined && isGraphRunnerResult(record) ? item.runId : undefined);
     if (record === undefined || boundSource(record, "graph", `acceptance-closure:${item.runId}`) !== graphHash) {
       if (binding.sourceRevision === snapshot.revision && plan.sourceRevision === snapshot.revision)
         return fail("SOURCE_INVALID", `Acceptance result ${item.id} differs from its recorded TEST graph`);
@@ -1156,8 +1288,10 @@ function qualifyRunArtifactDrift(snapshot: Specs.Snapshot, raw: RawRecords, plan
 }
 
 async function readCurrentRecordsForPlan(project: Protocol.ProjectContext, snapshot: Specs.Snapshot, version: Protocol.VersionId,
-  saved: Plan | null, configuration: Config.Snapshot | null, targets?: Protocol.ChunkId[], currentViewScope?: Specs.TestScope): Protocol.AsyncResult<Records> {
-  const raw = currentViewScope !== undefined && configuration !== null ? await decodeRawRecords(project, version, {})
+  saved: Plan | null, configuration: Config.Snapshot | null, targets?: Protocol.ChunkId[], currentViewScope?: Specs.TestScope,
+  observed?: RawRecords): Protocol.AsyncResult<Records> {
+  const raw = observed !== undefined ? success(observed)
+    : currentViewScope !== undefined && configuration !== null ? await decodeRawRecords(project, version, {})
     : await readRawRecords(project, version);
   if (!raw.ok) return raw;
   if (configuration === null) return recordsFromObservation(snapshot, raw.data, saved, raw.data.evidence, targets);
@@ -1186,24 +1320,58 @@ async function readCurrentRecordsForPlan(project: Protocol.ProjectContext, snaps
   return recordsFromObservation(snapshot, raw.data, saved, evidence, targets, liveIssues);
 }
 
+async function readCurrentGraphFacts(project: Protocol.ProjectContext, version: Protocol.VersionId, fullHistory: boolean):
+Protocol.AsyncResult<IndexedAcceptanceFacts | null> {
+  const metadata = await readAcceptanceMetadata(project, version); if (!metadata.ok) return metadata;
+  if (metadata.data.meta.projection !== "indexed/1") return success(null);
+  const observation = await readPlanningGraph(project, { kind: "version", id: version }, true); if (!observation.ok) return observation;
+  if (!("view" in observation.data)) return success(null);
+  const configuration = await readPlanningConfiguration(observation.data); if (!configuration.ok) return configuration;
+  if (configuration.data.testRunner === undefined) return success(null);
+  return observeIndexedAcceptance(observation.data.view, configuration.data, { fullHistory });
+}
+
+function selectTargets(records: Records, targets: Protocol.ChunkId[] | undefined): Records {
+  if (targets === undefined) return records;
+  const included = new Set(targets);
+  const evidence = records.evidence.filter(item => included.has(item.target));
+  const { inherited, ...base } = records;
+  const selected = inherited?.filter(item => included.has(item.evidence.target));
+  return { ...base, evidence, ...(selected?.length ? { inherited: selected } : {}) };
+}
+
 export async function readAcceptanceRecords(input: { project: Protocol.ProjectContext; version: Protocol.VersionId; targets?: Protocol.ChunkId[] }): Protocol.AsyncResult<Records> {
   try {
     if (!inputObject(input, ["project", "version", "targets"], ["project", "version"]) || !VERSION.test(input.version) ||
       input.targets !== undefined && (!Array.isArray(input.targets) || input.targets.some((id) => typeof id !== "string") || new Set(input.targets).size !== input.targets.length))
       return fail("USAGE_ERROR", "readAcceptanceRecords input is invalid");
     const project = projectCheck(input.project); if (!project.ok) return project;
+    const state = await readVersionHeader({ project: project.data, version: input.version }); if (!state.ok) return state;
+    if (!state.data.merged) {
+      const graph = await readCurrentGraphFacts(project.data, input.version, true); if (!graph.ok) return graph;
+      if (graph.data !== null) return success(selectTargets(graph.data.records, input.targets));
+    }
+    const raw = state.data.merged ? await readRawRecords(project.data, input.version) : success(undefined);
+    if (!raw.ok) return raw;
+    if (raw.data !== undefined) {
+      const { ledger, payloads, evidence, inherited } = raw.data;
+      if (ledger.records.some(record => isGraphRunnerResult(record) && payloads.get(record.id)?.purpose === "version.confirm")) {
+        const historical = await readHistoricalAcceptanceView(project.data, input.version, raw.data); if (!historical.ok) return historical;
+        return success(selectTargets({ evidence, ledger, check: historical.data.check,
+          ...(inherited.length === 0 ? {} : { inherited }) }, input.targets));
+      }
+    }
     const snapshot = await readSpecSnapshot({ project: project.data, version: { kind: "version", id: input.version } }); if (!snapshot.ok) return snapshot;
     const stored = await readStoredPlan(project.data, input.version); if (!stored.ok) return stored;
     const plan = stored.data.value?.plan ?? null;
     let configuration: Config.Snapshot | null = null;
     if (plan !== null && snapshot.data.profile === "spec-evolution/1") {
-      const state = await readVersionHeader({ project: project.data, version: input.version }); if (!state.ok) return state;
       if (!state.data.merged) {
         const observed = await readConfiguration({ project: project.data, profile: snapshot.data.profile }); if (!observed.ok) return observed;
         configuration = observed.data;
       }
     }
-    return await readCurrentRecordsForPlan(project.data, snapshot.data, input.version, plan, configuration, input.targets);
+    return await readCurrentRecordsForPlan(project.data, snapshot.data, input.version, plan, configuration, input.targets, undefined, raw.data);
   } catch (error) { return caught(error, "readAcceptanceRecords"); }
 }
 
@@ -1222,7 +1390,7 @@ function indexedHistoricalMaterials(snapshot: Specs.Snapshot, plan: Plan): Map<s
 }
 
 function verifyHistoricalDirectRound(raw: RawRecords, snapshot: Specs.Snapshot, scope: Specs.TestScope,
-  plan: Plan | null, evidence: Evidence[]): Protocol.Result<null> {
+  plan: Plan | null, evidence: Evidence[]): Protocol.Result<NormalizedPublicAcceptancePlan | null> {
   const first = evidence.find(item => raw.payloads.get(item.id)?.roundBinding !== undefined);
   if (first === undefined) return success(null);
   const firstPayload = raw.payloads.get(first.id)!;
@@ -1240,15 +1408,25 @@ function verifyHistoricalDirectRound(raw: RawRecords, snapshot: Specs.Snapshot, 
     if (record === undefined || payload.roundBinding?.recordId !== binding.roundId || prerequisites === undefined ||
         !active.has(item.id) || prerequisites.some(reference => confirmedByRun.get(reference.runId) !== reference.recordId))
       return fail("SOURCE_INVALID", `Historical result ${item.id} differs from its confirmed run or prerequisite sources`);
-    selected.push({ item, record, command: payload.command, prerequisites });
+    selected.push({ item, record, command: payload.command, prerequisites, preparations: payload.preparations ?? [] });
   }
+  const graphRunner = isGraphRunnerResult(selected[0]!.record);
+  if (selected.some(({ record }) => isGraphRunnerResult(record) !== graphRunner))
+    return fail("SOURCE_INVALID", "The confirmed acceptance round mixes graph and explicit execution sources");
 
-  if (plan === null) {
+  if (graphRunner || plan === null) {
     // A clone carries the round and its direct evidence. The local plan and effective configuration are optional.
     if (!same(sorted(binding.artifacts.map(entry => entry.path)), sorted(snapshot.artifacts.map(entry => entry.target))))
       return fail("SOURCE_INVALID", "The confirmed acceptance round differs from its historical artifact bindings");
+    if (plan !== null && (codeFingerprint(plan) !== binding.codeFingerprint || !same(scope.targets, plan.targets) ||
+        plan.sourceRevision !== snapshot.revision))
+      return fail("SOURCE_INVALID", "The confirmed graph plan differs from its historical TEST or artifact bindings");
+    const planned = new Map(plan?.runs.map(run => [run.id, run]));
+    const fingerprints = new Map(plan?.runFingerprints.map(run => [run.runId, run.fingerprint]));
     const required = new Map(scope.targets.flatMap(target => target.requiredRuns.map(run => [run.id, { target, run }] as const)));
-    for (const { item, record, command, prerequisites } of selected) {
+    const requiredOwners = new Map([...required].map(([id, entry]) => [id, entry.target.id]));
+    const publicRuns: NormalizedPublicAcceptancePlan["runs"] = [];
+    for (const { item, record, command, prerequisites, preparations } of selected) {
       const expected = required.get(item.runId);
       if (expected === undefined || item.target !== expected.target.id || command === undefined)
         return fail("SOURCE_INVALID", `Historical result ${item.id} has no matching TEST run`);
@@ -1257,13 +1435,31 @@ function verifyHistoricalDirectRound(raw: RawRecords, snapshot: Specs.Snapshot, 
       const graph = graphSources(snapshot, target, { id: item.runId, target: target.id, ...runTestSource(target, spec),
         command, scenario: spec.scenario, after: [] });
       const automatic = automaticPrerequisites(snapshot, scope.targets, target);
-      if (automatic.some(id => !prerequisiteIds.includes(id)) ||
-          boundSource(record, "graph", `acceptance-closure:${item.runId}`) !== historicalRunGraphFingerprint(target, graph, prerequisiteIds))
+      const configured = spec.execution?.after ?? [];
+      if (graphRunner && (spec.execution === undefined || configured.some(({ test, run }) => requiredOwners.get(run) !== test) ||
+            !samePrerequisites(prerequisites, [...automatic, ...configured.map(({ run }) => run)]) ||
+            !preparationMatches(preparations, spec.execution.prepare ?? [], item.startedAt !== null) ||
+            preparations.some(reference => !active.has(reference.recordId))) ||
+          !graphRunner && automatic.some(id => !prerequisiteIds.includes(id)) ||
+          boundSource(record, "graph", `acceptance-closure:${item.runId}`) !==
+            acceptanceRunGraphFingerprint(target, graph, prerequisiteIds, graphRunner ? item.runId : undefined))
         return fail("SOURCE_INVALID", `Historical result ${item.id} differs from its confirmed TEST graph or prerequisites`);
+      if (graphRunner) {
+        const plannedCommand = planned.get(item.runId)?.command;
+        if (plan !== null && (plannedCommand === undefined ||
+            !same({ ...plannedCommand, env: plannedCommand.env ?? {} }, { ...command, env: command.env ?? {} }) ||
+            fingerprints.get(item.runId) !== item.sourceFingerprint))
+          return fail("SOURCE_INVALID", `Historical result ${item.id} differs from its confirmed graph plan`);
+        if (command.timeoutMs === undefined || !same(command.env ?? {}, {}))
+          return fail("SOURCE_INVALID", `Historical graph run ${item.runId} has inconsistent command sources`);
+        const commands = usesWindowsPaths(command.executable) ? path.win32 : path.posix;
+        publicRuns.push({ id: item.runId, testChunkId: target.id, after: prerequisiteIds,
+          argv: [commands.basename(command.executable), ...command.args], timeoutMs: command.timeoutMs });
+      }
       required.delete(item.runId);
     }
     if (required.size > 0) return fail("SOURCE_MISSING", "The confirmed acceptance round is missing required TEST executions");
-    return success(null);
+    return success(graphRunner ? { protocol: "spec-evolution/1", version: selected[0]!.record.version, runs: publicRuns } : null);
   }
 
   if (codeFingerprint(plan) !== binding.codeFingerprint || !same(scope.targets, plan.targets))
@@ -1284,69 +1480,100 @@ export async function readAcceptanceView(input: { project: Protocol.ProjectConte
   try {
     if (!inputObject(input, ["project", "version", "mode"], ["project", "version"]) || !VERSION.test(input.version) ||
       input.mode !== undefined && !["current", "historical"].includes(input.mode)) return fail("USAGE_ERROR", "Acceptance view input is invalid");
-    const project = projectCheck(input.project); if (!project.ok) return project;
+    const checked = projectCheck(input.project); if (!checked.ok) return checked;
+    const { version } = input;
+    const project = checked.data;
     const mode = input.mode ?? "current";
-    const historical = mode === "historical" ? await readFinalAcceptanceSources({ project: project.data, version: input.version }) : null;
-    if (historical !== null && !historical.ok) return historical;
-    const state = mode === "current" ? await readVersionHeader({ project: project.data, version: input.version }) : null;
-    if (state !== null && !state.ok) return state;
-    const snapshot = historical?.ok ? success(historical.data.snapshot.semantic) : await readSpecSnapshot({ project: project.data, version: { kind: "version", id: input.version } }); if (!snapshot.ok) return snapshot;
-    const scope = scopeOf(snapshot.data); if (!scope.ok) return scope;
-    const saved = await readStoredPlan(project.data, input.version); if (!saved.ok) return saved;
-    const plan = saved.data.value?.plan ?? null; const publicPlan = saved.data.value?.publicPlan ?? null;
-    if (mode === "current") {
-      const configuration = await readConfiguration({ project: project.data, profile: snapshot.data.profile }); if (!configuration.ok) return configuration;
-      const records = await readCurrentRecordsForPlan(project.data, snapshot.data, input.version, plan,
-        state?.data.merged ? null : configuration.data, undefined, scope.data); if (!records.ok) return records;
-      return success({ version: input.version, command: configuration.data.acceptanceCommand, plan, publicPlan,
-        scope: scope.data, evidence: records.data.evidence, check: records.data.check, mode });
-    }
-    const outcome = historical!.ok ? historical!.data.acceptance : null;
-    if (outcome === null) return fail("SOURCE_MISSING", "Historical acceptance result is absent");
-    const raw = await readRawRecords(project.data, input.version); if (!raw.ok) return raw;
-    const savedEvidence: Evidence[] = [];
-    let confirmedRound: RoundIdentity | null = null;
-    let legacyConfirmation = false;
-    for (const value of outcome.evidence) {
-      const checked = evidenceCheck(value); if (!checked.ok) return checked;
-      const payload = raw.data.payloads.get(checked.data.id);
-      if (payload === undefined) return fail("SOURCE_MISSING", "Historical acceptance execution is absent from its ledger");
-      const identity = readRoundIdentity(payload); if (!identity.ok) return identity;
-      if (identity.data === null) {
-        if (confirmedRound !== null) return fail("SOURCE_INVALID", "Historical acceptance spans mixed execution rounds");
-        legacyConfirmation = true;
-      } else {
-        if (legacyConfirmation || identity.data.purpose !== "version.confirm" ||
-            confirmedRound !== null && !same(confirmedRound, identity.data))
-          return fail("SOURCE_INVALID", "Historical acceptance spans mixed execution rounds");
-        confirmedRound = identity.data;
+    if (mode === "historical") return await readHistoricalAcceptanceView(project, version);
+    const state = await readVersionHeader({ project, version }); if (!state.ok) return state;
+    if (!state.data.merged) {
+      const graph = await readCurrentGraphFacts(project, version, false); if (!graph.ok) return graph;
+      if (graph.data !== null) {
+        const { configuration, currentPlan, publicPlan, records } = graph.data;
+        return success({ version, mode, command: configuration.command, plan: currentPlan, publicPlan,
+          scope: configuration.scope, evidence: records.evidence, check: records.check });
       }
-      const physical = latestPhysical(raw.data, checked.data.runId, identity.data?.roundId);
-      if (physical === undefined || !sameExecution(checked.data, payload.evidence) ||
-          !raw.data.ledger.activeIds.includes(physical.id) && !tddReopenOnlyIds(raw.data.ledger).has(physical.id))
-        return fail("SOURCE_INVALID", "Historical acceptance differs from its actual final ledger result");
-      const reference = raw.data.references.get(physical.id);
-      if (reference !== undefined && (reference.original.recordId !== checked.data.id || reference.sourceFingerprint !== checked.data.sourceFingerprint) ||
-          reference === undefined && (physical.id !== checked.data.id || checked.data.sourceFingerprint !== payload.evidence.sourceFingerprint &&
-            !tddReopenOnlyIds(raw.data.ledger).has(physical.id)))
-        return fail("SOURCE_INVALID", "Historical acceptance does not select its real final record");
-      savedEvidence.push(checked.data);
     }
-    const evidence = savedEvidence, latest = latestEvidence(evidence); if (!latest.ok) return latest;
-    const checkedRound = verifyHistoricalDirectRound(raw.data, snapshot.data, scope.data, plan, evidence);
-    if (!checkedRound.ok) return checkedRound;
-    const issues = [...scope.data.pending, ...outcome.issues];
-    const required = scope.data.targets.flatMap((target) => target.requiredRuns.map((run) => ({ ...run, target: target.id })));
-    if (required.length === 0) issues.push(issue("ACCEPTANCE_PLAN_REQUIRED", "Historical graph has no complete required run set"));
-    for (const run of required) {
-      const item = latest.data.get(run.id);
-      if (item === undefined || item.target !== run.target || item.status !== "passed")
-        issues.push(issue("ACCEPTANCE_FAILED", `Historical required run ${run.id} did not pass`, run.id));
+    const raw = state.data.merged ? await readRawRecords(project, version) : success(undefined);
+    if (!raw.ok) return raw;
+    if (raw.data?.ledger.records.some(isGraphRunnerResult)) {
+      const historical = await readHistoricalAcceptanceView(project, version, raw.data);
+      return historical.ok ? success({ ...historical.data, mode }) : historical;
     }
-    if (!outcome.passed) issues.push(issue("ACCEPTANCE_FAILED", "The saved historical acceptance did not pass"));
-    return success({ version: input.version, command: saved.data.value?.command ?? null, plan, publicPlan, scope: scope.data, evidence,
-      check: { passed: issues.every((entry) => entry.severity !== "block"), issues, fingerprint: plan?.fingerprint ?? snapshot.data.revision }, mode });
+    const snapshot = await readSpecSnapshot({ project, version: { kind: "version", id: version } }); if (!snapshot.ok) return snapshot;
+    const scope = scopeOf(snapshot.data); if (!scope.ok) return scope;
+    const saved = await readStoredPlan(project, version); if (!saved.ok) return saved;
+    const plan = saved.data.value?.plan ?? null;
+    const configuration = await readConfiguration({ project, profile: snapshot.data.profile }); if (!configuration.ok) return configuration;
+    const records = await readCurrentRecordsForPlan(project, snapshot.data, version, plan,
+      state.data.merged ? null : configuration.data, undefined, scope.data, raw.data); if (!records.ok) return records;
+    return success({ version, command: configuration.data.acceptanceCommand, plan, publicPlan: saved.data.value?.publicPlan ?? null,
+      scope: scope.data, evidence: records.data.evidence, check: records.data.check, mode });
   } catch (error) { return caught(error, "readAcceptanceView"); }
+}
+
+async function readHistoricalAcceptanceView(project: Protocol.ProjectContext, version: Protocol.VersionId,
+  observed?: RawRecords): Protocol.AsyncResult<AcceptanceView> {
+  const historical = await readFinalAcceptanceSources({ project, version }); if (!historical.ok) return historical;
+  const snapshot = historical.data.snapshot.semantic;
+  const scope = scopeOf(snapshot); if (!scope.ok) return scope;
+  const { acceptance: outcome } = historical.data;
+  if (outcome.evidence.length === 0) return fail("SOURCE_MISSING", "Historical acceptance executions are absent");
+  const raw = observed === undefined ? await readRawRecords(project, version) : success(observed); if (!raw.ok) return raw;
+  const savedEvidence: Evidence[] = [];
+  let confirmedRound: RoundIdentity | null = null;
+  let legacyConfirmation = false;
+  for (const value of outcome.evidence) {
+    const checked = evidenceCheck(value); if (!checked.ok) return checked;
+    const payload = raw.data.payloads.get(checked.data.id);
+    if (payload === undefined) return fail("SOURCE_MISSING", "Historical acceptance execution is absent from its ledger");
+    const identity = readRoundIdentity(payload); if (!identity.ok) return identity;
+    if (identity.data === null) {
+      if (confirmedRound !== null) return fail("SOURCE_INVALID", "Historical acceptance spans mixed execution rounds");
+      legacyConfirmation = true;
+    } else {
+      if (legacyConfirmation || identity.data.purpose !== "version.confirm" ||
+          confirmedRound !== null && !same(confirmedRound, identity.data))
+        return fail("SOURCE_INVALID", "Historical acceptance spans mixed execution rounds");
+      confirmedRound = identity.data;
+    }
+    const physical = latestPhysical(raw.data, checked.data.runId, identity.data?.roundId);
+    if (physical === undefined || !sameExecution(checked.data, payload.evidence) ||
+        !raw.data.ledger.activeIds.includes(physical.id) && !tddReopenOnlyIds(raw.data.ledger).has(physical.id))
+      return fail("SOURCE_INVALID", "Historical acceptance differs from its actual final ledger result");
+    const reference = raw.data.references.get(physical.id);
+    if (reference !== undefined && (reference.original.recordId !== checked.data.id || reference.sourceFingerprint !== checked.data.sourceFingerprint) ||
+        reference === undefined && (physical.id !== checked.data.id || checked.data.sourceFingerprint !== payload.evidence.sourceFingerprint &&
+          !tddReopenOnlyIds(raw.data.ledger).has(physical.id)))
+      return fail("SOURCE_INVALID", "Historical acceptance does not select its real final record");
+    savedEvidence.push(checked.data);
+  }
+  const evidence = savedEvidence, latest = latestEvidence(evidence); if (!latest.ok) return latest;
+  const selectedIds = new Set(evidence.map(({ id }) => id));
+  const graphMode = raw.data.ledger.records.some(record => selectedIds.has(record.id) && isGraphRunnerResult(record));
+  const stored = graphMode ? success(null) : await readStoredPlan(project, version); if (!stored.ok) return stored;
+  const saved = stored.data?.value ?? null;
+  const boundPlan = "acceptancePlan" in historical.data ? historical.data.acceptancePlan : undefined;
+  const confirmedPlan = boundPlan === undefined ? success(null) : parsedPlan(boundPlan, true);
+  if (!confirmedPlan.ok) return confirmedPlan;
+  if (confirmedPlan.data !== null && (!graphMode || confirmedPlan.data.version !== version))
+    return fail("SOURCE_INVALID", "The version-bound acceptance plan does not match the confirmed graph results");
+  const plan = confirmedPlan.data ?? saved?.plan ?? null;
+  const checkedRound = verifyHistoricalDirectRound(raw.data, snapshot, scope.data, plan, evidence);
+  if (!checkedRound.ok) return checkedRound;
+  const issues = [...scope.data.pending, ...outcome.issues];
+  const required = scope.data.targets.flatMap((target) => target.requiredRuns.map((run) => ({ ...run, target: target.id })));
+  if (required.length === 0) issues.push(issue("ACCEPTANCE_PLAN_REQUIRED", "Historical graph has no complete required run set"));
+  for (const run of required) {
+    const item = latest.data.get(run.id);
+    if (item === undefined || item.target !== run.target || item.status !== "passed")
+      issues.push(issue("ACCEPTANCE_FAILED", `Historical required run ${run.id} did not pass`, run.id));
+  }
+  if (!outcome.passed) issues.push(issue("ACCEPTANCE_FAILED", "The saved historical acceptance did not pass"));
+  return success({ version, command: confirmedPlan.data?.sources.defaultCommand ?? saved?.command ?? null, plan,
+    publicPlan: checkedRound.data ?? saved?.publicPlan ?? null,
+    scope: scope.data, evidence, check: { passed: issues.every(entry => entry.severity !== "block"), issues,
+      fingerprint: plan?.fingerprint ?? snapshot.revision }, mode: "historical" });
 }
 
 export function proposeAcceptanceInvalidation(input: { records: Records; affected: Protocol.ChunkId[]; reason: string }): Protocol.Result<{ evidenceIds: string[]; writes: Foundation.WriteSet }> {
@@ -1401,22 +1628,22 @@ function codeFingerprint(plan: Plan): Protocol.Sha256 {
   return fingerprintArtifacts(plan.sources.artifacts);
 }
 
-export function selectRound(plan: Plan, purpose: AcceptancePurpose, records: Records,
-  manifests: ReadonlyMap<string, Registry.Manifest>): Protocol.Result<{ identity: RoundIdentity; retained: Map<string, Evidence> }> {
+interface SelectedRound { identity: RoundIdentity; retained: Map<string, Evidence>; }
+
+function retainedRound(plan: Plan, purpose: AcceptancePurpose | undefined, raw: RawRecords,
+  manifests: ReadonlyMap<string, Registry.Manifest>): Protocol.Result<SelectedRound | null> {
   const fingerprint = codeFingerprint(plan);
-  const raw = decodeLedger(records.ledger);
-  if (!raw.ok) return raw;
-  const preceding = raw.data.ledger.records.reduce<RoundExecution | undefined>((latest, record) => {
-    const payload = raw.data.payloads.get(record.id);
-    if (payload?.roundId === undefined || payload.purpose !== purpose || payload.codeFingerprint === undefined ||
-        latest !== undefined && recordOrder(record, latest.record) <= 0) return latest;
-    const round = { roundId: payload.roundId, purpose, codeFingerprint: payload.codeFingerprint };
+  const preceding = raw.ledger.records.reduce<RoundExecution | undefined>((latest, record) => {
+    const payload = raw.payloads.get(record.id);
+    if (payload?.roundId === undefined || payload.purpose === undefined || purpose !== undefined && payload.purpose !== purpose ||
+        payload.codeFingerprint === undefined || latest !== undefined && recordOrder(record, latest.record) <= 0) return latest;
+    const round = { roundId: payload.roundId, purpose: payload.purpose, codeFingerprint: payload.codeFingerprint };
     return { round, evidence: payload.evidence, payload, record };
   }, undefined);
-  const active = new Set(raw.data.evidence.filter(item => item.status !== "stale").map(item => item.id));
+  const active = new Set(raw.evidence.filter(item => item.status !== "stale").map(item => item.id));
   if (preceding?.payload.roundBinding !== undefined && preceding.round.codeFingerprint === fingerprint &&
-      records.ledger.activeIds.includes(preceding.round.roundId)) {
-    const latest = latestRoundExecutions(raw.data).get(preceding.round.roundId)!;
+      raw.ledger.activeIds.includes(preceding.round.roundId)) {
+    const latest = latestRoundExecutions(raw).get(preceding.round.roundId)!;
     if ([...latest.values()].some(({ evidence, record }) => evidence.status !== "passed" && active.has(record.id))) {
       const runFingerprints = new Map(plan.runFingerprints.map(entry => [entry.runId, entry.fingerprint]));
       const prerequisites = new Map(plan.after.map(entry => [entry.run, entry.prerequisites]));
@@ -1437,5 +1664,28 @@ export function selectRound(plan: Plan, purpose: AcceptancePurpose, records: Rec
       if (retained.size < plan.runs.length) return success({ identity: preceding.round, retained });
     }
   }
-  return success({ identity: { roundId: `round-${randomUUID()}`, purpose, codeFingerprint: fingerprint }, retained: new Map() });
+  return success(null);
+}
+
+export function selectRound(plan: Plan, purpose: AcceptancePurpose, records: Records,
+  manifests: ReadonlyMap<string, Registry.Manifest>, preparations: readonly PlannedPreparation[] = []):
+  Protocol.Result<SelectedRound & { retainedPreparations: Map<string, AcceptancePreparationReference> }> {
+  const raw = decodeLedger(records.ledger);
+  if (!raw.ok) return raw;
+  const previous = retainedRound(plan, purpose, raw.data, manifests);
+  if (!previous.ok) return previous;
+  const retainedPreparations = new Map<string, AcceptancePreparationReference>();
+  if (previous.data === null) return success({ identity: { roundId: `round-${randomUUID()}`, purpose,
+    codeFingerprint: codeFingerprint(plan) }, retained: new Map(), retainedPreparations });
+  const { identity, retained } = previous.data;
+  const expected = new Map(preparations.map(preparation => [preparation.name, preparationFingerprint(preparation)]));
+  const active = new Set(records.ledger.activeIds);
+  for (const record of [...records.ledger.records].sort(recordOrder)) {
+    const result = raw.data.preparations.get(record.id);
+    if (result?.roundBinding.recordId !== identity.roundId || result.sourceFingerprint !== expected.get(result.name)) continue;
+    if (result.status === "passed" && active.has(record.id))
+      retainedPreparations.set(result.name, { name: result.name, recordId: record.id, payloadHash: record.payloadHash });
+    else retainedPreparations.delete(result.name);
+  }
+  return success({ identity, retained, retainedPreparations });
 }

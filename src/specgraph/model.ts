@@ -22,7 +22,7 @@ import {
   materializeSpecStorage,
 } from "../doc-model/schemas.js";
 import type { Graph, Index, IndexedBusiness, IndexedProposal, IndexedView, Specs } from "../doc-model/schemas.js";
-import { normalizeTargetFile, validateSpec } from "../new-model/validator.js";
+import { normalizeTargetFile, validateSpec, validateTestRunPrerequisites } from "../new-model/validator.js";
 import type * as Protocol from "../protocol/types.js";
 import type * as Foundation from "../foundation/types.js";
 import {
@@ -1115,7 +1115,10 @@ function applyCoverage(
     ].find(([, values]) => duplicate(values as string[]) !== null);
     const duplicateRun = duplicate(coverage.requiredRuns.map((run) => run.id));
     if (duplicateField !== undefined || duplicateRun !== null) {
-      return failure("MUTATION_CONFLICT", `TEST coverage ${coverage.test} contains a duplicate set identity.`, {
+      const message = duplicateRun === null
+        ? `TEST coverage ${coverage.test} contains a duplicate set identity.`
+        : `TEST ${coverage.test} repeats required run identity ${duplicateRun}.`;
+      return failure("MUTATION_CONFLICT", message, {
         chunk: coverage.test,
         field: `changes.graph.testCoverage.set.${duplicateField?.[0] ?? "requiredRuns"}`,
       });
@@ -1151,6 +1154,18 @@ function applyCoverage(
     }
   }
   return success(sortCoverage([...existing.data.values()]));
+}
+
+function explainCandidateHashFailure(
+  failure: Protocol.Failure,
+  graph: Parameters<typeof validateTestRunPrerequisites>[0],
+): Protocol.Failure {
+  // Run identity conflicts can prevent hashing before the regular validator can locate them.
+  const issue = validateTestRunPrerequisites(graph);
+  return issue === undefined ? failure : {
+    ok: false, code: "SPEC_INVALID", error: issue.message,
+    details: { issues: [issue], retryable: false, effect: "none" },
+  };
 }
 
 function preliminarySnapshot(
@@ -4145,7 +4160,7 @@ function applySemanticChanges(
     if (!closed.ok) return closed;
   }
   const revision = hashSnapshot(withoutRevision);
-  if (!revision.ok) return revision;
+  if (!revision.ok) return explainCandidateHashFailure(revision, withoutRevision);
   return success({
     snapshot: { ...withoutRevision, revision: revision.data },
     touched: [...touched].sort(compareText),
@@ -4828,7 +4843,7 @@ function planTestInputCorrection(input: {
     if (ids.has(row.test) || row.subjects.some((id) => ids.has(id)) || row.childTests.some((id) => ids.has(id)) ||
         row.unitTargets.some((id) => ids.has(id) && (row !== parentCoverage || id !== testOwner)) ||
         row.testTdds.includes(file) || row.requiredRuns.some((run) => run.testTdd === file ||
-          (run.scenario !== null && ids.has(run.scenario)))) {
+          (run.scenario !== null && ids.has(run.scenario)) || run.execution?.after?.some(({ test }) => ids.has(test)))) {
       return conflict(`Current TEST ${row.test} still references the selected TDD.`, row.test);
     }
   }
@@ -5200,7 +5215,10 @@ function proposeIndexedSpecChange(input: {
   }
   if (!candidate.ok) return candidate;
   const revision = hashSnapshot(candidate.data.after);
-  if (!revision.ok) return revision;
+  if (!revision.ok) {
+    const graph = candidate.data.after.graph;
+    return explainCandidateHashFailure(revision, { ...graph, chunks: graph.nodes });
+  }
   const after = { ...candidate.data.after, revision: revision.data };
   const validated = validateSpec({ view: after, validation: effectiveValidation });
   if (!validated.ok) return validated;

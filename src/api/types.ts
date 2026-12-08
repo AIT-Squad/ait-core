@@ -7,6 +7,7 @@ import type {
   VersionPhase,
 } from "../doc-model/schemas.js";
 import type { ModelInput } from "../context/sources.js";
+import type { Snapshot as ConfigurationSnapshot } from "../foundation/config-types.js";
 import type { InitResult as LegacyInitResult } from "../init/init-manager.js";
 import type { CloneInput, CloneResult } from "../init/clone-manager.js";
 import type { GitCredentialHandler } from "../git/types.js";
@@ -330,10 +331,9 @@ export interface StateSaveInput extends OptionalVersionInput {
   format?: StateFormat;
 }
 
-export interface AcceptanceSetInput {
-  command: string;
-  plan?: AcceptancePlan;
-}
+export type AcceptanceSetInput =
+  | { command: string; plan?: AcceptancePlan; runner?: never }
+  | { runner: NonNullable<ConfigurationSnapshot["testRunner"]>; command?: never; plan?: never };
 
 export interface PushInput {
   dryRun?: boolean;
@@ -595,6 +595,7 @@ export interface Capabilities {
   context_references?: 1;
   model_input?: 1;
   direct_test_artifacts?: 1;
+  graph_test_execution?: 1;
   package_version: string;
 }
 
@@ -631,6 +632,13 @@ export type ArtifactInput = (
   target_file: string;
 };
 
+interface TestRunExecution {
+  select: "file" | { group: string };
+  after?: { test: string; run: string }[];
+  prepare?: string[];
+  timeoutMs?: number;
+}
+
 export type TestBinding = {
   test_chunk: string;
   kind: "unit" | "module";
@@ -640,11 +648,11 @@ export type TestBinding = {
 } & (
   | {
       test_tdd_roots: string[];
-      runs: { id: string; test_tdd_root: string; scenario_chunk: string | null }[];
+      runs: { id: string; test_tdd_root: string; scenario_chunk: string | null; execution?: never }[];
     }
   | {
       test_tdd_roots: [];
-      runs: { id: string; test_tdd_root?: never; scenario_chunk: string | null }[];
+      runs: { id: string; test_tdd_root?: never; scenario_chunk: string | null; execution?: TestRunExecution }[];
     }
 );
 
@@ -1002,6 +1010,9 @@ export interface AcceptanceStatus {
     test_chunk: string;
     test_tdd_root?: string;
     scenario_chunk: string | null;
+    /** Project-relative test file resolved from the graph. */
+    file?: string;
+    execution?: TestRunExecution;
   }[];
   uncovered_runs: string[];
   plan: AcceptancePlan | null;

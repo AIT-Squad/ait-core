@@ -68,7 +68,18 @@ const acceptancePlan: T.AcceptancePlan = {
 const configuredAcceptance: T.R<T.AcceptanceConfigResult> = api.acceptance.set({
   command: 'node tests/default.mjs', plan: acceptancePlan,
 });
-void acceptanceRunFields; void configuredAcceptance;
+const graphAcceptanceInput = {
+  runner: {
+    protocol: 'ait-test-runner/1',
+    file: ['node', 'tools/test runner.mjs', 'run', '{file}'],
+    group: ['node', 'tools/test runner.mjs', 'group', '{file}', '{group}'],
+    list: ['node', 'tools/test runner.mjs', 'list', '{file}'],
+    prepare: { build: ['node', 'tools/build.mjs'] },
+    timeoutMs: 30000,
+  },
+} satisfies T.AcceptanceSetInput;
+const configuredGraphAcceptance: T.R<T.AcceptanceConfigResult> = api.acceptance.set(graphAcceptanceInput);
+void acceptanceRunFields; void configuredAcceptance; void configuredGraphAcceptance;
 const publicRuntimeExports: Assert<Equal<keyof typeof import('ait-core'), 'createCoreApi' | 'dispatch'>> = true;
 void publicRuntimeExports;
 type DiscussionReturns<Document extends object, Decompose extends object> = readonly [
@@ -311,7 +322,9 @@ const oldCapabilities: T.Capabilities = {
   spec_evolution: 1, structured_graph: 1, layered_acceptance: 1, scoped_revert: 1, failure_details: 1,
   interface_review: 1, publication_details: 1, legacy_migration: 1, package_version: '0.4.3',
 };
-const currentCapabilities: T.Capabilities = { ...oldCapabilities, chunk_readiness: 1, context_references: 1, model_input: 1 };
+const currentCapabilities: T.Capabilities = {
+  ...oldCapabilities, chunk_readiness: 1, context_references: 1, model_input: 1, graph_test_execution: 1,
+};
 
 async function readCapabilities(): Promise<void> {
   const result = await api.governance.getPolicy();
@@ -319,7 +332,8 @@ async function readCapabilities(): Promise<void> {
     const readiness: 1 | undefined = result.data.capabilities?.chunk_readiness;
     const references: 1 | undefined = result.data.capabilities?.context_references;
     const modelInput: 1 | undefined = result.data.capabilities?.model_input;
-    void readiness; void references; void modelInput;
+    const graphTestExecution: 1 | undefined = result.data.capabilities?.graph_test_execution;
+    void readiness; void references; void modelInput; void graphTestExecution;
   }
 }
 
@@ -416,6 +430,55 @@ const artifactBindings = [
   { owner_chunk: tddTestId, target_file: 'tests/consumer.unit.test.ts' },
 ] satisfies T.GraphChanges['artifacts']['set'];
 void artifactBindings;
+
+type GraphTestBinding = T.GraphChanges['tests']['set'][number];
+type RequiredAcceptanceRun = T.AcceptanceStatus['required_runs'][number];
+type GraphRunExecution = NonNullable<RequiredAcceptanceRun['execution']>;
+const groupedExecution = {
+  select: { group: 'unit_consumer' },
+  after: [{ test: tddTestId, run: 'whole-file' }],
+  prepare: ['build'],
+  timeoutMs: 12000,
+} satisfies GraphRunExecution;
+const groupedRun = { id: 'grouped', scenario_chunk: null, execution: groupedExecution };
+const directTestBinding = {
+  test_chunk: tddTestId, kind: 'unit', subjects: [tddRootId], child_tests: [],
+  unit_targets: [], test_tdd_roots: [],
+  runs: [
+    { id: 'whole-file', scenario_chunk: null, execution: { select: 'file' } },
+    groupedRun,
+  ],
+} satisfies GraphTestBinding;
+const legacyRun = { id: 'legacy', test_tdd_root: '[TDD]-consumer-test', scenario_chunk: null };
+const legacyTestBinding = {
+  test_chunk: tddTestId, kind: 'unit', subjects: [tddRootId], child_tests: [], unit_targets: [],
+  test_tdd_roots: ['[TDD]-consumer-test'],
+  runs: [legacyRun],
+} satisfies GraphTestBinding;
+const historicalRequiredRun: RequiredAcceptanceRun = {
+  ...legacyRun, test_chunk: tddTestId,
+};
+const graphRequiredRun: RequiredAcceptanceRun = {
+  ...groupedRun, test_chunk: tddTestId, file: 'tests/consumer.unit.test.ts',
+};
+
+async function readAcceptanceRuns(): Promise<void> {
+  const result = await api.acceptance.show();
+  if (!result.ok || !result.data.layered) return;
+  for (const run of result.data.layered.required_runs) {
+    const testFile: string | undefined = run.file;
+    const selection: 'file' | { group: string } | undefined = run.execution?.select;
+    const after: { test: string; run: string }[] | undefined = run.execution?.after;
+    const prepare: string[] | undefined = run.execution?.prepare;
+    const timeoutMs: number | undefined = run.execution?.timeoutMs;
+    if (selection && selection !== 'file') {
+      const group: string = selection.group;
+      void group;
+    }
+    void testFile; void after; void prepare; void timeoutMs;
+  }
+}
+void directTestBinding; void legacyTestBinding; void historicalRequiredRun; void graphRequiredRun; void readAcceptanceRuns;
 
 async function readKnownRootDeliveries(
   version: string, output: 'memory' | 'file', action: 'write' | 'delete', useModel: boolean,
@@ -706,6 +769,21 @@ const scalarArgv: T.AcceptanceRun = { ...runIdentity, argv: 'node tests/portable
 // @ts-expect-error every argv element must be a string
 const numericArgv: T.AcceptanceRun = { ...runIdentity, argv: ['node', 42] };
 void scalarArgv; void numericArgv;
+// @ts-expect-error a graph runner cannot be combined with a legacy command
+api.acceptance.set({ ...graphAcceptanceInput, command: 'node tests/default.mjs' });
+// @ts-expect-error a graph runner cannot be combined with a legacy plan
+api.acceptance.set({ ...graphAcceptanceInput, plan: acceptancePlan });
+// @ts-expect-error a plan on its own does not configure the legacy runner
+api.acceptance.set({ plan: acceptancePlan });
+// @ts-expect-error legacy graph runs with a test TDD root cannot use direct execution
+const legacyWithExecution: T.TestBinding = { ...legacyTestBinding, runs: [{ ...legacyRun, execution: groupedExecution }] };
+// @ts-expect-error a direct run does not take a legacy test TDD root alongside execution
+const directWithTestRoot: T.TestBinding = { ...directTestBinding, runs: [{ ...groupedRun, test_tdd_root: legacyRun.test_tdd_root }] };
+// @ts-expect-error group selection requires an object with the group name
+const invalidGroupSelection: GraphRunExecution = { select: 'unit_consumer' };
+// @ts-expect-error prerequisites use a test and run pair, not an unqualified run ID
+const invalidAfter: GraphRunExecution = { ...groupedExecution, after: ['whole-file'] };
+void legacyWithExecution; void directWithTestRoot; void invalidGroupSelection; void invalidAfter;
 const id = '[PRD]-consumer';
 const apply = { protocol: 'spec-evolution/1', kind: 'apply', decisions: [], graph } satisfies T.EvolutionApply;
 // @ts-expect-error even explicit inline is restricted to analysis
@@ -736,11 +814,13 @@ const wrongCapability: T.Capabilities = { ...oldCapabilities, chunk_readiness: 0
 const wrongTextRef: T.TextRef = { text_index: 0, start_byte: '1', end_byte: 4 };
 // @ts-expect-error the model capability is 1 when present
 const wrongModelCapability: T.Capabilities = { ...oldCapabilities, model_input: 0 };
+// @ts-expect-error graph execution is advertised as 1 when present
+const wrongGraphCapability: T.Capabilities = { ...oldCapabilities, graph_test_execution: 0 };
 const modelSource = { id: 'source', view: 'before', roles: ['ancestor'], ranges: [] } satisfies T.ModelInput['sources'][number];
 // @ts-expect-error a model source range contains two numeric byte offsets
 const wrongModelRange: T.ModelInput['sources'][number] = { ...modelSource, ranges: [[1, '4']] };
 void missingTarget; void invalidBlockers; void missingBatch; void wrongCapability; void wrongTextRef;
-void wrongModelCapability; void wrongModelRange;
+void wrongModelCapability; void wrongGraphCapability; void wrongModelRange;
 const historicalDecision = { id, before_hash: 'a'.repeat(64), reason: 'Old action' };
 // @ts-expect-error keep is a historical action and is excluded from the write union
 const keep: T.Decision = { ...historicalDecision, action: 'keep' };

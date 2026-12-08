@@ -387,6 +387,81 @@ describe("module_configuration_configuration_tests", () => {
     );
   });
 
+  it("v069_portable_runner reads exact argv through a local edit and locates a damaged shared field", async () => {
+    const fixture = makeFixture();
+    const input = { project: fixture.project, profile: "spec-evolution/1" } as const;
+    const runner = {
+      protocol: "ait-test-runner/1",
+      file: ["node", "tools/验收 runner.mjs", "{file}", "two words", "项目 & 测试"],
+      group: ["node", "tools/验收 runner.mjs", "{file}", "{group}"],
+      list: ["node", "tools/验收 runner.mjs", "{file}", "--list", "{group}"],
+    };
+    const sharedConfigBytes = (definition: unknown): Buffer => Buffer.from(
+      `acceptance_runner: ${JSON.stringify(definition)}\nteamName: shared\n`,
+      "utf8",
+    );
+    const sharedBytes = sharedConfigBytes(runner);
+    const localBytes = Buffer.from("wrapperPath: tools/old-wrapper\nnotes: { modes: [fast, full] }\n", "utf8");
+    writeBytes(fixture.sharedPath, sharedBytes);
+    writeBytes(fixture.localPath, localBytes);
+    dataOf(await writeRepositories({
+      project: fixture.project,
+      value: { hostUrl: path.join(fixture.root, "host.git"), docsUrl: path.join(fixture.root, "docs.git") },
+    }));
+    const repositoriesPath = path.join(fixture.project.metaRoot, "repositories.yaml");
+    const repositoriesBytes = fs.readFileSync(repositoriesPath);
+    const originalRoot = treeSnapshot(fixture.root);
+
+    const snapshot = dataOf(await readConfiguration(input));
+    expect(snapshot.testRunner).toEqual(runner);
+    expect(snapshot.shared).toMatchObject({
+      file: "project-docs/.meta/config.yaml", state: "loaded", sha256: rawSha256(sharedBytes),
+    });
+    expect(dataOf(await readConfiguration(input))).toEqual(snapshot);
+
+    const newWrapper = "tools/新版 wrapper.cmd";
+    const proposal = dataOf(proposeLocalConfiguration({
+      snapshot,
+      patch: { wrapperPath: newWrapper },
+      expectedFingerprint: snapshot.fingerprint,
+    }));
+    expect(proposal.beforeFingerprint).toBe(snapshot.fingerprint);
+    expect(proposal.changedKeys).toEqual(["wrapperPath"]);
+    const localWrite = onlyWrite(proposal);
+    expect(localWrite).toMatchObject({
+      path: LOCAL_RELATIVE, before: { state: "loaded", sha256: rawSha256(localBytes) },
+    });
+    expect(decodedYaml(localWrite.bytes)).toEqual({ wrapperPath: newWrapper, notes: { modes: ["fast", "full"] } });
+    expect(treeSnapshot(fixture.root)).toEqual(originalRoot);
+
+    expect(dataOf(await executeProposal(fixture, input.profile, proposal)).changed).toEqual([fixture.localPath]);
+    const updated = dataOf(await readConfiguration(input));
+    expect(updated).toEqual(proposal.after);
+    expect(updated.fingerprint).not.toBe(snapshot.fingerprint);
+    expect(updated.testRunner).toEqual(runner);
+    expect(updated.effective).toMatchObject({ teamName: "shared", wrapperPath: newWrapper });
+    expect(fs.readFileSync(fixture.sharedPath)).toEqual(sharedBytes);
+    expect(fs.readFileSync(repositoriesPath)).toEqual(repositoriesBytes);
+    const committed = treeSnapshot(fixture.root);
+    expect(committed.filter((entry) => entry.path !== LOCAL_RELATIVE)).toEqual(
+      originalRoot.filter((entry) => entry.path !== LOCAL_RELATIVE),
+    );
+
+    const damagedBytes = sharedConfigBytes({ ...runner, file: "node tools/验收 runner.mjs" });
+    writeBytes(fixture.sharedPath, damagedBytes);
+    const damaged = treeSnapshot(fixture.root);
+    const failure = failureOf(await readConfiguration(input), "CONFIG_UNREADABLE");
+    expect(failure.details).toMatchObject({
+      effect: "none",
+      issues: [{ file: "project-docs/.meta/config.yaml", field: "acceptance_runner.file" }],
+    });
+    expect(treeSnapshot(fixture.root)).toEqual(damaged);
+
+    writeBytes(fixture.sharedPath, sharedBytes);
+    expect(dataOf(await readConfiguration(input))).toEqual(updated);
+    expect(treeSnapshot(fixture.root)).toEqual(committed);
+  });
+
   it("reports the damaged layer and rereads the original configuration after its bytes are restored", async () => {
     const fixture = makeFixture();
     const input = { project: fixture.project, profile: "spec-evolution/1" } as const;

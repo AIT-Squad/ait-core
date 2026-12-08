@@ -2866,6 +2866,7 @@ const gateChecks = [], sourceReadChecks = [];
 const acceptanceSelections = [], documentMerges = [];
 const rootTarget = 'tests/root_module.test.mjs', moduleTarget = 'tests/leaf_module.test.mjs';
 const codeTarget = 'src/greeting.mjs', unitTarget = 'tests/greeting.unit.test.mjs';
+const directRunner = {protocol: 'ait-test-runner/1', file: ['node', '--test', '{file}'], timeoutMs: 20000};
 const expectedEdges = [
   {src: prd, dst: root, rel: 'derives'},
   {src: parentRole, dst: leaf, rel: 'decomposes'},
@@ -2889,8 +2890,8 @@ const call = (method, input) => {
   return input === undefined ? core[group][name]() : core[group][name](input);
 };
 const ok = async (method, input) => unwrap(await call(method, input));
-function installedCli(args) {
-  const result = spawnSync(process.execPath, ['--require', specReadProbe, cli, ...args], {encoding: 'utf8', windowsHide: true});
+function installedCli(args, cwd = process.cwd()) {
+  const result = spawnSync(process.execPath, ['--require', specReadProbe, cli, ...args], {cwd, encoding: 'utf8', windowsHide: true});
   assert.ifError(result.error);
   const envelope = JSON.parse(result.stdout);
   assert.equal(result.status, envelope.ok ? 0 : 1, result.stderr + result.stdout);
@@ -3004,7 +3005,7 @@ const planKey = 'spec-evolution/1';
 let userRequest;
 function coverage(test, subjects, runId, {kind = 'module', children = [], units = []} = {}) {
   return {test_chunk: test, kind, subjects, child_tests: children, unit_targets: units,
-    test_tdd_roots: [], runs: [{id: runId, scenario_chunk: null}]};
+    test_tdd_roots: [], runs: [{id: runId, scenario_chunk: null, execution: {select: 'file'}}]};
 }
 const rootCoverage = (children = [moduleCase]) => coverage(rootCase, [parentRole], 'module_root', {children});
 const moduleCoverage = units => coverage(moduleCase, [consumerRole], 'module_leaf', {units});
@@ -3167,12 +3168,16 @@ function expandReferences(content) {
 }
 function generationSources(content) {
   const sections = /\n## Source ([^\n]+)\n([^\n]+)\n\n([\s\S]*?)\n\n<!-- end-source:\1 -->\n/gu;
-  return [...content.matchAll(sections)].map(([, , header, text]) => {
+  const matches = [...content.matchAll(sections)];
+  const last = matches.at(-1);
+  assert.ok(last, 'Delivery includes its selected sources');
+  const sources = matches.map(([, , header, text]) => {
     const metadata = JSON.parse(header);
     assert.equal(Buffer.byteLength(text), metadata.textBytes);
     assert.equal(sha(text), metadata.textSha256);
     return {...metadata, text};
   });
+  return {sources, tail: content.slice(last.index + last[0].length)};
 }
 function artifactBlock(kind, field, target, content) {
   const metadata = {[field]: target, state: content === null ? 'absent' : 'loaded',
@@ -3180,9 +3185,16 @@ function artifactBlock(kind, field, target, content) {
   return '\n\n## Current ' + kind + ' artifact\n\n' + JSON.stringify(metadata, null, 2) + '\n' +
     (content === null ? '' : '\n### Exact current ' + kind + ' content\n\n' + content);
 }
-function expectContext(content, identity, version, existing, implementation) {
+function readTestDeliverySection(tail, title) {
+  const heading = '\n\n## ' + title + '\n\n';
+  assert.ok(tail.startsWith(heading), 'Delivery includes the ordered ' + title + ' section');
+  const lineEnd = tail.indexOf('\n', heading.length);
+  assert.ok(lineEnd > heading.length, title + ' contains a complete JSON line');
+  return {value: JSON.parse(tail.slice(heading.length, lineEnd)), rest: tail.slice(lineEnd)};
+}
+function expectContext(content, identity, existing, implementation) {
   const {kind, id} = identity;
-  const sections = generationSources(content);
+  const {sources: sections, tail} = generationSources(content);
   const currentSources = sections.filter(item => item.view === 'current');
   const current = currentSources.map(item => item.text).join('\n');
   assert.ok(current.includes('<!-- @id:' + id + ' -->'));
@@ -3217,15 +3229,32 @@ function expectContext(content, identity, version, existing, implementation) {
       assert.ok(!current.includes(rootTestMarker), 'Leaf TEST excludes parent TEST criteria');
     }
   }
-  const target = artifactBlock('target', 'target_file', identity.target, existing);
-  assert.ok(content.endsWith(target), 'Delivery includes the exact target state and bytes');
-  if (id === unitCase) {
-    assert.ok(content.endsWith(artifactBlock('tested', 'tested_file', codeTarget, implementation) + target),
-      'Unit TEST delivery independently carries the current implementation and unit target');
-  } else {
-    assert.ok(!content.includes('\n## Current tested artifact\n'), 'Only the unit TEST owns a tested artifact input');
+  let remaining = tail;
+  if (kind !== 'tdd-root') {
+    const execution = readTestDeliverySection(remaining, 'Current TEST execution');
+    const runId = id === rootCase ? 'module_root' : id === moduleCase ? 'module_leaf' : 'unit_greeting';
+    assert.deepEqual(execution.value, {
+      owner: id, target_file: identity.target,
+      childTests: id === rootCase ? [moduleCase] : [], unitTargets: id === moduleCase ? [unitCase] : [],
+      selections: [{select: 'file', requiredRuns: [{id: runId, scenario: null}]}],
+    });
+    remaining = execution.rest;
   }
-
+  if (id === unitCase) {
+    const tested = artifactBlock('tested', 'tested_file', codeTarget, implementation);
+    assert.ok(remaining.startsWith(tested), 'Unit TEST delivery includes the exact tested implementation state and bytes');
+    remaining = remaining.slice(tested.length);
+  }
+  const target = artifactBlock('target', 'target_file', identity.target, existing);
+  assert.ok(remaining.startsWith(target), 'Delivery includes the exact target state and bytes');
+  remaining = remaining.slice(target.length);
+  if (kind === 'tdd-root') {
+    assert.equal(remaining, '', 'The ordinary artifact is the final section');
+  } else {
+    const runner = readTestDeliverySection(remaining, 'Current TEST runner selection');
+    assert.deepEqual(runner.value, directRunner);
+    assert.equal(runner.rest, '\n', 'The TEST runner selection is the final section');
+  }
 }
 const expectedGreeting = () => (round === 1 ? 'Hello, Ada!' : 'Welcome, Ada!');
 function outputFor(identity, version) {
@@ -3334,7 +3363,7 @@ async function generate(version) {
     assert.equal(delivery.version, version);
     expectOwner(delivery, identity);
     const body = references ? expandReferences(delivery.content) : delivery.content;
-    expectContext(body, identity, version, existing, implementation);
+    expectContext(body, identity, existing, implementation);
     assert.deepEqual(directOwners.map(item => read(item.target)), before);
     const output = outputFor(identity, version);
     save(target, output);
@@ -3428,29 +3457,42 @@ async function finish(version, observe = false) {
     {id: 'module_leaf', test: moduleCase, file: moduleTarget},
     {id: 'module_root', test: rootCase, file: rootTarget},
   ];
-  const required = (await ok('acceptance.show')).layered.required_runs;
-  const expectedRequired = expected.map(({id, test}) => ({id, test_chunk: test, scenario_chunk: null}));
-  assert.deepEqual(sorted(required), sorted(expectedRequired));
-  const runs = expected.map(({id, test, file}) => ({id, testChunkId: test,
-    command: '"' + process.execPath + '" --test --test-name-pattern="^' + id + '$" "' + file + '"'}));
-  const plan = {protocol: planKey, version, runs};
-  const configuration = {command: 'node --test', plan};
+  const planFile = path.join(docsRoot, '.meta', 'acceptance', version, 'plan.local.json');
+  assert.equal(fs.existsSync(planFile), false);
+  const show = () => ok('acceptance.show');
+  const beforeListing = trace().length;
+  const listing = observe ? await observeSpecReads(show) : {result: await show()};
+  assert.equal(trace().length, beforeListing);
   if (observe) {
-    const before = trace().length;
-    const registration = await observeSpecReads(() => ok('acceptance.set', configuration));
-    assert.ok(registration.workers > 0);
-    assert.equal(registration.firstTest, null);
-    assert.deepEqual(registration.reads, []);
-    assert.equal(trace().length, before);
-  } else await ok('acceptance.set', configuration);
+    assert.ok(listing.workers > 0);
+    assert.equal(listing.firstTest, null);
+    assert.deepEqual(listing.reads, []);
+  }
+  const {layered} = listing.result;
+  assert.deepEqual([listing.result.command, layered.version, layered.plan.version], [null, version, version]);
+  assert.deepEqual(sorted(layered.required_runs.map(({id, test_chunk, file, scenario_chunk, execution}) =>
+    [id, test_chunk, file, scenario_chunk, execution.select])), sorted(expected.map(({id, test, file}) => [id, test, file, null, 'file'])));
+  assert.deepEqual(sorted(layered.plan.runs.map(({id, testChunkId, argv}) => [id, testChunkId, argv])),
+    sorted(expected.map(({id, test, file}) => [id, test, ['node', '--test', file]])));
   const confirm = () => call('version.confirm', {version});
   const beforeConfirm = heads();
-  const beforeAttempt = trace().length;
-  let passedUnit;
+  let independentEvidence, passedUnit;
   if (observe) {
     assert.equal((await ok('version.inspect', {version})).confirmation.state, 'missing');
+    const beforeStandalone = trace().length;
     fail(await call('version.merge', {version}), 'CONFIRMATION_REQUIRED');
-    assert.equal(trace().length, beforeAttempt);
+    assert.equal(trace().length, beforeStandalone);
+    const standalone = await ok('acceptance.run');
+    const {ran, passed, exitCode, layered: independent} = standalone;
+    assert.deepEqual([ran, passed, exitCode, independent.complete], [true, true, 0, true]);
+    independentEvidence = independent.evidence;
+    assert.deepEqual(sorted(independentEvidence.map(({run_id, status}) => [run_id, status])),
+      sorted(expected.map(({id}) => [id, 'passed'])));
+    assert.deepEqual(trace().slice(beforeStandalone).filter(event => event.stage === 'start').map(event => event.id).sort(),
+      expected.map(({id}) => id).sort());
+    assert.equal((await ok('version.inspect', {version})).confirmation.state, 'missing');
+    assert.deepEqual(heads(), beforeConfirm);
+    const beforeAttempt = trace().length;
     process.env.AIT_DIRECT_FAIL_RUN = 'module_leaf';
     let firstAttempt;
     try {
@@ -3462,13 +3504,18 @@ async function finish(version, observe = false) {
     const {confirmation, acceptance} = await ok('version.inspect', {version});
     assert.notEqual(confirmation.state, 'valid');
     assert.equal(acceptance.complete, false);
-    const failedRuns = acceptance.evidence.map(item => [item.run_id, item.status, item.exit_code]).sort();
+    const independentIds = new Set(independentEvidence.map(item => item.evidence_id));
+    const confirmationEvidence = acceptance.evidence.filter(item => !independentIds.has(item.evidence_id));
+    assert.deepEqual(sorted(acceptance.evidence.filter(item => independentIds.has(item.evidence_id))), sorted(independentEvidence));
+    const failedRuns = confirmationEvidence.map(item => [item.run_id, item.status, item.exit_code]).sort();
     assert.deepEqual(failedRuns, [['module_leaf', 'failed', 1], ['module_root', 'not_run', null], ['unit_greeting', 'passed', 0]]);
     const failureEvents = trace().slice(beforeAttempt);
     assert.deepEqual(failureEvents.filter(event => event.stage === 'start').map(event => event.id).sort(), ['module_leaf', 'unit_greeting']);
-    passedUnit = acceptance.evidence.find(item => item.run_id === 'unit_greeting');
+    passedUnit = confirmationEvidence.find(item => item.run_id === 'unit_greeting');
     assert.ok(passedUnit.evidence_id, 'The failed round retains the successful unit TEST evidence');
-    recordConfirmation(firstAttempt, failureEvents, acceptance.evidence);
+    assert.notEqual(passedUnit.evidence_id, independentEvidence.find(item => item.run_id === 'unit_greeting').evidence_id,
+      'Final confirmation records its own unit TEST even after independent acceptance passed');
+    recordConfirmation(firstAttempt, failureEvents, confirmationEvidence);
     const blockedMerge = [observedFiles(), heads(), trace()];
     fail(await call('version.merge', {version}), 'CONFIRMATION_REQUIRED');
     assert.deepEqual([observedFiles(), heads(), trace()], blockedMerge);
@@ -3497,6 +3544,8 @@ async function finish(version, observe = false) {
     assert.ok(events.every(event => event.id !== 'unit_greeting'), 'The already passing unit TEST does not run again');
     const retainedUnit = acceptance.layered.evidence.find(item => item.run_id === 'unit_greeting');
     assert.deepEqual(retainedUnit, passedUnit, 'Confirmation retains the exact passing unit TEST evidence from this round');
+    const independentIds = new Set(independentEvidence.map(item => item.evidence_id));
+    assert.ok(acceptance.layered.evidence.every(item => !independentIds.has(item.evidence_id)));
   }
   const leafFinished = events.findIndex(event => event.id === 'module_leaf' && event.stage === 'finish');
   assert.ok(leafFinished >= 0 && leafFinished < events.indexOf(rootEvents[0]), 'Parent TEST starts after the child TEST finishes');
@@ -3533,7 +3582,17 @@ async function finish(version, observe = false) {
   assert.deepEqual([history.bindings.docs_ref, history.bindings.docs_commit, history.bindings.code_result], [version, null, refs.host]);
   assert.equal(gitFacts(docsRoot, ['rev-parse', 'refs/tags/' + version + '^{commit}']), refs.docs);
   assert.deepEqual(sorted(history.acceptance.evidence), sorted(acceptance.layered.evidence));
+  assert.equal(fs.existsSync(planFile), false);
+  if (observe) {
+    const historyDirectory = fs.mkdtempSync(path.join(path.dirname(traceFile), 'first-history-'));
+    fs.cpSync(process.cwd(), historyDirectory, {recursive: true});
+    const historical = unwrap(installedCli(['version', 'status', version, '--inspect'], historyDirectory));
+    assert.deepEqual(historical.acceptance.evidence, history.acceptance.evidence);
+    assert.deepEqual(historical.bindings, history.bindings);
+    assert.equal(trace().length, beforeMerge);
+  }
   return {version, runs: expected.map(item => item.id), started, heads: refs, rootInvocation: rootEvents[0].invocation,
+    evidenceIds: acceptance.layered.evidence.map(item => item.evidence_id),
     basedOn: history.based_on, ran: acceptance.ran, passed: acceptance.passed, exitCode: acceptance.exitCode};
 }
 for (const key of ['TMP', 'TEMP', 'TMPDIR']) process.env[key] = path.dirname(traceFile);
@@ -3554,6 +3613,12 @@ assert.deepEqual(history.reads, []);
 assert.deepEqual(baselineFiles(), before);
 const created = await ok('version.create', {version: first});
 assert.deepEqual([created.based_on, created.graph_schema], [null, 'ait-specgraph/2']);
+const registration = await observeSpecReads(() => ok('acceptance.set', {runner: directRunner}));
+assert.equal(registration.result.layered.version, first);
+assert.ok(registration.workers > 0);
+assert.equal(registration.firstTest, null);
+assert.deepEqual(registration.reads, []);
+assert.deepEqual(trace(), []);
 await design(first);
 const firstReceipts = await generate(first);
 const firstReport = await finish(first, true);
@@ -3577,6 +3642,8 @@ assert.ok(!changedChildTest.impacted.includes(rootCase));
 const secondReport = await finish(second);
 assert.deepEqual(fs.readFileSync(rootTarget), originalParent);
 assert.notEqual(secondReport.rootInvocation, firstReport.rootInvocation);
+const firstEvidenceIds = new Set(firstReport.evidenceIds);
+assert.ok(secondReport.evidenceIds.every(id => !firstEvidenceIds.has(id)), 'The next version records its own complete round');
 expectGraph(await ok('graph.export'));
 assert.deepEqual(await ok('graph.export', {version: first}), firstGraph);
 assert.deepEqual((await ok('version.inspect', {version: first})).acceptance, firstAcceptance);
@@ -3618,8 +3685,8 @@ async function reviseChildTest(version, secondBaseline) {
   checkGenerationReads(version, module, 'Node', observed);
   const delivery = observed.result;
   expectOwner(delivery, module);
-  expectContext(delivery.content, module, version, originalLeaf.toString('utf8'), read(codeTarget));
-  const sources = generationSources(delivery.content);
+  expectContext(delivery.content, module, originalLeaf.toString('utf8'), read(codeTarget));
+  const {sources} = generationSources(delivery.content);
   assert.ok(sources.every(item => item.source.file !== fileOf(prd)), "An empty PRD delta supplies no PRD text");
   assert.deepEqual(sources.filter(item => item.text.includes(childEditMarker)).map(item =>
     [item.source.chunk, item.source.version, item.view]), [[moduleCase, {kind: 'version', id: version}, 'current']]);
@@ -6748,8 +6815,9 @@ async function call(method,input){
   else if(method==='delivery.prepare'){argv=['codegen','prepare',input.ownerChunkId??input.tddRootId,'--version',input.version];optional('--artifact-action',input.artifactAction);optional('--content-mode',input.contentMode);}
   else if(method==='generation.registerReceipt'){argv=['codegen','receipt','--generation-token',input.generationToken];optional('--artifact-action',input.artifactAction);}
   else if(method==='generation.verifyReceipts')argv=['codegen','verify','--version',input.version];
-  else if(method==='acceptance.set')argv=['acceptance','set',input.command,'--plan-file',save(input.plan)];
-  else if(method==='acceptance.run')argv=['acceptance','run'];
+  else if(method==='acceptance.set')argv=input.runner===undefined?['acceptance','set',input.command,'--plan-file',save(input.plan)]:
+    ['acceptance','set','--runner-file',save(input.runner)];
+  else if(method==='acceptance.show'||method==='acceptance.run')argv=['acceptance',method.split('.')[1]];
   else throw Error('CLI-only controller has no declared mapping: '+method);
   const executed=spawnSync(process.execPath,[configuration.bin,...argv],{cwd:process.cwd(),env:process.env,encoding:'utf8',windowsHide:true});
   assert.ifError(executed.error);const rows=executed.stdout.split(/\r?\n/).filter(Boolean);assert.equal(rows.length,1,executed.stdout+'\n'+executed.stderr);const result=JSON.parse(rows[0]);assert.equal(executed.status,result.ok?0:1,executed.stderr);return result;
@@ -7263,7 +7331,7 @@ const roleProtocol='spec-evolution/1', migrationProtocol='spec-migration/1';
 const modelMode={contentMode:'model'};
 const legacySchema='ait-specgraph/1', directSchema='ait-specgraph/2';
 const scenario=configuration.roleScenario, version=configuration.version;
-const legacy=scenario==='historical', conversion=scenario==='conversion';
+const legacy=scenario==='historical', conversion=scenario==='conversion', graphAcceptance=scenario==='fresh';
 const request='承接真实问候约束及其模块与单测。';
 const prdRootBody=spec(rolePrd,'问候规划','角色验证项目的完整需求。');
 const prdReqBody=(name,result)=>spec(roleRequirement,'问候约定',
@@ -7309,7 +7377,9 @@ function roleChunks(delta,fileRoot,layer,entries){
 function ownedFile(id,target){return legacy?{tdd_root:id,target_file:target}:{owner_chunk:id,target_file:target};}
 function roleBinding(test,kind,subject,unitTargets,runs,useOldTest=legacy){
   return {test_chunk:test,kind,subjects:[subject],child_tests:[],unit_targets:unitTargets,test_tdd_roots:useOldTest?[oldTest]:[],
-    runs:runs.map(id=>({id,scenario_chunk:useOldTest&&kind==='module'?oldTest+':TEST':null,...(useOldTest?{test_tdd_root:oldTest}:{})}))};
+    runs:runs.map(id=>({id,scenario_chunk:useOldTest&&kind==='module'?oldTest+':TEST':null,
+      ...(useOldTest?{test_tdd_root:oldTest}:{}),
+      ...(graphAcceptance?{execution:{select:kind==='unit'?'file':{group:id}}}:{})}))};
 }
 function moduleBindingForRoles(units){
   return roleBinding(roleModule,'module',roleResponsibility,units,legacy?['role_module']:['role_module','role_quality']);
@@ -7401,13 +7471,20 @@ function roleProgram(target){
   const lines=[
     'import assert from "node:assert/strict";', 'import nodeTest from "node:test";', 'import fs from "node:fs";',
     'import { createHash } from "node:crypto";', 'import { greet } from "../src/roles_greet.mjs";',
-    'const run = process.argv[2];', 'assert.ok('+JSON.stringify(runs)+'.includes(run), "Invalid declared run");',
+    'const run = process.argv[2];',
+    ...(graphAcceptance&&target===roleModuleFile?[
+      'if (run === "--list") {',
+      '  console.log(JSON.stringify({ groups: '+JSON.stringify(runs)+'.map(id => ({ id, cases: [id] })) }));',
+      '} else {',
+    ]:[]),
+    'assert.ok('+JSON.stringify(runs)+'.includes(run), "Invalid declared run");',
     'const digest = file => createHash("sha256").update(fs.readFileSync(new URL(file, import.meta.url))).digest("hex");',
     'const log = state => fs.appendFileSync(process.env.AIT_DOGFOOD_RUN_LOG, JSON.stringify({run,state,pid:process.pid,test:digest(import.meta.url),implementation:digest("../src/roles_greet.mjs")}) + "\\n");',
     'nodeTest(run, () => {', '  log("started");',
     ...runs.map(id=>'  if (run === '+JSON.stringify(id)+') '+checks[id]),
     '  assert.throws(() => greet(42), { code: "USAGE_ERROR" });',
     '  assert.equal(greet("Ada"), "Hello, Ada!");', '  log("passed");', '});',
+    ...(graphAcceptance&&target===roleModuleFile?['}']:[]),
   ];
   return lines.join('\n')+'\n';
 }
@@ -7529,13 +7606,29 @@ async function confirmRoleRuns(){
   assert.deepEqual(ids,roleRunIds);
   const runOwner=(id)=>id==='role_unit'?roleUnit:id==='role_quality'&&legacy?oldTest+':TEST':roleModule;
   const runTarget=(id)=>id==='role_unit'&&!legacy?roleUnitFile:roleModuleFile;
-  const runs=ids.map(id=>({id,testChunkId:runOwner(id),command:'"'+process.execPath+'" "'+runTarget(id)+'" '+id}));
   for(const row of inspection.acceptance.required_runs){
     assert.equal(row.test_chunk,runOwner(row.id));
     if(legacy)assert.equal(row.test_tdd_root,oldTest);
     else assert.equal(Object.hasOwn(row,'test_tdd_root'),false);
   }
-  await run('acceptance.set',{command:'node --test',plan:{protocol:roleProtocol,version,runs}});
+  const planFile=path.join('project-docs','.meta','acceptance',version,'plan.local.json');
+  if(graphAcceptance){
+    const before=projectFiles();
+    const {command,layered}=await run('acceptance.show');
+    assert.deepEqual([command,layered.version,layered.plan.version],[null,version,version]);
+    assert.deepEqual(layered.required_runs,inspection.acceptance.required_runs);
+    for(const row of layered.required_runs){
+      assert.equal(row.file,runTarget(row.id));
+      assert.deepEqual(row.execution.select,row.id==='role_unit'?'file':{group:row.id});
+    }
+    assert.deepEqual(layered.plan.runs.map(({id,testChunkId,argv})=>[id,testChunkId,argv]).sort(),
+      ids.map(id=>[id,runOwner(id),['node',runTarget(id),id]]));
+    assert.deepEqual(projectFiles(),before);
+    assert.equal(fs.existsSync(planFile),false);
+  }else{
+    const runs=ids.map(id=>({id,testChunkId:runOwner(id),command:'"'+process.execPath+'" "'+runTarget(id)+'" '+id}));
+    await run('acceptance.set',{command:'node --test',plan:{protocol:roleProtocol,version,runs}});
+  }
   fs.writeFileSync(runLog,'');
   const confirmed=await run('version.confirm',{version});
   assert.equal(confirmed.passed,true);
@@ -7579,6 +7672,7 @@ async function confirmRoleRuns(){
   const docs=path.resolve('project-docs');
   assert.equal(merged.commit,fixtureGit(docs,['rev-parse','refs/tags/'+version+'^{commit}']));
   assert.equal(merged.commit,fixtureGit(docs,['rev-parse','HEAD']));
+  if(graphAcceptance)assert.equal(fs.existsSync(planFile),false);
   return {ran,passed,exitCode,runIds:ids,evidence:layered.evidence};
 }
 
@@ -7660,6 +7754,12 @@ if(conversion){
 }else if(scenario==='fresh'||scenario==='iteration')assert.equal(candidatePolicy.migration,undefined);
 const opened=await run('version.create',{version,...(migration===undefined?{}:{migration})});
 assert.deepEqual([opened.based_on,opened.graph_schema],[configuration.basedOn,legacy?legacySchema:directSchema]);
+if(graphAcceptance){
+  const registered=await run('acceptance.set',{runner:{protocol:'ait-test-runner/1',file:['node','{file}','{runId}'],
+    group:['node','{file}','{group}'],list:['node','{file}','--list'],timeoutMs:20000}});
+  assert.equal(registered.layered.version,version);
+  assert.equal(fs.existsSync(runLog),false);
+}
 if(conversion){
   assert.deepEqual([opened.migration.source_graph_schema,opened.migration.target_graph_schema,opened.migration.baseline_fingerprint],
     [legacySchema,directSchema,migration.baselineFingerprint]);

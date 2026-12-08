@@ -377,18 +377,34 @@ function pendingScopes(snapshot: Specs.Snapshot, lifecycle: { pending: Protocol.
   return [...unique.values()];
 }
 
+function projectTestRunExecution(execution: Specs.TestRunExecution): NonNullable<AcceptanceStatus["required_runs"][number]["execution"]> {
+  const { select, after, prepare, timeoutMs } = execution;
+  return { select: select === "file" ? "file" : { group: select.group },
+    ...(after === undefined ? {} : { after: after.map(({ test, run }) => ({ test, run })) }),
+    ...(prepare === undefined ? {} : { prepare: [...prepare] }),
+    ...(timeoutMs === undefined ? {} : { timeoutMs }) };
+}
+
 /** Direct TEST graphs only need their verified format and the observed acceptance view. */
 export function projectAcceptanceStatus(
   view: Acceptance.AcceptanceView,
   source: Specs.Snapshot | { graphSchema: "ait-specgraph/2" },
+  graphRunner?: boolean,
 ): AcceptanceStatus {
   const legacySnapshot = source.graphSchema === "ait-specgraph/2" ? null : source;
-  const required = view.scope.targets.flatMap((target) => target.requiredRuns.map((run) => ({
+  const graphExecution = legacySnapshot === null && (graphRunner ?? view.scope.targets.some(({ requiredRuns }) =>
+    requiredRuns.some(({ execution }) => execution !== undefined)));
+  const required: AcceptanceStatus["required_runs"] = view.scope.targets.flatMap((target) => target.requiredRuns.map((run) => ({
     id: run.id, test_chunk: target.id, scenario_chunk: run.scenario,
     ...(legacySnapshot === null ? {} : { test_tdd_root: testTddRoot(legacySnapshot, run.testTdd) }),
+    ...(graphExecution && target.targetFile !== undefined ? { file: target.targetFile } : {}),
+    ...(graphExecution && run.execution !== undefined ? { execution: projectTestRunExecution(run.execution) } : {}),
   })));
   const historical = view.mode === "historical";
+  const blockedRuns = new Set(graphExecution ? view.check.issues
+    .filter(({ severity }) => severity === "block").map(({ field }) => field) : []);
   const uncovered = required.filter((run) => {
+    if (graphExecution && (run.file === undefined || run.execution === undefined || blockedRuns.has(`runs.${run.id}`))) return true;
     if (historical) {
       // The historical view already binds the final execution to its original ledger and scope.
       const results = view.evidence.filter((entry) => entry.runId === run.id);
@@ -404,9 +420,17 @@ export function projectAcceptanceStatus(
     ? { ...publicPlan, runs: publicPlan.runs.map((run) => ({ ...run,
       after: [...(view.plan!.after.find((entry) => entry.run === run.id)?.prerequisites ?? run.after)] })) }
     : publicPlan;
+  const requiredTargets = view.scope.targets.map(({ id }) => id);
+  const uncoveredIds = new Set(uncovered);
+  const uncoveredTargets = new Set(required.filter((run) => uncoveredIds.has(run.id)).map((run) => run.test_chunk));
+  if (graphExecution) {
+    for (const { chunk } of view.scope.pending) {
+      if (chunk !== undefined) uncoveredTargets.add(chunk);
+    }
+  }
   return { protocol: "spec-evolution/1", version: view.version, plan_fingerprint: view.plan?.fingerprint ?? null,
-    required_targets: view.scope.targets.map((target) => target.id),
-    uncovered_targets: [...new Set(required.filter((run) => uncovered.includes(run.id)).map((run) => run.test_chunk))],
+    required_targets: graphExecution ? [...new Set([...requiredTargets, ...uncoveredTargets])] : requiredTargets,
+    uncovered_targets: [...uncoveredTargets],
     required_runs: required, uncovered_runs: uncovered, plan,
     evidence: view.evidence.map((item) => ({ evidence_id: item.id, plan_id: item.planId, test_chunk: item.target,
       run_id: item.runId, status: item.status === "not-run" ? "not_run" : item.status,
@@ -435,12 +459,17 @@ export async function readPublicVersionInspection(project: Protocol.ProjectConte
   const state = requireResult(await readVersionSnapshot({ project, version: input.version,
     ...(input.includeReviewContext === true ? { includeReviewContext: true } : {}) }));
   const observed = requireResult(await readSpecSnapshot({ project, version: { kind: "version", id: input.version } }));
-  const snapshot = state.phase === "merged" && observed.profile === "spec-evolution/1"
-    ? requireResult(await readFinalAcceptanceSources({ project, version: input.version })).snapshot.semantic : observed;
+  const historical = state.phase === "merged" && observed.profile === "spec-evolution/1"
+    ? requireResult(await readFinalAcceptanceSources({ project, version: input.version })) : null;
+  const snapshot = historical?.snapshot.semantic ?? observed;
   if (snapshot.profile !== "spec-evolution/1") return inspectVersion({ cwd: project.cwd, root: path.dirname(project.docsRoot), docs: project.docsRoot, meta: project.metaRoot }, input.version);
   const lifecycle = requireResult(await readLayerLifecycleView({ project, version: input.version }));
   const acceptance = requireResult(await Acceptance.readAcceptanceView({ project, version: input.version,
     mode: state.phase === "merged" ? "historical" : "current" }));
+  const graphRunner = snapshot.graphSchema === "ait-specgraph/2" && (historical !== null
+    ? historical.acceptancePlan !== undefined
+    : snapshot.projection === "indexed/1" &&
+      requireResult(await readConfiguration({ project, profile: snapshot.profile })).testRunner !== undefined);
   // A merged inspection must not re-evaluate its historical confirmation using
   // the current artifact bytes. Its protected historical view was read above.
   const finalResult = state.phase === "merged" ? null : await readFinalConfirmation({ project, version: input.version });
@@ -464,7 +493,7 @@ export async function readPublicVersionInspection(project: Protocol.ProjectConte
       pending: pendingScopes(snapshot, lifecycle, pendingOrigins, snapshot.migration === undefined && state.phase !== "merged"),
       ...originProjection,
       ...(migration === undefined ? {} : { migration }) },
-    acceptance: projectAcceptanceStatus(acceptance, snapshot),
+    acceptance: projectAcceptanceStatus(acceptance, snapshot, graphRunner),
     ...(state.interfaceReview === null ? {} : { interface_review: state.interfaceReview }),
     ...(state.interfaceReviewContext === undefined ? {} : { review_context: state.interfaceReviewContext }) };
 }
@@ -688,7 +717,8 @@ async function implementedCapabilities(): Promise<Capabilities> {
   }
   return { spec_evolution: 1, structured_graph: 1, layered_acceptance: 1, scoped_revert: 1,
     failure_details: 1, interface_review: 1, publication_details: 1, legacy_migration: 1,
-    chunk_readiness: 1, context_references: 1, model_input: 1, direct_test_artifacts: 1, package_version: metadata.version };
+    chunk_readiness: 1, context_references: 1, model_input: 1, direct_test_artifacts: 1,
+    graph_test_execution: 1, package_version: metadata.version };
 }
 
 export async function readPublicPolicy(project: Protocol.ProjectContext): Promise<EffectiveGovernancePolicy> {

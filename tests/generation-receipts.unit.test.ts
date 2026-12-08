@@ -587,7 +587,8 @@ function emptyGenerationChanges(): Specs.ChangeSet {
     interfaceExports: { set: [], remove: [] }, dependencyUses: { set: [], remove: [] } } };
 }
 
-async function initializeManagedGeneration(graph: "historical" | "direct"): Promise<E3Workspace> {
+async function initializeManagedGeneration(graph: "historical" | "direct",
+  configure?: (workspace: E3Workspace) => void): Promise<E3Workspace> {
   const cwd = fs.mkdtempSync(path.join(temporaryRoot, "ait-orchestration-managed-generation-"));
   trackDirectory(cwd);
   const docs = path.join(cwd, "project-docs");
@@ -595,6 +596,7 @@ async function initializeManagedGeneration(graph: "historical" | "direct"): Prom
   e3Data(await initializeProject({ cwd, entrypoint: { nodePath: process.execPath,
     binPath: fileURLToPath(new URL("../dist/src/bin.js", import.meta.url)) } }), "initialize the managed source fixture");
   if (graph === "historical") writeEmptyHistoricalGraph(project);
+  configure?.({ root: cwd, project });
   fs.writeFileSync(path.join(cwd, ".gitignore"), "/project-docs/\n");
   fs.appendFileSync(path.join(docs, ".gitignore"), "\n.meta/acceptance/**/plan.local.json\n.meta/acceptance/**/executions/\n");
   for (const repository of [cwd, docs]) {
@@ -1496,7 +1498,35 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
     const projectionGeneration = scenario === "projection-generation";
     const namedClause = scenario === "named-clause" || projectionGeneration;
     const checkoutHandoff = scenario === "checkout-handoff";
-    const workspace = await initializeManagedGeneration("direct");
+    const grouped = scenario === "same-version-tdd-reopen";
+    const alpha = { id: "receipt_leaf_alpha", group: "leaf_alpha", name: "Outer > leaf_alpha | display values > Nested > repeated value" };
+    const beta = { id: "receipt_leaf_beta", group: "leaf_beta", name: "Outer > leaf_beta | empty input > handles empty input" };
+    const runner = {
+      protocol: "ait-test-runner/1",
+      file: ["node", "{file}"],
+      group: ["node", "receipt-runner.cjs", "group", "{file}", "{groupPattern}"],
+      list: ["node", "receipt-runner.cjs", "list", "{file}"],
+    };
+    const workspace = await initializeManagedGeneration("direct", grouped ? ({ root, project }) => {
+      fs.appendFileSync(path.join(project.metaRoot, "config.yaml"), "\nacceptance_runner: " + JSON.stringify(runner) + "\n");
+      fs.writeFileSync(path.join(root, "receipt-runner.cjs"), [
+        'const fs = require("node:fs");',
+        'const [mode, file] = process.argv.slice(2);',
+        'fs.appendFileSync("receipt-runner.log", JSON.stringify({ mode, file }) + "\\n");',
+        'if (mode !== "list" || !fs.statSync(file).isFile()) process.exit(1);',
+        'if (fs.existsSync("receipt-inventory.json")) {',
+        '  process.stdout.write(fs.readFileSync("receipt-inventory.json", "utf8"));',
+        '  process.exit(0);',
+        '}',
+        'const suites = [], rows = [];',
+        'const defineTests = require(require("node:path").resolve(file));',
+        'defineTests({',
+        '  describe(name, collect) { suites.push(name); collect(); suites.pop(); },',
+        '  it(name) { rows.push({ name: [...suites, name].join(" > "), file }); },',
+        '});',
+        'process.stdout.write(JSON.stringify(rows.reverse()));',
+      ].join("\n"));
+    } : undefined);
     const { project } = workspace;
     const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
     if (checkoutHandoff) {
@@ -1523,7 +1553,26 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
     const tddScope = { kind: "tdd", file: tddFile, parent: leafDuty } as const;
     const widthScope = { kind: "tdd", file: widthFile, parent: widthDuty } as const;
     const parentBytes = "const { format } = require('../src/receipt-value.cjs'); require('node:assert/strict').deepEqual(['first', 'second'].map(format), ['stage:first', 'stage:second']);\r\n";
-    const leafBytes = "require('node:assert/strict').equal(require('../src/receipt-value.cjs').format('leaf'), 'stage:leaf');\r\n" +
+    const leafBytes = grouped ? [
+      'const { equal } = require("node:assert/strict");',
+      'const { format } = require("../src/receipt-value.cjs");',
+      'function defineTests({ describe, it }) {',
+      '  describe("Outer", () => {',
+      '    describe("leaf_alpha | display values", () => {',
+      '      describe("Nested", () => {',
+      '        for (const value of ["leaf", "second"]) it("repeated value", () => equal(format(value), "stage:" + value));',
+      '      });',
+      '    });',
+      '    describe("leaf_beta | empty input", () => {',
+      '      it("handles empty input", () => equal(format(""), "stage:"));',
+      '    });',
+      '  });',
+      '}',
+      'module.exports = defineTests;',
+      'if (require.main === module) defineTests(require("node:test"));',
+      '',
+    ].join("\r\n") :
+      "require('node:assert/strict').equal(require('../src/receipt-value.cjs').format('leaf'), 'stage:leaf');\r\n" +
       (namedClause ? "require('node:assert/strict').throws(() => require('../src/receipt-value.cjs').format(null), TypeError);\r\n" : "") +
       (checkoutHandoff ? "// Mixed endings retained byte-for-byte by the first successor.\n" : "");
     const artifacts = [
@@ -1550,6 +1599,12 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       subjects: namedClause ? [leafDuty] : [leafDuty, widthDuty] };
     const unitCoverage = coverage(unitTest, "unit", implementation, "receipt_unit");
     const widthCoverage = coverage(widthTest, "unit", width, "receipt_width_unit");
+    if (grouped) {
+      for (const row of [parentCoverage, unitCoverage, widthCoverage]) {
+        row.requiredRuns[0]!.execution = { select: "file" };
+      }
+      leafCoverage.requiredRuns = [beta, alpha].map(({ id, group }) => ({ id, scenario: null, execution: { select: { group } } }));
+    }
     const leafUnitTargets = [unitTest, widthTest];
     const design = (layer: Protocol.Layer, file: string, root: string,
       bodies: { id: string; title: string; body: string; role: Specs.Chunk["role"] }[]) => {
@@ -1657,6 +1712,19 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
     };
     const generationClosure = (precise: boolean) => (precise ? "generation-precise-effective-closure:" : "generation-effective-closure:") + leafTest;
     const isProviderProjection = ({ id, projection }: Evidence.SourceEntry) => id === leafDuty && projection === "public-interface";
+    const inventoryPath = path.join(workspace.root, "receipt-inventory.json");
+    const listingLog = path.join(workspace.root, "receipt-runner.log");
+    const captureListings = (): { mode: string; file: string }[] => fs.existsSync(listingLog)
+      ? fs.readFileSync(listingLog, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line)) : [];
+    const leafListing = { mode: "list", file: leafTarget };
+    const entrypointSources = ({ manifest }: { manifest: Evidence.Manifest }) => manifest.sources.filter(({ id }) =>
+      id === "generation-test-cases" || id === "generation-test-entrypoints");
+    const alphaCase = { name: alpha.name, file: path.join(workspace.root, leafTarget) };
+    const betaCase = { name: beta.name, file: leafTarget };
+    const expectedCases = sha256(JSON.stringify([
+      { cases: [alpha.name, alpha.name], id: alpha.group },
+      { cases: [beta.name], id: beta.group },
+    ]));
     let parentToken = "", leafToken = "";
     for (const { owner, ownerFile, target, bytes } of artifacts) {
       const prepare = () => prepareGeneration({ project, version: E3_VERSION, owner, output: "memory", contentMode: "references" });
@@ -1694,8 +1762,40 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       const actual = path.join(workspace.root, target);
       fs.mkdirSync(path.dirname(actual), { recursive: true });
       fs.writeFileSync(actual, bytes);
-      const completed = e3Data(await completeGeneration({ project, generationToken: delivery.token, changedFiles: [target] }),
-        "record " + owner);
+      const resultRequest = { project, generationToken: delivery.token, changedFiles: [target] };
+      if (grouped && owner === leafTest) {
+        const readHistory = async () => e3Data(await readGenerationRecords({ project, version: E3_WORKING,
+          owner, target, mode: "historical" }), "read the selected receipt history");
+        const beforeReceipt = await readHistory();
+        expect(beforeReceipt.deliveries).toEqual([delivery.record]);
+        expect(beforeReceipt.receipts).toEqual([]);
+        expect(captureListings()).toEqual([]);
+        for (const { output, runs, message } of [
+          { output: [alphaCase], runs: [beta.id], message: "missing or empty" },
+          { output: { groups: [{ id: alpha.group, cases: [] }, { id: beta.group, cases: [beta.name] }] },
+            runs: [alpha.id], message: "missing or empty" },
+          { output: [alphaCase, { ...betaCase, file: parentTarget }], runs: [alpha.id, beta.id], message: "different file" },
+          { output: [{ ...alphaCase, name: "Outer > leaf_alpha | display values > leaf_beta | empty input > repeated value" }],
+            runs: [alpha.id, beta.id], message: "matches multiple groups" },
+          { output: [{ ...alphaCase, name: "Outer > leaf_alpha appears in the case title" }],
+            runs: [alpha.id], message: "outside the suite path" },
+          { output: { groups: [{ id: alpha.group, cases: [alpha.name] }, { id: alpha.group, cases: [alpha.name] }] },
+            runs: [alpha.id], message: "group is ambiguous" },
+          { output: "{invalid JSON", runs: [alpha.id, beta.id], message: "valid JSON" },
+        ]) {
+          fs.writeFileSync(inventoryPath, typeof output === "string" ? output : JSON.stringify(output));
+          const calls = captureListings().length;
+          expect(await completeGeneration(resultRequest)).toMatchObject({ ok: false, code: "GENERATION_INVALID",
+            details: { effect: "none", issues: runs.map(field => expect.objectContaining({
+              file: leafTarget, chunk: leafTest, field, code: "GENERATION_INVALID", message: expect.stringContaining(message),
+            })) } });
+          expect(captureListings().slice(calls)).toEqual([leafListing]);
+        }
+        expect(await readHistory()).toEqual(beforeReceipt);
+        fs.unlinkSync(inventoryPath);
+        fs.writeFileSync(listingLog, "");
+      }
+      const completed = e3Data(await completeGeneration(resultRequest), "record " + owner);
       if (completed.mode !== "result") throw new Error("Expected a real direct receipt");
       expect(completed.receipt).toMatchObject({ owner, ownerFile, target, artifactAction: "write", artifactSha256: sha256(bytes) });
       if (owner === parentTest) parentToken = delivery.token;
@@ -1703,6 +1803,7 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
     }
     const original = e3Data(await readGenerationRecords({ project, version: E3_WORKING }), "read original direct receipts");
     expect(original.check).toMatchObject({ passed: true, issues: [] });
+    if (grouped) expect(captureListings()).toEqual([leafListing]);
     const parentReceipt = original.receipts.find(({ owner }) => owner === parentTest);
     if (parentReceipt === undefined) throw new Error("Expected the parent's actual write receipt");
     expect(parentReceipt).toMatchObject({ owner: parentTest, ownerFile: parentFile, target: parentTarget,
@@ -1941,7 +2042,37 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       const receipt = original.receipts.find(({ owner }) => owner === leafTest);
       const receiptEvidence = original.ledger.records.find(({ id }) => id === receipt?.id);
       if (receipt?.artifactAction !== "write" || receiptEvidence === undefined) throw new Error("Expected the leaf's original write");
-      expect(receipt).toMatchObject({ version: E3_WORKING, owner: leafTest, ownerFile: leafFile, target: leafTarget, active: true });
+      expect(receipt).toMatchObject({ version: E3_WORKING, owner: leafTest, ownerFile: leafFile, target: leafTarget,
+        artifactSha256: sha256(leafBytes), active: true });
+      const proof = entrypointSources(receiptEvidence);
+      const proofIdentity = { kind: "graph", projection: "record", view: "current", version: E3_WORKING, state: "loaded" };
+      expect(proof).toEqual([
+        { ...proofIdentity, id: "generation-test-cases", sha256: expectedCases },
+        { ...proofIdentity, id: "generation-test-entrypoints", sha256: expect.stringMatching(/^[a-f0-9]{64}$/u) },
+      ]);
+      const originalDelivery = original.ledger.records.find(({ id }) => id === receipt.deliveryId);
+      if (originalDelivery === undefined) throw new Error("Expected the corresponding leaf delivery");
+      expect(entrypointSources(originalDelivery)).toEqual([]);
+      expect(e3Data(await Acceptance.readAcceptanceRecords({ project, version: E3_VERSION }), "read after group collection").evidence).toEqual([]);
+
+      const configPath = path.join(project.metaRoot, "config.yaml");
+      const configBytes = fs.readFileSync(configPath);
+      const changedRunner = { ...runner, group: [...runner.group, "changed-selection-rule"] };
+      const changedConfig = configBytes.toString("utf8").replace(JSON.stringify(runner), JSON.stringify(changedRunner));
+      expect(changedConfig).not.toBe(configBytes.toString("utf8"));
+      const observed = { snapshot: await readDesign(E3_WORKING) };
+      fs.writeFileSync(configPath, changedConfig);
+      try {
+        const staleSelection = e3Data(await readGenerationRecords({ project, version: E3_WORKING, observed }),
+          "check the configured group selection against the original receipts");
+        expect(staleSelection.check).toMatchObject({ passed: false, issues: [expect.objectContaining({
+          code: "GENERATION_SPEC_CHANGED", file: leafFile, message: expect.stringContaining("runner selection"),
+        })] });
+        expect(staleSelection.ledger).toEqual(original.ledger);
+        expect(captureListings()).toEqual([leafListing]);
+      } finally {
+        fs.writeFileSync(configPath, configBytes);
+      }
       expect(e3Data(await resolveGenerationToken({ project, generationToken: leafToken }), "resolve the leaf write before reopening")
         .deliveryId).toBe(receipt.deliveryId);
       const selection = { project, version: E3_WORKING, owner: leafTest, target: leafTarget };
@@ -1976,6 +2107,8 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
         designFingerprint: receiptEvidence.manifest.fingerprint, artifactFingerprint: receipt.artifactSha256 });
       expect(priorRecords.receipts).toEqual([{ ...receipt, active: false }]);
       expect(priorRecords.ledger.records.find(({ id }) => id === receipt.id)).toEqual(receiptEvidence);
+      expect(entrypointSources(priorEvidence)).toEqual(proof);
+      expect(captureListings()).toEqual([leafListing]);
 
       const priorDesign = await readDesign(E3_WORKING);
       expect(e3Data(await reopenLayer({ project, layer: "tdd" }), "reopen only TDD in the same version").phase).toBe("tdd-creating");
@@ -1994,6 +2127,7 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
         const refused = e3Data(await planArtifactReuses({ snapshot: reopenedDesign,
           mutationId: "receipt-same-version-drift", recordedAt: "2026-11-29T12:00:00.000Z" }), "plan with actual module byte drift");
         expect(refused.records.some(({ target }) => target === leafTarget)).toBe(false);
+        expect(captureListings()).toEqual([leafListing]);
         expect(await history()).toEqual(beforeRenewal);
         expect(e3Image(workspace)).toEqual(drifted);
       } finally {
@@ -2030,9 +2164,23 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
         selection: { chunks: [], files: [] } }), "load the current TEST index").view;
       const indexed = e3Data(await readIndexedAcceptanceGeneration(view), "verify the indexed same-version module reuse");
       expect(indexed.reuses).toContainEqual(renewed);
+      expect(entrypointSources(renewedEvidence)).toEqual(proof);
       expect(indexed.check.issues.filter(({ file, chunk }) => file === leafTarget || file === leafFile || chunk === leafTest)).toEqual([]);
+      expect(captureListings()).toEqual([leafListing]);
       expect(e3Data(await Acceptance.readAcceptanceRecords({ project, version: E3_VERSION }), "read TEST execution evidence").evidence).toEqual([]);
       expect(e3Image(workspace)).toEqual(beforeRead);
+      fs.appendFileSync(targetPath, "// changed bytes after renewal\r\n");
+      try {
+        const drifted = e3Data(await readIndexedAcceptanceGeneration(view), "verify the reused TEST after changing its bytes");
+        expect(drifted.check.passed).toBe(false);
+        expect(drifted.check.issues).toContainEqual(expect.objectContaining({
+          code: "GENERATION_ARTIFACT_CHANGED", file: leafTarget, chunk: leafTest,
+        }));
+        expect(drifted.ledger).toEqual(indexed.ledger);
+        expect(captureListings()).toEqual([leafListing]);
+      } finally {
+        fs.writeFileSync(targetPath, bytes);
+      }
       return;
     }
 
@@ -2610,7 +2758,7 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
     () => checkDirectModuleReuse("leaf-interface"));
   it("renews a verified baseline module TEST after reopening only TDD and still runs all TESTs", { timeout: 180_000 },
     () => checkDirectModuleReuse("tdd-reopen"));
-  it("renews a direct module TEST whose original write comes from this active version", { timeout: 180_000 },
+  it("collects two groups when signing a direct module TEST and renews the same-version reuse without listing again", { timeout: 180_000 },
     () => checkDirectModuleReuse("same-version-tdd-reopen"));
   it("authenticates checkout reuse across merged parents and keeps active artifact identity exact", { timeout: 300_000 },
     () => checkDirectModuleReuse("checkout-handoff"));

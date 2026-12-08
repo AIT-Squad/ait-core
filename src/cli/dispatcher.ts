@@ -26,6 +26,7 @@ import type {
   InterfaceReviewSubmission,
   MigrationRequest,
   AcceptancePlan,
+  AcceptanceSetInput,
   RollbackScope,
   VersionRevertInput,
   EdgeRel,
@@ -630,8 +631,19 @@ const COMMANDS: Record<string, CommandSpec> = {
 
   "acceptance set": {
     positionals: ["command"],
-    flags: { "plan-file": "value" },
+    minimumPositionals: 0,
+    rejectDuplicateFlags: ["runner-file"],
+    flags: { "plan-file": "value", "runner-file": "value" },
+    validate: (args, flags) => {
+      if (flags["runner-file"] === undefined) {
+        if (args.length === 0) throw new UsageError("缺参数：command");
+      } else if (args.length > 0 || flags["plan-file"] !== undefined) {
+        throw new UsageError("参数非法：--runner-file 与命令位置参数或 --plan-file 互斥");
+      }
+    },
     run: ({ core, args, flags }) => {
+      const runner = readJsonFlag<NonNullable<AcceptanceSetInput["runner"]>>(flags, "runner-file");
+      if (runner !== undefined) return core.acceptance.set({ runner });
       const plan = readJsonFlag<AcceptancePlan>(flags, "plan-file");
       return core.acceptance.set({ command: args[0]!, ...(plan === undefined ? {} : { plan }) });
     },

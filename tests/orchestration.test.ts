@@ -59,7 +59,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseSpecDocument } from "../src/doc-model/chunk-parser.js";
 
-import { resolveSources } from "../src/context/sources.js";
+import { resolveSources, type ModelInput } from "../src/context/sources.js";
 
 import {
   CoreResultSchema,
@@ -1461,7 +1461,7 @@ describe("module_generation_orchestration_tests | file-level reuse after complet
 });
 
 describe("module_generation_orchestration_tests | direct TEST generation", () => {
-  it("delivers and verifies three independent owners with the original host tokens", async () => {
+  it("delivers and verifies three owners and signs only the module TEST file that provides both groups", async () => {
     const cwd = fs.mkdtempSync(path.join(temporaryRoot, "ait-orchestration-direct-owners-"));
     trackDirectory(cwd);
     const docs = path.join(cwd, "project-docs");
@@ -1479,8 +1479,29 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
       before: "module.exports = value => value; // 原实现 🧪  \r\n", result: "module.exports = value => value * 2; // 被测实现 雪  \r\n" };
     const unit = { owner: `${root}:TEST`, ownerFile: tdd, ownerKind: "tdd-test", target: "tests/direct-value.test.cjs",
       before: "// 单测原件 🧪  \r\n", result: "require('node:assert/strict').equal(require('../src/direct-value.cjs')(21), 42);\r\n" };
+    const range = { id: "direct_module_range", group: "range", name: "doubles a negative value", input: -1, expected: -2 };
+    const zero = { id: "direct_module_zero", group: "zero", name: "preserves zero", input: 0, expected: 0 };
+    const moduleRuns = [range, zero];
+    const groups = Object.fromEntries(moduleRuns.map(({ group, name, input, expected }) => [group, [{ name, input, expected }]]));
+    const moduleProgram = (cases = groups, options: { format?: "groups"; reportedFile?: string } = {}) => [
+      "const tests = " + JSON.stringify(cases) + ";",
+      "const [, , option, group] = process.argv;",
+      "if (option === '--list') {",
+      options.format === "groups"
+        ? "  const listing = { groups: Object.entries(tests).map(([id, cases]) => ({ id, cases: cases.map(({ name }) => name) })) };"
+        : "  const listing = Object.entries(tests).flatMap(([suite, cases]) => cases.map(({ name }) => ({ name: suite + ' > ' + name, file: "
+          + (options.reportedFile === undefined ? "__filename" : JSON.stringify(options.reportedFile)) + " })));",
+      "  process.stdout.write(JSON.stringify(listing));",
+      "} else {",
+      "  const assert = require('node:assert/strict');",
+      "  const double = require('../src/direct-value.cjs');",
+      "  assert.ok(tests[group]?.length);",
+      "  for (const { input, expected } of tests[group]) assert.equal(double(input), expected);",
+      "}",
+      "",
+    ].join("\r\n");
     const moduleTest = { owner: `${fsd}:TEST`, ownerFile: fsdFile, ownerKind: "fsd-test", target: "tests/direct-module.test.cjs",
-      before: "// 模块验收原件 雪  \r\n", result: "require('node:assert/strict').deepEqual([0, -1].map(require('../src/direct-value.cjs')), [0, -2]);\r\n" };
+      before: "// 模块验收原件 雪  \r\n", result: moduleProgram() };
     const artifacts = [implementation, moduleTest, unit];
     const request = "让同一已确认设计的实现、文件单测与模块验收分别生成并核验真实制品。";
     const empty = (): Specs.ChangeSet => ({ decisions: [], graph: { nodes: { set: [], remove: [] }, add: [], remove: [],
@@ -1517,7 +1538,9 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
       { id: moduleTest.owner, title: "TEST module integration", containingChunk: fsd, role: "test", body: `${moduleCriterion}\n\n### 对外接口\n` },
     ]);
     const moduleCoverage = { test: moduleTest.owner, kind: "module" as const, subjects: [responsibility], testTdds: [],
-      childTests: [], unitTargets: [], requiredRuns: [{ id: "direct_module", scenario: null }] };
+      childTests: [], unitTargets: [], requiredRuns: moduleRuns.map(({ id, group }) => ({
+        id, scenario: null, execution: { select: { group } },
+      })) };
     fsdDesign.graph.add = [{ src: prd, dst: fsd, rel: "derives" }];
     fsdDesign.graph.artifactBindings.set = [{ owner: moduleTest.owner, target: moduleTest.target }];
     fsdDesign.graph.testCoverage.set = [moduleCoverage];
@@ -1535,7 +1558,7 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
     design.graph.artifactBindings.set = [implementation, unit].map(({ owner, target }) => ({ owner, target }));
     design.graph.testCoverage.set = [
       { test: unit.owner, kind: "unit", subjects: [root], testTdds: [], childTests: [], unitTargets: [],
-        requiredRuns: [{ id: "direct_unit", scenario: null }] },
+        requiredRuns: [{ id: "direct_unit", scenario: null, execution: { select: "file" } }] },
       { ...moduleCoverage, unitTargets: [unit.owner] },
     ];
     await apply("tdd", tddScope, design);
@@ -1565,6 +1588,46 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
 
     const readHistory = async () => e3Data(await readGenerationRecords({ project, version, mode: "historical" }),
       "read generation history");
+    const runner = {
+      protocol: "ait-test-runner/1" as const,
+      file: ["node", "{file}"],
+      group: ["node", "{file}", "--group", "{group}"],
+      list: ["node", "{file}", "--list"],
+      timeoutMs: 20_000,
+    };
+    publicData(await client.acceptance.set({ runner }), "configure the fixture's shared TEST runner");
+
+    const moduleIdentity = { owner_chunk_id: moduleTest.owner, owner_file: moduleTest.ownerFile,
+      owner_kind: moduleTest.ownerKind, target_file: moduleTest.target };
+    const prepareModule = async () => {
+      const pointer = publicData(await client.delivery.prepare({ ownerChunkId: moduleTest.owner, output: "file", contentMode: "model" }),
+        "prepare the module TEST with its file carrier");
+      trackDirectory(path.dirname(pointer.bundle_path));
+      return pointer;
+    };
+    const moduleDelivery = await prepareModule();
+    const bundle = fs.readFileSync(moduleDelivery.bundle_path);
+    expect(moduleDelivery).toMatchObject({ ...moduleIdentity, version: version.id, bytes: bundle.length, sha256: sha256(bundle) });
+    expect(fs.readFileSync(moduleDelivery.source_file, "utf8")).toContain(moduleCriterion);
+    const model = JSON.parse(bundle.toString("utf8")) as ModelInput;
+    expect(model.mode).toBe("model-input");
+    const modelBytes = Buffer.from(model.text);
+    const sourceText = (id: string) => {
+      const source = model.sources.find((source) => source.id === id);
+      if (source === undefined) throw new Error(`Delivery is missing source ${id}`);
+      return Buffer.concat(source.ranges.map(([start, end]) => modelBytes.subarray(start, end)));
+    };
+    expect(JSON.parse(sourceText("Current TEST execution").toString("utf8"))).toMatchObject({
+      owner: moduleTest.owner, target_file: moduleTest.target, unitTargets: [unit.owner],
+      selections: moduleRuns.map(({ id, group }) => ({ select: { group }, requiredRuns: [{ id }] })),
+    });
+    expect(JSON.parse(sourceText("Current TEST runner selection").toString("utf8"))).toEqual({
+      protocol: runner.protocol, group: runner.group, list: runner.list, timeoutMs: runner.timeoutMs,
+    });
+    expect(sourceText(`Current target artifact: ${moduleTest.target}`)).toEqual(Buffer.from(moduleTest.before));
+    expect(model.text).toContain(moduleBody);
+    expect(model.text).toContain(moduleCriterion);
+
     const beforeRejectedOwner = e3Image(workspace);
     expect(await client.delivery.prepare({ ownerChunkId: `${root}:unknown` }))
       .toMatchObject({ ok: false, code: "MISSING_ENDPOINT" });
@@ -1572,21 +1635,22 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
 
     const tokens = new Map<string, string>();
     for (const { owner, ownerFile, ownerKind, target, result } of artifacts) {
-      const delivery = await client.delivery.prepare({ ownerChunkId: owner });
-      if (!delivery.ok) throw new Error(delivery.error);
-      const { content, generation_token: token } = delivery.data;
       const identity = { owner_chunk_id: owner, owner_file: ownerFile, owner_kind: ownerKind, target_file: target };
-      expect(delivery.data).toMatchObject(identity);
       if (owner === moduleTest.owner) {
-        expect(content).toContain(moduleBody);
-        expect(content).toContain(moduleCriterion);
-      } else {
-        expect(content).toContain(ordinaryDesignText);
+        tokens.set(owner, moduleDelivery.generation_token);
+        fs.writeFileSync(path.join(cwd, target), result, "utf8");
+        expect(await client.generation.registerReceipt({ generationToken: moduleDelivery.generation_token }))
+          .toMatchObject({ ok: true, data: { ...identity, artifact_sha256: sha256(result), bundle_sha256: moduleDelivery.sha256 } });
+        continue;
       }
+      const delivery = publicData(await client.delivery.prepare({ ownerChunkId: owner }), `prepare ${owner}`);
+      const { content, generation_token: token } = delivery;
+      expect(delivery).toMatchObject(identity);
+      expect(content).toContain(ordinaryDesignText);
       if (owner === unit.owner) {
         expect(content).toContain(upstream);
         expect(content).toContain(`### Exact current tested content\n\n${implementation.result}`);
-        expect(content.endsWith(`### Exact current target content\n\n${unit.before}`)).toBe(true);
+        expect(content).toContain(`### Exact current target content\n\n${unit.before}\n\n## Current TEST runner selection`);
         const beforeRejected = e3Image(workspace);
         for (const changedFiles of [[implementation.target], [target, implementation.target]]) {
           expect(await completeGeneration({ project, generationToken: token, changedFiles }))
@@ -1597,7 +1661,7 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
       tokens.set(owner, token);
       fs.writeFileSync(path.join(cwd, target), result, "utf8");
       expect(await client.generation.registerReceipt({ generationToken: token }))
-        .toMatchObject({ ok: true, data: { ...identity, artifact_sha256: sha256(result), bundle_sha256: delivery.data.sha256 } });
+        .toMatchObject({ ok: true, data: { ...identity, artifact_sha256: sha256(result), bundle_sha256: delivery.sha256 } });
     }
     expect(new Set(tokens.values()).size).toBe(artifacts.length);
 
@@ -1614,13 +1678,49 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
     }
     expect(e3Image(workspace)).toEqual(beforeVerification);
 
+    const replacement = await prepareModule();
+    expect(replacement.generation_token).not.toBe(moduleDelivery.generation_token);
+    const modulePath = path.join(cwd, moduleTest.target);
+    const pendingModule = await readHistory();
+    const originalModuleReceipt = observed.receipts.find(({ owner }) => owner === moduleTest.owner)!;
+    expect(pendingModule.receipts.find(({ id }) => id === originalModuleReceipt.id)?.active).toBe(false);
+    expect(pendingModule.receipts.filter(({ active }) => active)).toEqual(observed.receipts.filter(({ owner }) => owner !== moduleTest.owner));
+    expect(await client.generation.registerReceipt({ generationToken: moduleDelivery.generation_token }))
+      .toMatchObject({ ok: false, code: "GENERATION_TOKEN_STALE" });
+
+    for (const [program, message, issueCount] of [
+      [moduleProgram({ [range.group]: groups[range.group]! }), `missing or empty: ${zero.group}`, 1],
+      [moduleProgram({ ...groups, [zero.group]: [] }, { format: "groups" }), `missing or empty: ${zero.group}`, 1],
+      [moduleProgram(groups, { reportedFile: unit.target }), "a case from a different file", 2],
+    ] as const) {
+      fs.writeFileSync(modulePath, program, "utf8");
+      const rejection = await client.generation.registerReceipt({ generationToken: replacement.generation_token });
+      expect(rejection).toMatchObject({ ok: false, code: "GENERATION_INVALID", details: { effect: "none",
+        issues: Array.from({ length: issueCount }, () => ({ code: "GENERATION_INVALID", chunk_id: moduleTest.owner,
+          file: moduleTest.target, message: expect.stringContaining(message) })),
+      } });
+      const afterRejected = await readHistory();
+      expect(afterRejected.deliveries).toEqual(pendingModule.deliveries);
+      expect(afterRejected.receipts).toEqual(pendingModule.receipts);
+      expect(afterRejected.reuses).toEqual(pendingModule.reuses);
+    }
+    fs.writeFileSync(modulePath, moduleTest.result, "utf8");
+    expect(await client.generation.registerReceipt({ generationToken: replacement.generation_token }))
+      .toMatchObject({ ok: true, data: { ...moduleIdentity, artifact_sha256: sha256(moduleTest.result), bundle_sha256: replacement.sha256 } });
+    expect(publicData(await client.acceptance.show(), "read acceptance after listing cases").layered?.evidence).toEqual([]);
+    const signed = await readHistory();
+    expect(signed.receipts.filter(({ owner, active }) => owner !== moduleTest.owner && active))
+      .toEqual(pendingModule.receipts.filter(({ active }) => active));
+    expect(signed.reuses).toEqual(pendingModule.reuses);
+    expect(await client.generation.verifyReceipts({ version: version.id })).toMatchObject({ ok: true, data: { passed: true, findings: [] } });
+
     const pendingUnit = await client.delivery.prepare({ ownerChunkId: unit.owner });
     if (!pendingUnit.ok) throw new Error(pendingUnit.error);
     const history = await readHistory();
     const originalUnitReceipt = observed.receipts.find(({ owner }) => owner === unit.owner)!;
     expect(history.receipts.find(({ id }) => id === originalUnitReceipt.id)?.active).toBe(false);
     expect(history.deliveries.find(({ id }) => id === originalUnitReceipt.deliveryId)?.active).toBe(false);
-    expect(history.receipts.filter(({ active }) => active)).toEqual(observed.receipts.filter(({ owner }) => owner !== unit.owner));
+    expect(history.receipts.filter(({ active }) => active)).toEqual(signed.receipts.filter(({ owner, active }) => owner !== unit.owner && active));
     expect(await client.generation.registerReceipt({ generationToken: tokens.get(unit.owner)! }))
       .toMatchObject({ ok: false, code: "GENERATION_TOKEN_STALE" });
 

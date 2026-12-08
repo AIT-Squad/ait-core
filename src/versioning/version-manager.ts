@@ -34,9 +34,10 @@ import { generationFingerprint, readGenerationRecords, readIndexedAcceptanceGene
   type Records as GenerationRecords } from "../orchestration/generation-receipts.js";
 import { buildInterfaceReviewContext, evaluateInterfaceReview, readInterfaceReviewFacts, readInterfaceReviewRecords,
   type InterfaceReviewContext, type InterfaceReviewStatus } from "../evidence/interface-review.js";
-import { readStoredPlan } from "../evidence/acceptance-planning.js";
+import { GRAPH_RUNNER_SOURCE, parsedPlan, readStoredPlan } from "../evidence/acceptance-planning.js";
 import * as Acceptance from "../evidence/acceptance.js";
-import { readIndexedAcceptanceFacts, type IndexedAcceptanceFacts, type RoundIdentity } from "../evidence/acceptance-results.js";
+import { readIndexedAcceptanceFacts, verifyAcceptancePreparations,
+  type IndexedAcceptanceFacts, type RoundIdentity } from "../evidence/acceptance-results.js";
 import * as Registry from "../evidence/registry.js";
 import * as RepositoryHistory from "../init/repository-history.js";
 import { readMigrationArtifactSelection } from "../specgraph/model.js";
@@ -105,7 +106,7 @@ export interface VersionBinding { docsCommit: string | null; hostCommit: string 
 export interface FinalConfirmation { version: Protocol.VersionId; confirmed: true; confirmationToken: string;
   fingerprint: Protocol.Sha256; binding: VersionBinding; acceptance: Acceptance.Outcome; }
 type FinalConfirmationObservation = Specs.Snapshot |
-  (Pick<Specs.Snapshot, "version" | "artifacts"> & { graphSchema: "ait-specgraph/2" });
+  (Pick<Specs.Snapshot, "version" | "artifacts"> & { graphSchema: "ait-specgraph/2"; graphRunner: boolean });
 export interface ConfirmedVersionResult extends FinalConfirmation {
   observed: { artifactCount: number; snapshot: FinalConfirmationObservation; acceptance: Acceptance.AcceptanceView;
     generationEnforcement: Specs.ValidationPolicy["configuredPolicy"]["generationReceipts"] };
@@ -113,7 +114,8 @@ export interface ConfirmedVersionResult extends FinalConfirmation {
 export interface FinalConfirmationSource { materialFingerprint: Protocol.Sha256; mutationRevision: Specs.MutationRevision;
   baselineRevision: Specs.MutationRevision; policyFingerprint: Protocol.Sha256; historyFingerprint: Protocol.Sha256;
   generationFingerprint: Protocol.Sha256; reviewFingerprint: Protocol.Sha256; acceptancePlanFingerprint: Protocol.Sha256;
-  acceptanceRecordsFingerprint: Protocol.Sha256; artifactFingerprint: Protocol.Sha256; }
+  acceptanceRecordsFingerprint: Protocol.Sha256; artifactFingerprint: Protocol.Sha256;
+  acceptancePlan?: Acceptance.Plan | undefined; }
 export interface FinalConfirmationRecord { schema: "ait-final-confirmation/2" | "ait-final-confirmation/1"; state: "confirmed";
   request: { version: Protocol.VersionId; instanceId: string; recordedAt: Protocol.Timestamp;
     source: FinalConfirmationSource; artifactPaths: Protocol.ProjectPath[] };
@@ -316,7 +318,7 @@ export interface MigrationPreflight extends MigrationIdentity {
 
 
 export interface FinalAcceptanceSources { version: Protocol.VersionId; instanceId: string; hostCommit?: string | null;
-  snapshot: Specs.MutationSnapshot; acceptance: Acceptance.Outcome; }
+  snapshot: Specs.MutationSnapshot; acceptance: Acceptance.Outcome; acceptancePlan?: Acceptance.Plan; }
 type Lifecycle = NonNullable<VersionMeta["lifecycle"]>;
 interface VersionMetaState { path: Protocol.ProjectPath; bytes: Uint8Array; sha256: Protocol.Sha256; meta: VersionMeta; }
 interface MigrationArtifactCandidates { hostCommit: string;
@@ -7100,12 +7102,19 @@ const finalBindingSchema = z.object({
   docsCommit: z.string().nullable(), hostCommit: z.string().nullable(),
   docsAnchor: z.string().nullable(),
 }).strict();
+const finalAcceptancePlanSchema = z.unknown().transform((value, context): Acceptance.Plan => {
+  const plan = parsedPlan(value);
+  if (plan.ok) return plan.data;
+  context.addIssue({ code: z.ZodIssueCode.custom, message: plan.error });
+  return z.NEVER;
+});
 const finalSourceSchema = z.object({
   materialFingerprint: finalHashSchema, mutationRevision: finalHashSchema,
   baselineRevision: finalHashSchema, policyFingerprint: finalHashSchema,
   historyFingerprint: finalHashSchema, generationFingerprint: finalHashSchema,
   reviewFingerprint: finalHashSchema, acceptancePlanFingerprint: finalHashSchema,
   acceptanceRecordsFingerprint: finalHashSchema, artifactFingerprint: finalHashSchema,
+  acceptancePlan: finalAcceptancePlanSchema.optional(),
 }).strict();
 const finalResultSchema = z.object({
   version: z.string().regex(VERSION_ID_PATTERN), confirmed: z.literal(true),
@@ -7178,7 +7187,7 @@ function parseFinalRecord(bytes: Uint8Array, version: string, file: string): Pro
     return failure("SOURCE_INVALID","final confirmation record is invalid",{file,...(issue===undefined?{}:{field:issue.path.map(String).join(".")})});
   }
   const record=parsed.data;
-  if(record.request.version!==version||record.result.version!==version||record.result.fingerprint!==record.request.source.materialFingerprint||
+  if(!matchesFinalAcceptancePlan(record) || record.request.version!==version||record.result.version!==version||record.result.fingerprint!==record.request.source.materialFingerprint||
       record.result.confirmationToken!==finalConfirmationToken(record.request,record.result.fingerprint)||record.result.binding.docsAnchor!==version||
       !record.result.acceptance.passed||record.result.acceptance.exitCode!==(record.result.acceptance.ran?0:null)||record.result.acceptance.evidence.length===0||
       new Set(record.request.artifactPaths).size!==record.request.artifactPaths.length||
@@ -7186,6 +7195,20 @@ function parseFinalRecord(bytes: Uint8Array, version: string, file: string): Pro
     return failure("SOURCE_INVALID","final confirmation has inconsistent business fields",{file});
   return success(record);
 }
+/** The saved graph plan is part of the version confirmation and has its own canonical identity. */
+function matchesFinalAcceptancePlan(record: FinalConfirmationRecord): boolean {
+  const { version, source } = record.request;
+  const plan = source.acceptancePlan;
+  if (plan === undefined) return true;
+  if (record.schema !== FINAL_SCHEMA || plan.version !== version || plan.sourceRevision !== record.confirmation.semanticRevision ||
+      plan.sources.configurationFingerprint !== source.policyFingerprint || plan.fingerprint !== source.acceptancePlanFingerprint ||
+      plan.reusableEvidenceIds.length !== 0 || plan.runs.length !== record.result.acceptance.evidence.length ||
+      plan.issues.some(issue => issue.severity === "block")) return false;
+  const { materialFingerprint, mutationRevision: _mutationRevision, historyFingerprint, ...facts } = source;
+  return materialFingerprint === finalDigest("material", { version, instanceId: record.request.instanceId,
+    semantic: { projection: "indexed/1", revision: plan.sourceRevision }, history: historyFingerprint, ...facts });
+}
+
 interface FinalGateFacts {
   meta: VersionMetaState;
   instanceId: string;
@@ -7841,7 +7864,7 @@ async function collectFinalFacts(input: {
       ? await Acceptance.readAcceptanceConfiguration({ project: input.project })
       : success(currentAcceptance.configuration);
     if (!configuration.ok) return configuration;
-    if (configuration.data.command === null || configuration.data.plan === null || !configuration.data.check.passed ||
+    if (configuration.data.plan === null || !configuration.data.check.passed ||
         currentAcceptance !== null && currentAcceptance.currentPlan === null) {
       return failure("ACCEPTANCE_PLAN_REQUIRED", "a current complete acceptance configuration is required", {
         issues: configuration.data.check.issues,
@@ -7984,6 +8007,11 @@ interface FinalRoundExecution {
   payload: Record<string, unknown>;
 }
 
+function hasGraphRunnerSource(manifest: Registry.Manifest): boolean {
+  return manifest.sources.some(source => source.kind === "policy" && source.id === GRAPH_RUNNER_SOURCE &&
+    source.state === "loaded" && source.sha256 === sha256Hex("ait-test-runner/1"));
+}
+
 function finalRunSource(record: Registry.Record<Protocol.VersionId>, kind: Registry.SourceEntry["kind"], id: string):
 Protocol.Sha256 | null {
   const source = record.manifest.sources.find(entry => entry.kind === kind && entry.id === id &&
@@ -8105,6 +8133,10 @@ function withInvocationAcceptance(facts: PreparedFinalFacts, outcome: Acceptance
     return failure("SOURCE_INVALID", "Acceptance execution summary differs from the recorded results");
   const direct = checkFinalDirectRound(plan, ledger, observedRound, executions);
   if (!direct.ok) return direct;
+  if (facts.source.acceptancePlan !== undefined && "view" in facts) {
+    const prepared = verifyAcceptancePreparations(plan, ledger, outcome.evidence, facts.acceptanceFacts.preparations);
+    if (!prepared.ok) return prepared;
+  }
   const latest = finalAcceptanceIsLatest(ledger, observedRound, outcome.evidence);
   if (!latest.ok) return latest;
   if (!latest.data) return failure("ACCEPTANCE_FAILED", "A newer TEST result supersedes this confirmation outcome");
@@ -8207,7 +8239,25 @@ export async function readFinalConfirmation(input:{project:Protocol.ProjectConte
     if (!latest.ok) return latest;
     if (!latest.data) return failure("CONFIRMATION_STALE", "A recorded TEST result changed after confirmation");
     let plan: Acceptance.Plan | null = null;
-    if (compact) {
+    const graphPlan = record.request.source.acceptancePlan;
+    if (graphPlan !== undefined) {
+      if (!compact || configuration.data.testRunner === undefined || confirmedRound == null ||
+          [...executions.values()].some(({ record }) => !hasGraphRunnerSource(record.manifest)))
+        return failure("CONFIRMATION_STALE", "The confirmed graph plan no longer has its execution binding");
+      const verified = Acceptance.verifyAcceptance({ plan: graphPlan, evidence: acceptance.evidence,
+        currentFingerprint: record.request.source.acceptancePlanFingerprint });
+      if (!verified.ok) return verified;
+      if (!verified.data.passed) return failure("CONFIRMATION_STALE", "The confirmed graph plan has an incomplete TEST round", {
+        issues: verified.data.issues,
+      });
+      const direct = checkFinalDirectRound(graphPlan, ledger, confirmedRound, executions);
+      if (!direct.ok) return direct;
+      const prepared = verifyAcceptancePreparations(graphPlan, ledger, acceptance.evidence);
+      if (!prepared.ok) return prepared;
+      plan = graphPlan;
+    } else if (compact) {
+      if ([...executions.values()].some(({ record }) => hasGraphRunnerSource(record.manifest)))
+        return failure("CONFIRMATION_STALE", "The confirmed graph plan is missing from its version record");
       const registered = await readStoredPlan(project.data, version.data);
       if (!registered.ok) return registered;
       plan = registered.data.value?.plan ?? null;
@@ -8346,10 +8396,24 @@ Protocol.AsyncResult<FinalAcceptanceSources> {
     const { record } = final.data;
     const snapshot = await readMutationSnapshot({ project: project.data, version: { kind: "version", id: version.data } });
     if (!snapshot.ok) return snapshot;
-    if (snapshot.data.semantic.revision !== record.confirmation.semanticRevision)
+    const design = snapshot.data.semantic;
+    if (design.revision !== record.confirmation.semanticRevision)
       return failure("SOURCE_INVALID", "historical specification differs from its normal confirmation");
+    const { acceptancePlan } = record.request.source;
+    const { acceptance } = record.result;
+    if (acceptancePlan !== undefined) {
+      if (design.graphSchema !== "ait-specgraph/2")
+        return failure("SOURCE_INVALID", "historical graph plan belongs to a different specification format");
+      const owners = checkFinalTestOwners(design, acceptancePlan);
+      if (!owners.ok) return owners;
+      const verified = Acceptance.verifyAcceptance({ plan: acceptancePlan, evidence: acceptance.evidence,
+        currentFingerprint: record.request.source.acceptancePlanFingerprint });
+      if (!verified.ok) return verified;
+      if (!verified.data.passed)
+        return failure("SOURCE_INVALID", "historical graph plan differs from its final acceptance results", { issues: verified.data.issues });
+    }
     return success({ version: version.data, instanceId: record.request.instanceId, hostCommit: record.result.binding.hostCommit,
-      snapshot: snapshot.data, acceptance: record.result.acceptance });
+      snapshot: snapshot.data, acceptance, ...(acceptancePlan === undefined ? {} : { acceptancePlan }) });
   } catch (error) { return caughtFailure(error, "readFinalAcceptanceSources failed"); }
 }
 async function projectFinalVersionState(project:Protocol.ProjectContext,meta:VersionMeta,state:VersionState):Protocol.AsyncResult<VersionState>{
@@ -8569,7 +8633,9 @@ Protocol.AsyncResult<IndexedFinalFacts> {
     indexedRetirements: requiredMigration.data.retirements, generation, review: review.data, plan,
     readInheritedRetirements: async () => success(generation.inheritedRetirements ?? []) });
   if (!artifactFacts.ok) return artifactFacts;
-  if (configuration.command === null || configuration.plan === null || !configuration.check.passed || plan === null)
+  const graphPlan = acceptanceFacts.runSources.length > 0 &&
+    acceptanceFacts.runSources.every(({ manifest }) => hasGraphRunnerSource(manifest));
+  if ((!graphPlan && configuration.command === null) || configuration.plan === null || !configuration.check.passed || plan === null)
     return failure("ACCEPTANCE_PLAN_REQUIRED", "a current complete acceptance configuration is required", { issues: configuration.check.issues });
   if (plan.runs.length === 0 || plan.issues.some(issue => issue.severity === "block") || plan.fingerprint !== configuration.plan.fingerprint)
     return failure("ACCEPTANCE_PLAN_INVALID", "acceptance plan is empty, blocked, or stale", { issues: plan.issues });
@@ -8587,6 +8653,7 @@ Protocol.AsyncResult<IndexedFinalFacts> {
     acceptancePlanFingerprint: plan.fingerprint,
     acceptanceRecordsFingerprint: finalAcceptanceRecordsFingerprint(outcome.evidence, records),
     artifactFingerprint,
+    ...(graphPlan ? { acceptancePlan: { ...plan, reusableEvidenceIds: [] } } : {}),
   };
   const materialFingerprint = finalDigest("material", { version, instanceId: state.instanceId,
     semantic: { projection: view.projection, revision: view.revision }, history: historyFingerprint, ...sourceFields });
@@ -8638,7 +8705,8 @@ export async function evaluateFinalInvocation(input: {
     if (!evaluated.ok) return evaluated;
     let source = facts.source;
     const observedSnapshot: FinalConfirmationObservation = "view" in facts
-      ? { graphSchema: "ait-specgraph/2", version: facts.view.version, artifacts: facts.view.graph.artifacts }
+      ? { graphSchema: "ait-specgraph/2", version: facts.view.version, artifacts: facts.view.graph.artifacts,
+          graphRunner: facts.source.acceptancePlan !== undefined }
       : facts.snapshot.semantic;
     const policy = "view" in facts ? facts.view.policy : facts.snapshot.policy;
     if ("view" in facts && facts.readCompleteMigrationBaseline && facts.view.business.migration !== undefined) {
@@ -8679,7 +8747,7 @@ Protocol.AsyncResult<null> {
     const version = request.version;
     const hostCommit = result.binding.hostCommit;
     const { acceptance } = result;
-    if (result.version !== version || result.binding.docsCommit !== null || result.binding.docsAnchor !== version ||
+    if (!matchesFinalAcceptancePlan(record) || result.version !== version || result.binding.docsCommit !== null || result.binding.docsAnchor !== version ||
         hostCommit !== null && !GIT_COMMIT_PATTERN.test(hostCommit) || result.fingerprint !== request.source.materialFingerprint ||
         result.confirmationToken !== finalConfirmationToken(request, result.fingerprint) ||
         record.confirmation.policyFingerprint !== request.source.policyFingerprint ||

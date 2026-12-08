@@ -11,6 +11,7 @@ import { createCoreApi } from "../src/index.js";
 import type { ProjectRoot } from "../src/foundation/root.js";
 import type * as Foundation from "../src/foundation/types.js";
 import type * as Protocol from "../src/protocol/types.js";
+import { configureAcceptance } from "../src/evidence/acceptance.js";
 import { buildInterfaceReviewContext, readInterfaceReviewRecords, type InterfaceReviewSubmission } from "../src/evidence/interface-review.js";
 import { applyLayerDecision, confirmLayer, reopenLayer, reviewLayer } from "../src/new-model/model-manager.js";
 import { buildGenerationContext, encodeGenerationContentReferences, type GenerationContentReferences, type GenerationModelInput } from "../src/new-model/codegen.js";
@@ -473,6 +474,8 @@ describe("unit_context_delivery | ordinary complete delivery", () => {
     }));
     expect(Buffer.from(oldContext.content, "utf8").includes(historicalSource)).toBe(true);
     expect(oldContext.content).toContain(raw.toString("utf8"));
+    expect(oldContext.content).not.toContain("## Current TEST execution");
+    expect(oldContext.content).not.toContain("## Current TEST runner selection");
     const oldImage = e3Image(historical);
     expect(await planDelivery({ context: oldContext, snapshot: baseline })).toMatchObject({ ok: false, code: "NO_ACTIVE_VERSION" });
     expect(e3Data(await readGenerationRecords({ project: historical.project, version: baseline.version,
@@ -795,11 +798,22 @@ async function initializeGenerationRepositories(
   }
 }
 
-async function confirmedDeliveryFixture({ spec, beforeTddConfirm, includeRepeatedProviders = false, verifyProviderDefinition = false }: {
+const directUnitGroup = "direct_value_contract";
+const directDeliveryRunner = {
+  protocol: "ait-test-runner/1" as const,
+  file: ["node", "--test", "{file}"],
+  group: ["node", "--test", "--test-name-pattern", "{groupPattern}", "{file}"],
+  list: ["node", "{file}", "--list"],
+  timeoutMs: 12_345,
+};
+
+async function confirmedDeliveryFixture({ spec, beforeTddConfirm, includeRepeatedProviders = false,
+  verifyProviderDefinition = false, withRunner = false }: {
   spec?: E3TddSpec;
   beforeTddConfirm?: (project: Protocol.ProjectContext, version: Protocol.VersionRef) => Promise<void>;
   includeRepeatedProviders?: boolean;
   verifyProviderDefinition?: boolean;
+  withRunner?: boolean;
 } = {}) {
   const cwd = fs.mkdtempSync(path.join(temporaryRoot, "ait-orchestration-direct-owners-"));
   trackDirectory(cwd);
@@ -809,6 +823,11 @@ async function confirmedDeliveryFixture({ spec, beforeTddConfirm, includeRepeate
   const version = { kind: "version", id: E3_VERSION } as const;
   await initializeGenerationRepositories(project, "ait-specgraph/2");
   e3Data(await openVersion({ project, version: version.id }), "open the direct TEST fixture version");
+  if (withRunner) {
+    e3Data(await configureAcceptance({ project, runner: directDeliveryRunner }), "configure the fixture's project runner");
+  }
+  const requiredRun = (id: string, select: Specs.TestRunExecution["select"]): Specs.TestCoverage["requiredRuns"][number] =>
+    ({ id, scenario: null, ...(withRunner ? { execution: { select } } : {}) });
 
   const prd = "[PRD]-direct_delivery", prdFile = `prd/${prd}.md`;
   const fsd = "[FSD]-direct_delivery", fsdFile = `fsd/${fsd}.md`;
@@ -818,6 +837,12 @@ async function confirmedDeliveryFixture({ spec, beforeTddConfirm, includeRepeate
     before: "module.exports = value => value; // 原实现 🧪  \r\n", result: "module.exports = value => value * 2; // 被测实现 雪  \r\n" };
   const unit = { owner: `${root}:TEST`, ownerFile: tdd, ownerKind: "tdd-test", target: "tests/direct-value.test.cjs",
     before: "// 单测原件 🧪  \r\n", result: "require('node:assert/strict').equal(require('../src/direct-value.cjs')(21), 42);\r\n" };
+  if (withRunner) {
+    const testName = `${directUnitGroup} uses the current implementation`;
+    const inventory = { groups: [{ id: directUnitGroup, cases: [testName] }] };
+    unit.before += `if (process.argv[2] === "--list") console.log(${JSON.stringify(JSON.stringify(inventory))});\r\n` +
+      `else require("node:test")(${JSON.stringify(testName)}, () => require("node:assert/strict").equal(require("../src/direct-value.cjs")(21), 21));\r\n`;
+  }
   const moduleTest = { owner: `${fsd}:TEST`, ownerFile: fsdFile, ownerKind: "fsd-test", target: "tests/direct-module.test.cjs",
     before: "// 模块验收原件 雪  \r\n", result: "require('node:assert/strict').deepEqual([0, -1].map(require('../src/direct-value.cjs')), [0, -2]);\r\n" };
   const artifacts = [implementation, moduleTest, unit];
@@ -894,7 +919,7 @@ async function confirmedDeliveryFixture({ spec, beforeTddConfirm, includeRepeate
     { id: moduleTest.owner, title: "TEST module integration", containingChunk: fsd, role: "test", body: `${moduleCriterion}\n\n### 对外接口\n` },
   ]);
   const moduleCoverage = { test: moduleTest.owner, kind: "module" as const, subjects: [responsibility, ...providers], testTdds: [],
-    childTests: [], unitTargets: [], requiredRuns: [{ id: "direct_module", scenario: null }] };
+    childTests: [], unitTargets: [], requiredRuns: [requiredRun("direct_module", "file")] };
   fsdDesign.graph.add = [{ src: prd, dst: fsd, rel: "derives" }];
   for (const provider of providers) {
     fsdDesign.graph.add.push({ src: responsibility, dst: provider, rel: "depends_on" });
@@ -930,7 +955,7 @@ async function confirmedDeliveryFixture({ spec, beforeTddConfirm, includeRepeate
     unitTargets.push(providerTest);
     providerDesign.graph.testCoverage.set = [
       { test: providerTest, kind: "unit", subjects: [providerRoot], testTdds: [], childTests: [], unitTargets: [],
-        requiredRuns: [{ id: `direct_format_${index + 1}`, scenario: null }] },
+        requiredRuns: [requiredRun(`direct_format_${index + 1}`, "file")] },
       { ...moduleCoverage, unitTargets: [...unitTargets] },
     ];
     const scope = { kind: "tdd", file: providerFile, parent: provider } as const;
@@ -949,7 +974,7 @@ async function confirmedDeliveryFixture({ spec, beforeTddConfirm, includeRepeate
   design.graph.artifactBindings.set = [implementation, unit].map(({ owner, target }) => ({ owner, target }));
   design.graph.testCoverage.set = [
     { test: unit.owner, kind: "unit", subjects: [root], testTdds: [], childTests: [], unitTargets: [],
-      requiredRuns: [{ id: "direct_unit", scenario: null }] },
+      requiredRuns: [requiredRun("direct_unit", { group: directUnitGroup })] },
     { ...moduleCoverage, unitTargets: [...unitTargets, unit.owner] },
   ];
   await apply("tdd", tddScope, design);
@@ -1029,6 +1054,8 @@ describe("unit_context_delivery | direct TEST generation", () => {
         references.mode !== "prepare" || references.delivery.output !== "memory") throw new Error("Expected both legacy memory forms");
     expect(inline.delivery.content).toContain(implementation.before);
     expect(inline.delivery.content).toContain(unit.before);
+    expect(inline.delivery.content).not.toContain("## Current TEST execution");
+    expect(inline.delivery.content).not.toContain("## Current TEST runner selection");
     expect(reconstructDeliveryReferences(references.delivery.content)).toEqual(Buffer.from(inline.delivery.content, "utf8"));
 
     const memory = await publishModel();
@@ -1039,6 +1066,8 @@ describe("unit_context_delivery | direct TEST generation", () => {
     const contextSha256 = sha256(bytes);
     const identity = { version, owner: unit.owner, ownerFile: tdd, target: unit.target };
     expect(carrier.mode).toBe("model-input");
+    expect(carrier.sources.map(({ id }) => id)).not.toContain("Current TEST execution");
+    expect(carrier.sources.map(({ id }) => id)).not.toContain("Current TEST runner selection");
     expect(bytes).toEqual(Buffer.from(JSON.stringify(carrier), "utf8"));
     expect(path.relative(cwd, file.path).startsWith(".." + path.sep)).toBe(true);
     for (const delivery of [memory, file]) {
@@ -1095,7 +1124,7 @@ describe("unit_context_delivery | direct TEST generation", () => {
   it("delivers matching memory and file references for the three independent owners", async () => {
     const { cwd, docs, project, version, snapshot, root, tdd, implementation, unit, moduleTest, artifacts,
       criterion, moduleBody, moduleContract, moduleCriterion, implementationResponsibility,
-      implementationCriterion, unitCriterion } = await confirmedDeliveryFixture();
+      implementationCriterion, unitCriterion } = await confirmedDeliveryFixture({ withRunner: true });
     const ordinaryDesignText = snapshot.documents.find(({ file }) => file === tdd)!.content;
     for (const { target, before } of artifacts) {
       const file = path.join(cwd, target);
@@ -1115,6 +1144,18 @@ describe("unit_context_delivery | direct TEST generation", () => {
     const rootId: string = compatibility.data.tdd_root;
     expect(rootId).toBe(root);
     expect(compatibility.data).toMatchObject({ target_file: implementation.target, owner_chunk_id: root, owner_kind: "tdd-root" });
+
+    const executionTitle = "Current TEST execution";
+    const runnerTitle = "Current TEST runner selection";
+    const { protocol, file: fileRule, group, list, timeoutMs } = directDeliveryRunner;
+    const scope = { owner: unit.owner, target_file: unit.target, childTests: [], unitTargets: [],
+      selections: [{ select: { group: directUnitGroup }, requiredRuns: [{ id: "direct_unit", scenario: null }] }] };
+    const runnerSelection = { protocol, group, list, timeoutMs };
+    const section = (contents: string, title: string) => {
+      const blocks = contents.split(`\n\n## ${title}\n\n`);
+      expect(blocks).toHaveLength(2);
+      return JSON.parse(blocks[1]!.split("\n", 1)[0]!);
+    };
 
     for (const artifact of artifacts) {
       const { owner, ownerFile, ownerKind, target, before } = artifact;
@@ -1143,7 +1184,19 @@ describe("unit_context_delivery | direct TEST generation", () => {
       }
       const contents = reconstructDeliveryReferences(JSON.parse(memory.content) as GenerationContentReferences).toString("utf8");
       expect(contents).toContain(`"target_file": "${target}"`);
-      expect(contents.endsWith(`### Exact current target content\n\n${before}`)).toBe(true);
+      const targetSection = `### Exact current target content\n\n${before}`;
+      if (owner === root) {
+        expect(contents.endsWith(targetSection)).toBe(true);
+        expect(contents).not.toContain(executionTitle);
+        expect(contents).not.toContain(runnerTitle);
+      } else {
+        expect(contents).toContain(`${targetSection}\n\n## ${runnerTitle}\n\n`);
+        expect(section(contents, executionTitle)).toEqual(owner === unit.owner ? scope : {
+          owner, target_file: target, childTests: [], unitTargets: [unit.owner],
+          selections: [{ select: "file", requiredRuns: [{ id: "direct_module", scenario: null }] }],
+        });
+        expect(section(contents, runnerTitle)).toEqual(owner === unit.owner ? runnerSelection : { protocol, file: fileRule, timeoutMs });
+      }
       if (owner === moduleTest.owner) {
         expect(contents).toContain(moduleBody);
         expect(contents).toContain(moduleContract);
@@ -1167,6 +1220,30 @@ describe("unit_context_delivery | direct TEST generation", () => {
       }
       const bound = e3Data(await resolveGenerationToken({ project, generationToken: second.data.generation_token }), "current authentic token");
       expect(bound).toMatchObject({ version, owner, ownerFile, target, contextSha256: sha256(bytes) });
+      expect((await readRecords()).deliveries).toContainEqual(expect.objectContaining({
+        id: bound.deliveryId, active: true, version, owner, ownerFile, target, contextSha256: sha256(bytes),
+      }));
     }
+
+    const modelResult = await client.delivery.prepare({ ownerChunkId: unit.owner, contentMode: "model" });
+    if (!modelResult.ok) throw new Error(modelResult.error);
+    const model = modelResult.data;
+    const modelText = Buffer.from(model.model_input.text, "utf8");
+    const modelSection = (id: string) => {
+      const sources = model.model_input.sources.filter((source) => source.id === id);
+      expect(sources).toHaveLength(1);
+      const source = sources[0]!;
+      expect(source).toMatchObject({ view: "current", roles: ["test"] });
+      const restored = Buffer.concat(source.ranges.map(([start, end]) => modelText.subarray(start, end)));
+      return JSON.parse(restored.toString("utf8"));
+    };
+    expect(modelSection(executionTitle)).toEqual(scope);
+    expect(modelSection(runnerTitle)).toEqual(runnerSelection);
+    const modelBytes = Buffer.from(JSON.stringify(model.model_input), "utf8");
+    const modelSourceFile = path.join(docs, "versions", version.id, unit.ownerFile);
+    expect(model).toMatchObject({ owner_chunk_id: unit.owner, owner_file: unit.ownerFile, owner_kind: unit.ownerKind,
+      target_file: unit.target, source_file: modelSourceFile, bytes: modelBytes.length, sha256: sha256(modelBytes) });
+    expect(e3Data(await resolveGenerationToken({ project, generationToken: model.generation_token }), "resolve grouped TEST model token"))
+      .toMatchObject({ version, owner: unit.owner, ownerFile: unit.ownerFile, target: unit.target, contextSha256: sha256(modelBytes) });
   }, 120_000);
 });

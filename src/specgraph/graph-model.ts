@@ -1085,10 +1085,20 @@ function snapshotStoredGraph(
       testTdds: [...test.testTdds],
       childTests: [...test.childTests],
       unitTargets: [...test.unitTargets],
-      requiredRuns: test.requiredRuns.map(({ id, testTdd, scenario }) => {
+      requiredRuns: test.requiredRuns.map(({ id, testTdd, scenario, execution }) => {
         const run: Record<string, Foundation.JsonValue> = { id };
         if (testTdd !== undefined) run["testTdd"] = testTdd;
         run["scenario"] = scenario;
+        if (execution !== undefined) {
+          const { select, after, prepare, timeoutMs } = execution;
+          const definition: Record<string, Foundation.JsonValue> = {
+            select: select === "file" ? "file" : { group: select.group },
+          };
+          if (after !== undefined) definition["after"] = after.map(({ test, run }) => ({ test, run }));
+          if (prepare !== undefined) definition["prepare"] = [...prepare];
+          if (timeoutMs !== undefined) definition["timeoutMs"] = timeoutMs;
+          run["execution"] = definition;
+        }
         return run;
       }),
     };

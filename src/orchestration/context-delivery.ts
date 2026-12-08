@@ -11,6 +11,7 @@ import {
   type CorrectedTestBefore,
   type ResolveInput as SourceRequest,
 } from "../context/sources.js";
+import { DEFAULT_ACCEPTANCE_RUNNER_TIMEOUT_MS, readConfiguration } from "../foundation/config.js";
 import { reportProgress, type ProgressStage } from "../foundation/progress.js";
 import type { ProjectRoot } from "../foundation/root.js";
 import type * as Foundation from "../foundation/types.js";
@@ -533,9 +534,86 @@ function validDeliveryOptions(input: Record<string, unknown>): boolean {
     (input.artifactAction === undefined || input.artifactAction === "write" || input.artifactAction === "delete");
 }
 
-async function planPreparedContext(context: GenerationContext, source: { snapshot: Specs.Snapshot } | { selected: SelectedGenerationView },
+type DeliverySource = { snapshot: Specs.Snapshot } | { selected: SelectedGenerationView };
+
+/** Read the current project's selection rules for this TEST's own entry points. */
+async function readTestRunnerRules(
+  context: GenerationContext,
+  source: DeliverySource,
+  action: "write" | "delete",
+): Protocol.AsyncResult<string | undefined> {
+  if (action === "delete" || context.owner === undefined || context.tdd !== undefined) return success(undefined);
+  const selected = "selected" in source ? source.selected.view : undefined;
+  const graph = "snapshot" in source ? source.snapshot : source.selected.view.graph;
+  if (graph.graphSchema !== "ait-specgraph/2") return success(undefined);
+  const runs = graph.testCoverage.find(({ test }) => test === context.owner)?.requiredRuns;
+  if (runs === undefined || !runs.some(({ execution }) => execution !== undefined)) return success(undefined);
+  const { project, profile } = "snapshot" in source
+    ? source.snapshot : { project: source.selected.view.project, profile: source.selected.view.policy.profile };
+  const configuration = await readConfiguration({ project, profile });
+  if (!configuration.ok) return configuration;
+  if (selected !== undefined && configuration.data.fingerprint !== selected.policy.fingerprint) {
+    return failure("STALE_INPUT", "Generation configuration differs from the selected TEST graph");
+  }
+  const { testRunner } = configuration.data;
+  if (testRunner === undefined) return success(undefined);
+  const selectFile = runs.some(({ execution }) => execution?.select === "file");
+  const selectGroup = runs.some(({ execution }) => typeof execution?.select === "object");
+  return success(canonical({
+    protocol: testRunner.protocol,
+    ...(selectFile ? { file: testRunner.file } : {}),
+    ...(selectGroup ? { group: testRunner.group, list: testRunner.list } : {}),
+    timeoutMs: testRunner.timeoutMs ?? DEFAULT_ACCEPTANCE_RUNNER_TIMEOUT_MS,
+  }));
+}
+
+const TEST_RUNNER_TITLE = "Current TEST runner selection";
+
+/** Add the same configuration source to the chosen encoding before computing the delivery identity. */
+function withTestRunnerRules(
+  context: GenerationContext,
+  mode: DeliveryPlanOptions["contentMode"],
+  rules: string,
+): GenerationContext {
+  let content: string;
+  if (mode === "model") {
+    const model = JSON.parse(context.content) as GenerationModelInput;
+    const heading = "\n\n## " + JSON.stringify(TEST_RUNNER_TITLE) + " (current, source " +
+      (model.sources.length + 1) + ")\n\nRoles: test\n\n";
+    const start = Buffer.byteLength(model.text, "utf8") + Buffer.byteLength(heading, "utf8");
+    model.text += heading + rules + "\n";
+    model.sources.push({
+      id: TEST_RUNNER_TITLE,
+      view: "current",
+      roles: ["test"],
+      ranges: [[start, start + Buffer.byteLength(rules, "utf8")]],
+    });
+    content = encodeGenerationModelInput(model).toString("utf8");
+  } else {
+    const section = "\n\n## " + TEST_RUNNER_TITLE + "\n\n" + rules + "\n";
+    if (mode === "references") {
+      const referenced = JSON.parse(context.content) as GenerationContentReferences;
+      let textIndex = referenced.texts.indexOf(section);
+      if (textIndex === -1) {
+        textIndex = referenced.texts.length;
+        referenced.texts.push(section);
+      }
+      referenced.content_refs.push({ text_index: textIndex, start_byte: 0, end_byte: Buffer.byteLength(section, "utf8") });
+      content = encodeGenerationContentReferences(referenced).toString("utf8");
+    } else {
+      content = context.content + section;
+    }
+  }
+  const bytes = Buffer.from(content, "utf8");
+  return { ...context, content, bytes: bytes.length, sha256: sha256(bytes) };
+}
+
+async function planPreparedContext(selectedContext: GenerationContext, source: DeliverySource,
   options: DeliveryPlanOptions): Protocol.AsyncResult<PreparedDelivery> {
   const artifactAction = options.artifactAction ?? "write";
+  const rules = await readTestRunnerRules(selectedContext, source, artifactAction);
+  if (!rules.ok) return rules;
+  const context = rules.data === undefined ? selectedContext : withTestRunnerRules(selectedContext, options.contentMode, rules.data);
   const registration = "selected" in source
     ? await planDeliveryRegistration({ context, selected: source.selected, artifactAction })
     : await planDeliveryRegistration({ context, snapshot: source.snapshot, artifactAction });

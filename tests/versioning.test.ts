@@ -11026,6 +11026,13 @@ afterEach(async () => {
       const next = { kind: "version", id: "v1.1" } as const;
       const work = { kind: "version", id: "v1.2" } as const;
       const baseline = { kind: "baseline" } as const;
+      const docsRepository = path.dirname(project.docsRoot);
+      fs.writeFileSync(path.join(root, ".gitignore"), "project-docs/\n");
+      initRepo(root);
+      gitCommitAll(root, "initialize the readview host baseline");
+      const initialHost = git(root, ["rev-parse", "HEAD"]);
+      const initialDocs = git(docsRepository, ["rev-parse", "HEAD"]);
+      const versionPlan = (id: string) => path.join(project.metaRoot, "acceptance", id, "plan.local.json");
       const runLog = path.join(home, "direct-test-starts.txt");
       const runEvents = () => fs.readFileSync(runLog, "utf8").trim().split("\n").filter(Boolean);
       const failMarker = (run: string) => path.join(home, "fail-" + run);
@@ -11040,7 +11047,8 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
         artifactBindings: { set: [], removeOwners: [] }, testCoverage: { set: [], removeTests: [] },
         interfaceExports: { set: [], remove: [] }, dependencyUses: { set: [], remove: [] } });
       const coverage = (test: string, kind: Specs.TestCoverage["kind"], subject: string, run: string): Specs.TestCoverage => ({
-        test, kind, subjects: [subject], testTdds: [], childTests: [], unitTargets: [], requiredRuns: [{ id: run, scenario: null }],
+        test, kind, subjects: [subject], testTdds: [], childTests: [], unitTargets: [],
+        requiredRuns: [{ id: run, scenario: null, execution: { select: "file" } }],
       });
       const writeDesign = async (scope: Parameters<typeof reviewLayer>[0]["scope"], graph: Specs.GraphDelta,
         chunks: { id: string; role: Specs.NodeFact["role"]; body: string }[], originalRequest = request) => {
@@ -11172,6 +11180,68 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
           else expect(item).not.toHaveProperty("tdd_root");
         }
       };
+      const runs = [
+        { id: "readview_unit", testChunkId: unitTest, target: unitPath },
+        { id: "readview_leaf", testChunkId: leafTest, target: leafPath },
+        { id: "readview_parent", testChunkId: parentTest, target: parentPath },
+      ];
+      const requiredRuns = runs.map(({ id, testChunkId, target }) => ({
+        id, test_chunk: testChunkId, scenario_chunk: null, file: target, execution: { select: "file" },
+      }));
+      const testRunByFile = new Map(runs.map(({ target, id }) => [path.resolve(root, target), id]));
+      const specBodyPath = (file: unknown): string | null => {
+        const name = file instanceof URL ? fileURLToPath(file) : Buffer.isBuffer(file) ? file.toString("utf8") : file;
+        if (typeof name !== "string") return null;
+        const relative = path.relative(root, path.resolve(root, name)).split(path.sep).join("/");
+        return /^project-docs\/(?:(?:docs|versions\/v\d+\.\d+)\/(?:prd|fsd|tdd)\/|\.meta\/spec-lifecycle\/v\d+\.\d+\/documents\/).+\.md$/iu.test(relative) ? relative : null;
+      };
+      const observeSelection = async <T>(label: string, action: () => Promise<T>, firstRun?: string): Promise<T> => {
+        const reads = vi.spyOn(fsDefault.promises, "readFile");
+        const opens = vi.spyOn(fsDefault.promises, "open");
+        const syncReads = vi.spyOn(fsDefault, "readFileSync");
+        const syncOpens = vi.spyOn(fsDefault, "openSync");
+        const starts = vi.spyOn(childProcess, "spawn");
+        syncBuiltinESMExports();
+        let result: T;
+        let launches: string[];
+        let specifications: string[];
+        try {
+          result = await action();
+          launches = starts.mock.calls.flatMap(([, args, options]) => {
+            const argument = Array.isArray(args) ? args.at(-1) : undefined;
+            if (argument === undefined || typeof options?.cwd !== "string" || path.relative(root, options.cwd) !== "") return [];
+            const run = testRunByFile.get(path.resolve(root, argument));
+            return run === undefined ? [] : [run];
+          });
+          specifications = [reads, opens, syncReads, syncOpens].flatMap((spy) => spy.mock.calls.flatMap(([file]) => {
+            const relative = specBodyPath(file);
+            return relative === null ? [] : [relative];
+          }));
+        } finally {
+          starts.mockRestore(); syncOpens.mockRestore(); syncReads.mockRestore(); opens.mockRestore(); reads.mockRestore();
+          syncBuiltinESMExports();
+        }
+        expect(specifications, label + " specification body reads").toEqual([]);
+        expect(launches[0], label + " first TEST launch").toBe(firstRun);
+        return result;
+      };
+      const runner = { protocol: "ait-test-runner/1", file: ["node", "{file}"], timeoutMs: 10_000 };
+      const registered = await observeSelection("register the shared runner", () =>
+        executeOperation(root, "acceptance.set", { runner }));
+      const after = new Map([
+        ["readview_unit", []], ["readview_leaf", ["readview_unit"]], ["readview_parent", ["readview_leaf"]],
+      ]);
+      expect(registered).toMatchObject({ command: null, layered: {
+        version: VERSION, required_runs: expect.arrayContaining(requiredRuns), complete: false, evidence: [],
+        plan: { protocol: "spec-evolution/1", version: VERSION, runs: expect.arrayContaining(
+          runs.map(({ id, testChunkId, target }) => ({ id, testChunkId, argv: ["node", target], after: after.get(id), timeoutMs: 10_000 }))),
+        },
+      } });
+      const currentRuns = (await inspect(VERSION)).acceptance?.required_runs;
+      expect(currentRuns).toEqual(expect.arrayContaining(requiredRuns));
+      expect(currentRuns).toHaveLength(runs.length);
+      expect(currentRuns?.every((run) => !Object.hasOwn(run, "test_tdd_root"))).toBe(true);
+      expect(fs.existsSync(versionPlan(VERSION))).toBe(false);
       await assertGeneration(VERSION, false);
       let priorParentToken = "";
       for (const artifact of artifacts) {
@@ -11195,82 +11265,23 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
       expect(current.generation?.receipts.map(({ owner, ownerFile, target, artifactAction }) => ({ owner, ownerFile, target, artifactAction })))
         .toEqual(expect.arrayContaining(artifacts.map(({ id, file, target }) => ({ owner: id, ownerFile: file, target, artifactAction: "write" }))));
       expect(current.generation?.receipts).toHaveLength(artifacts.length);
-      const runs = [
-        { id: "readview_unit", testChunkId: unitTest, target: unitPath },
-        { id: "readview_leaf", testChunkId: leafTest, target: leafPath },
-        { id: "readview_parent", testChunkId: parentTest, target: parentPath },
-      ];
-      const requiredRuns = runs.map(({ id, testChunkId }) => ({ id, test_chunk: testChunkId, scenario_chunk: null }));
-      const currentRuns = (await inspect(VERSION)).acceptance?.required_runs;
-      expect(currentRuns).toEqual(expect.arrayContaining(requiredRuns));
-      expect(currentRuns).toHaveLength(runs.length);
-      expect(currentRuns?.every((run) => !Object.hasOwn(run, "test_tdd_root"))).toBe(true);
-      const commands = runs.map(({ id, testChunkId, target }) => ({
-        id, testChunkId, command: '"' + process.execPath + '" "' + target + '"',
-      }));
-      const testRunByCommand = new Map(commands.map(({ command, id }) => [command, id]));
-      const specBodyPath = (file: unknown): string | null => {
-        const name = file instanceof URL ? fileURLToPath(file) : Buffer.isBuffer(file) ? file.toString("utf8") : file;
-        if (typeof name !== "string") return null;
-        const relative = path.relative(root, path.resolve(root, name)).split(path.sep).join("/");
-        return /^project-docs\/(?:(?:docs|versions\/v\d+\.\d+)\/(?:prd|fsd|tdd)\/|\.meta\/spec-lifecycle\/v\d+\.\d+\/documents\/).+\.md$/iu.test(relative) ? relative : null;
-      };
-      const observeSelection = async <T>(label: string, action: () => Promise<T>, firstRun?: string): Promise<T> => {
-        const reads = vi.spyOn(fsDefault.promises, "readFile");
-        const opens = vi.spyOn(fsDefault.promises, "open");
-        const syncReads = vi.spyOn(fsDefault, "readFileSync");
-        const syncOpens = vi.spyOn(fsDefault, "openSync");
-        const starts = vi.spyOn(childProcess, "spawn");
-        syncBuiltinESMExports();
-        let result: T;
-        let launches: string[];
-        let specifications: string[];
-        try {
-          result = await action();
-          launches = starts.mock.calls.flatMap(([, args, options]) => {
-            const argument = Array.isArray(args) ? args.at(-1) : undefined;
-            if (argument === undefined || typeof options?.cwd !== "string" || path.relative(root, options.cwd) !== "") return [];
-            const run = testRunByCommand.get(argument) ?? testRunByCommand.get(argument.slice(1, -1));
-            return run === undefined ? [] : [run];
-          });
-          specifications = [reads, opens, syncReads, syncOpens].flatMap((spy) => spy.mock.calls.flatMap(([file]) => {
-            const relative = specBodyPath(file);
-            return relative === null ? [] : [relative];
-          }));
-        } finally {
-          starts.mockRestore(); syncOpens.mockRestore(); syncReads.mockRestore(); opens.mockRestore(); reads.mockRestore();
-          syncBuiltinESMExports();
-        }
-        expect(specifications, label + " specification body reads").toEqual([]);
-        expect(launches[0], label + " first TEST launch").toBe(firstRun);
-        return result;
-      };
-      const configure = (version: string) => observeSelection("register " + version, async () => {
-        const configured = await executeOperation(root, "acceptance.set", { command: "node", plan: {
-          protocol: "spec-evolution/1", version, runs: commands,
-        } });
-        const after = new Map([
-          ["readview_unit", []], ["readview_leaf", ["readview_unit"]], ["readview_parent", ["readview_leaf"]],
-        ]);
-        expect(configured).toMatchObject({ command: "node", layered: {
-          version, required_runs: expect.arrayContaining(requiredRuns), complete: false, evidence: [],
-          plan: { protocol: "spec-evolution/1", version,
-            runs: commands.map((command) => ({ ...command, after: after.get(command.id), timeoutMs: 600_000 })) },
-        } });
-      });
-      const unresolved = await observeSelection("reject missing TEST plan", () =>
-        confirmVersion({ project, version: VERSION, accepted: true }));
-      expect(unresolved).toMatchObject({ ok: false, code: "ACCEPTANCE_PLAN_REQUIRED" });
-      expect(fs.existsSync(runLog)).toBe(false);
-      await configure(VERSION);
       const firstFinal = data(await observeSelection("initial final confirmation", () =>
         confirmVersion({ project, version: VERSION, accepted: true }), "readview_unit"), "confirm without observation");
       expect(firstFinal).toMatchObject({ acceptance: { ran: true, passed: true, exitCode: 0 } });
       expect(firstFinal).not.toHaveProperty("observed");
       expect(data(await readFinalConfirmation({ project, version: VERSION }), "read first saved final result")?.result).toEqual(firstFinal);
       const firstRuns = runEvents();
-      expect([...firstRuns].sort()).toEqual(["leaf", "parent", "unit"]);
-      await executeOperation(root, "version.merge", { version: VERSION });
+      expect(firstRuns).toEqual(["unit", "leaf", "parent"]);
+      expect(fs.existsSync(versionPlan(VERSION))).toBe(false);
+      const firstMerge = await executeOperation(root, "version.merge", { version: VERSION });
+      const docsCommit = git(docsRepository, ["rev-parse", "HEAD"]);
+      const hostCommit = git(root, ["rev-parse", "HEAD"]);
+      expect(firstMerge).toMatchObject({ version: VERSION, git: "committed", tag_created: true, commit: docsCommit });
+      expect(git(docsRepository, ["rev-parse", "refs/tags/" + VERSION])).toBe(docsCommit);
+      expect(docsCommit).not.toBe(initialDocs);
+      expect(hostCommit).not.toBe(initialHost);
+      expect(hostCommit).toBe(firstFinal.binding.hostCommit);
+      expect(fs.existsSync(versionPlan(VERSION))).toBe(false);
       expect(runEvents()).toEqual(firstRuns);
       expect((await snapshot(baseline)).artifacts).toEqual(activeGraph.artifacts);
 
@@ -11337,7 +11348,7 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
       expect(generatedLeaf).toMatchObject({ mode: "result", receipt: { owner: leafTest, ownerFile: leafFile,
         target: leafPath, artifactSha256: hash(Buffer.from(updatedLeaf)) } });
 
-      await configure(next.id);
+      expect(fs.existsSync(versionPlan(next.id))).toBe(false);
       fs.writeFileSync(runLog, "");
       const independent = await executeOperation(root, "acceptance.run", {}) as VersionConfirmResult["acceptance"];
       expect(independent).toMatchObject({ ran: true, passed: true, exitCode: 0, layered: { complete: true } });
@@ -11375,15 +11386,25 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
         fs.writeFileSync(implementationFile, verifiedImplementation);
       }
       fs.writeFileSync(failMarker("leaf"), "fail the leaf TEST\n");
-      await observeSelection("first successor confirmation", async () => {
-        await expect(executeOperation(root, "version.confirm", { version: next.id }))
-          .rejects.toMatchObject({ code: "ACCEPTANCE_FAILED" });
-      }, "readview_unit");
+      const firstAttemptScript = path.join(home, "readview-first-confirmation.mjs");
+      fs.writeFileSync(firstAttemptScript, [
+        "const { createCoreApi } = await import(process.argv[2]);",
+        "const api = createCoreApi();",
+        "const result = await api.version.confirm({ version: " + JSON.stringify(next.id) + " });",
+        "console.log(JSON.stringify({ pid: process.pid, result }));",
+      ].join("\n"));
+      const firstAttempt = await runReadviewLifecycle(firstAttemptScript, project);
+      expect(firstAttempt.status, firstAttempt.stdout + firstAttempt.stderr).toBe(0);
+      const { pid: firstPid, result: failedConfirmation } = JSON.parse(firstAttempt.stdout);
+      expect(firstPid).toEqual(expect.any(Number));
+      expect(firstPid).not.toBe(process.pid);
+      expect(failedConfirmation).toMatchObject({ ok: false, code: "ACCEPTANCE_FAILED" });
       const leafFailed = await confirmationAttempt("read the first confirmation attempt");
       expect(leafFailed.evidence.map(({ runId }) => runId).sort()).toEqual(runs.map(({ id }) => id).sort());
       expect(leafFailed.evidence).toEqual(expect.arrayContaining([
         expect.objectContaining({ target: leafTest, status: "failed", exitCode: 7 }),
-        expect.objectContaining({ target: parentTest, status: "not-run", startedAt: null, exitCode: null }),
+        expect.objectContaining({ target: parentTest, status: "not-run", startedAt: null, finishedAt: null,
+          exitCode: null, reason: expect.stringMatching(/prerequisite/i) }),
       ]));
       expect([...runEvents()].sort()).toEqual(["leaf", "unit"]);
       expect(data(await readFinalConfirmation({ project, version: next.id }), "child failure saves no final result")).toBeNull();
@@ -11395,7 +11416,7 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
       expect(retainedUnit).toMatchObject({ target: unitTest, id: expect.any(String), startedAt: expect.any(String),
         finishedAt: expect.any(String), exitCode: 0 });
       fs.writeFileSync(failMarker("parent"), "fail the independent parent TEST\n");
-      expect(await confirmNext("same round after leaf failure", "readview_leaf"))
+      expect(await confirmNext("resume the same round after the first process exits", "readview_leaf"))
         .toMatchObject({ ok: false, code: "ACCEPTANCE_FAILED" });
       const firstAttemptIds = new Set(leafFailed.evidence.map(({ id }) => id));
       const parentFailed = await confirmationAttempt("read only results added on the first retry", firstAttemptIds);
@@ -11480,6 +11501,7 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
       expect(final.acceptance.evidence.map(({ target, status, exitCode }) => [target, status, exitCode]).sort())
         .toEqual([unitTest, leafTest, parentTest].sort().map((target) => [target, "passed", 0]));
       expect(runEvents().slice(2)).toEqual(["leaf", "parent", "parent"]);
+      expect(fs.existsSync(versionPlan(next.id))).toBe(false);
       const record = data(await readFinalConfirmation({ project, version: next.id }), "read successor confirmation and its saved binding");
       if (record === null) throw new Error("Expected the saved successor confirmation");
       const { observed, ...confirmation } = final;

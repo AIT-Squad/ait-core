@@ -33,6 +33,7 @@ import {
   buildDiscussionInput,
   buildGenerationContext,
   buildGenerationContentReferences,
+  buildGenerationModelInput,
 } from "../src/new-model/codegen.js";
 import type * as Protocol from "../src/protocol/types.js";
 import { initializeProject } from "../src/init/init-manager.js";
@@ -1262,17 +1263,42 @@ describe("module_context_context_tests | direct TEST graph generation and discus
     const workspace = createWorkspace();
     const { project } = workspace;
     const fixture = directContextFixture();
-    const snapshot = reversionSnapshot({ ...fixture.current, project }, BASELINE);
+    const owner = DIRECT_MODULE_TEST;
+    const moduleGroup = "module_context_context_tests";
+    const unitGroup = "direct_consumer_unit_cases";
+    const groups = new Map([[owner, moduleGroup], [DIRECT_UNIT_TEST, unitGroup]]);
+    const testCoverage = fixture.current.testCoverage.map((coverage): Specs.TestCoverage => {
+      const group = groups.get(coverage.test);
+      if (group === undefined) return coverage;
+      return { ...coverage, requiredRuns: coverage.requiredRuns.map((run) => ({
+        ...run, execution: { select: { group } },
+      })) };
+    });
+    const snapshot = reversionSnapshot({ ...fixture.current, project, testCoverage }, BASELINE);
     const { version } = snapshot;
     await persistSnapshot(workspace, emptyMutation(project, version, snapshot.graphSchema), snapshot, "direct module TEST");
 
     const scope = { root: project.cwd };
-    const owner = DIRECT_MODULE_TEST;
     const target = fixture.modulePath;
-    const targetBytes = Buffer.from('expect(readLeafValue()).toEqual({ text: "leaf" });\n');
+    const targetBytes = Buffer.from([
+      'import { describe, expect, it } from "vitest";',
+      `describe("${moduleGroup}", () => {`,
+      '  it("reports the public leaf value", () => {',
+      '    expect({ text: "leaf" }).toEqual({ text: "leaf" });',
+      '  });',
+      '});',
+      '',
+    ].join("\n"));
+    const unitCase = 'it("covers the direct consumer private branch", () => { expect("private").toBe("private"); });';
+    const unitBytes = Buffer.from([
+      'import { describe, expect, it } from "vitest";',
+      `describe("${unitGroup}", () => { ${unitCase} });`,
+      '',
+    ].join("\n"));
     expectOk(await commitWriteSet({ writeSet: { scope, changes: [
       { path: target, before: { state: "absent" }, action: "write", bytes: targetBytes },
-    ] } }), "commit the existing module TEST target");
+      { path: fixture.unitPath, before: { state: "absent" }, action: "write", bytes: unitBytes },
+    ] } }), "commit the module and neighboring unit TEST files");
     const targetFile = expectOk(await readBytes({ scope, path: target }), "read the committed module TEST target");
     if (targetFile.state !== "loaded") throw new Error("The module TEST target is missing");
     const artifact = { state: "loaded" as const, target, content: Buffer.from(targetFile.bytes).toString("utf8"),
@@ -1320,6 +1346,27 @@ describe("module_context_context_tests | direct TEST graph generation and discus
     const reconstructed = Buffer.concat(content_refs.map(({ text_index, start_byte, end_byte }) =>
       Buffer.from(texts[text_index]!, "utf8").subarray(start_byte, end_byte)));
     expect(reconstructed).toEqual(deliveredBytes);
+
+    const model = expectOk(buildGenerationModelInput(input), "deliver the module TEST to the model");
+    const executionSources = model.content.sources.filter(({ id }) => id === "Current TEST execution");
+    expect(executionSources).toEqual([expect.objectContaining({ view: "current", roles: ["test"] })]);
+    const modelBytes = Buffer.from(model.content.text, "utf8");
+    const [executionSource] = executionSources;
+    if (executionSource === undefined) throw new Error("The current TEST execution source is missing");
+    const execution = Buffer.concat(executionSource.ranges.map(([start, end]) => modelBytes.subarray(start, end)));
+    expect(JSON.parse(execution.toString("utf8"))).toEqual({
+      owner,
+      target_file: target,
+      childTests: [],
+      unitTargets: [DIRECT_UNIT_TEST, "[TDD]-direct_provider:TEST"],
+      selections: [{ select: { group: moduleGroup }, requiredRuns: [{ id: `${owner}_run`, scenario: owner }] }],
+    });
+    expect(model.content.text).toContain(targetBytes.toString("utf8"));
+    expect(model.items.some(({ source }) => source.chunk === DIRECT_UNIT_TEST)).toBe(false);
+    expect(model.content.text).not.toContain(fixture.unitPath);
+    expect(model.content.text).not.toContain(unitCase);
+    expect(model.content.text).not.toContain(unitGroup);
+    expect(model.content.text).not.toContain(`${DIRECT_UNIT_TEST}_run`);
   });
 
   it("delivers each module's caller contract and existing TEST artifact through its own binding", () => {

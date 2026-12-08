@@ -4078,6 +4078,75 @@ describe("unit_spec_model | portable specification and artifact changes", () => 
   });
 });
 
+describe("unit_spec_model | direct TEST run prerequisite proposals", () => {
+  const storageTest = "[TDD]-storage:TEST";
+  const rootModuleTest = "[FSD]-product:TEST";
+
+  function proposeModelUnitPrerequisite(prerequisite: { test: Protocol.ChunkId; run: string }) {
+    const before = captureInheritedDelta(makeDirectGraphSnapshot(), []);
+    const coverage = at(before.graph.testCoverage.filter(({ test }) => test === MODEL_TEST), 0, "model unit coverage");
+    const updated: Specs.TestCoverage = {
+      ...coverage,
+      requiredRuns: coverage.requiredRuns.map((run) => run.id === "unit_model"
+        ? { ...run, execution: { select: "file" as const, after: [prerequisite] } }
+        : run),
+    };
+    const graph = emptyGraphDelta();
+    graph.testCoverage.set.push(updated);
+    const input = { before, changes: { decisions: [], graph }, validation: indexedValidation(before) };
+    const original = cloneFixture(input);
+    const proposal = expectOk(proposeSpecChange(input), "propose the model unit run prerequisite");
+    expect(input).toEqual(original);
+    return { before, proposal, updated };
+  }
+
+  it("accepts an extra prerequisite on an existing sibling unit run as a graph-only change", () => {
+    const { before, proposal, updated } = proposeModelUnitPrerequisite({ test: storageTest, run: "unit_storage" });
+    const layout = layoutFor(before.version);
+    expect(proposal.report).toMatchObject({ passed: true, issues: [] });
+    expect(proposal.batch?.changes).toEqual({ decisions: [], graph: {
+      ...emptyGraphDelta(), testCoverage: { set: [updated], removeTests: [] },
+    } });
+    expect(proposal.after.graph).toEqual({
+      ...before.graph,
+      testCoverage: before.graph.testCoverage.map((row) => row.test === MODEL_TEST ? updated : row),
+    });
+    expect(proposal.after.index).toEqual(before.index);
+    expect(proposal.writes.changes.map(({ path }) => path)).toEqual([layout.graphPath, layout.historyPath!].sort());
+  });
+
+  it.each([
+    {
+      label: "the wrong TEST owner for an existing run",
+      prerequisite: { test: MODEL_MODULE_TEST, run: "unit_storage" },
+      code: "TEST_COVERAGE_INVALID",
+      witnesses: [MODEL_TEST + " run unit_model", MODEL_MODULE_TEST + "/unit_storage", storageTest],
+    },
+    {
+      label: "a run that does not exist on an existing TEST",
+      prerequisite: { test: storageTest, run: "unit_storage_missing" },
+      code: "TEST_COVERAGE_INVALID",
+      witnesses: [MODEL_TEST + " run unit_model", storageTest + "/unit_storage_missing"],
+    },
+    {
+      label: "a cycle through direct unit and child module prerequisites",
+      prerequisite: { test: rootModuleTest, run: "module_product" },
+      code: "DEPENDENCY_CYCLE",
+      witnesses: [MODEL_TEST + "/unit_model", MODEL_MODULE_TEST + "/module_model", rootModuleTest + "/module_product"],
+    },
+  ])("rejects $label before creating a batch or writes", ({ prerequisite, code, witnesses }) => {
+    const { before, proposal } = proposeModelUnitPrerequisite(prerequisite);
+    expect(proposal.report.passed).toBe(false);
+    const issue = proposal.report.issues.find((item) => item.code === code);
+    expect(issue).toMatchObject({ severity: "block", field: "requiredRuns.execution.after" });
+    for (const witness of witnesses) expect(issue?.message).toContain(witness);
+    expect(proposal.batch).toBeNull();
+    expect(proposal.writes.changes).toEqual([]);
+    expect(proposal.after.history).toEqual(before.history);
+    expect(proposal.after.physical).toEqual(before.physical);
+  });
+});
+
 describe("direct graph proposal", () => {
   it("changes a TDD and its TEST in one file without changing either graph binding", () => {
     const snapshot = makeDirectGraphSnapshot();

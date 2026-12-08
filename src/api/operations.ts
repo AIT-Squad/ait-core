@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { isLegalChunkId } from "../doc-model/chunk-parser.js";
 import { VersionMetaSchema, type IndexedView, type VersionMeta, type Specs } from "../doc-model/schemas.js";
+import { parseAcceptanceRunner } from "../foundation/config.js";
 import { ensureWithin, normalizePath, readBytes } from "../foundation/io.js";
 import { reportProgress } from "../foundation/progress.js";
 import { ProjectRootError, resolveProjectRoot, type ProjectRoot } from "../foundation/root.js";
@@ -17,7 +18,10 @@ import * as Reads from "./read-models.js";
 import * as Lifecycle from "../versioning/version-manager.js";
 import * as Layers from "../new-model/model-manager.js";
 import * as Acceptance from "../evidence/acceptance.js";
-import { configureAcceptanceWithObservation } from "../evidence/acceptance-planning.js";
+import {
+  configureAcceptanceWithObservation, GRAPH_RUNNER_SOURCE, readAcceptanceMetadata, readPlanningConfiguration, readPlanningGraph,
+} from "../evidence/acceptance-planning.js";
+import { readIndexedAcceptanceFacts } from "../evidence/acceptance-results.js";
 import { modelInterfaceReviewContext } from "../evidence/interface-review-context.js";
 import * as Generation from "../orchestration/generation-receipts.js";
 import { readSpecSnapshot, readMutationSnapshot, readSpecRoutingFact } from "../specgraph/snapshot.js";
@@ -127,10 +131,20 @@ const testFields = {
   unit_targets: z.array(nonemptyString),
 };
 const testRun = z.object({ id: nonemptyString, scenario_chunk: nonemptyString.nullable() }).strict();
+const testRunExecution = z.object({
+  select: z.union([z.literal("file"), z.object({ group: nonemptyString }).strict()]),
+  after: z.array(z.object({ test: nonemptyString, run: nonemptyString }).strict()).optional(),
+  prepare: z.array(nonemptyString).optional(),
+  timeoutMs: z.number().int().min(1).max(2_147_483_647).optional(),
+}).strict();
+const directTestRun = testRun.extend({ execution: testRunExecution.optional() }).refine(
+  (run) => !Object.hasOwn(run, "execution") || run.execution !== undefined,
+  { message: "execution must contain a direct TEST run definition", path: ["execution"] },
+);
 const testBinding = z.union([
   z.object({ ...testFields, test_tdd_roots: z.array(nonemptyString),
     runs: z.array(testRun.extend({ test_tdd_root: nonemptyString })) }).strict(),
-  z.object({ ...testFields, test_tdd_roots: z.tuple([]), runs: z.array(testRun) }).strict(),
+  z.object({ ...testFields, test_tdd_roots: z.tuple([]), runs: z.array(directTestRun) }).strict(),
 ]);
 const graphChanges = z.object({
   nodes: z.object({
@@ -217,7 +231,18 @@ const acceptanceRun = z.object({
 const acceptancePlan = z.object({ protocol: z.literal("spec-evolution/1"),
   version: z.union([versionName, z.literal("current")]), runs: z.array(acceptanceRun).min(1),
 }).strict();
-const acceptanceInput = commandInput.extend({ plan: acceptancePlan.optional() });
+const acceptanceRunner = z.unknown().transform((value, context) => {
+  const parsed = parseAcceptanceRunner(value, "runner");
+  if (!parsed.ok || parsed.data === undefined) {
+    context.addIssue({ code: z.ZodIssueCode.custom, message: parsed.ok ? "runner is required" : parsed.error });
+    return z.NEVER;
+  }
+  return parsed.data;
+});
+const acceptanceInput = z.union([
+  commandInput.extend({ plan: acceptancePlan.optional() }),
+  z.object({ runner: acceptanceRunner }).strict(),
+]);
 const controlledPrepareFields = { ...prepareInput.omit({ tddRootId: true }).shape, contentMode: contentMode.optional(), artifactAction: z.literal("delete").optional() };
 const controlledPrepareInput = z.union([
   z.object({ ...controlledPrepareFields, tddRootId: nonemptyString }).strict(),
@@ -860,10 +885,24 @@ function toChanges(snapshot: Layers.LayerApplyFacts, file: string, input: Parsed
       }
       return { owner: binding.tdd_root, tdd: selectedChunkFile(snapshot, graph, binding.tdd_root), target: binding.target_file };
     }), removeOwners: [...graph.artifacts.remove] },
-    testCoverage: { set: graph.tests.set.map((test) => ({ test: test.test_chunk, kind: test.kind, subjects: [...test.subjects],
-      testTdds: test.test_tdd_roots.map((id) => selectedChunkFile(snapshot, graph, id)), childTests: [...test.child_tests], unitTargets: [...test.unit_targets],
-      requiredRuns: test.runs.map((run) => ({ id: run.id, scenario: run.scenario_chunk,
-        ...("test_tdd_root" in run ? { testTdd: selectedChunkFile(snapshot, graph, run.test_tdd_root) } : {}) })) })), removeTests: [...graph.tests.remove] },
+    testCoverage: { set: graph.tests.set.map((test): Specs.TestCoverage => {
+      const direct = snapshot.graphSchema === "ait-specgraph/2";
+      if (direct && test.test_tdd_roots.length > 0) throw new UsageError("test_tdd_roots requires a legacy TEST graph");
+      return { test: test.test_chunk, kind: test.kind, subjects: [...test.subjects],
+        testTdds: test.test_tdd_roots.map((id) => selectedChunkFile(snapshot, graph, id)),
+        childTests: [...test.child_tests], unitTargets: [...test.unit_targets],
+        requiredRuns: test.runs.map((run) => {
+          const identity = { id: run.id, scenario: run.scenario_chunk };
+          if ("test_tdd_root" in run) {
+            if (direct) throw new UsageError("test_tdd_root requires a legacy TEST graph");
+            return { ...identity, testTdd: selectedChunkFile(snapshot, graph, run.test_tdd_root) };
+          }
+          if (run.execution === undefined) return identity;
+          if (!direct) throw new UsageError("execution requires a direct TEST graph");
+          return { ...identity, execution: publicTestRunExecution(run.execution) };
+        }),
+      };
+    }), removeTests: [...graph.tests.remove] },
     interfaceExports: { set: graph.interfaces.set.map((value) => ({ boundary: value.boundary_chunk, symbol: value.symbol, definition: value.definition_chunk, implementation: value.implementation_chunk })), remove: graph.interfaces.remove.map((value) => ({ boundary: value.boundary_chunk, symbol: value.symbol })) },
     dependencyUses: { set: graph.uses.set.map((value) => ({ consumer: value.consumer_chunk, provider: value.provider_chunk, symbols: [...value.symbols], boundaryConsumer: value.boundary_consumer, boundaryProvider: value.boundary_provider })), remove: graph.uses.remove.map((value) => ({ consumer: value.consumer_chunk, provider: value.provider_chunk, symbol: value.symbol })) },
   }, ...(input.migration === undefined ? {} : { migration: input.migration }),
@@ -888,7 +927,7 @@ function applyMutationSources(input: ParsedEvolutionApply): { ids: string[]; fil
   return { ids: [...ids], files: [...files] };
 }
 
-function selectedChunkFile(snapshot: Layers.LayerApplyFacts, graph: Public.GraphChanges, id: string): string {
+function selectedChunkFile(snapshot: Layers.LayerApplyFacts, graph: Pick<Public.GraphChanges, "nodes">, id: string): string {
   return graph.nodes.set.find((node) => node.id === id)?.file ?? selectedChunk(snapshot, id).file;
 }
 
@@ -1082,6 +1121,14 @@ function stagedDeletionRoots(snapshot: Pick<Specs.Snapshot, "continuation" | "re
   ])].sort();
 }
 
+function publicTestRunExecution(execution: Specs.TestRunExecution): NonNullable<Public.AcceptanceStatus["required_runs"][number]["execution"]> {
+  const { select, after, prepare, timeoutMs } = execution;
+  return { select: select === "file" ? select : { group: select.group },
+    ...(after === undefined ? {} : { after: after.map(({ test, run }) => ({ test, run })) }),
+    ...(prepare === undefined ? {} : { prepare: [...prepare] }),
+    ...(timeoutMs === undefined ? {} : { timeoutMs }) };
+}
+
 function projectedBindings(snapshot: Pick<Layers.LayerApplyFacts, "chunks" | "migration" | "retiring">,
   bindings: { artifacts: Specs.ArtifactBinding[]; tests: Specs.TestCoverage[] },
   sourceRoot: (file: string) => string = (file) => uniqueRoot(snapshot, file)): Public.EvolutionContext["bindings"] {
@@ -1092,7 +1139,10 @@ function projectedBindings(snapshot: Pick<Layers.LayerApplyFacts, "chunks" | "mi
       const common = { test_chunk: test.test, kind: test.kind, subjects: [...test.subjects],
         child_tests: [...test.childTests], unit_targets: [...test.unitTargets] };
       if (test.testTdds.length === 0 && test.requiredRuns.every((run) => run.testTdd === undefined)) {
-        return { ...common, test_tdd_roots: [], runs: test.requiredRuns.map((run) => ({ id: run.id, scenario_chunk: run.scenario })) };
+        return { ...common, test_tdd_roots: [], runs: test.requiredRuns.map((run) => ({
+          id: run.id, scenario_chunk: run.scenario,
+          ...(run.execution === undefined ? {} : { execution: publicTestRunExecution(run.execution) }),
+        })) };
       }
       return { ...common, test_tdd_roots: test.testTdds.map(sourceRoot), runs: test.requiredRuns.map((run) => {
         if (run.testTdd === undefined) return rejected("SOURCE_INVALID", "Legacy TEST run is missing its TDD source");
@@ -1470,12 +1520,21 @@ async function runControlledOperation(cwd: string, operation: string, input: unk
   }
   if (operation === "acceptance.set") {
     const value = parsed as z.output<typeof acceptanceInput>;
+    if ("runner" in value) return publicAcceptanceSet({ project, runner: value.runner }, execution);
     const version = value.plan === undefined ? undefined : await activeAcceptanceVersion(project);
     if (value.plan !== undefined && value.plan.version !== "current" && value.plan.version !== version) {
       return rejected("ACCEPTANCE_PLAN_INVALID", "Acceptance plan is not for the active version");
     }
     if (!await usesSpecEvolution(root, project, operation, value, version)) return null;
-    return publicAcceptanceOperation(project, version ?? await activeAcceptanceVersion(project), operation, value, execution);
+    const command = value.command;
+    const publicPlan: Acceptance.NormalizedPublicAcceptancePlan | undefined = value.plan === undefined ? undefined : {
+      protocol: value.plan.protocol, version: version!,
+      runs: value.plan.runs.map(({ id, testChunkId, command: override, argv, after, timeoutMs }) => ({
+        id, testChunkId, after: after ?? [], timeoutMs: timeoutMs ?? 600000,
+        ...(argv === undefined ? { command: override ?? command } : { argv }),
+      })),
+    };
+    return publicAcceptanceSet({ project, command, ...(publicPlan === undefined ? {} : { publicPlan }) }, execution);
   }
   const controlled = await usesSpecEvolution(root, project, operation, parsed);
   if (operation === "version.inspect") {
@@ -1506,6 +1565,14 @@ async function runControlledOperation(cwd: string, operation: string, input: unk
       if (evolution?.includeArtifactPaths?.length) throw new UsageError("includeArtifactPaths仅允许迁移版本的TDD讨论与提交");
     }
     return null;
+  }
+  if (operation === "acceptance.show" || operation === "acceptance.run") {
+    const active = await Lifecycle.readVersionHeader({ project });
+    if (!active.ok && active.code === "NO_ACTIVE_VERSION" && operation === "acceptance.show") {
+      const configuration = take(await Acceptance.readAcceptanceConfiguration({ project }));
+      return { command: configuration.command } satisfies Public.AcceptanceConfigResult;
+    }
+    return publicAcceptanceOperation(project, take(active), operation, execution);
   }
   if (operation === "version.confirm" || operation === "version.merge" || operation === "version.revert" ||
       /^(prd|fsd|tdd)\.confirm$/.test(operation) || operation === "delivery.prepare" ||
@@ -1825,12 +1892,13 @@ async function runControlledDomainOperation(project: Protocol.ProjectContext, ac
     const { artifactCount, snapshot: current, acceptance: view, generationEnforcement } = result.observed;
     const acceptanceSource = current.graphSchema === "ait-specgraph/2"
       ? { graphSchema: current.graphSchema } as const : current;
+    const graphRunner = current.graphSchema === "ait-specgraph/2" && "graphRunner" in current && current.graphRunner === true;
     const generation: Public.GenerationVerification = {
       enforcement: generationEnforcement, passed: true, findings: [],
     };
     return { version: result.version, passed: result.confirmed, plan_fingerprint: result.fingerprint,
       planned_operations: artifactCount, conflict_policy: "strict",
-      acceptance: publicAcceptanceOutcome(result.acceptance, view, acceptanceSource),
+      acceptance: publicAcceptanceOutcome(result.acceptance, view, acceptanceSource, graphRunner),
       generation_receipts: generation, warnings: result.acceptance.issues.filter((issue) => issue.severity === "warning").map(publicFinding),
       code_result: result.binding.hostCommit };
   }
@@ -1994,13 +2062,6 @@ async function runControlledDomainOperation(project: Protocol.ProjectContext, ac
       : { ...common, artifact_sha256: receipt.artifactSha256, generated_at: receipt.createdAt };
   }
   if (operation === "generation.verifyReceipts") return verifyPublicGeneration(project, (parsed as Public.VersionInput).version);
-  if (operation.startsWith("acceptance.")) {
-    if (active === null && operation === "acceptance.show") {
-      const configuration = take(await Acceptance.readAcceptanceConfiguration({ project }));
-      return { command: configuration.command };
-    }
-    return publicAcceptanceOperation(project, requiredVersion().id, operation, parsed, execution);
-  }
   if (operation === "graph.sync" || operation === "index.rebuild") {
     execution.effectsPossible = true;
     if (operation === "graph.sync") { const owner = await import("../specgraph/graph-model.js"); return take(await owner.syncSpecgraph({ project })).graph; }
@@ -2221,11 +2282,13 @@ async function verifyPublicGeneration(project: Protocol.ProjectContext, version:
   return { enforcement: status.enforcement, passed: findings.length === 0 || status.enforcement === "report", findings };
 }
 
+type AcceptanceProjectionSource = Specs.Snapshot | { graphSchema: "ait-specgraph/2" };
+
 function publicAcceptanceOutcome(outcome: Acceptance.Outcome, view: Acceptance.AcceptanceView,
-  source: Specs.Snapshot | { graphSchema: "ait-specgraph/2" }): Public.AcceptanceResult {
+  source: AcceptanceProjectionSource, graphRunner: boolean): Public.AcceptanceResult {
   return { ran: outcome.ran, passed: outcome.passed, exitCode: outcome.exitCode,
     layered: Reads.projectAcceptanceStatus({ ...view, evidence: outcome.evidence,
-      check: { ...view.check, passed: outcome.passed, issues: outcome.issues } }, source) };
+      check: { ...view.check, passed: outcome.passed, issues: outcome.issues } }, source, graphRunner) };
 }
 
 async function activeAcceptanceVersion(project: Protocol.ProjectContext): Promise<Protocol.VersionId> {
@@ -2236,46 +2299,62 @@ async function activeAcceptanceVersion(project: Protocol.ProjectContext): Promis
   return take(active).version;
 }
 
-async function publicAcceptanceOperation(project: Protocol.ProjectContext, version: string, operation: string,
-  parsed: object, execution: { effectsPossible: boolean }): Promise<object> {
-  if (operation === "acceptance.set") {
-    const value = parsed as z.output<typeof acceptanceInput>;
-    const publicPlan: Acceptance.NormalizedPublicAcceptancePlan | null = value.plan === undefined ? null : {
-      protocol: value.plan.protocol,
-      version,
-      runs: value.plan.runs.map(({ id, testChunkId, command, argv, after, timeoutMs }) => ({
-        id, testChunkId, after: after ?? [], timeoutMs: timeoutMs ?? 600000,
-        ...(argv === undefined ? { command: command ?? value.command } : { argv }),
-      })),
-    };
-    execution.effectsPossible = true;
-    const { configuration, observation, savedView } = take(await configureAcceptanceWithObservation({
-      project, command: value.command, ...(publicPlan === null ? {} : { publicPlan }),
-    }));
-    if ("view" in observation) {
-      const { graphSchema } = observation.view.graph;
-      if (graphSchema !== "ait-specgraph/2" || savedView === undefined) {
-        return rejected("SOURCE_INVALID", "The registered acceptance configuration is missing its direct TEST observation");
-      }
-      return { command: configuration.command, layered: Reads.projectAcceptanceStatus(savedView, { graphSchema }) };
+async function publicAcceptanceSet(input: Parameters<typeof configureAcceptanceWithObservation>[0],
+  execution: { effectsPossible: boolean }): Promise<Public.AcceptanceConfigResult> {
+  execution.effectsPossible = true;
+  const { configuration, observation, savedView } = take(await configureAcceptanceWithObservation(input));
+  if ("view" in observation) {
+    const { graphSchema } = observation.view.graph;
+    if (graphSchema !== "ait-specgraph/2" || savedView === undefined) {
+      return rejected("SOURCE_INVALID", "The registered acceptance configuration is missing its direct TEST observation");
     }
-    const saved = take(await Acceptance.readAcceptanceView({ project, version }));
-    const view: Acceptance.AcceptanceView = { ...saved, command: configuration.command, plan: configuration.plan, scope: configuration.scope };
-    return { command: configuration.command, layered: Reads.projectAcceptanceStatus(view, observation.snapshot) };
+    return { command: configuration.command, layered: Reads.projectAcceptanceStatus(savedView, { graphSchema }, "runner" in input) };
   }
-  if (operation === "acceptance.run") {
-    const configuration = take(await Acceptance.readAcceptanceConfiguration({ project }));
-    if (configuration.plan === null) return rejected("ACCEPTANCE_PLAN_REQUIRED", "No acceptance plan is configured");
-    if (configuration.plan.version !== version) return rejected("ACCEPTANCE_PLAN_INVALID", "Acceptance plan is not for the active version");
-    execution.effectsPossible = true;
-    const result = take(await Acceptance.executeAcceptance({ project, plan: configuration.plan, purpose: "acceptance.run", onProgress: publicProgress }));
-    const current = take(await readSpecSnapshot({ project, version: { kind: "version", id: version } }));
+  const { snapshot } = observation;
+  if (snapshot.version.kind !== "version") return rejected("SOURCE_INVALID", "The registered acceptance plan has no working version");
+  const saved = take(await Acceptance.readAcceptanceView({ project: input.project, version: snapshot.version.id }));
+  const view: Acceptance.AcceptanceView = { ...saved, command: configuration.command, plan: configuration.plan, scope: configuration.scope };
+  return { command: configuration.command, layered: Reads.projectAcceptanceStatus(view, snapshot, false) };
+}
+
+function configuredAcceptancePlan(configuration: Acceptance.Configuration, version: string): Acceptance.Plan {
+  if (configuration.plan === null) {
+    return take<never>({ ok: false, code: "ACCEPTANCE_PLAN_REQUIRED", error: "No acceptance plan is configured",
+      details: { effect: "none", retryable: false, issues: configuration.check.issues } });
+  }
+  if (configuration.plan.version !== version) return rejected("ACCEPTANCE_PLAN_INVALID", "Acceptance plan is not for the active version");
+  return configuration.plan;
+}
+
+async function publicAcceptanceOperation(project: Protocol.ProjectContext, active: Lifecycle.VersionHeader,
+  operation: "acceptance.show" | "acceptance.run", execution: { effectsPossible: boolean }): Promise<Public.AcceptanceConfigResult | Public.AcceptanceResult> {
+  const { version, phase } = active;
+  const reference = { kind: "version", id: version } as const;
+  const { meta } = take(await readAcceptanceMetadata(project, version));
+  const observation = take(await readPlanningGraph(project, reference, meta.projection === "indexed/1"));
+  const source = "view" in observation ? { graphSchema: "ait-specgraph/2" as const } : observation.snapshot;
+  if (operation === "acceptance.show") {
+    const graphRunner = "view" in observation && take(await readPlanningConfiguration(observation)).testRunner !== undefined;
     const view = take(await Acceptance.readAcceptanceView({ project, version }));
-    return publicAcceptanceOutcome(result, view, current);
+    return { command: view.command, layered: Reads.projectAcceptanceStatus(view, source, graphRunner) };
   }
-  const current = take(await readSpecSnapshot({ project, version: { kind: "version", id: version } }));
+  if ("view" in observation && (phase === "tdd-confirm" || phase === "version-confirmed")) {
+    const facts = take(await readIndexedAcceptanceFacts(observation.view, "acceptance.run"));
+    const plan = configuredAcceptancePlan(facts.configuration, version);
+    const graphRunner = facts.runSources.some(({ manifest }) => manifest.sources.some(({ kind, id }) =>
+      kind === "policy" && id === GRAPH_RUNNER_SOURCE));
+    execution.effectsPossible = true;
+    const result = take(await Acceptance.executeAcceptance({ project, plan, purpose: "acceptance.run", onProgress: publicProgress, facts }));
+    return publicAcceptanceOutcome(result, { version, mode: "current", command: facts.configuration.command,
+      plan: facts.currentPlan, publicPlan: facts.publicPlan, scope: facts.configuration.scope,
+      evidence: facts.records.evidence, check: facts.records.check }, source, graphRunner);
+  }
+  const configuration = take(await Acceptance.readAcceptanceConfiguration({ project }));
+  const plan = configuredAcceptancePlan(configuration, version);
+  execution.effectsPossible = true;
+  const result = take(await Acceptance.executeAcceptance({ project, plan, purpose: "acceptance.run", onProgress: publicProgress }));
   const view = take(await Acceptance.readAcceptanceView({ project, version }));
-  return { command: view.command, layered: Reads.projectAcceptanceStatus(view, current) };
+  return publicAcceptanceOutcome(result, view, source, false);
 }
 
 async function publicSessionOperation(project: Protocol.ProjectContext): Promise<Public.SessionContext> {

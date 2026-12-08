@@ -382,21 +382,41 @@ const DIRECT_GRAPH_BINDINGS: Specs.ArtifactBinding[] = [
   { owner: "[TDD]-report:TEST", target: "tests/report.unit.test.ts" },
 ];
 
+const DIRECT_GRAPH_RUNS = {
+  "[FSD]-widget:TEST": [{ id: "module_widget", scenario: null, execution: { select: "file" } }],
+  "[FSD]-widget-engine:TEST": [{
+    id: "module_engine",
+    scenario: null,
+    execution: { select: "file", after: [], prepare: [] },
+  }],
+  "[TDD]-widget:TEST": [{ id: "unit_widget", scenario: null, execution: { select: "file" } }],
+  "[TDD]-report:TEST": [{
+    id: "unit_report",
+    scenario: null,
+    execution: {
+      select: { group: "unit-report" },
+      after: [{ test: "[TDD]-widget:TEST", run: "unit_widget" }],
+      prepare: ["build", "pack"],
+      timeoutMs: 37_500,
+    },
+  }],
+} satisfies Record<string, Specs.TestCoverage["requiredRuns"]>;
+
 function e1DirectSnapshot(project: Protocol.ProjectContext, version: Protocol.VersionRef): Specs.Snapshot {
   const original = e1Snapshot(project, version, "indexed/1");
   const prdFile = "prd/[PRD]-widget.md";
   const coverage: Specs.TestCoverage[] = [
     { test: "[FSD]-widget:TEST", kind: "module", subjects: ["[FSD]-widget:engine"],
       testTdds: [], childTests: ["[FSD]-widget-engine:TEST"], unitTargets: [],
-      requiredRuns: [{ id: "module_widget", scenario: null }] },
+      requiredRuns: DIRECT_GRAPH_RUNS["[FSD]-widget:TEST"] },
     { test: "[FSD]-widget-engine:TEST", kind: "module",
       subjects: ["[FSD]-widget-engine:execute", "[FSD]-widget-engine:report"], testTdds: [],
       childTests: [], unitTargets: ["[TDD]-report:TEST", "[TDD]-widget:TEST"],
-      requiredRuns: [{ id: "module_engine", scenario: null }] },
+      requiredRuns: DIRECT_GRAPH_RUNS["[FSD]-widget-engine:TEST"] },
     { test: "[TDD]-widget:TEST", kind: "unit", subjects: ["[TDD]-widget"], testTdds: [],
-      childTests: [], unitTargets: [], requiredRuns: [{ id: "unit_widget", scenario: null }] },
+      childTests: [], unitTargets: [], requiredRuns: DIRECT_GRAPH_RUNS["[TDD]-widget:TEST"] },
     { test: "[TDD]-report:TEST", kind: "unit", subjects: ["[TDD]-report"], testTdds: [],
-      childTests: [], unitTargets: [], requiredRuns: [{ id: "unit_report", scenario: null }] },
+      childTests: [], unitTargets: [], requiredRuns: DIRECT_GRAPH_RUNS["[TDD]-report:TEST"] },
   ];
   const designs = [
     { root: "[FSD]-widget", layer: "fsd", responsibilities: ["engine"], acceptance: [
@@ -908,19 +928,23 @@ describe("indexed graph export", () => {
       const root = path.dirname(project.docsRoot);
       const listBefore = e1TreeDigests(root);
       const read = async (id: string) => e1Data(await readStoredGraph({ project, version: id }), "export graph").graph;
+      const historicalGraphFile = e1ProjectFile(project, e1Layout(historical).graphPath);
+      const historicalGraphBytes = fs.readFileSync(historicalGraphFile);
       const old = await read(historical.id);
       const inherited = await e1ObserveIndexedRead(project, async () => ({
+        baselineGraph: e1Data(await readStoredGraph({ project }), "export baseline graph").graph,
         parentGraph: await read(parent.id),
         childGraph: await read(version.id),
       }));
       expect(inherited.markdown).toEqual([]);
-      const { parentGraph, childGraph } = inherited.value;
+      const { baselineGraph, parentGraph, childGraph } = inherited.value;
       const uri = (version: string, id: string) => `spec:${id.slice(1, 4).toLowerCase()}:${version}:${id}`;
       const edges = (graph: Specs.StoredGraph) => graph.edges.map(({ src, dst, rel }) => ({ src, dst, rel }));
       const projectedEdges = (version: string, businessEdges: Specs.Edge[]) => businessEdges.map(({ src, dst, rel }) => ({
         src: uri(version, src), dst: uri(version, dst), rel,
       }));
-      const legacyEdges = e1Snapshot(project, historical, "indexed/1").edges;
+      const historicalSnapshot = e1Snapshot(project, historical, "indexed/1");
+      const legacyEdges = historicalSnapshot.edges;
       expect(edges(old)).toHaveLength(legacyEdges.length);
       expect(edges(old)).toEqual(expect.arrayContaining(projectedEdges(historical.id, legacyEdges)));
       expect(edges(parentGraph)).toHaveLength(DIRECT_GRAPH_EDGES.length);
@@ -933,7 +957,22 @@ describe("indexed graph export", () => {
       for (const [graph, id] of [[old, historical.id], [parentGraph, parent.id], [childGraph, version.id]] as const) {
         for (const node of graph.specs) expect(node).toMatchObject({ uri: uri(id, node.chunk_id), version: id });
       }
-      for (const graph of [parentGraph, childGraph]) {
+      const testCoverage = (graph: Specs.StoredGraph, test: string) =>
+        graph.specs.find(({ chunk_id }) => chunk_id === test)?.metadata.test_coverage;
+      const requiredRuns = (graph: Specs.StoredGraph, test: string) => {
+        const coverage = testCoverage(graph, test);
+        if (coverage === null || typeof coverage !== "object" || Array.isArray(coverage)) {
+          throw new Error(`Missing stored test coverage for ${test}`);
+        }
+        return coverage.requiredRuns;
+      };
+      for (const coverage of historicalSnapshot.testCoverage) {
+        expect(testCoverage(old, coverage.test)).toStrictEqual(coverage);
+      }
+      for (const graph of [baselineGraph, parentGraph, childGraph]) {
+        for (const [test, expectedRuns] of Object.entries(DIRECT_GRAPH_RUNS)) {
+          expect(requiredRuns(graph, test)).toStrictEqual(expectedRuns);
+        }
         for (const { owner, target } of DIRECT_GRAPH_BINDINGS) {
           const node = graph.specs.find(({ chunk_id }) => chunk_id === owner);
           const isTest = owner.endsWith(":TEST");
@@ -953,8 +992,12 @@ describe("indexed graph export", () => {
       expect(edges(synced)).toEqual(expect.arrayContaining(projectedEdges("baseline", DIRECT_GRAPH_EDGES)));
       expect(synced.specs.filter(({ metadata }) => metadata.artifact_binding !== undefined)
         .map(({ metadata }) => metadata.artifact_binding)).toEqual(expect.arrayContaining(DIRECT_GRAPH_BINDINGS));
+      for (const [test, expectedRuns] of Object.entries(DIRECT_GRAPH_RUNS)) {
+        expect(requiredRuns(synced, test)).toStrictEqual(expectedRuns);
+      }
       expect(fs.readFileSync(e1ProjectFile(project, archive.graphPath))).toEqual(sourceVersionBytes);
       expect(await read(historical.id)).toEqual(old);
+      expect(fs.readFileSync(historicalGraphFile)).toEqual(historicalGraphBytes);
 
       const scope = { ids: [], files: [] };
       const view = e1Data(await readMutationSnapshot({ project, version: parent, scope }), "read the parent graph source");
@@ -966,19 +1009,35 @@ describe("indexed graph export", () => {
       const reportExport: Specs.Snapshot["interfaceExports"][number] = { boundary: DIRECT_REPORT, definition: DIRECT_REPORT,
         implementation: "[TDD]-report", symbol: "formatReport", contractSha256: e1Sha256(contract.content) };
       const updatedEdges = DIRECT_GRAPH_EDGES.map((edge) => edge.rel === "depends_on" ? replacement : edge);
+      const engineTest = "[FSD]-widget-engine:TEST";
+      const updatedEngineRuns: Specs.TestCoverage["requiredRuns"] = [{
+        id: "module_engine",
+        scenario: null,
+        execution: {
+          select: { group: "engine-regression" },
+          after: [],
+          prepare: ["build"],
+          timeoutMs: 41_000,
+        },
+      }];
       const deltaBytes = e1Data(encodeIndexedGraphDelta(view.graph, {
         ...view.graph,
         edges: updatedEdges,
+        testCoverage: view.graph.testCoverage.map((coverage) => coverage.test === engineTest
+          ? { ...coverage, requiredRuns: updatedEngineRuns } : coverage),
         interfaceExports: [...semantic.interfaceExports, reportExport],
         dependencyUses: [{ consumer: DIRECT_EXECUTE, provider: DIRECT_REPORT,
           boundaryConsumer: DIRECT_EXECUTE, boundaryProvider: DIRECT_REPORT, symbols: [reportExport.symbol] }],
-      }), "encode the actual graph replacement");
+      }), "encode the graph edge and run replacement");
       const deltaPath = e1ProjectFile(project, layout.graphPath);
       fs.writeFileSync(deltaPath, deltaBytes);
       const fullPreRead = e1TreeDigests(root);
       const updated = await read(version.id);
       expect(edges(updated)).toHaveLength(updatedEdges.length);
       expect(edges(updated)).toEqual(expect.arrayContaining(projectedEdges(version.id, updatedEdges)));
+      for (const [test, expectedRuns] of Object.entries(DIRECT_GRAPH_RUNS)) {
+        expect(requiredRuns(updated, test)).toStrictEqual(test === engineTest ? updatedEngineRuns : expectedRuns);
+      }
       expect(await read(parent.id)).toEqual(parentGraph);
       expect(await read(historical.id)).toEqual(old);
       expect(e1TreeDigests(root)).toEqual(fullPreRead);

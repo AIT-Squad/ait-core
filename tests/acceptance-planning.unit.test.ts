@@ -17,7 +17,10 @@ import { fileURLToPath } from "node:url";
 import { executeOperation } from "../src/api/operations.js";
 import type { AcceptanceConfigResult } from "../src/api/types.js";
 import * as Acceptance from "../src/evidence/acceptance.js";
-import { configurationFromObservation, planFromIndexedObservation, readPlanningConfiguration, readStoredPlan } from "../src/evidence/acceptance-planning.js";
+import {
+  configurationFromObservation, configureAcceptance, planFromIndexedObservation,
+  readPlanningConfiguration, readPlanningGraph, readStoredPlan,
+} from "../src/evidence/acceptance-planning.js";
 import { readIndexedAcceptanceFacts } from "../src/evidence/acceptance-results.js";
 
 import { buildInterfaceReviewContext, readInterfaceReviewRecords, type InterfaceReviewSubmission } from "../src/evidence/interface-review.js";
@@ -37,7 +40,7 @@ import { openVersion } from "../src/versioning/version-manager.js";
 
 import { completeGeneration, prepareGeneration } from "../src/versioning/generation.js";
 
-import { readGenerationRecords } from "../src/orchestration/generation-receipts.js";
+import { readGenerationRecords, readIndexedAcceptanceGeneration } from "../src/orchestration/generation-receipts.js";
 import {
   createLifecycleWorkspace, directModuleCoverage, directTestProgram, git, graph,
   managedRunnerCommand, node, ordinaryProjectRoot, readTrace, writeFile,
@@ -323,9 +326,16 @@ function moduleDefinitions(depth: 1 | 2 | 3, rootRuns: string[]): Module[] {
   });
 }
 
-function directCoverage(module: Module, childTests: string[] = [], unitTargets: string[] = []): Specs.TestCoverage {
+type FixtureExecutions = Readonly<Partial<Record<string, Specs.TestRunExecution>>>;
+
+function directCoverage(module: Module, childTests: string[] = [], unitTargets: string[] = [],
+  executions: FixtureExecutions = {}): Specs.TestCoverage {
   const coverage = directModuleCoverage(module, childTests, unitTargets);
   if (module.localResponsibility !== undefined) coverage.subjects.push(module.localResponsibility);
+  coverage.requiredRuns = coverage.requiredRuns.map(run => {
+    const execution = executions[run.id];
+    return execution === undefined ? run : { ...run, execution };
+  });
   return coverage;
 }
 
@@ -425,7 +435,8 @@ else process.stdout.write('scenario=' + runId + ' assertions=passed\n');
 }
 `;
 
-async function openFixtureDesign(sandbox: Sandbox, depth: 1 | 2 | 3, rootRuns: string[], format: FixtureGraph): Promise<Fixture> {
+async function openFixtureDesign(sandbox: Sandbox, depth: 1 | 2 | 3, rootRuns: string[], format: FixtureGraph,
+  executions: FixtureExecutions = {}): Promise<Fixture> {
   const baseline = await initialize(sandbox, format);
   const modules = moduleDefinitions(depth, rootRuns);
   if (format === "ait-specgraph/2" && depth !== 2) modules.at(-1)!.runs.push("module_leaf_contract");
@@ -449,8 +460,8 @@ async function openFixtureDesign(sandbox: Sandbox, depth: 1 | 2 | 3, rootRuns: s
     }
     if (format === "ait-specgraph/2") {
       change.artifactBindings.set.push({ owner: current.test, target: current.artifact });
-      change.testCoverage.set.push(directCoverage(current));
-      if (parent !== undefined) change.testCoverage.set.push(directCoverage(parent, [current.test]));
+      change.testCoverage.set.push(directCoverage(current, [], [], executions));
+      if (parent !== undefined) change.testCoverage.set.push(directCoverage(parent, [current.test], [], executions));
     }
     const api = `export function layer${index}(input: string): Promise<string>;`;
     const decisions = [add(current.root, current.file, fsdChunk(current.root, "实际模块根"), null),
@@ -515,9 +526,14 @@ async function makeFixture(sandbox: Sandbox, depth: 1 | 3 = 3,
   return fixture;
 }
 
-async function makeDirectFixture(sandbox: Sandbox, withChild = false): Promise<Fixture> {
+async function makeDirectFixture(sandbox: Sandbox, withChild = false, options: {
+  executions?: FixtureExecutions;
+  rootProgram?: string;
+  beforeArtifacts?: (fixture: Fixture) => Promise<void>;
+} = {}): Promise<Fixture> {
+  const { executions = {}, rootProgram, beforeArtifacts } = options;
   const fixture = await openFixtureDesign(sandbox, withChild ? 2 : 1,
-    withChild ? ["root_dogfood"] : ["root_dogfood", "root_system_contract", "root_release"], "ait-specgraph/2");
+    withChild ? ["root_dogfood"] : ["root_dogfood", "root_system_contract", "root_release"], "ait-specgraph/2", executions);
   const [root, child] = fixture.modules;
   if (root === undefined) throw new Error("Direct fixture has no root module");
   const implementations = [{ owner: IMPL_ROOT, file: IMPL_FILE, target: IMPL_ARTIFACT, testFile: UNIT_ARTIFACT,
@@ -541,8 +557,10 @@ async function makeDirectFixture(sandbox: Sandbox, withChild = false): Promise<F
     change.nodes.set.push(node(owner, file, "tdd", null, "root"), node(test, file, "tdd", owner, "test"));
     change.add.push({ src: parent, dst: owner, rel: "details" });
     change.artifactBindings.set.push({ owner, target }, { owner: test, target: testFile });
+    const execution = executions[run];
     change.testCoverage.set.push({ test, kind: "unit", subjects: [owner], testTdds: [], childTests: [], unitTargets: [],
-      requiredRuns: [{ id: run, scenario: null }] }, directCoverage(module, module === root && child !== undefined ? [child.test] : [], [test]));
+      requiredRuns: [{ id: run, scenario: null, ...(execution === undefined ? {} : { execution }) }] },
+    directCoverage(module, module === root && child !== undefined ? [child.test] : [], [test], executions));
     await apply(fixture, "tdd", scope, { graph: change, decisions: [
       add(owner, file, tddChunk(owner, target, "普通制品完整设计"), null),
       add(test, file, tddChunk(test, testFile, "TEST 文件级单元验证"), owner),
@@ -553,9 +571,9 @@ async function makeDirectFixture(sandbox: Sandbox, withChild = false): Promise<F
     artifacts.push({ owner: child.test, file: child.file, target: child.artifact,
       content: directTestProgram({ module_leaf: "const { layer1 } = require('../src/child-engine.cjs'); assert.equal(await layer1('input'), 'ok');" }) });
   }
-  artifacts.push({ owner: root.test, file: root.file, target: root.artifact, content: child === undefined ? TEST_PROGRAM : directTestProgram({
+  artifacts.push({ owner: root.test, file: root.file, target: root.artifact, content: rootProgram ?? (child === undefined ? TEST_PROGRAM : directTestProgram({
     root_dogfood: "const { sum, layer0 } = require('../src/engine.cjs'); assert.equal(sum(2, 3), 5); assert.equal(await layer0('input'), 'ok');",
-  }) });
+  })) });
 
   // The admitted FSD coverage includes the new unit TEST prerequisites.
   data(await reopenLayer({ project: fixture.project, layer: "fsd" }), "reopen FSD for direct unit coverage");
@@ -573,6 +591,7 @@ async function makeDirectFixture(sandbox: Sandbox, withChild = false): Promise<F
   for (const scope of tddScopes) await apply(fixture, "tdd", scope, retained);
   expect(data(await confirmLayer({ project: fixture.project, layer: "tdd" }), "confirm direct TDD").phase).toBe("tdd-confirm");
 
+  await beforeArtifacts?.(fixture);
   for (const { owner, file, target, content } of artifacts) {
     const prepared = data(await prepareGeneration({ project: fixture.project, owner }), "prepare " + owner);
     if (prepared.mode !== "prepare") throw new Error("Missing generation delivery for " + owner);
@@ -891,6 +910,147 @@ describe("unit_acceptance_planning | unit_acceptance_engine", () => {
       } finally {
         processorTopology.cores = undefined;
       }
+    });
+  });
+
+  it("materializes the first graph plan with grouped runs and preparation consumers", { timeout: 180_000 }, async () => {
+    await withSandbox(async (sandbox) => {
+      const rootTest = "[FSD]-acceptance_fixture:TEST";
+      const after = (run: string) => ({ test: rootTest, run });
+      const group = "root_dogfood[core]+";
+      const caseBodies = {
+        module_leaf_contract: "assert.equal(require('../src/engine.cjs').sum(-1, 1), 0);",
+        root_dogfood: "assert.equal(require('../src/engine.cjs').sum(2, 3), 5);",
+        root_system_contract: "assert.throws(() => require('../src/engine.cjs').sum('2', 3), TypeError);",
+        root_release: "assert.equal(await require('../src/engine.cjs').layer0('input'), 'ok');",
+      };
+      const groupNames = { module_leaf_contract: "module_leaf_contract", root_dogfood: group,
+        root_system_contract: "root_system_contract", root_release: "root_release" };
+      const groups = (Object.keys(caseBodies) as (keyof typeof caseBodies)[]).map(id => ({ id: groupNames[id], cases: [id] }));
+      const rootProgram = [
+        'if (process.argv[2] === "--list") {',
+        '  console.log(' + JSON.stringify(JSON.stringify({ groups })) + ');',
+        '  process.exit(0);',
+        '}',
+        'const [,, pattern, run] = process.argv;',
+        'const groupsByRun = ' + JSON.stringify(groupNames) + ';',
+        'if (!Object.hasOwn(groupsByRun, run) || !new RegExp(pattern).test(groupsByRun[run])) process.exit(1);',
+        'process.argv[2] = run;',
+        directTestProgram(caseBodies),
+      ].join("\n");
+      const { project } = sandbox;
+      const version = { kind: "version", id: VERSION } as const;
+      const planPath = path.join(project.metaRoot, "acceptance", VERSION, "plan.local.json");
+      const configPath = path.join(project.metaRoot, "config.yaml");
+      const readSharedConfig = () => fs.existsSync(configPath) ? fs.readFileSync(configPath) : null;
+      const literal = "路径 带空格 & $|<>";
+      const fileRunner = { protocol: "ait-test-runner/1" as const, file: ["node", "{file}", "{runId}", literal], timeoutMs: 60_000 };
+      const runner = { ...fileRunner,
+        group: ["node", "{file}", "{groupPattern}", "{runId}", literal], list: ["node", "{file}", "--list"],
+        prepare: { build: ["node", "scripts/准备 工作.cjs", literal] } };
+      const setRunner = (input: typeof fileRunner) => withoutSpecBodyReads(project, () => configureAcceptance({ project, runner: input }));
+      const fixture = await makeDirectFixture(sandbox, false, {
+        rootProgram,
+        executions: {
+          unit_engine: { select: "file", prepare: ["build"] },
+          module_leaf_contract: { select: { group: groupNames.module_leaf_contract } },
+          root_dogfood: { select: { group }, after: [after("module_leaf_contract")], prepare: ["build"], timeoutMs: 30_000 },
+          root_system_contract: { select: { group: groupNames.root_system_contract }, after: [after("module_leaf_contract")] },
+          root_release: { select: { group: groupNames.root_release }, after: [after("root_dogfood"), after("root_system_contract")] },
+        },
+        beforeArtifacts: async ({ modules: [root] }) => {
+          const originalConfig = readSharedConfig();
+          expect(fs.existsSync(planPath)).toBe(false);
+          const invalidTool = failure(await setRunner({ ...fileRunner, file: ["ait-missing-tool-" + randomUUID(), "{file}"] }), "ACCEPTANCE_PLAN_INVALID");
+          expect(invalidTool.details?.issues).toContainEqual(expect.objectContaining({
+            field: "acceptance_runner.file", message: expect.stringMatching(/cannot find a local executable/i),
+          }));
+          const invalidTemplate = failure(await setRunner({ ...fileRunner, file: ["node", "--file={file}"] }), "ACCEPTANCE_PLAN_INVALID");
+          expect(invalidTemplate.details?.issues).toContainEqual(expect.objectContaining({
+            field: "acceptance_runner.file", message: expect.stringContaining("{file}"),
+          }));
+          expect(readSharedConfig()).toEqual(originalConfig);
+
+          const pending = data(await setRunner(fileRunner), "save a runner with graph configuration gaps");
+          expect(pending.plan).toBeNull();
+          expect(pending.check).toMatchObject({ passed: false, issues: expect.arrayContaining([
+            expect.objectContaining({ code: "ACCEPTANCE_RUN_NOT_CONFIGURED", chunk: rootTest, file: root!.file,
+              field: "runs.root_dogfood", message: expect.stringContaining(root!.artifact + "): requires acceptance_runner.group and acceptance_runner.list") }),
+            expect.objectContaining({ code: "ACCEPTANCE_RUN_NOT_CONFIGURED", chunk: IMPL_TEST, file: IMPL_FILE,
+              field: "runs.unit_engine", message: expect.stringContaining(UNIT_ARTIFACT + "): requires undefined preparation build") }),
+          ]) });
+          expect(readSharedConfig()?.toString("utf8")).toContain("acceptance_runner:");
+          expect(fs.existsSync(planPath)).toBe(false);
+          data(await setRunner(runner), "save the full runner before generating TEST entrypoint evidence");
+        },
+      });
+      const root = fixture.modules[0]!;
+      const configured = data(await withoutSpecBodyReads(project, () => Acceptance.readAcceptanceConfiguration({ project })), "read the first complete graph configuration");
+      expect(configured.check).toMatchObject({ passed: true, issues: [] });
+      const observe = () => withoutSpecBodyReads(project, async () => {
+        const observation = data(await readPlanningGraph(project, version, true), "read the accepted metadata graph");
+        if (!("view" in observation)) throw new Error("Expected an indexed TEST observation");
+        const { view } = observation;
+        const configuration = data(await readPlanningConfiguration(observation), "read the registered runner");
+        const generation = data(await readIndexedAcceptanceGeneration(view), "read bound test artifacts");
+        const scope = data(IndexedQueries.readIndexedTestScope(view), "read the TEST run selection");
+        return { view, generation, existing: [], saved: null, configuration, scope };
+      });
+      const input = await observe();
+      const build = (candidate: typeof input = input) => withoutSpecBodyReads(project, () => planFromIndexedObservation(candidate));
+      const planned = data(await build(), "materialize the plan from TEST metadata");
+      const plan = planned.currentPlan;
+      if (plan === null) throw new Error("The first graph plan is absent");
+      const expectedAfter = [
+        { run: "unit_engine", prerequisites: [] },
+        { run: "module_leaf_contract", prerequisites: ["unit_engine"] },
+        { run: "root_dogfood", prerequisites: ["module_leaf_contract", "unit_engine"] },
+        { run: "root_system_contract", prerequisites: ["module_leaf_contract", "unit_engine"] },
+        { run: "root_release", prerequisites: ["root_dogfood", "root_system_contract", "unit_engine"] },
+      ];
+      const dogfoodArgs = [root.artifact, "(?:^|\\s)root_dogfood\\[core\\]\\+(?=\\s|$)", "root_dogfood", literal];
+      expect(plan).toMatchObject({ version: VERSION, fingerprint: configured.plan?.fingerprint, issues: [], after: expectedAfter });
+      expect(plan.runs.map(({ id, target, targetFile }) => ({ id, target, targetFile }))).toEqual(expectedAfter.map(({ run: id }) =>
+        id === "unit_engine" ? { id, target: IMPL_TEST, targetFile: UNIT_ARTIFACT } : { id, target: rootTest, targetFile: root.artifact }));
+      expect(plan.runs.find(({ id }) => id === "root_dogfood")?.command).toMatchObject({
+        executable: process.execPath, args: dogfoodArgs, cwd: project.cwd, timeoutMs: 30_000,
+      });
+      expect(planned.publicPlan).toMatchObject({ version: VERSION });
+      expect(planned.publicPlan?.runs).toContainEqual({ id: "root_dogfood", testChunkId: rootTest,
+        argv: ["node", ...dogfoodArgs], after: ["module_leaf_contract", "unit_engine"], timeoutMs: 30_000 });
+      expect(planned.preparations).toEqual([{ name: "build", runIds: ["root_dogfood", "unit_engine"],
+        command: { executable: process.execPath, args: runner.prepare.build.slice(1), cwd: project.cwd, timeoutMs: 60_000 } }]);
+      expect(new Set(plan.runFingerprints.map(({ fingerprint }) => fingerprint)).size).toBe(expectedAfter.length);
+      const reread = data(await build(await observe()), "rebuild with a new observation and no saved plan");
+      expect(reread).toEqual(planned);
+      expect(fs.existsSync(planPath)).toBe(false);
+
+      const withExecution = (id: string, execution: Specs.TestRunExecution) => ({ ...input.view,
+        graph: { ...input.view.graph, testCoverage: input.view.graph.testCoverage.map(coverage => ({ ...coverage,
+          requiredRuns: coverage.requiredRuns.map(run => run.id === id ? { ...run, execution } : run),
+        })) },
+      });
+      for (const [id, reference, issue] of [
+        ["root_dogfood", after("missing_run"), "TEST_COVERAGE_INVALID"],
+        ["unit_engine", after("root_dogfood"), "DEPENDENCY_CYCLE"],
+      ] as const) {
+        const view = withExecution(id, { select: "file", after: [reference] });
+        const invalid = failure(await build({ ...input, view }), "ACCEPTANCE_PLAN_INVALID");
+        expect(invalid.details?.issues).toEqual([expect.objectContaining({ code: issue, severity: "block",
+          field: "requiredRuns.execution.after", message: expect.stringContaining(reference.run) })]);
+      }
+
+      const view = withExecution("root_dogfood", { select: { group: "renamed group" }, after: [after("module_leaf_contract")],
+        prepare: ["build"], timeoutMs: 30_000 });
+      const scope = data(IndexedQueries.readIndexedTestScope(view), "project a changed selector in the same TEST");
+      const changed = data(await build({ ...input, view, scope }), "rebuild after changing a single group command");
+      const fingerprints = new Map(changed.currentPlan?.runFingerprints.map(({ runId, fingerprint }) => [runId, fingerprint]));
+      const materials = new Map(changed.runSources.map(({ runId, materialFingerprint }) => [runId, materialFingerprint]));
+      expect(plan.runFingerprints.filter(({ runId, fingerprint }) => fingerprints.get(runId) !== fingerprint).map(({ runId }) => runId).sort())
+        .toEqual(["root_dogfood", "root_release"]);
+      expect(planned.runSources.filter(({ runId, materialFingerprint }) => materials.get(runId) !== materialFingerprint).map(({ runId }) => runId).sort())
+        .toEqual(["root_dogfood", "root_release"]);
+      expect(events(fixture)).toEqual([]);
     });
   });
 

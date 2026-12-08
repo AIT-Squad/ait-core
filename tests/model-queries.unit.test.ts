@@ -1,10 +1,13 @@
 // [TDD]-model_queries:TEST
 
 import { createHash } from "node:crypto";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import {
   describe,
   expect,
   it,
+  vi,
 } from "vitest";
 import type { Chunk } from "../src/doc-model/chunk-parser.js";
 import {
@@ -581,9 +584,19 @@ describe("直接 TEST 图按同一模块内的具体职责定位制品", () => {
       tdd: MODEL_TDD, fsd: "fsd/[FSD]-product-model.md", owner: MODEL_ROOT, target: MODEL_SOURCE,
       revision: snapshot.revision,
     });
-    expect(expectOk(readTestScope({ snapshot, target: MODEL_TEST }), "旧图单测范围")).toMatchObject({
-      pending: [], targets: [{ id: MODEL_TEST, testTdds: [OLD_MODEL_TEST_TDD],
-        requiredRuns: [{ id: "unit_model", testTdd: OLD_MODEL_TEST_TDD, scenario: null }] }],
+    expect(expectOk(readTestScope({ snapshot, target: MODEL_TEST }), "旧图单测范围")).toStrictEqual({
+      revision: snapshot.revision,
+      pending: [],
+      targets: [{
+        id: MODEL_TEST,
+        kind: "unit",
+        ownerFile: MODEL_TDD,
+        subjectChunks: [MODEL_ROOT],
+        testTdds: [OLD_MODEL_TEST_TDD],
+        childTests: [],
+        unitTargets: [],
+        requiredRuns: [{ id: "unit_model", testTdd: OLD_MODEL_TEST_TDD, scenario: null }],
+      }],
     });
   });
 });
@@ -616,12 +629,9 @@ describe("unit_spec_model | 整版索引 TEST 范围", () => {
       unitTargets: [],
       requiredRuns: [{ id: "module_product", scenario: "[FSD]-product:TEST" }],
     });
-    expect(scope.targets.find(({ id }) => id === MODEL_MODULE_TEST)).toMatchObject({
-      kind: "module",
-      childTests: [],
-      unitTargets: [MODEL_TEST],
-      requiredRuns: [{ id: "module_model", scenario: MODEL_MODULE_TEST }, extraRun],
-    });
+    const moduleTarget = scope.targets.find(({ id }) => id === MODEL_MODULE_TEST);
+    expect(moduleTarget).toMatchObject({ kind: "module", childTests: [], unitTargets: [MODEL_TEST] });
+    expect(moduleTarget?.requiredRuns).toStrictEqual([{ id: "module_model", scenario: MODEL_MODULE_TEST }, extraRun]);
     expect(scope.targets.find(({ id }) => id === MODEL_TEST)).toMatchObject({
       kind: "unit",
       ownerFile: MODEL_TDD,
@@ -631,6 +641,63 @@ describe("unit_spec_model | 整版索引 TEST 范围", () => {
       requiredRuns: [{ id: "unit_model", scenario: null }],
     });
     expect(view).toEqual(before);
+  });
+
+  it("从索引保留同一 TEST 文件内两项的执行选择和唯一属主，规格正文读取为零", () => {
+    const direct = makeDirectGraphSnapshot();
+    const ownerFile = "fsd/[FSD]-product-model.md";
+    const targetFile = "tests/model.test.ts";
+    const runs: Specs.TestCoverage["requiredRuns"] = [{
+      id: "module_model",
+      scenario: MODEL_MODULE_TEST,
+      execution: { select: "file" },
+    }, {
+      id: "module_model_failure",
+      scenario: "[FSD]-product-model:worker",
+      execution: {
+        select: { group: "model_failure_cases" },
+        after: [{ test: MODEL_TEST, run: "unit_model" }],
+        prepare: ["build"],
+      },
+    }];
+    const testCoverage = direct.testCoverage.map((coverage): Specs.TestCoverage => ({
+      ...coverage,
+      requiredRuns: coverage.test === MODEL_MODULE_TEST
+        ? cloneFixture(runs).reverse()
+        : coverage.requiredRuns.map((run) => ({ ...run, execution: { select: "file" } })),
+    }));
+    const snapshot = rehashSnapshot({ ...direct, projection: "indexed/1", testCoverage });
+    const view = makeIndexedTestScopeView(snapshot);
+    expect(view.documents).toEqual([]);
+
+    const readers = [
+      vi.spyOn(fs, "readFileSync"), vi.spyOn(fs.promises, "readFile"),
+      vi.spyOn(fs, "openSync"), vi.spyOn(fs.promises, "open"),
+    ];
+    syncBuiltinESMExports();
+    let scope: Specs.TestScope;
+    try {
+      scope = expectOk(readIndexedTestScope(view), "索引运行项");
+      for (const reader of readers) expect(reader).not.toHaveBeenCalled();
+    } finally {
+      readers.forEach((reader) => reader.mockRestore());
+      syncBuiltinESMExports();
+    }
+
+    expect(scope).toEqual(readFullSnapshotTestScope(snapshot));
+    expect(scope.pending).toEqual([]);
+    expect(scope.targets.filter((target) => target.id === MODEL_MODULE_TEST || target.targetFile === targetFile))
+      .toStrictEqual([{
+        id: MODEL_MODULE_TEST,
+        kind: "module",
+        ownerFile,
+        targetFile,
+        subjectChunks: ["[FSD]-product-model:worker"],
+        testTdds: [],
+        childTests: [],
+        unitTargets: [MODEL_TEST],
+        requiredRuns: runs,
+      }]);
   });
 
   it("缺覆盖和缺测试文件各自保留 SPEC_PENDING 与归属定位", () => {

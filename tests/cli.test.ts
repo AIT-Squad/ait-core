@@ -2144,6 +2144,17 @@ describe("quality_cli_tests", () => {
 	});
 });
 
+function callProjectWrapper(root: string, env: NodeJS.ProcessEnv, args: string[]) {
+	const isWindows = process.platform === "win32";
+	const wrapper = path.join(root, "project-docs", ".ait", isWindows ? "ait-cli.cmd" : "ait-cli");
+	const options = { cwd: root, env, encoding: "utf8" as const, windowsHide: true, timeout: 30_000 };
+	if (!isWindows) return spawnSync(wrapper, args, options);
+	const command = [wrapper, ...args].map((arg) => '"' + arg + '"').join(" ");
+	return spawnSync(env.ComSpec ?? "cmd.exe", ["/d", "/s", "/c", '"' + command + '"'], {
+		...options, windowsVerbatimArguments: true,
+	});
+}
+
 let cliModuleStartedAt: number | undefined;
 
 describe("module_api_cli_cli_tests", () => {
@@ -2179,25 +2190,15 @@ describe("module_api_cli_cli_tests", () => {
 		const userRequest = "在现有需求上持续调整\n保留中文、多行与空格 雪 🧪";
 		fs.writeFileSync(jsonFile, JSON.stringify({ protocol: "spec-evolution/1", kind: "analyze", userRequest }), "utf8");
 		const before = digestTree(root);
-		const isWindows = process.platform === "win32";
-		const wrapper = path.join(root, "project-docs", ".ait", isWindows ? "ait-cli.cmd" : "ait-cli");
-		const callWrapper = (args: string[]) => {
-			const options = { cwd: root, env, encoding: "utf8" as const, windowsHide: true, timeout: 30_000 };
-			if (!isWindows) return spawnSync(wrapper, args, options);
-			const command = [wrapper, ...args].map((arg) => '"' + arg + '"').join(" ");
-			return spawnSync(env.ComSpec ?? "cmd.exe", ["/d", "/s", "/c", '"' + command + '"'], {
-				...options, windowsVerbatimArguments: true,
-			});
-		};
 		const prd = ["prd", "create", "[PRD]-cli_consumer"];
-		const analyzed = callWrapper([...prd, "--evolution-file", jsonFile]);
+		const analyzed = callProjectWrapper(root, env, [...prd, "--evolution-file", jsonFile]);
 		expect(analyzed.error).toBeUndefined();
 		expect(analyzed.signal).toBeNull();
 		expect(analyzed.status, analyzed.stderr || analyzed.stdout).toBe(0);
 		expect(parseProgress(analyzed.stderr)).toContainEqual(expect.objectContaining({ operation: "prd.create", stage: "validate", status: "completed" }));
 		expect(parseSingleJson(analyzed.stdout)).toMatchObject({ ok: true, data: { mode: "discussion-context", evolution: { original_request: userRequest } } });
 		expect(digestTree(root)).toEqual(before);
-		const rejected = callWrapper([...prd, "--content", "legacy", "--skip-context"]);
+		const rejected = callProjectWrapper(root, env, [...prd, "--content", "legacy", "--skip-context"]);
 		expect(rejected.error).toBeUndefined();
 		expect(rejected.signal).toBeNull();
 		expect(rejected.status, rejected.stderr || rejected.stdout).toBe(1);
@@ -3180,7 +3181,7 @@ describe("module_api_cli_cli_tests", () => {
 		const fsdGraph = graph();
 		const moduleCoverage: GraphChanges["tests"]["set"][number] = { test_chunk: moduleTest, kind: "module",
 			subjects: [responsibility], test_tdd_roots: [], child_tests: [], unit_targets: [],
-			runs: [{ id: "direct_module", scenario_chunk: null }] };
+			runs: [{ id: "direct_module", scenario_chunk: null, execution: { select: "file" } }] };
 		fsdGraph.nodes.set = [node(fsdRoot, fsdFile, "fsd", null, "root"), node(responsibility, fsdFile, "fsd", fsdRoot, "responsibility"),
 			node(moduleTest, fsdFile, "fsd", fsdRoot, "test")];
 		fsdGraph.add = [{ src: prdRoot, dst: fsdRoot, rel: "derives" }];
@@ -3198,7 +3199,7 @@ describe("module_api_cli_cli_tests", () => {
 		tddGraph.add = [{ src: responsibility, dst: tddRoot, rel: "details" }];
 		tddGraph.artifacts.set = [{ owner_chunk: tddRoot, target_file: target }, { owner_chunk: unitTest, target_file: unitTarget }];
 		tddGraph.tests.set = [{ test_chunk: unitTest, kind: "unit", subjects: [tddRoot], test_tdd_roots: [], child_tests: [], unit_targets: [],
-			runs: [{ id: "direct_unit", scenario_chunk: null }] }, { ...moduleCoverage, unit_targets: [unitTest] }];
+			runs: [{ id: "direct_unit", scenario_chunk: null, execution: { select: "file" } }] }, { ...moduleCoverage, unit_targets: [unitTest] }];
 		await apply(["tdd", "create", tddRoot, "--parent", responsibility], [
 			add(tddRoot, tddFile, null, spec(tddRoot, "普通制品设计", "导出 greet。以你好，开头并直接拼接字符串姓名。")),
 			add(unitTest, tddFile, tddRoot, spec(unitTest, "TEST 文件单测", "1. 输入 Ada 时返回你好，Ada。")),
@@ -3209,6 +3210,41 @@ describe("module_api_cli_cli_tests", () => {
 		expect(digestTree(project)).toEqual(beforeRejection);
 		expect(fs.readdirSync(bundleRoot)).toEqual([]);
 		expect(await run(["tdd", "confirm"])).toMatchObject({ phase: "tdd-confirm" });
+
+		const wrapper = (argv: string[], exit = 0): CoreResult => {
+			const result = callProjectWrapper(project, env, argv);
+			expect(result.error).toBeUndefined();
+			expect(result.signal).toBeNull();
+			expect(result.status, result.stderr || result.stdout).toBe(exit);
+			parseProgress(result.stderr);
+			return parseSingleJson(result.stdout);
+		};
+		const runnerFile = save({ protocol: "ait-test-runner/1", file: ["node", "--test", "{file}"], timeoutMs: 30_000 });
+		const beforeRunner = digestTree(project);
+		expect(wrapper(["acceptance", "set", "node --test", "--runner-file", runnerFile], 1)).toMatchObject({
+			ok: false, code: "USAGE_ERROR", error: expect.stringContaining("互斥"),
+		});
+		expect(digestTree(project)).toEqual(beforeRunner);
+		const configured = wrapper(["acceptance", "set", "--runner-file", runnerFile]);
+		const beforeShow = digestTree(project);
+		const shown = wrapper(["acceptance", "show"]);
+		const viaNode = await apiIn(project, (core) => core.acceptance.show());
+		expect(shown).toEqual(configured);
+		expect(shown).toEqual(viaNode);
+		expect(digestTree(project)).toEqual(beforeShow);
+		const { command, layered } = apiData(viaNode);
+		expect(command).toBeNull();
+		expect(layered).toMatchObject({ version, complete: false, evidence: [], plan: { protocol, version } });
+		expect(layered?.required_runs).toHaveLength(2);
+		expect(layered?.required_runs).toEqual(expect.arrayContaining([
+			{ id: "direct_unit", test_chunk: unitTest, file: unitTarget, scenario_chunk: null, execution: { select: "file" } },
+			{ id: "direct_module", test_chunk: moduleTest, file: moduleTarget, scenario_chunk: null, execution: { select: "file" } },
+		]));
+		expect(layered?.plan?.runs).toHaveLength(2);
+		expect(layered?.plan?.runs).toEqual(expect.arrayContaining([
+			{ id: "direct_unit", testChunkId: unitTest, argv: ["node", "--test", unitTarget], after: [], timeoutMs: 30_000 },
+			{ id: "direct_module", testChunkId: moduleTest, argv: ["node", "--test", moduleTarget], after: ["direct_unit"], timeoutMs: 30_000 },
+		]));
 
 		const implementationFile = path.join(project, target);
 		const implementation = 'export function greet(name) { return "你好，" + name; }\n';

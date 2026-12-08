@@ -569,9 +569,11 @@ describe("/2 structural validation and direct TEST ownership", () => {
     ]));
     expect(snapshot).toEqual(original);
     const old = makeCompleteSnapshot();
-    const historicalReport = expectOk(validateSpec({ snapshot: old, validation: validationFor(old, "final", false) }), "original graph report");
+    const historicalReport = validateCompleteAndIndexed(old, validationFor(old));
     expect(historicalReport).toMatchObject({ passed: true, issues: [] });
     expect(old.documents.some(({ file }) => file === OLD_MODEL_TEST_TDD)).toBe(true);
+    expect(old.testCoverage.find(({ test }) => test === MODEL_MODULE_TEST)?.requiredRuns)
+      .toEqual([{ id: "module_model", testTdd: OLD_MODEL_TEST_TDD, scenario: "[TDD]-model_module_tests:TEST" }]);
   });
 });
 
@@ -603,7 +605,10 @@ function makeSiblingModesSnapshot(storageDetailed = true): Specs.Snapshot {
   });
 }
 
-function makeGraphOnlyIndexedView(snapshot: Specs.Snapshot): IndexedView {
+function makeGraphOnlyIndexedView(
+  snapshot: Specs.Snapshot,
+  policy = validationFor(snapshot).policy,
+): IndexedView {
   const { project, version, profile } = snapshot;
   if (version.kind !== "version") throw new Error("Expected an active version in the validator fixture");
   const { index, graph } = expectOk(projectIndexedDeltaBase(snapshot), "project fixture graph and index");
@@ -622,10 +627,21 @@ function makeGraphOnlyIndexedView(snapshot: Specs.Snapshot): IndexedView {
     ],
     history: null,
     profileState: { persisted: profile, view: profile, sourceFingerprint: ZERO_SHA256, transition: null },
-    policy: validationFor(snapshot).policy,
+    policy,
     business: { retiring: snapshot.retiring },
   };
   return { ...input, ...expectOk(hashIndexedRevisions(input), "bind indexed validator fixture") };
+}
+
+function validateCompleteAndIndexed(
+  snapshot: Specs.Snapshot,
+  validation: Specs.ValidationInput,
+): Protocol.CheckReport {
+  const complete = expectOk(validateSpec({ snapshot, validation }), `complete ${validation.stage} validation`);
+  const view = makeGraphOnlyIndexedView(snapshot, validation.policy);
+  const indexed = expectOk(validateSpec({ view, validation }), `indexed ${validation.stage} validation`);
+  expect(indexed).toMatchObject({ passed: complete.passed, issues: complete.issues });
+  return complete;
 }
 
 describe("unit_model_validator | /2 普通职责向下去向", () => {
@@ -694,5 +710,99 @@ describe("unit_model_validator | /2 普通职责向下去向", () => {
     expect(report).toMatchObject({ passed, issues: [
       { code: "SPEC_PENDING", severity, file: ROOT_FSD_FILE, chunk: STORAGE_RESPONSIBILITY },
     ] });
+  });
+
+  it.each([
+    {
+      label: "显式前置和直属单测前置成环",
+      prerequisiteOwner: MODEL_MODULE_TEST,
+      code: "DEPENDENCY_CYCLE",
+      file: "fsd/[FSD]-product-model.md",
+      chunk: MODEL_MODULE_TEST,
+      diagnostic: `${MODEL_MODULE_TEST}/module_model -> ${MODEL_TEST}/unit_model -> ${MODEL_MODULE_TEST}/module_model`,
+    },
+    {
+      label: "显式前置的运行项错属主",
+      prerequisiteOwner: ROOT_MODULE_TEST,
+      code: "TEST_COVERAGE_INVALID",
+      file: MODEL_TDD,
+      chunk: MODEL_TEST,
+      diagnostic: `TEST ${MODEL_TEST} run unit_model references prerequisite ${ROOT_MODULE_TEST}/module_model, whose actual TEST owner is ${MODEL_MODULE_TEST}`,
+    },
+  ])("$label 时一致阻断完整校验、索引校验和候选提案", ({ prerequisiteOwner, code, file, chunk, diagnostic }) => {
+    const snapshot = makeSiblingModesSnapshot();
+    const before = makeGraphOnlyIndexedView(snapshot);
+    const original = cloneFixture(before);
+    const unit = snapshot.testCoverage.find(({ test }) => test === MODEL_TEST)!;
+    const updated: Specs.TestCoverage = {
+      ...unit,
+      requiredRuns: unit.requiredRuns.map((run) => ({
+        ...run,
+        execution: { select: "file", after: [{ test: prerequisiteOwner, run: "module_model" }] },
+      })),
+    };
+    const candidate = rehashSnapshot({
+      ...snapshot,
+      testCoverage: snapshot.testCoverage.map((coverage) => coverage === unit ? updated : coverage),
+    });
+    const validation = validationFor(snapshot, "tdd", true);
+    const report = validateCompleteAndIndexed(candidate, validation);
+    expect(report).toMatchObject({ passed: false, issues: [{
+      code, file, chunk, severity: "block", field: "requiredRuns.execution.after",
+      message: expect.stringContaining(diagnostic),
+    }] });
+
+    const proposal = expectOk(proposeSpecChange({
+      before,
+      validation,
+      changes: {
+        decisions: [],
+        graph: {
+          nodes: { set: [], remove: [] }, add: [], remove: [],
+          artifactBindings: { set: [], removeOwners: [] },
+          testCoverage: { set: [updated], removeTests: [] },
+          interfaceExports: { set: [], remove: [] },
+          dependencyUses: { set: [], remove: [] },
+        },
+      },
+    }), "candidate TEST run prerequisites");
+    expect(proposal.report).toMatchObject({ passed: false, issues: report.issues });
+    expect(proposal.writes.changes).toEqual([]);
+    expect(proposal.batch).toBeNull();
+    expect(before).toEqual(original);
+  });
+
+  it("项目运行器启用时 FSD 只阻断当前层缺少的运行入口", () => {
+    const snapshot = makeSiblingModesSnapshot(false);
+    const validation = validationFor(snapshot, "fsd", true);
+    validation.policy.configuredPolicy.graphTestExecution = true;
+    const withModuleExecution = (includeRoot: boolean): Specs.Snapshot => rehashSnapshot({
+      ...snapshot,
+      testCoverage: snapshot.testCoverage.map((coverage) =>
+        coverage.kind === "module" && (includeRoot || coverage.test !== ROOT_MODULE_TEST)
+          ? { ...coverage, requiredRuns: coverage.requiredRuns.map((run) => ({ ...run, execution: { select: "file" } })) }
+          : coverage),
+    });
+    const fsdReady = withModuleExecution(true);
+    expect(validateCompleteAndIndexed(fsdReady, validation)).toMatchObject({
+      passed: true,
+      issues: [{ code: "SPEC_PENDING", severity: "warning", file: ROOT_FSD_FILE, chunk: STORAGE_RESPONSIBILITY }],
+    });
+
+    const fsdMissing = validateCompleteAndIndexed(withModuleExecution(false), validation);
+    expect(fsdMissing.passed).toBe(false);
+    expect(fsdMissing.issues.filter(({ severity }) => severity === "block")).toMatchObject([{
+      code: "SPEC_PENDING", file: ROOT_FSD_FILE, chunk: ROOT_MODULE_TEST, field: "requiredRuns.execution",
+      message: expect.stringContaining(`TEST ${ROOT_MODULE_TEST} run module_product`),
+    }]);
+
+    const tddPending = validateCompleteAndIndexed(fsdReady, { ...validation, stage: "tdd" });
+    expect(tddPending.passed).toBe(false);
+    expect(tddPending.issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        code: "SPEC_PENDING", severity: "block", file: MODEL_TDD, chunk: MODEL_TEST, field: "requiredRuns.execution",
+        message: expect.stringContaining(`TEST ${MODEL_TEST} run unit_model`),
+      }),
+    ]));
   });
 });

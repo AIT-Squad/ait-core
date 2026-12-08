@@ -77,6 +77,40 @@ describe("unit_package_readme", () => {
     expect(delivery).toMatch(/contentMode:"references"[^\n]*--content-mode references/u);
     expect(delivery).toContain("两个入口默认使用完整内联正文");
 
+    const acceptance = readme.split(/\r?\n### 受管 TEST 与合入\r?\n/u)[1]?.split(/\r?\n### /u)[0] ?? "";
+    const [workflow = "", compatibility = ""] = acceptance.split("**旧显式验收入口。**");
+    expect(workflow).toMatch(/首次开版后[\s\S]*ait acceptance set --runner-file test-runner\.json/u);
+    expect(workflow).toContain("core.acceptance.set({runner})");
+    expect(workflow).toMatch(/后续版本沿用该配置[^\n]*当版有效图推导运行清单/u);
+    expect(workflow).not.toMatch(/--plan-file|core\.acceptance\.set\(\{\s*command/u);
+
+    const runnerJson = workflow.match(/```json\r?\n([\s\S]*?)\r?\n```/u)?.[1] ?? "";
+    expect(JSON.parse(runnerJson)).toMatchObject({
+      protocol: "ait-test-runner/1",
+      file: expect.arrayContaining(["run", "{file}"]),
+      group: expect.arrayContaining(["run", "{file}", "{groupPattern}"]),
+      list: expect.arrayContaining(["list", "{file}", "--json"]),
+    });
+    expect(workflow).toMatch(/graph\.artifacts\.set[^\n]*graph\.tests\.set[^\n]*test_chunk/u);
+    expect(workflow).toMatch(/\{\s*"select"\s*:\s*"file"\s*\}/u);
+    const selectedGroup = workflow.match(/"select"\s*:\s*\{\s*"group"\s*:\s*"([^"\n]+)"\s*\}/u)?.[1];
+    expect(selectedGroup).toBeTruthy();
+    expect(workflow.match(/describe\(\s*"([^"\n]+)"/u)?.[1]).toBe(selectedGroup);
+    expect(workflow).toMatch(/acceptance show[^\n]*layered\.required_runs[^\n]*layered\.uncovered_runs/u);
+    expect(workflow).toMatch(/分组 TEST 签收[^\n]*`list`[^\n]*实际用例/u);
+
+    const steps = [...workflow.matchAll(/ait acceptance set --runner-file|graph\.tests\.set|整版回执核验后[^\n]*?(ait acceptance show)|ait version (?:confirm|merge)/gu)]
+      .map(([text, command]) => command ?? text);
+    expect(steps).toEqual([
+      "ait acceptance set --runner-file", "graph.tests.set", "ait acceptance show",
+      "ait version confirm", "ait version merge",
+    ]);
+    expect(workflow).toMatch(/ran:true[^\n]*passed:true[^\n]*exitCode:0[^\n]*layered\.complete:true/u);
+    expect(workflow).toMatch(/只调整失败项的超时[^\n]*承接其他通过项/u);
+    expect(workflow).toMatch(/独立验收的通过结果不抵扣最终确认[^\n]*同一入口补验/u);
+    expect(compatibility).toContain("ait acceptance set <command> --plan-file <UTF-8 JSON>");
+    expect(compatibility).toContain("core.acceptance.set({command,plan})");
+
     const model = readme.split(/\r?\n### 模型阅读载体\r?\n/u)[1]?.split(/\r?\n### /u)[0] ?? "";
     expect(model).toMatch(/`core\.governance\.getPolicy\(\)`[^\n]*`ait version status --capabilities`[^\n]*`capabilities\.model_input`[^\n]*`1`/u);
     expect(model).toMatch(/`evolution`[^\n]*`kind:"analyze"`[^\n]*`contentMode:"model"`[^\n]*`--evolution-file`[^\n]*`"contentMode":"model"`/u);

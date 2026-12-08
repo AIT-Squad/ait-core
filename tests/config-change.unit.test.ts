@@ -1,4 +1,4 @@
-// [TDD]-config_change:TEST v0.49
+// [TDD]-config_change:TEST v0.69
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -6,16 +6,24 @@ import * as path from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
+import { proposeSharedConfiguration } from "../src/foundation/config-change.js";
 import { proposeLocalConfiguration, readConfiguration } from "../src/foundation/config.js";
 import type { LocalPatch, Proposal, Snapshot } from "../src/foundation/config-types.js";
 import type { JsonValue, Write } from "../src/foundation/types.js";
-import { decodeRecord } from "../src/foundation/yaml.js";
+import { decodeRecord, encodeRecord } from "../src/foundation/yaml.js";
 import type { ErrorCode, ProjectContext, Result } from "../src/protocol/types.js";
 
+const SHARED_FILE = "project-docs/.meta/config.yaml";
 const LOCAL_FILE = "project-docs/.meta/config.local.yaml";
 const FIXTURE_PREFIX = "ait-config-change-";
 const temporaryDirectory = path.resolve(os.tmpdir());
 const fixtureRoots = new Set<string>();
+
+const testRunner = {
+  protocol: "ait-test-runner/1",
+  file: ["node", "run-spec-tests.mjs", "{file}", "用例 & literal"],
+  timeoutMs: 30_000,
+} satisfies NonNullable<Snapshot["testRunner"]>;
 
 interface TreeEntry {
   kind: "directory" | "file" | "symlink";
@@ -91,13 +99,13 @@ function decodedYaml(bytes: Uint8Array): Record<string, JsonValue> {
   return value;
 }
 
-function onlyLocalWrite(proposal: Proposal): Extract<Write, { action: "write" }> {
+function onlyConfigurationWrite(proposal: Proposal, expectedPath = LOCAL_FILE): Extract<Write, { action: "write" }> {
   expect(proposal.writes.changes).toHaveLength(1);
   const change = proposal.writes.changes[0];
   if (change === undefined || change.action !== "write") {
-    throw new Error("expected one local configuration write");
+    throw new Error(`expected one configuration write for ${expectedPath}`);
   }
-  expect(change.path).toBe(LOCAL_FILE);
+  expect(change.path).toBe(expectedPath);
   return change;
 }
 
@@ -141,7 +149,7 @@ describe("proposeLocalConfiguration", () => {
       patch: { acceptance_command: "new-run", cliPath: "C:/ait/bin.js" },
       expectedFingerprint: snapshot.fingerprint,
     }));
-    const change = onlyLocalWrite(proposal);
+    const change = onlyConfigurationWrite(proposal);
     expect(treeSnapshot(project.cwd)).toEqual(before);
     expect(fs.readFileSync(sharedPath)).toEqual(sharedBytes);
     expect(fs.readFileSync(localPath)).toEqual(localBytes);
@@ -175,7 +183,7 @@ describe("proposeLocalConfiguration", () => {
       patch: { acceptance_command: "new-run", acceptanceCommand: "new-run" },
       expectedFingerprint: snapshot.fingerprint,
     }));
-    expect(decodedYaml(onlyLocalWrite(equal).bytes)).toEqual({
+    expect(decodedYaml(onlyConfigurationWrite(equal).bytes)).toEqual({
       acceptance_command: "new-run",
       unknown: "keep",
     });
@@ -185,7 +193,7 @@ describe("proposeLocalConfiguration", () => {
       patch: { acceptanceCommand: null },
       expectedFingerprint: snapshot.fingerprint,
     }));
-    expect(decodedYaml(onlyLocalWrite(fallback).bytes)).toEqual({
+    expect(decodedYaml(onlyConfigurationWrite(fallback).bytes)).toEqual({
       acceptanceCommand: null,
       unknown: "keep",
     });
@@ -273,7 +281,7 @@ describe("proposeLocalConfiguration", () => {
       patch: { skillDir: "C:/skill" },
       expectedFingerprint: snapshot.fingerprint,
     }));
-    const encoded = decodedYaml(onlyLocalWrite(proposal).bytes);
+    const encoded = decodedYaml(onlyConfigurationWrite(proposal).bytes);
     expect(Object.hasOwn(encoded, "__proto__")).toBe(true);
     expect(Object.hasOwn(encoded, "constructor")).toBe(true);
     expect(encoded["__proto__"]).toEqual({ marker: "inert" });
@@ -288,5 +296,131 @@ describe("proposeLocalConfiguration", () => {
       expectedFingerprint: snapshot.fingerprint,
     }), "CONFIG_PATCH_INVALID");
     expect(treeSnapshot(project.cwd)).toEqual(before);
+  });
+
+  it("proposes exactly one shared runner write and skips equivalent input", async () => {
+    const { project, sharedPath, localPath } = makeFixture();
+    const sharedBytes = Buffer.from("acceptance_command: shared-run\nsharedOnly: { nested: [keep] }\n");
+    fs.writeFileSync(sharedPath, sharedBytes);
+    fs.writeFileSync(localPath, "acceptanceCommand: old-local-run\nskillDir: C:/skill\n");
+    const snapshot = dataOf(await readConfiguration({ project, profile: "spec-evolution/1" }));
+    const before = treeSnapshot(project.cwd);
+
+    const proposal = dataOf(proposeSharedConfiguration({
+      snapshot,
+      testRunner,
+      expectedFingerprint: snapshot.fingerprint,
+    }));
+    const change = onlyConfigurationWrite(proposal, SHARED_FILE);
+    expect(proposal.beforeFingerprint).toBe(snapshot.fingerprint);
+    expect(proposal.writes.scope.root).toBe(project.cwd);
+    expect(change.before).toEqual({ state: "loaded", sha256: rawSha256(sharedBytes) });
+    expect(decodedYaml(change.bytes)).toEqual({
+      acceptance_command: "shared-run",
+      sharedOnly: { nested: ["keep"] },
+      acceptance_runner: testRunner,
+    });
+    expect(proposal.changedKeys).toEqual(["acceptance_runner"]);
+    expect(proposal.after.shared.sha256).toBe(rawSha256(change.bytes));
+    expect(proposal.after.fingerprint).not.toBe(snapshot.fingerprint);
+    expect(proposal.after.local).toEqual(snapshot.local);
+    expect(proposal.after.testRunner).toEqual(testRunner);
+    expect(proposal.after.acceptanceCommand).toBe("old-local-run");
+    expect(proposal.after.acceptanceSource).toBe("local");
+
+    const repeated = dataOf(proposeSharedConfiguration({
+      snapshot: proposal.after,
+      testRunner: {
+        timeoutMs: testRunner.timeoutMs,
+        file: [...testRunner.file],
+        protocol: testRunner.protocol,
+      },
+      expectedFingerprint: proposal.after.fingerprint,
+    }));
+    expect(repeated.after).toEqual(proposal.after);
+    expect(repeated.changedKeys).toEqual([]);
+    expect(repeated.writes.changes).toEqual([]);
+    expect(treeSnapshot(project.cwd)).toEqual(before);
+  });
+
+  it("carries the configured runner and legacy local command across proposal previews", async () => {
+    const { project, sharedPath, localPath } = makeFixture();
+    const { bytes } = dataOf(encodeRecord({
+      format: "yaml",
+      value: { acceptance_runner: testRunner, acceptance_command: "shared-run" },
+    }));
+    fs.writeFileSync(sharedPath, bytes);
+    fs.writeFileSync(localPath, "acceptanceCommand: old-local-run\n");
+    const snapshot = dataOf(await readConfiguration({ project, profile: "spec-evolution/1" }));
+    const before = treeSnapshot(project.cwd);
+    expect(snapshot.testRunner).toEqual(testRunner);
+    expect(snapshot.configuredPolicy.graphTestExecution).toBe(true);
+
+    const local = dataOf(proposeLocalConfiguration({
+      snapshot,
+      patch: { acceptance_command: "new-local-run" },
+      expectedFingerprint: snapshot.fingerprint,
+    }));
+    expect(decodedYaml(onlyConfigurationWrite(local).bytes)).toEqual({
+      acceptance_command: "new-local-run",
+    });
+    expect(local.after.shared).toEqual(snapshot.shared);
+    expect(local.after.testRunner).toEqual(testRunner);
+    expect(local.after.configuredPolicy.graphTestExecution).toBe(true);
+    expect(local.after.acceptanceCommand).toBe("new-local-run");
+    expect(local.after.acceptanceSource).toBe("local");
+
+    const updatedRunner = { ...testRunner, timeoutMs: 45_000 };
+    const shared = dataOf(proposeSharedConfiguration({
+      snapshot: local.after,
+      testRunner: updatedRunner,
+      expectedFingerprint: local.after.fingerprint,
+    }));
+    expect(decodedYaml(onlyConfigurationWrite(shared, SHARED_FILE).bytes)).toEqual({
+      acceptance_runner: updatedRunner,
+      acceptance_command: "shared-run",
+    });
+    expect(shared.after.testRunner).toEqual(updatedRunner);
+    expect(shared.after.configuredPolicy.graphTestExecution).toBe(true);
+    expect(shared.after.local).toEqual(local.after.local);
+    expect(shared.after.acceptanceCommand).toBe("new-local-run");
+    expect(shared.after.acceptanceSource).toBe("local");
+    expect(treeSnapshot(project.cwd)).toEqual(before);
+  });
+
+  it("rejects invalid runner fields and stale fingerprints before IO", async () => {
+    const { project, sharedPath, localPath } = makeFixture();
+    fs.writeFileSync(sharedPath, "sharedOnly: keep\n");
+    fs.writeFileSync(localPath, "acceptance_command: old-local-run\n");
+    const snapshot = dataOf(await readConfiguration({ project, profile: "spec-evolution/1" }));
+    const before = treeSnapshot(project.cwd);
+
+    for (const { runner, field } of [
+      { runner: { ...testRunner, file: [] }, field: "acceptance_runner.file" },
+      { runner: { ...testRunner, file: ["tools/node"] }, field: "acceptance_runner.file" },
+      { runner: { ...testRunner, timeoutMs: 0 }, field: "acceptance_runner.timeoutMs" },
+    ]) {
+      const result = proposeSharedConfiguration({
+        snapshot,
+        testRunner: runner,
+        expectedFingerprint: snapshot.fingerprint,
+      });
+      expectFailure(result, "CONFIG_PATCH_INVALID");
+      expect(result).toMatchObject({ details: { effect: "none", issues: [{ field }] } });
+    }
+    expect(treeSnapshot(project.cwd)).toEqual(before);
+
+    fs.writeFileSync(localPath, "acceptance_command: current-local-run\n");
+    const current = dataOf(await readConfiguration({ project, profile: "spec-evolution/1" }));
+    const currentTree = treeSnapshot(project.cwd);
+    expect(current.fingerprint).not.toBe(snapshot.fingerprint);
+    const stale = proposeSharedConfiguration({
+      snapshot: current,
+      testRunner,
+      expectedFingerprint: snapshot.fingerprint,
+    });
+    expectFailure(stale, "STALE_INPUT");
+    expect(stale).toMatchObject({ details: { effect: "none", retryable: true } });
+    expect(treeSnapshot(project.cwd)).toEqual(currentTree);
   });
 });

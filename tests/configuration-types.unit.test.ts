@@ -16,8 +16,10 @@ import type {
 const LOCAL_RELATIVE = "project-docs/.meta/config.local.yaml";
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 
+type ProjectTestRunner = NonNullable<Snapshot["testRunner"]>;
+
 // TypeScript checks these invalid constructions without executing them.
-function typeBoundaryExamples(snapshot: Snapshot, proposal: Proposal): void {
+function typeBoundaryExamples(snapshot: Snapshot, proposal: Proposal, runner: ProjectTestRunner): void {
   const { fingerprint: _fingerprint, ...withoutFingerprint } = snapshot;
   const { changedKeys: _changedKeys, ...withoutChangedKeys } = proposal;
 
@@ -31,7 +33,27 @@ function typeBoundaryExamples(snapshot: Snapshot, proposal: Proposal): void {
   const missingChangedKeys: Proposal = withoutChangedKeys;
   // @ts-expect-error A local patch cannot introduce governance keys.
   const invalidPatch: LocalPatch = { governanceBypass: true };
+  // @ts-expect-error A project runner needs a whole-file command.
+  const missingFile: ProjectTestRunner = { protocol: "ait-test-runner/1" };
+  // @ts-expect-error The runner protocol is versioned by its literal identifier.
+  const invalidProtocol: ProjectTestRunner = { ...runner, protocol: "ait-test-runner/2" };
+  // @ts-expect-error Selection belongs to the graph and is not a project runner field.
+  const unknownRunnerField: ProjectTestRunner = { ...runner, selector: "unit_example" };
+  // @ts-expect-error A group command uses argv rather than shell text.
+  const shellGroup: ProjectTestRunner = { ...runner, group: "node test-runner.mjs" };
+  // @ts-expect-error Listing the file's groups requires argv as well.
+  const shellList: ProjectTestRunner = { ...runner, list: "node test-runner.mjs" };
+  // @ts-expect-error Named preparation values also use argv.
+  const shellPrepare: ProjectTestRunner = { ...runner, prepare: { build: "npm run build" } };
+  // @ts-expect-error The default timeout override is a number of milliseconds.
+  const stringTimeout: ProjectTestRunner = { ...runner, timeoutMs: "120000" };
+  // @ts-expect-error The internally derived graph execution flag is true when present.
+  const disabledGraphPolicy: Policy = { ...snapshot.configuredPolicy, graphTestExecution: false };
+  // @ts-expect-error Local patches cannot set the internally derived policy flag.
+  const policyPatch: LocalPatch = { graphTestExecution: true };
   void [invalidProfile, unreadableLayer, missingFingerprint, missingChangedKeys, invalidPatch];
+  void [missingFile, invalidProtocol, unknownRunnerField, shellGroup, shellList, shellPrepare, stringTimeout];
+  void [disabledGraphPolicy, policyPatch];
 }
 void typeBoundaryExamples;
 
@@ -113,6 +135,35 @@ describe("unit_configuration_types", () => {
     expect(explicitFallback.fingerprint).not.toBe(withoutLocal.fingerprint);
     expect(legacy.fingerprint).not.toBe(withoutLocal.fingerprint);
 
+    const fileRunner: ProjectTestRunner = {
+      protocol: "ait-test-runner/1",
+      file: ["node", "test-runner.mjs", "run", "{file}"],
+    };
+    const groupedRunner: ProjectTestRunner = {
+      ...fileRunner,
+      group: ["node", "test-runner.mjs", "group", "{file}", "{groupPattern}"],
+      list: ["node", "test-runner.mjs", "list", "{file}"],
+      prepare: { build: ["npm", "run", "build"] },
+      timeoutMs: 120_000,
+    };
+    const sharedValues = { ...withoutLocal.shared.values, acceptance_runner: groupedRunner };
+    const withRunner: Snapshot = {
+      ...withoutLocal,
+      shared: { ...withoutLocal.shared, values: sharedValues },
+      effective: sharedValues,
+      testRunner: groupedRunner,
+      configuredPolicy: { ...configuredPolicy, graphTestExecution: true },
+    };
+    expect(legacy).toMatchObject({ acceptanceCommand: "npm test", acceptanceSource: "shared" });
+    expect(legacy).not.toHaveProperty("testRunner");
+    expect(legacy.configuredPolicy).not.toHaveProperty("graphTestExecution");
+    expect(withRunner).toMatchObject({
+      acceptanceCommand: "npm test",
+      acceptanceSource: "shared",
+      testRunner: groupedRunner,
+      configuredPolicy: { graphTestExecution: true },
+    });
+
     const patch = { acceptance_command: "npm run test:local" } satisfies LocalPatch;
     const newValues = { ...loaded.values, ...patch };
     const newBytes = Buffer.from("acceptance_command: npm run test:local\nunknown:\n  - 1\n  - true\n");
@@ -154,6 +205,21 @@ describe("unit_configuration_types", () => {
       bytes: newBytes,
     }]);
     expect(proposal.changedKeys).toEqual(["acceptance_command"]);
+
+    const program = ts.createProgram([path.resolve("tests/configuration-types.unit.test.ts")], {
+      module: ts.ModuleKind.NodeNext,
+      target: ts.ScriptTarget.ES2022,
+      strict: true,
+      exactOptionalPropertyTypes: true,
+      skipLibCheck: true,
+      noEmit: true,
+    });
+    const diagnostics = ts.getPreEmitDiagnostics(program);
+    expect(ts.formatDiagnostics(diagnostics, {
+      getCanonicalFileName: (fileName) => fileName,
+      getCurrentDirectory: () => process.cwd(),
+      getNewLine: () => "\n",
+    })).toBe("");
   });
 
   it("has no runtime or upper-layer dependency in the configuration contract file", () => {

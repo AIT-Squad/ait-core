@@ -1526,7 +1526,7 @@ describe("module_specgraph_store_indexing_tests | 空初始化到有限写入、
       const original = Buffer.from(document.content, "utf8").subarray(row.range.startByte, row.range.endByte).toString("utf8");
       const title = "Widget product with a clarified title";
       const content = original.replace("Widget product", title);
-      const request = "明确产品标题，保留已受理的模块责任和覆盖。";
+      const request = "明确产品标题，为现有验收项登记执行入口和前置，保留模块责任和覆盖。";
       const discussion = e1Data(await reviewLayer({ project, layer: "prd", request, scope: { kind: "prd", file: prdFile } }),
         "discuss the inherited /2 PRD");
       const applied = e1Data(await applyLayerDecision({ project, layer: "prd", request, contextToken: discussion.contextToken,
@@ -1677,6 +1677,51 @@ describe("module_specgraph_store_indexing_tests | 空初始化到有限写入、
       expect(e1Data(await readStoredGraph({ project, version: historical.id }), "reread the original /1 export").graph)
         .toEqual(archiveGraph);
       expect(e1TreeDigests(workspace)).toEqual(before);
+
+      const runDefinitions: { test: Protocol.ChunkId; scope: Parameters<typeof reviewLayer>[0]["scope"];
+        requiredRuns: Specs.TestCoverage["requiredRuns"] }[] = [
+        { test: moduleTest, scope: { kind: "decompose", file: engineFile, parent: topBoundary, childRoot: engine },
+          requiredRuns: [{ id: "module_engine", scenario: null, execution: { select: "file" } }] },
+        { test: topTest, scope: { kind: "fsd", file: topFile, parent: prd },
+          requiredRuns: [{ id: "module_widget", scenario: null, execution: {
+            select: { group: "widget-regression" }, after: [{ test: "[TDD]-report:TEST", run: "unit_report" }],
+          } }] },
+      ];
+      for (const { test, scope, requiredRuns } of runDefinitions) {
+        const coverage = reads.value.index.graph.testCoverage.find((entry) => entry.test === test)!;
+        const graph = e1EmptyGraphDelta();
+        graph.testCoverage.set.push({ ...coverage, requiredRuns });
+        const discussion = e1Data(await reviewLayer({ project, layer: "fsd", request, scope }), "discuss the run entry");
+        e1Data(await applyLayerDecision({ project, layer: "fsd", request, contextToken: discussion.contextToken,
+          changes: { decisions: [], graph } }), "write the reviewed run entry to the version graph");
+      }
+      expect(fs.existsSync(e1ProjectFile(project, layout.graphPath))).toBe(true);
+      const beforeExport = e1TreeDigests(workspace);
+      await e1ObserveSpecBytes(project, async (takeAccesses) => {
+        const versionGraph = e1Data(await readMutationSnapshot({ project, version, scope: { files: [], ids: [] } }),
+          "reload the saved run definitions").graph;
+        const exported = e1Data(await readStoredGraph({ project, version: version.id }), "export the saved run definitions").graph;
+        const parentGraph = e1Data(await readMutationSnapshot({ project, version: parent, scope: { files: [], ids: [] } }),
+          "reload the original parent definitions").graph;
+        expect(takeAccesses()).toEqual([]);
+        const parentExport = e1Data(await readStoredGraph({ project, version: parent.id }), "re-export the original /2 graph").graph;
+        expect(parentExport).toEqual(reads.value.parent);
+        for (const { test, requiredRuns } of runDefinitions) {
+          const oldRuns = requiredRuns.map(({ id, scenario }) => ({ id, scenario }));
+          expect(versionGraph.testCoverage.find((entry) => entry.test === test)?.requiredRuns).toStrictEqual(requiredRuns);
+          expect(exported.specs.find(({ chunk_id }) => chunk_id === test)?.metadata.test_coverage)
+            .toHaveProperty("requiredRuns", requiredRuns);
+          expect(parentGraph.testCoverage.find((entry) => entry.test === test)?.requiredRuns).toStrictEqual(oldRuns);
+          expect(parentExport.specs.find(({ chunk_id }) => chunk_id === test)?.metadata.test_coverage)
+            .toHaveProperty("requiredRuns", oldRuns);
+        }
+        expect(takeAccesses()).toEqual([]);
+      });
+      const originalExport = e1Data(await readStoredGraph({ project, version: historical.id }), "re-export the original /1 graph").graph;
+      expect(originalExport).toEqual(archiveGraph);
+      expect(originalExport.specs.find(({ chunk_id }) => chunk_id === topTest)?.metadata.test_coverage)
+        .toHaveProperty("requiredRuns", [{ id: "module_widget", testTdd: oldTddFile, scenario: `${oldTdd}:TEST` }]);
+      expect(e1TreeDigests(workspace)).toEqual(beforeExport);
     }, "ait-specgraph/2");
   });
 

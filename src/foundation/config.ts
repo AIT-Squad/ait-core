@@ -1,4 +1,4 @@
-// [TDD]-config_store v0.49
+// [TDD]-config_store v0.69
 // Layered configuration reads and legacy synchronous accessors.
 
 import { createHash } from "node:crypto";
@@ -52,6 +52,17 @@ const SHARED_PROJECT_FILE = "project-docs/.meta/config.yaml";
 const LOCAL_PROJECT_FILE = "project-docs/.meta/config.local.yaml";
 const ACCEPTANCE_KEYS = ["acceptance_command", "acceptanceCommand"] as const;
 const MACHINE_KEYS = ["skillDir", "cliPath", "wrapperPath"] as const;
+const ACCEPTANCE_RUNNER = "acceptance_runner";
+const RUNNER_FIELDS = ["protocol", "file", "group", "list", "prepare", "timeoutMs"];
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+export const DEFAULT_ACCEPTANCE_RUNNER_TIMEOUT_MS = 600_000;
+export type AcceptanceRunner = NonNullable<Configuration.Snapshot["testRunner"]>;
+
+interface ParsedLayer {
+  layer: Configuration.Layer;
+  runner?: AcceptanceRunner;
+}
 
 // Legacy schema: top-level object required, unknown keys retained.
 const LOOSE_OBJECT_SCHEMA = z.object({}).passthrough();
@@ -158,7 +169,7 @@ function compare(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
-function normalizedProjectPath(value: string): string | null {
+function projectRelativePath(value: string): string | null {
   if (value.length === 0 || value.includes("\0")) return null;
   const slash = value.replace(/\\/g, "/");
   const normalized = path.posix.normalize(slash);
@@ -172,7 +183,135 @@ function normalizedProjectPath(value: string): string | null {
   ) {
     return null;
   }
-  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+  return normalized;
+}
+
+function normalizedProjectPath(value: string): string | null {
+  const relative = projectRelativePath(value);
+  return process.platform === "win32" ? relative?.toLowerCase() ?? null : relative;
+}
+
+function runnerCommand(value: unknown, file: string, field: string): Protocol.Result<string[]> {
+  if (!Array.isArray(value) || value.length === 0) {
+    return runnerFailure(file, field, "must be a non-empty tool and argument array");
+  }
+  const [tool, ...args] = value as unknown[];
+  if (typeof tool !== "string" || !portableAcceptanceToolName(tool)) {
+    return runnerFailure(file, field, "must start with a portable tool name");
+  }
+  const argv = [tool];
+  for (const arg of args) {
+    if (typeof arg !== "string" || arg.includes("\0")) {
+      return runnerFailure(file, field, "arguments must be strings without NUL");
+    }
+    argv.push(arg);
+  }
+  return success(argv);
+}
+
+function runnerFailure(file: string, field: string, reason: string): Protocol.Failure {
+  return configFailure(file, field + " " + reason, field);
+}
+
+/** A native executable name without a path, option prefix, or invalid filename characters. */
+export function portableAcceptanceToolName(value: string): boolean {
+  return value.length > 0 && value !== "." && value !== ".." && !value.startsWith("-") &&
+    !/[\s\u0000-\u001f\u007f\\/:<>"|?*{}]/u.test(value);
+}
+
+/** Parse one configuration layer. Grouped callers select the required group and list commands. */
+export function parseAcceptanceRunner(
+  value: unknown,
+  file: string,
+): Protocol.Result<AcceptanceRunner | undefined> {
+  if (value === undefined) return success(undefined);
+  const record = dataRecord(value);
+  if (record === null) return runnerFailure(file, ACCEPTANCE_RUNNER, "must be an object");
+  const unknownField = Object.keys(record).find((key) => !RUNNER_FIELDS.includes(key));
+  if (unknownField !== undefined) {
+    return runnerFailure(file, ACCEPTANCE_RUNNER + "." + unknownField, "is unknown");
+  }
+  if (record.protocol !== "ait-test-runner/1") {
+    return runnerFailure(file, ACCEPTANCE_RUNNER + ".protocol", "must be ait-test-runner/1");
+  }
+  const fileCommand = runnerCommand(record.file, file, ACCEPTANCE_RUNNER + ".file");
+  if (!fileCommand.ok) return fileCommand;
+  const runner: AcceptanceRunner = { protocol: record.protocol, file: fileCommand.data };
+  for (const key of ["group", "list"] as const) {
+    if (!Object.hasOwn(record, key)) continue;
+    const command = runnerCommand(record[key], file, ACCEPTANCE_RUNNER + "." + key);
+    if (!command.ok) return command;
+    runner[key] = command.data;
+  }
+  if (Object.hasOwn(record, "prepare")) {
+    const prepare = dataRecord(record.prepare);
+    const field = ACCEPTANCE_RUNNER + ".prepare";
+    if (prepare === null) return runnerFailure(file, field, "must be an object");
+    const commands: [string, string[]][] = [];
+    for (const [name, argv] of Object.entries(prepare)) {
+      const commandField = field + "." + name;
+      if (!/^[a-z0-9][a-z0-9_-]*$/i.test(name)) {
+        return runnerFailure(file, commandField, "is not a valid prepare name");
+      }
+      const command = runnerCommand(argv, file, commandField);
+      if (!command.ok) return command;
+      commands.push([name, command.data]);
+    }
+    runner.prepare = Object.fromEntries(commands);
+  }
+  if (Object.hasOwn(record, "timeoutMs")) {
+    const timeout = record.timeoutMs;
+    if (typeof timeout !== "number" || !Number.isInteger(timeout) || timeout < 1 || timeout > MAX_TIMEOUT_MS) {
+      return runnerFailure(file, ACCEPTANCE_RUNNER + ".timeoutMs", "must be an integer from 1 to 2147483647");
+    }
+    runner.timeoutMs = timeout;
+  }
+  return success(runner);
+}
+
+export interface AcceptanceRunnerBindings {
+  file?: Protocol.ProjectPath;
+  group?: string;
+  runId?: string;
+}
+
+/** Substitute whole parameters while retaining literal arguments and the executable name. */
+export function expandAcceptanceRunnerArgv(
+  argv: readonly string[] | undefined,
+  bindings: AcceptanceRunnerBindings,
+  source: { file: string; field: string },
+): Protocol.Result<string[]> {
+  const [tool, ...args] = argv ?? [];
+  if (tool === undefined) return runnerFailure(source.file, source.field, "is required");
+  const expanded = [tool];
+  for (const arg of args) {
+    let replacement: string | null | undefined;
+    switch (arg) {
+      case "{file}":
+        replacement = bindings.file === undefined ? undefined : projectRelativePath(bindings.file);
+        break;
+      case "{group}":
+        replacement = bindings.group;
+        break;
+      case "{groupPattern}": {
+        const escaped = bindings.group?.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        replacement = escaped ? "(?:^|\\s)" + escaped + "(?=\\s|$)" : escaped;
+        break;
+      }
+      case "{runId}":
+        replacement = bindings.runId;
+        break;
+      default:
+        expanded.push(arg);
+        continue;
+    }
+    if (typeof replacement !== "string" || replacement.length === 0 || replacement.includes("\0") ||
+        (arg === "{file}" && replacement === "./")) {
+      return runnerFailure(source.file, source.field, "has missing or invalid value for " + arg);
+    }
+    expanded.push(replacement);
+  }
+  return success(expanded);
 }
 
 function stringArray(
@@ -345,7 +484,7 @@ function acceptanceCommand(
 function validateLayerValues(
   values: Readonly<Record<string, JsonValue>>,
   file: string,
-): Protocol.Result<null> {
+): Protocol.Result<AcceptanceRunner | undefined> {
   const command = acceptanceCommand(values, file);
   if (!command.ok) return command;
   for (const key of MACHINE_KEYS) {
@@ -355,7 +494,7 @@ function validateLayerValues(
   }
   const policy = configuredPolicy(values, file);
   if (!policy.ok) return policy;
-  return success(null);
+  return parseAcceptanceRunner(values[ACCEPTANCE_RUNNER], file);
 }
 
 function decodeLayerValues(
@@ -368,10 +507,7 @@ function decodeLayerValues(
   }
   const record = dataRecord(decoded.data.value);
   if (record === null) return configFailure(file, "top-level value must be an object");
-  const values = record as Record<string, JsonValue>;
-  const valid = validateLayerValues(values, file);
-  if (!valid.ok) return valid;
-  return success(values);
+  return success(record as Record<string, JsonValue>);
 }
 
 function layerFingerprint(
@@ -390,9 +526,10 @@ function layerFingerprint(
 function assembleSnapshot(
   project: Protocol.ProjectContext,
   profile: Configuration.Profile,
-  shared: Configuration.Layer,
-  local: Configuration.Layer,
+  { layer: shared, runner: sharedRunner }: ParsedLayer,
+  { layer: local, runner: localRunner }: ParsedLayer,
 ): Protocol.Result<Configuration.Snapshot> {
+  const testRunner = localRunner ?? sharedRunner;
   const sharedCommand = acceptanceCommand(shared.values, shared.file);
   if (!sharedCommand.ok) return sharedCommand;
   const localCommand = acceptanceCommand(local.values, local.file);
@@ -400,6 +537,7 @@ function assembleSnapshot(
   const effective = { ...shared.values, ...local.values };
   const policy = configuredPolicy(effective, LOCAL_PROJECT_FILE);
   if (!policy.ok) return policy;
+  if (testRunner !== undefined) policy.data.graphTestExecution = true;
   const command = localCommand.data ?? sharedCommand.data;
   const source = localCommand.data !== null
     ? "local"
@@ -413,6 +551,7 @@ function assembleSnapshot(
     local,
     effective,
     acceptanceCommand: command,
+    ...(testRunner === undefined ? {} : { testRunner }),
     acceptanceSource: source,
     configuredPolicy: policy.data,
     strictCore: profile === "spec-evolution/1",
@@ -446,14 +585,19 @@ async function readProjectFile(
 function layerFromState(
   file: string,
   state: FileState,
-): Protocol.Result<Configuration.Layer> {
+): Protocol.Result<ParsedLayer> {
   if (state.state === "absent") {
-    return success({ file, state: "absent", sha256: null, values: {} });
+    return success({ layer: { file, state: "absent", sha256: null, values: {} } });
   }
   if (state.state === "unreadable") return configFailure(file, state.issue.message);
   const values = decodeLayerValues(state.bytes, file);
   if (!values.ok) return values;
-  return success({ file, state: "loaded", sha256: state.sha256, values: values.data });
+  const runner = validateLayerValues(values.data, file);
+  if (!runner.ok) return runner;
+  return success({
+    layer: { file, state: "loaded", sha256: state.sha256, values: values.data },
+    ...(runner.data === undefined ? {} : { runner: runner.data }),
+  });
 }
 
 /** Read both configuration layers without writing, migrating, or invoking Git. */

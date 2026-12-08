@@ -1638,6 +1638,22 @@ describe("unit_schemas | 严格 Specs schema 与共享 hash/storage", () => {
     expect(first.revision).not.toBe(second.revision);
   });
 
+  it("keeps the derived graph execution policy absent or literal true", () => {
+    const { policy } = validationFor(makeCompleteSnapshot());
+    const schema = docModelSchemas.SpecsValidationPolicySchema;
+    const historical = schema.parse(policy);
+    expect(historical).toStrictEqual(policy);
+    expect(historical.configuredPolicy).not.toHaveProperty("graphTestExecution");
+
+    const current = { ...policy, configuredPolicy: { ...policy.configuredPolicy, graphTestExecution: true } };
+    expect(schema.parse(JSON.parse(JSON.stringify(current)))).toStrictEqual(current);
+    for (const graphTestExecution of [false, null, undefined, "true", 1]) {
+      const result = schema.safeParse({ ...policy, configuredPolicy: { ...policy.configuredPolicy, graphTestExecution } });
+      if (result.success) throw new Error(`Invalid graphTestExecution accepted: ${String(graphTestExecution)}`);
+      expect(issuePaths(result.error)).toContain("configuredPolicy.graphTestExecution");
+    }
+  });
+
   it("数字样式 metadata 键按字符串身份完整保留，不执行或丢弃", () => {
     const parsed = SpecsBaselineRecordSchema.parse({
       id: "record",
@@ -2268,8 +2284,12 @@ describe("unit_schemas | /1 and /2 graph codec readback", () => {
           ...part, raw: part.role === "root" ? oldRoot : oldTest,
         })))
         : makeDirectGraphSnapshot(legacy);
-      expect(SpecsSnapshotSchema.parse(snapshot)).toEqual(snapshot);
-      const { graph } = expectOk(docModelSchemas.projectIndexedDeltaBase(snapshot), "project real graph rows");
+      const parsed = SpecsSnapshotSchema.parse(snapshot);
+      expect(parsed).toEqual(snapshot);
+      for (const { requiredRuns } of parsed.testCoverage) {
+        for (const run of requiredRuns) expect(run).not.toHaveProperty("execution");
+      }
+      const { graph } = expectOk(docModelSchemas.projectIndexedDeltaBase(parsed), "project real graph rows");
       const { graphSchema, ...rows } = graph;
       expect(graphSchema).toBe(schema === "ait-specgraph/1" ? undefined : schema);
       const encoded = expectOk(docModelSchemas.encodeIndexedGraph(graph), "encode full graph");
@@ -2280,7 +2300,7 @@ describe("unit_schemas | /1 and /2 graph codec readback", () => {
       const delta = expectOk(docModelSchemas.encodeIndexedGraphDelta(empty, graph), "encode graph delta");
       const payload: unknown = JSON.parse(Buffer.from(delta).toString("utf8"));
       expect(payload).toMatchObject({ schema, edges: { set: rows.edges, remove: [] } });
-      expect(expectOk(docModelSchemas.decodeIndexedGraphDelta(payload, empty), "decode graph delta")).toEqual(graph);
+      expect(expectOk(docModelSchemas.decodeIndexedGraphDelta(payload, empty), "decode graph delta")).toStrictEqual(graph);
       const emptyBytes = expectOk(docModelSchemas.encodeIndexedGraph({
         ...empty, ...(graphSchema === undefined ? {} : { graphSchema }),
       }), "encode empty graph in the selected format");
@@ -2315,11 +2335,77 @@ describe("unit_schemas | /1 and /2 graph codec readback", () => {
     }
   });
 
+  it("round-trips file and group execution on existing direct TEST runs", () => {
+    const { graph: parent } = expectOk(docModelSchemas.projectIndexedDeltaBase(makeDirectGraphSnapshot()), "direct graph rows");
+    const executionByRun = new Map<string, Specs.TestRunExecution>([
+      ["unit_model", { select: "file", timeoutMs: 1 }],
+      ["module_model", {
+        select: { group: "model contracts" },
+        after: [{ test: MODEL_TEST, run: "unit_model" }],
+        prepare: ["build", "package"],
+        timeoutMs: 2_147_483_647,
+      }],
+    ]);
+    const testCoverage = parent.testCoverage.map((coverage) => ({
+      ...coverage,
+      requiredRuns: coverage.requiredRuns.map((run) => {
+        const execution = executionByRun.get(run.id);
+        return execution === undefined ? run : { ...run, execution };
+      }),
+    }));
+    const changedRows = testCoverage.filter(({ requiredRuns }) => requiredRuns.some(({ execution }) => execution !== undefined));
+    expect(changedRows.map(({ test }) => test)).toEqual([MODEL_MODULE_TEST, MODEL_TEST]);
+
+    const graph = { ...parent, testCoverage };
+    const { graphSchema: schema, ...rows } = graph;
+    const encoded = expectOk(docModelSchemas.encodeIndexedGraph(graph), "encode TEST execution in the full graph");
+    expect(JSON.parse(Buffer.from(encoded).toString("utf8"))).toStrictEqual({ schema, ...rows });
+    const delta = expectOk(docModelSchemas.encodeIndexedGraphDelta(parent, graph), "encode TEST execution in the graph delta");
+    const payload: unknown = JSON.parse(Buffer.from(delta).toString("utf8"));
+    expect(payload).toMatchObject({ schema, testCoverage: { set: changedRows, remove: [] } });
+    expect(expectOk(docModelSchemas.decodeIndexedGraphDelta(payload, parent), "decode TEST execution over the unchanged parent"))
+      .toStrictEqual(graph);
+  });
+
+  it("rejects ambiguous or malformed TEST execution declarations", () => {
+    const snapshot = makeDirectGraphSnapshot();
+    const coverage = snapshot.testCoverage.find(({ test }) => test === MODEL_MODULE_TEST)!;
+    const run = coverage.requiredRuns[0]!;
+    const reference = { test: MODEL_TEST, run: "unit_model" };
+    const file = { select: "file" };
+    const cases = [
+      { patch: { execution: { select: { group: "model contracts", file: true } } }, field: "execution.select.file" },
+      { patch: { execution: { select: { group: " " } } }, field: "execution.select.group" },
+      { patch: { execution: { select: "group" } }, field: "execution.select" },
+      { patch: { execution: { ...file, args: [] } }, field: "execution.args" },
+      { patch: { execution: { ...file, after: [{ test: MODEL_TEST }] } }, field: "execution.after.0.run" },
+      { patch: { execution: { ...file, after: [{ ...reference, extra: true }] } }, field: "execution.after.0.extra" },
+      { patch: { execution: { ...file, after: [reference, reference] } }, field: "execution.after.1" },
+      { patch: { execution: { ...file, prepare: ["build", "build"] } }, field: "execution.prepare.1" },
+      { patch: { execution: { ...file, prepare: [" "] } }, field: "execution.prepare.0" },
+      ...[0, 1.5, 2_147_483_648, "1000"].map((timeoutMs) => ({
+        patch: { execution: { ...file, timeoutMs } }, field: "execution.timeoutMs",
+      })),
+      { patch: { execution: undefined }, field: "execution" },
+      { patch: { execution: file, testTdd: OLD_MODEL_TEST_TDD }, field: "execution" },
+      { patch: { execution: file, timeoutMs: 1000 }, field: "timeoutMs" },
+    ];
+    for (const { patch, field } of cases) {
+      const result = docModelSchemas.SpecsTestCoverageSchema.safeParse({ ...coverage, requiredRuns: [{ ...run, ...patch }] });
+      if (result.success) throw new Error(`Invalid TEST execution accepted: ${JSON.stringify(patch)}`);
+      expect(unknownFieldPaths(result.error)).toContain(`requiredRuns.0.${field}`);
+    }
+  });
+
   it("rejects cross-format ownership and run fields and duplicate normalized paths", () => {
     const legacy = makeCompleteSnapshot();
     const direct = makeDirectGraphSnapshot(legacy);
     const coverage = direct.testCoverage.find(({ test }) => test === MODEL_TEST)!;
+    const legacyCoverage = legacy.testCoverage.find(({ test }) => test === MODEL_MODULE_TEST)!;
+    const legacyRun = { ...legacyCoverage.requiredRuns[0]!, execution: { select: "file" } };
     const invalid = [
+      { input: { ...legacy, testCoverage: [{ ...legacyCoverage, requiredRuns: [legacyRun] }] },
+        field: "testCoverage.0.requiredRuns.0.execution" },
       { input: { ...direct, artifacts: [{ ...direct.artifacts[0]!, tdd: MODEL_TDD }] }, field: "artifacts.0.tdd" },
       { input: { ...legacy, artifacts: [{ owner: MODEL_ROOT, target: MODEL_SOURCE }] }, field: "artifacts.0.tdd" },
       { input: { ...direct, testCoverage: [{ ...coverage, testTdds: [OLD_MODEL_TEST_TDD] }] }, field: "testCoverage.0.testTdds" },

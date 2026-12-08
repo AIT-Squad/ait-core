@@ -653,6 +653,10 @@ describe("module_evidence_evidence_integration_tests", () => {
       failure(await prepareGeneration({ project, owner: IMPL_TEST, output: "file" }), "NO_ACTIVE_VERSION");
       expect(tree(project.cwd)).toEqual(initializedFiles);
       expect(data(await openVersion({ project, version: VERSION }), "open the direct TEST version").phase).toBe("empty");
+      const registration = data(await Acceptance.configureAcceptance({ project, runner: {
+        protocol: "ait-test-runner/1", file: ["node", "--test", "--test-reporter=tap", "{file}"], timeoutMs: 10_000,
+      } }), "register the project runner before the TEST graph is defined");
+      expect(registration.plan).toBeNull();
 
       const requirement = `${PRD_ROOT}:direct_evidence`;
       const prd = graph();
@@ -678,6 +682,7 @@ describe("module_evidence_evidence_integration_tests", () => {
       const unitTarget = "tests/direct-engine.test.cjs";
       const moduleRun = "direct_module";
       const unitRun = "direct_unit";
+      const fileRun = (id: string) => ({ id, scenario: null, execution: { select: "file" as const } });
       const contract = "export function layer0(input: string): Promise<string>;";
       const parentContract = "export function layer2(input: string): Promise<string>;";
       const revisedParentContract = "export function layer1(input: string): Promise<string>;";
@@ -686,7 +691,7 @@ describe("module_evidence_evidence_integration_tests", () => {
       const moduleCriterion = "通过公开入口核对组合运算及关闭状态拒绝。";
       const revisedModuleCriterion = "另外通过同一公开入口验证负数求和。";
       const moduleCoverage: Specs.TestCoverage = { test: moduleTest, kind: "module", subjects: [responsibility],
-        testTdds: [], childTests: [], unitTargets: [], requiredRuns: [{ id: moduleRun, scenario: null }] };
+        testTdds: [], childTests: [], unitTargets: [], requiredRuns: [fileRun(moduleRun)] };
       const fsdScope = { kind: "decompose", file: moduleFile, parent: parentResponsibility, childRoot: module } as const;
       const top = graph();
       top.nodes.set = [node(parent, parentFile, "fsd", null, "root"), node(parentResponsibility, parentFile, "fsd", parent, "responsibility"),
@@ -694,7 +699,7 @@ describe("module_evidence_evidence_integration_tests", () => {
       top.add = [{ src: PRD_ROOT, dst: parent, rel: "derives" }];
       top.artifactBindings.set = [{ owner: parentTest, target: parentTarget }];
       const parentCoverage: Specs.TestCoverage = { test: parentTest, kind: "module", subjects: [parentResponsibility], testTdds: [], childTests: [],
-        unitTargets: [], requiredRuns: [{ id: parentRun, scenario: null }] };
+        unitTargets: [], requiredRuns: [fileRun(parentRun)] };
       top.testCoverage.set = [parentCoverage];
       await apply(sandbox, "fsd", parentScope, { graph: top, decisions: [
         add(parent, parentFile, fsdChunk(parent, "产品组合验收边界", parentContract), null),
@@ -726,7 +731,7 @@ describe("module_evidence_evidence_integration_tests", () => {
       tdd.artifactBindings.set = [{ owner: IMPL_ROOT, target: IMPL_ARTIFACT }, { owner: IMPL_TEST, target: unitTarget }];
       tdd.testCoverage.set = [
         { test: IMPL_TEST, kind: "unit", subjects: [IMPL_ROOT], testTdds: [], childTests: [], unitTargets: [],
-          requiredRuns: [{ id: unitRun, scenario: null }] },
+          requiredRuns: [fileRun(unitRun)] },
         { ...moduleCoverage, unitTargets: [IMPL_TEST] },
       ];
       await apply(sandbox, "tdd", tddScope, { graph: tdd, decisions: [
@@ -753,11 +758,11 @@ describe("module_evidence_evidence_integration_tests", () => {
       expect(targets).toHaveLength(3);
       expect(targets).toEqual(expect.arrayContaining([
         expect.objectContaining({ id: parentTest, ownerFile: parentFile, targetFile: parentTarget, kind: "module",
-          subjectChunks: [parentResponsibility], childTests: [moduleTest], unitTargets: [], requiredRuns: [{ id: parentRun, scenario: null }] }),
+          subjectChunks: [parentResponsibility], childTests: [moduleTest], unitTargets: [], requiredRuns: [fileRun(parentRun)] }),
         expect.objectContaining({ id: moduleTest, ownerFile: moduleFile, targetFile: moduleTarget, kind: "module",
-          subjectChunks: [responsibility], testTdds: [], unitTargets: [IMPL_TEST], requiredRuns: [{ id: moduleRun, scenario: null }] }),
+          subjectChunks: [responsibility], testTdds: [], unitTargets: [IMPL_TEST], requiredRuns: [fileRun(moduleRun)] }),
         expect.objectContaining({ id: IMPL_TEST, ownerFile: IMPL_FILE, targetFile: unitTarget, kind: "unit",
-          subjectChunks: [IMPL_ROOT], testTdds: [], requiredRuns: [{ id: unitRun, scenario: null }] }),
+          subjectChunks: [IMPL_ROOT], testTdds: [], requiredRuns: [fileRun(unitRun)] }),
       ]));
       expect(snapshot.artifacts).toHaveLength(4);
       for (const [owner, target] of [[IMPL_ROOT, IMPL_ARTIFACT], [IMPL_TEST, unitTarget], [moduleTest, moduleTarget], [parentTest, parentTarget]] as const) {
@@ -766,7 +771,8 @@ describe("module_evidence_evidence_integration_tests", () => {
       }
 
       const implementationBytes = `${IMPLEMENTATION}// 被测字节 雪 🧪  \r\n`;
-      const program = (name: string, assertions: string, marker: string | null = null, allowFailure = false) => [
+      const moduleFailureFile = "fail-direct-module";
+      const program = (name: string, assertions: string, marker: string | null = null) => [
         "const assert = require('node:assert/strict');",
         "const { test } = require('node:test');",
         "const { appendFileSync, existsSync } = require('node:fs');",
@@ -775,7 +781,7 @@ describe("module_evidence_evidence_integration_tests", () => {
         `test(${JSON.stringify(name)}, async () => {`,
         assertions,
         `  appendFileSync('run-events.jsonl', JSON.stringify({ runId: ${JSON.stringify(name)}, pid: process.pid, nonce: randomUUID(), cwd: process.cwd(), marker: ${JSON.stringify(marker)} }) + '\\n');`,
-        ...(allowFailure ? ["  assert.equal(existsSync('fail-root_dogfood'), false, 'controlled child failure');"] : []),
+        ...(name === moduleRun ? [`  assert.equal(existsSync(${JSON.stringify(moduleFailureFile)}), false, 'controlled child failure');`] : []),
         "});\n",
       ].join("\n");
       const parentProgram = (entry: "layer1" | "layer2") => program(parentRun,
@@ -866,49 +872,68 @@ describe("module_evidence_evidence_integration_tests", () => {
         "verify the separately generated product and TEST files");
       expect(verified).toMatchObject({ passed: true, issues: [] });
 
-      const configuredRuns: Acceptance.TestRun[] = [
-        { id: unitRun, target: IMPL_TEST, targetFile: unitTarget, scenario: null, after: [], command: {
-          executable: process.execPath, args: ["--test", "--test-reporter=tap", path.join(project.cwd, unitTarget)], cwd: project.cwd, timeoutMs: 10_000 } },
-        { id: moduleRun, target: moduleTest, targetFile: moduleTarget, scenario: null, after: [], command: {
-          executable: process.execPath, args: ["--test", "--test-reporter=tap", path.join(project.cwd, moduleTarget)], cwd: project.cwd, timeoutMs: 10_000 } },
-        { id: parentRun, target: parentTest, targetFile: parentTarget, scenario: null, after: [], command: {
-          executable: process.execPath, args: ["--test", "--test-reporter=tap", path.join(project.cwd, parentTarget)], cwd: project.cwd, timeoutMs: 10_000 } },
-      ];
-      const sources = data(await Acceptance.readAcceptanceSources({ project, version: VERSION, configuredRuns }), "read the actual code and TEST bytes");
-      expect(sources.artifacts).toEqual(owners.map(({ target, bytes }) => ({ path: target, sha256: digest(bytes) }))
-        .sort((left, right) => left.path.localeCompare(right.path)));
-      const planInput = { version: VERSION, snapshot, generation, configuredRuns, sources, existing: [], affected: [] };
-      failure(Acceptance.planAcceptance({ ...planInput, configuredRuns: [{ ...configuredRuns[0]!, target: IMPL_ROOT }, ...configuredRuns.slice(1)] }), "ACCEPTANCE_PLAN_INVALID");
-      const plan = data(Acceptance.planAcceptance(planInput), "plan only the real unit and module TEST owners");
-      expect(plan.runs).toEqual(configuredRuns.map((run) => ({ ...run, command: {
-        ...run.command, executable: path.normalize(process.execPath), cwd: path.resolve(project.cwd), env: {},
-      } })));
-      expect(plan.after).toEqual([
-        { run: unitRun, prerequisites: [] }, { run: moduleRun, prerequisites: [unitRun] }, { run: parentRun, prerequisites: [moduleRun] },
+      const configured = data(await Acceptance.readAcceptanceConfiguration({ project }), "derive first-version commands from the TEST graph and shared runner");
+      expect(configured.check).toMatchObject({ passed: true, issues: [] });
+      const plan = configured.plan;
+      if (plan === null) throw new Error("Missing the first-version TEST plan");
+      expect(plan.runs.map(({ id, target, targetFile, command }) => [id, target, targetFile, command.args])).toEqual([
+        [unitRun, IMPL_TEST, unitTarget, ["--test", "--test-reporter=tap", unitTarget]],
+        [moduleRun, moduleTest, moduleTarget, ["--test", "--test-reporter=tap", moduleTarget]],
+        [parentRun, parentTest, parentTarget, ["--test", "--test-reporter=tap", parentTarget]],
       ]);
-      const saved = data(await Acceptance.configureAcceptance({ project, command: "direct TEST acceptance", plan }), "save the direct TEST plan");
-      expect(saved.check).toMatchObject({ passed: true, issues: [] });
-      if (saved.plan === null) throw new Error("Missing direct TEST acceptance plan");
+      expect(plan.sources.artifacts).toEqual(owners.map(({ target, bytes }) => ({ path: target, sha256: digest(bytes) }))
+        .sort((left, right) => left.path.localeCompare(right.path)));
+      const prerequisiteOrder = [
+        { run: unitRun, prerequisites: [] }, { run: moduleRun, prerequisites: [unitRun] }, { run: parentRun, prerequisites: [moduleRun] },
+      ];
+      expect(plan.after).toEqual(prerequisiteOrder);
       expect(events(sandbox)).toEqual([]);
-      const final = data(await confirmVersion({ project, version: VERSION, accepted: true }), "confirm by executing the independent direct TEST files");
+      const request = { project, version: VERSION, accepted: true } as const;
+      const control = path.join(project.cwd, moduleFailureFile);
+      fs.writeFileSync(control, "fail the module's real TEST for this attempt\n");
+      failure(await confirmVersion(request), "ACCEPTANCE_FAILED");
+      const firstExecutions = events(sandbox);
+      expect(firstExecutions.map(({ runId }) => runId)).toEqual([unitRun, moduleRun]);
+      const unfinished = data(await Acceptance.readAcceptanceRecords({ project, version: VERSION }), "read the unfinished first-version round");
+      expect(unfinished.check.passed).toBe(false);
+      expect(unfinished.evidence).toHaveLength(plan.runs.length);
+      const independent = unfinished.evidence.find(({ runId }) => runId === unitRun)!;
+      const failedModule = unfinished.evidence.find(({ runId }) => runId === moduleRun)!;
+      const blockedParent = unfinished.evidence.find(({ runId }) => runId === parentRun)!;
+      expect(independent).toMatchObject({ target: IMPL_TEST, status: "passed", exitCode: 0 });
+      expect(failedModule).toMatchObject({ target: moduleTest, status: "failed", exitCode: 1,
+        startedAt: expect.any(String), finishedAt: expect.any(String) });
+      expect(blockedParent).toMatchObject({ target: parentTest, status: "not-run", startedAt: null, finishedAt: null, exitCode: null,
+        reason: "A required prerequisite did not pass" });
+      const blockedExecution = recordedExecution(unfinished.ledger, blockedParent.id);
+      expect(blockedExecution.prerequisites).toContainEqual(expect.objectContaining({ runId: moduleRun, recordId: failedModule.id }));
+
+      fs.unlinkSync(control);
+      const final = data(await confirmVersion(request), "finish the same first-version confirmation round");
       expect(final).toMatchObject({ version: VERSION, confirmed: true });
-      assertNewRuns(sandbox, [], saved.plan, final.acceptance, []);
-      expect(events(sandbox).map(({ runId }) => runId)).toEqual([unitRun, moduleRun, parentRun]);
-      const accepted = data(await Acceptance.readAcceptanceRecords({ project, version: VERSION }), "read separately saved direct TEST results");
+      assertActualSuccess(final.acceptance, plan);
+      const executions = events(sandbox);
+      expect(executions.slice(0, firstExecutions.length)).toEqual(firstExecutions);
+      expect(executions.slice(firstExecutions.length).map(({ runId }) => runId)).toEqual([moduleRun, parentRun]);
+      const accepted = data(await Acceptance.readAcceptanceRecords({ project, version: VERSION }), "read the separately saved direct TEST results");
       expect(accepted.check).toMatchObject({ passed: true, issues: [] });
-      expect(accepted.evidence).toHaveLength(3);
+      expect(accepted.evidence).toHaveLength(unfinished.evidence.length + 2);
+      expect(accepted.evidence).toEqual(expect.arrayContaining([...unfinished.evidence, ...final.acceptance.evidence]));
       const unitEvidence = final.acceptance.evidence.find(({ runId }) => runId === unitRun)!;
       const moduleEvidence = final.acceptance.evidence.find(({ runId }) => runId === moduleRun)!;
       const parentEvidence = final.acceptance.evidence.find(({ runId }) => runId === parentRun)!;
-      expect(accepted.evidence).toEqual(expect.arrayContaining(final.acceptance.evidence));
+      expect(unitEvidence).toEqual(independent);
+      expect(moduleEvidence.id).not.toBe(failedModule.id);
+      expect(parentEvidence.id).not.toBe(blockedParent.id);
       const wrongOwnerEvidence = final.acceptance.evidence.map((evidence) =>
         evidence.id === unitEvidence.id ? { ...evidence, target: IMPL_ROOT } : evidence);
-      failure(Acceptance.verifyAcceptance({ plan: saved.plan, evidence: wrongOwnerEvidence,
-        currentFingerprint: saved.plan.fingerprint }), "SOURCE_INVALID");
+      failure(Acceptance.verifyAcceptance({ plan, evidence: wrongOwnerEvidence, currentFingerprint: plan.fingerprint }), "SOURCE_INVALID");
       const parentExecution = recordedExecution(accepted.ledger, parentEvidence.id);
-      expect(parentExecution.roundBinding.recordId).toBe(recordedExecution(accepted.ledger, moduleEvidence.id).roundBinding.recordId);
+      for (const evidence of final.acceptance.evidence) {
+        expect(recordedExecution(accepted.ledger, evidence.id).roundBinding).toEqual(blockedExecution.roundBinding);
+      }
+      expect(parentExecution.prerequisites).toContainEqual(expect.objectContaining({ runId: moduleRun, recordId: moduleEvidence.id }));
       const originalHistory = protectedHistory(sandbox, await ledgers(sandbox));
-      const executions = events(sandbox);
 
       fs.appendFileSync(path.join(project.cwd, parentTarget), "// explicit parent TEST byte drift\n");
       const current = data(await Acceptance.readCurrentAcceptanceFacts({ project, version: VERSION }), "observe exactly the changed parent TEST artifact");
@@ -918,7 +943,8 @@ describe("module_evidence_evidence_integration_tests", () => {
       expect(current.records.check.passed).toBe(false);
       const currentPlan = current.currentPlan;
       if (currentPlan === null) throw new Error("Expected the current source-bound direct TEST plan");
-      expect(currentPlan.reusableEvidenceIds).toEqual([unitEvidence.id, moduleEvidence.id]);
+      // A completed graph round cannot supply executions for a new round after a TEST artifact changes.
+      expect(currentPlan.reusableEvidenceIds).toEqual([]);
       expect(currentPlan.runFingerprints).toEqual([
         { runId: unitRun, fingerprint: unitEvidence.sourceFingerprint },
         { runId: moduleRun, fingerprint: moduleEvidence.sourceFingerprint },
@@ -976,17 +1002,11 @@ describe("module_evidence_evidence_integration_tests", () => {
           changes: { graph: graph(), decisions } }), `apply ${scope.file}`);
       }
 
-      async function configureSuccessor(versionId: Protocol.VersionId): Promise<Acceptance.Plan> {
-        const selectedVersion = { kind: "version", id: versionId } as const;
-        const generation = data(await readGenerationRecords({ project, version: selectedVersion }), "verify real successor generation");
-        expect(generation.check).toMatchObject({ passed: true, issues: [] });
-        const design = data(await readMutationSnapshot({ project, version: selectedVersion }), "read confirmed successor coverage").semantic;
-        const sources = data(await Acceptance.readAcceptanceSources({ project, version: versionId, configuredRuns }), "read successor TEST bytes");
-        const plan = data(Acceptance.planAcceptance({ version: versionId, snapshot: design, generation, configuredRuns, sources,
-          existing: [], affected: [] }), "plan the successor's independent TESTs");
-        const configured = data(await Acceptance.configureAcceptance({ project, command: "direct TEST acceptance", plan }), "configure successor TESTs");
+      async function readSuccessorPlan(versionId: Protocol.VersionId): Promise<Acceptance.Plan> {
+        const configured = data(await Acceptance.readAcceptanceConfiguration({ project }), "derive the successor plan with the same shared runner");
         if (!configured.check.passed || configured.plan === null) throw new Error(JSON.stringify(configured.check.issues));
-        expect(configured.plan.after).toEqual(saved.plan!.after);
+        expect(configured.plan.version).toBe(versionId);
+        expect(configured.plan.after).toEqual(prerequisiteOrder);
         return configured.plan;
       }
 
@@ -1041,52 +1061,25 @@ describe("module_evidence_evidence_integration_tests", () => {
       expect(fs.readFileSync(parentPath, "utf8")).toBe(parentBytes);
       expect(events(sandbox)).toEqual(executions);
       const childBytes = program(moduleRun, "  assert.equal(sum(-4, -3), -7);\n  assert.equal(await layer0('input'), 'ok');\n  await assert.rejects(layer0('state-boundary'), { code: 'PHASE_NOT_OPEN' });",
-        "child negative sums", true);
+        "child negative sums");
       await writeSuccessorTest(NEXT_VERSION, moduleTest, moduleFile, moduleTarget,
         { required: [moduleCriterion, revisedModuleCriterion] }, childBytes);
-      const childPlan = await configureSuccessor(NEXT_VERSION);
+      const childPlan = await readSuccessorPlan(NEXT_VERSION);
       const unrun = data(await Acceptance.readAcceptanceRecords({ project, version: NEXT_VERSION }), "no successor execution supplied by parent reuse");
       expect(unrun.evidence).toEqual([]);
       expect(unrun.check.passed).toBe(false);
       const childRequest = { project, version: NEXT_VERSION, accepted: true } as const;
-      const control = path.join(project.cwd, "fail-root_dogfood");
-      fs.writeFileSync(control, "block the child process for this attempt\n");
-      const failedChildRound = data(await Acceptance.executeAcceptance({ project, plan: childPlan, purpose: "version.confirm" }),
-        "execute a real failed child attempt through the evidence module");
-      expect(failedChildRound).toMatchObject({ ran: true, passed: false, exitCode: 1 });
-      const firstChildAttempt = data(await Acceptance.readAcceptanceRecords({ project, version: NEXT_VERSION }), "read the real blocked parent result");
-      expect(firstChildAttempt.check.passed).toBe(false);
-      expect(firstChildAttempt.evidence).toEqual(expect.arrayContaining(failedChildRound.evidence));
-      const firstChildResult = firstChildAttempt.evidence.find(({ runId }) => runId === moduleRun)!;
-      const blockedParent = firstChildAttempt.evidence.find(({ runId }) => runId === parentRun)!;
-      expect(firstChildResult).toMatchObject({ target: moduleTest, status: "failed", exitCode: 1 });
-      expect(blockedParent).toMatchObject({ target: parentTest, status: "not-run", startedAt: null, finishedAt: null, exitCode: null,
-        reason: "A required prerequisite did not pass" });
-      expect(events(sandbox).slice(executions.length).map(({ runId }) => runId)).toEqual([unitRun, moduleRun]);
-      fs.unlinkSync(control);
-      const childRetry = await observeEvidenceReads(() => confirmVersion(childRequest));
-      const childFinal = data(childRetry.result, "finish the successor round after the real child passes");
-      expect(childRetry.paths.has(envelopePath(sandbox, "acceptance", blockedParent.id, NEXT_VERSION))).toBe(true);
-      expect(childRetry.paths.has(envelopePath(sandbox, "acceptance", parentEvidence.id))).toBe(false);
-      assertActualSuccess(childFinal.acceptance, childPlan);
+      const childFinal = data(await confirmVersion(childRequest), "run the successor's own unit, child and parent TESTs");
+      assertNewRuns(sandbox, executions, childPlan, childFinal.acceptance, accepted.evidence);
       const childExecutions = events(sandbox);
       expect(childExecutions.slice(executions.length).map(({ runId, marker }) => [runId, marker]))
-        .toEqual([[unitRun, null], [moduleRun, "child negative sums"], [moduleRun, "child negative sums"], [parentRun, "layer2"]]);
+        .toEqual([[unitRun, null], [moduleRun, "child negative sums"], [parentRun, "layer2"]]);
       const passedParent = childFinal.acceptance.evidence.find(({ runId }) => runId === parentRun)!;
-      expect(passedParent.id).not.toBe(blockedParent.id);
-      expect(passedParent.id).not.toBe(parentEvidence.id);
-      expect(childFinal.acceptance.evidence.find(({ runId }) => runId === unitRun))
-        .toEqual(firstChildAttempt.evidence.find(({ runId }) => runId === unitRun));
-      const completedChildRound = data(await Acceptance.readAcceptanceRecords({ project, version: NEXT_VERSION }), "read genuine retried parent TEST evidence");
+      const completedChildRound = data(await Acceptance.readAcceptanceRecords({ project, version: NEXT_VERSION }), "read the successor's own parent TEST evidence");
       expect(completedChildRound.check.passed).toBe(true);
-      expect(completedChildRound.evidence).toEqual(expect.arrayContaining([blockedParent, passedParent]));
-      const blockedExecution = recordedExecution(completedChildRound.ledger, blockedParent.id);
-      const retriedParentExecution = recordedExecution(completedChildRound.ledger, passedParent.id);
-      const passedChild = childFinal.acceptance.evidence.find(({ runId }) => runId === moduleRun)!;
-      expect(retriedParentExecution.roundBinding.recordId).toBe(blockedExecution.roundBinding.recordId);
-      expect(blockedExecution.prerequisites).toContainEqual(expect.objectContaining({ runId: moduleRun, recordId: firstChildResult.id }));
-      expect(retriedParentExecution.prerequisites).toContainEqual(expect.objectContaining({ runId: moduleRun, recordId: passedChild.id }));
-      expect(passedChild.id).not.toBe(firstChildResult.id);
+      expect(completedChildRound.evidence).toContainEqual(passedParent);
+      const successorParentExecution = recordedExecution(completedChildRound.ledger, passedParent.id);
+      expect(successorParentExecution.roundBinding.recordId).not.toBe(parentExecution.roundBinding.recordId);
       expect(data(await mergeVersion({ ...childRequest, confirmationToken: childFinal.confirmationToken }), "merge independently run successor TESTs").merged).toBe(true);
       const mergedExecutions = [
         { version: VERSION, expected: final.acceptance.evidence },
@@ -1132,7 +1125,7 @@ describe("module_evidence_evidence_integration_tests", () => {
       expect(parentManifest?.sources.some(({ id }) => id === moduleTest)).toBe(false);
       expect(fs.readFileSync(path.join(project.cwd, moduleTarget), "utf8")).toBe(childBytes);
       expect(fs.readFileSync(parentPath, "utf8")).toBe(revisedParentBytes);
-      const contractPlan = await configureSuccessor(contractVersion);
+      const contractPlan = await readSuccessorPlan(contractVersion);
       const contractFinal = data(await confirmVersion({ project, version: contractVersion, accepted: true }), "run the current public parent contract");
       assertNewRuns(sandbox, childExecutions, contractPlan, contractFinal.acceptance, [...final.acceptance.evidence, ...childFinal.acceptance.evidence]);
       expect(events(sandbox).at(-1)).toMatchObject({ runId: parentRun, marker: "layer1" });
@@ -1142,7 +1135,7 @@ describe("module_evidence_evidence_integration_tests", () => {
       expect(contractResult.sourceFingerprint).not.toBe(passedParent.sourceFingerprint);
       expect(contractResults.evidence).toContainEqual(contractResult);
       expect(recordedExecution(contractResults.ledger, contractResult.id).roundBinding.recordId)
-        .not.toBe(retriedParentExecution.roundBinding.recordId);
+        .not.toBe(successorParentExecution.roundBinding.recordId);
       expect(data(await readGenerationRecords({ project, version, owner: parentTest, mode: "historical" }), "read the unchanged historical parent receipt"))
         .toEqual(mergedParent);
     });

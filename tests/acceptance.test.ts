@@ -10,7 +10,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 import { executeOperation } from "../src/api/operations.js";
-import type { AcceptanceConfigResult, AcceptancePlan, AcceptanceResult, AcceptanceStatus, VersionConfirmResult } from "../src/api/types.js";
+import type { AcceptanceConfigResult, AcceptancePlan, AcceptanceResult, AcceptanceSetInput, AcceptanceStatus, VersionConfirmResult } from "../src/api/types.js";
 import * as Acceptance from "../src/evidence/acceptance.js";
 import * as Registry from "../src/evidence/registry.js";
 import * as VersionOwner from "../src/versioning/version-manager.js";
@@ -40,6 +40,26 @@ const IMPL_FILE = "tdd/[TDD]-acceptance_fixture_engine.md";
 const IMPL_ROOT = "[TDD]-acceptance_fixture_engine";
 const IMPL_TEST = `${IMPL_ROOT}:TEST`;
 const IMPL_ARTIFACT = "src/engine.cjs";
+const DIRECT_GROUPS: Readonly<Record<string, string>> = {
+  module_leaf: "Leaf total [0]",
+  module_leaf_contract: "Leaf API & 错误",
+  root_dogfood: "Root dogfood",
+  root_system_contract: "Root contract",
+};
+const PREPARATION_NAME = "fixture-data";
+const PREPARATION_SCRIPT = "scripts/prepare 测试 & data.cjs";
+const PREPARATION_ARGUMENT = "示例 数据 & fixtures.json";
+const RUNNER_TIMEOUT_MS = 30_000;
+type SharedRunner = Extract<AcceptanceSetInput, { runner: unknown }>["runner"];
+const SHARED_RUNNER: SharedRunner = {
+  protocol: "ait-test-runner/1",
+  file: ["node", "{file}", "{runId}"],
+  group: ["node", "{file}", "{runId}", "{group}"],
+  list: ["node", "{file}", "--list-groups"],
+  prepare: { [PREPARATION_NAME]: ["node", PREPARATION_SCRIPT, PREPARATION_ARGUMENT] },
+  timeoutMs: RUNNER_TIMEOUT_MS,
+};
+
 const mutableOs = createRequire(import.meta.url)("node:os") as typeof os;
 let sequence = 0;
 let fixtureInProgress = false;
@@ -241,13 +261,54 @@ function moduleDefinitions(depth: 1 | 3, rootRuns: string[], format: FixtureGrap
     return { root, file: `fsd/${root}.md`, responsibility,
       ...(format === "ait-specgraph/2" && name === "parent" ? { localResponsibility: `${root}:local_label` } : {}),
       test: `${root}:TEST`, testRoot, testFile: `tdd/${testRoot}.md`,
-      artifact: `tests/${name}.test.cjs`, quality: `quality_${name}`, runs: index === 0 ? rootRuns : [`module_${name}`] };
+      artifact: format === "ait-specgraph/2" && name === "leaf" ? "tests/叶 模块 & total.test.cjs" : `tests/${name}.test.cjs`, quality: `quality_${name}`, runs: index === 0 ? rootRuns : [`module_${name}`] };
   });
 }
 function directCoverage(module: Module, childTests: string[] = [], unitTargets: string[] = []): Specs.TestCoverage {
   const coverage = directModuleCoverage(module, childTests, unitTargets);
   if (module.localResponsibility !== undefined) coverage.subjects.push(module.localResponsibility);
-  return coverage;
+  return { ...coverage, requiredRuns: coverage.requiredRuns.map((run) => ({ ...run, execution: directExecution(run.id) })) };
+}
+
+function directExecution(runId: string): Specs.TestRunExecution {
+  const group = DIRECT_GROUPS[runId];
+  return {
+    select: group === undefined ? "file" : { group },
+    ...(["module_leaf", "unit_parent_label"].includes(runId) ? { prepare: [PREPARATION_NAME] } : {}),
+  };
+}
+
+function saveSharedRunner(fixture: Fixture, runner: SharedRunner = SHARED_RUNNER): Promise<AcceptanceConfigResult> {
+  return executeOperation(fixture.project.cwd, "acceptance.set", { runner }) as Promise<AcceptanceConfigResult>;
+}
+
+function groupedDirectTestProgram(scenarios: Record<string, string>): string {
+  const groups = Object.fromEntries(Object.keys(scenarios).map((runId) => [DIRECT_GROUPS[runId], runId]));
+  return [
+    "const groups = " + JSON.stringify(groups) + ";",
+    "if (process.argv[2] === '--list-groups') {",
+    "  process.stdout.write(JSON.stringify({ groups: Object.entries(groups).map(([id, run]) => ({ id, cases: [run] })) }));",
+    "} else {",
+    "  const [, , expectedRun, group] = process.argv;",
+    "  require('node:assert/strict').equal(groups[group], expectedRun, 'the selected group owns this run');",
+    "  process.argv[2] = groups[group];",
+    directTestProgram(scenarios),
+    "}",
+    "",
+  ].join("\n");
+}
+
+function writeFixturePreparation(fixture: Fixture): void {
+  writeFile(fixture.project.cwd, PREPARATION_SCRIPT, [
+    "const fs = require('node:fs');",
+    "const assert = require('node:assert/strict');",
+    "const argument = process.argv[2];",
+    "assert.deepEqual(process.argv.slice(2), [" + JSON.stringify(PREPARATION_ARGUMENT) + "]);",
+    "const exitCode = fs.existsSync('fail-preparation') ? 19 : 0;",
+    "fs.appendFileSync('preparation-events.jsonl', JSON.stringify({ argument, exitCode, finishedAt: Date.now() }) + '\\n');",
+    "process.exitCode = exitCode;",
+    "",
+  ].join("\n"));
 }
 function reviewSubmission(context: ReturnType<typeof buildInterfaceReviewContext> extends Protocol.Result<infer T> ? T : never): InterfaceReviewSubmission {
   return { protocol: "interface-review/1", mutationId: id("acceptance-review"), requestFingerprint: context.request_fingerprint,
@@ -354,6 +415,11 @@ async function openFixtureDesign(sandbox: Sandbox, depth: 1 | 3, rootRuns: strin
   if (format === "ait-specgraph/2") modules.at(-1)!.runs.push("module_leaf_contract");
   const fixture = { ...sandbox, baseline, modules };
   expect(data(await openVersion({ project: fixture.project, version: VERSION }), "open actual version").phase).toBe("empty");
+  if (format === "ait-specgraph/2") {
+    const registered = await saveSharedRunner(fixture);
+    expect(registered.layered).toMatchObject({ version: VERSION, required_runs: [], plan: null, evidence: [] });
+    writeFixturePreparation(fixture);
+  }
   const prdRoot = "[PRD]-acceptance_fixture", requirement = `${prdRoot}:layered_runs`, prdFile = `prd/${prdRoot}.md`;
   const prdGraph = graph(); prdGraph.nodes.set.push(node(prdRoot, prdFile, "prd", null, "root"), node(requirement, prdFile, "prd", prdRoot, "responsibility"));
   await apply(fixture, "prd", { kind: "prd", file: prdFile }, { graph: prdGraph, decisions: [
@@ -470,7 +536,7 @@ async function makeDirectFixture(sandbox: Sandbox): Promise<Fixture> {
     change.add.push({ src: responsibility, dst: owner, rel: "details" });
     change.artifactBindings.set.push({ owner, target }, { owner: unit, target: test });
     change.testCoverage.set.push({ test: unit, kind: "unit", subjects: [owner], testTdds: [], childTests: [], unitTargets: [],
-      requiredRuns: [{ id: run, scenario: null }] }, coverage);
+      requiredRuns: [{ id: run, scenario: null, execution: directExecution(run) }] }, coverage);
     await apply(fixture, "tdd", scope, { graph: change, decisions: [
       add(owner, file, tddChunk(owner, target, "普通制品完整设计"), null),
       add(unit, file, tddChunk(unit, test, "TEST 文件级单元验证"), owner),
@@ -496,14 +562,14 @@ async function makeDirectFixture(sandbox: Sandbox): Promise<Fixture> {
     ...DIRECT_IMPLEMENTATIONS.map(({ owner, file, test, run, assertion }) => ({
       owner: owner + ":TEST", file, target: test, content: directTestProgram({ [run]: assertion }),
     })),
-    { owner: leaf.test, file: leaf.file, target: leaf.artifact, content: directTestProgram({
+    { owner: leaf.test, file: leaf.file, target: leaf.artifact, content: groupedDirectTestProgram({
       module_leaf: "const { sum } = require('../src/engine.cjs'); const normalize = require('../src/normalizer.cjs'); assert.equal(normalize('  total ' + sum(-3, 3) + ' '), 'total 0');",
       module_leaf_contract: "const { layer2 } = require('../src/engine.cjs'); assert.equal(await layer2('input'), 'ok'); await assert.rejects(layer2(42), { code: 'USAGE_ERROR' });",
     }) },
     { owner: parent.test, file: parent.file, target: parent.artifact, content: directTestProgram({
       module_parent: "const { sum, layer1 } = require('../src/engine.cjs'); const label = require('../src/parent-label.cjs'); assert.equal(await layer1('input'), 'ok'); assert.equal(label('  total ' + sum(sum(1, 2), 4) + ' '), '[total 7]'); await assert.rejects(layer1(42), { code: 'USAGE_ERROR' });",
     }) },
-    { owner: root.test, file: root.file, target: root.artifact, content: directTestProgram({
+    { owner: root.test, file: root.file, target: root.artifact, content: groupedDirectTestProgram({
       root_dogfood: "const { sum, layer0 } = require('../src/engine.cjs'); assert.deepEqual([await layer0('input'), sum(3, 4)], ['ok', 7]);",
       root_system_contract: "const { layer0 } = require('../src/engine.cjs'); await assert.rejects(layer0('io-failure'), { code: 'READ_FAILED' });",
     }) },
@@ -525,7 +591,7 @@ async function makeDirectFixture(sandbox: Sandbox): Promise<Fixture> {
   return fixture;
 }
 
-function fixtureTemplate<Seed>(prepare: (fixture: Fixture) => Promise<Seed>, depth: 1 | 3) {
+function fixtureTemplate<Seed>(prepare: (fixture: Fixture) => Promise<Seed>, depth: 1 | 3, build = makeFixture) {
   const parent = os.tmpdir();
   let base: string | undefined;
   let origin: { directory: string; fixture: Fixture; seed: Seed } | undefined;
@@ -536,7 +602,7 @@ function fixtureTemplate<Seed>(prepare: (fixture: Fixture) => Promise<Seed>, dep
 
   return async <T>(work: (fixture: Fixture, seed: Seed) => Promise<T>): Promise<T> => withSandbox(async (sandbox) => {
     if (origin === undefined) {
-      const fixture = await makeFixture(sandbox, depth);
+      const fixture = await build(sandbox, depth);
       const seed = await prepare(fixture);
       const directory = fs.mkdtempSync(path.join(parent, "ait-acceptance-test-template-"));
       // Preserve the prepared project and both repositories for the write cases.
@@ -570,6 +636,7 @@ function fixtureTemplate<Seed>(prepare: (fixture: Fixture) => Promise<Seed>, dep
 
 const rootFixture = fixtureTemplate(async () => undefined, 1);
 const layeredFixture = fixtureTemplate(async () => undefined, 3);
+const directFixture = fixtureTemplate(async () => undefined, 3, makeDirectFixture);
 
 async function withFixture<T>(work: (fixture: Fixture) => Promise<T>, depth: 1 | 3 = 1): Promise<T> {
   return (depth === 1 ? rootFixture : layeredFixture)(work);
@@ -674,8 +741,12 @@ async function withoutSpecBodyReads<T>(fixture: Fixture, operation: string, invo
       const child = realSpawn(executable, args, options);
       const shellCommand = Array.isArray(args) ? args.at(-1) : undefined;
       // cmd.exe receives outer quotes when the configured shell command is dispatched.
-      const run = untilTestStarts.runs.find(({ command }) => command !== undefined &&
-        (shellCommand === command || process.platform === "win32" && shellCommand === '"' + command + '"'));
+      const run = untilTestStarts.runs.find(({ argv, command }) => {
+        if (argv !== undefined) return Array.isArray(args) && args.length === argv.length - 1 &&
+          args.every((argument, index) => argument === argv[index + 1]);
+        return command !== undefined &&
+          (shellCommand === command || process.platform === "win32" && shellCommand === '"' + command + '"');
+      });
       if (options?.cwd === fixture.project.cwd && run !== undefined) {
         child.once("spawn", () => {
           firstStart ??= { runId: run.id, readFileCalls: readFile.mock.calls.length,
@@ -1122,10 +1193,15 @@ describe("quality_acceptance_tests", () => {
   });
 });
 
-type RunResult = Pick<Acceptance.Evidence, "runId" | "status" | "exitCode">;
+type RunResult = Pick<Acceptance.Evidence, "runId" | "exitCode"> & (
+  | { status: "not-run"; reason: string }
+  | { status: Exclude<Acceptance.Evidence["status"], "not-run"> }
+);
 
 function assertRunResults(evidence: Acceptance.Evidence[], expected: RunResult[], plan: Acceptance.Plan): void {
-  expect(evidenceByRun(evidence.map(({ runId, status, exitCode }) => ({ runId, status, exitCode })))).toEqual(evidenceByRun(expected));
+  expect(evidenceByRun(evidence.map(({ runId, status, exitCode, reason }) => ({
+    runId, status, exitCode, ...(status === "not-run" ? { reason } : {}),
+  })))).toEqual(evidenceByRun(expected));
   expect(new Set(evidence.map(({ id }) => id)).size).toBe(expected.length);
   for (const result of evidence) {
     expect(result, result.runId).toMatchObject({
@@ -1136,7 +1212,7 @@ function assertRunResults(evidence: Acceptance.Evidence[], expected: RunResult[]
       logRef: null,
     });
     if (result.status === "not-run") {
-      expect(result, result.runId).toMatchObject({ startedAt: null, finishedAt: null, reason: expect.stringMatching(/prerequisite/i) });
+      expect(result, result.runId).toMatchObject({ startedAt: null, finishedAt: null });
     } else {
       expect(Date.parse(result.finishedAt!), result.runId).toBeGreaterThanOrEqual(Date.parse(result.startedAt!));
       if (result.status === "skipped") expect(result.reason, result.runId).toMatch(/skip/i);
@@ -1152,196 +1228,162 @@ describe("module_acceptance_acceptance_tests", () => {
     });
   });
 
-  it("executes the directly bound unit, leaf, parent and root files as separate TEST runs", { timeout: 300_000 }, async () => {
-    await withSandbox(async (sandbox) => {
-      const fixture = await makeDirectFixture(sandbox);
+  it("runs every first-version TEST and selects both groups of the bound file independently", { timeout: 300_000 }, async () => {
+    await directFixture(async (fixture) => {
       const [root, parent, leaf] = fixture.modules as [Module, Module, Module];
       const expected = [
         ...DIRECT_IMPLEMENTATIONS.map(({ run, owner, test }) => ({
-          id: run, target: owner + ":TEST", targetFile: test, scenario: null as string | null, prerequisites: [] as string[],
+          id: run, testChunkId: owner + ":TEST", file: test, prerequisites: [],
         })),
-        { id: "module_leaf", target: leaf.test, targetFile: leaf.artifact, scenario: leaf.responsibility, prerequisites: ["unit_engine", "unit_normalizer"] },
-        { id: "module_leaf_contract", target: leaf.test, targetFile: leaf.artifact, scenario: leaf.responsibility, prerequisites: ["unit_engine", "unit_normalizer"] },
-        { id: "module_parent", target: parent.test, targetFile: parent.artifact, scenario: parent.responsibility, prerequisites: ["module_leaf", "module_leaf_contract", "unit_parent_label"] },
-        { id: "root_dogfood", target: root.test, targetFile: root.artifact, scenario: root.responsibility, prerequisites: ["module_parent"] },
-        { id: "root_system_contract", target: root.test, targetFile: root.artifact, scenario: root.responsibility, prerequisites: ["module_parent"] },
+        { id: "module_leaf", testChunkId: leaf.test, file: leaf.artifact, prerequisites: ["unit_engine", "unit_normalizer"] },
+        { id: "module_leaf_contract", testChunkId: leaf.test, file: leaf.artifact, prerequisites: ["unit_engine", "unit_normalizer"] },
+        { id: "module_parent", testChunkId: parent.test, file: parent.artifact, prerequisites: ["module_leaf", "module_leaf_contract", "unit_parent_label"] },
+        { id: "root_dogfood", testChunkId: root.test, file: root.artifact, prerequisites: ["module_parent"] },
+        { id: "root_system_contract", testChunkId: root.test, file: root.artifact, prerequisites: ["module_parent"] },
       ];
-      const blocked = ["module_parent", "root_dogfood", "root_system_contract"];
-      const publicShow = await executeOperation(fixture.project.cwd, "acceptance.show", {}) as { layered: AcceptanceStatus };
-      expect(publicShow.layered).toMatchObject({ complete: false, plan: null, evidence: [] });
-      expect(publicShow.layered.required_runs).toHaveLength(expected.length);
-      expect(publicShow.layered.required_runs).toEqual(expect.arrayContaining(expected.map(({ id, target, scenario }) => ({
-        id, test_chunk: target, scenario_chunk: scenario,
-      }))));
-      for (const run of publicShow.layered.required_runs) expect(run).not.toHaveProperty("test_tdd_root");
-      await expect(publicConfirm(fixture)).rejects.toMatchObject({ code: "ACCEPTANCE_PLAN_REQUIRED" });
-
-      const configuredRuns: AcceptancePlan["runs"] = expected.map(({ id, target, targetFile }) => ({
-        id, testChunkId: target, command: [process.execPath, path.join(fixture.project.cwd, targetFile), id]
-          .map((arg) => '"' + arg + '"').join(" "), after: [], timeoutMs: 30_000,
-      }));
-      const savePlan = (runs: AcceptancePlan["runs"]) => executeOperation(fixture.project.cwd, "acceptance.set", {
-        command: "explicit direct TEST commands", plan: { protocol: "spec-evolution/1", version: VERSION, runs },
-      });
-      await expect(savePlan(configuredRuns.slice(1))).rejects.toMatchObject({ code: "ACCEPTANCE_PLAN_INVALID" });
-      for (const invalid of [[...configuredRuns, configuredRuns[0]!],
-        configuredRuns.map((run) => run.id === "unit_engine" ? { ...run, testChunkId: leaf.test } : run),
-        configuredRuns.map((run) => run.id === "unit_engine" ? { ...run, after: ["module_parent"] } : run)]) {
-        await expect(savePlan(invalid)).rejects.toMatchObject({ code: "ACCEPTANCE_PLAN_INVALID" });
+      const registered = await withoutSpecBodyReads(fixture, "acceptance.set", () => saveSharedRunner(fixture));
+      const shown = await withoutSpecBodyReads(fixture, "acceptance.show", () =>
+        executeOperation(fixture.project.cwd, "acceptance.show", {})) as AcceptanceConfigResult;
+      expect(shown).toEqual(registered);
+      expect(shown.layered).toMatchObject({ version: VERSION, complete: false, evidence: [] });
+      const publicPlan = shown.layered?.plan;
+      if (publicPlan === null || publicPlan === undefined) throw new Error("The graph did not produce a shared runner plan");
+      expect(publicPlan.version).toBe(VERSION);
+      expect(evidenceByRun(shown.layered!.required_runs.map(({ id, ...run }) => ({ runId: id, ...run })))).toEqual(evidenceByRun(
+        expected.map(({ id, testChunkId, file }) => ({ runId: id, test_chunk: testChunkId, file,
+          scenario_chunk: fixture.modules.find(({ test }) => test === testChunkId)?.responsibility ?? null,
+          execution: directExecution(id),
+        })),
+      ));
+      expect(publicPlan.runs).toHaveLength(expected.length);
+      for (const { id, testChunkId, file, prerequisites } of expected) {
+        const group = DIRECT_GROUPS[id];
+        expect(publicPlan.runs.find((run) => run.id === id), id).toEqual({ id, testChunkId,
+          argv: ["node", file, id, ...(group === undefined ? [] : [group])], after: prerequisites, timeoutMs: RUNNER_TIMEOUT_MS });
       }
-      const registration = await withoutSpecBodyReads(fixture, "acceptance.set", () => savePlan(configuredRuns));
-      expect(registration).toMatchObject({ layered: { plan: {
-        version: VERSION, runs: configuredRuns.map((run, index) => ({ ...run, after: expected[index]!.prerequisites })),
-      }, evidence: [] } });
       expect(events(fixture)).toEqual([]);
-      const configured = data(await Acceptance.readAcceptanceConfiguration({ project: fixture.project }), "direct TEST file plan");
-      expect(configured.check).toMatchObject({ passed: true, issues: [] });
-      if (configured.plan === null) throw new Error("Direct TEST plan was not saved");
+      const preparationFile = path.join(fixture.project.cwd, "preparation-events.jsonl");
+      expect(fs.existsSync(preparationFile)).toBe(false);
+
+      const configured = data(await Acceptance.readAcceptanceConfiguration({ project: fixture.project }), "first graph plan");
+      if (configured.plan === null) throw new Error("The confirmed graph has no derived plan");
       const { plan } = configured;
-      expect(plan.runs.map(({ id, target, targetFile, scenario }) => ({ id, target, targetFile, scenario })))
-        .toEqual(expected.map(({ prerequisites: _, ...run }) => run));
-      expect(plan.after).toEqual(expected.map(({ id, prerequisites }) => ({ run: id, prerequisites })));
-      for (const run of plan.runs) expect(run).not.toHaveProperty("testTdd");
-
-      const leafFile = path.join(fixture.project.cwd, leaf.artifact);
-      const leafBytes = fs.readFileSync(leafFile);
-      fs.unlinkSync(leafFile); // Explicit missing-artifact fault inside the sandbox.
-      try {
-        const absent = failure(await Acceptance.readAcceptanceSources({ project: fixture.project, version: VERSION, configuredRuns: plan.runs }), "SOURCE_MISSING");
-        expect(absent.error).toContain(leaf.artifact);
-        await expect(savePlan(configuredRuns)).rejects.toMatchObject({ code: "SOURCE_MISSING" });
-        await expect(publicConfirm(fixture)).rejects.toThrow();
-        expect(events(fixture)).toEqual([]);
-      } finally {
-        fs.writeFileSync(leafFile, leafBytes);
-      }
-
-      const unitFailure = path.join(fixture.project.cwd, "fail-unit_parent_label");
-      fs.writeFileSync(unitFailure, "temporarily fail the parent's direct unit\n");
-      const runIndependent = async () => await executeOperation(fixture.project.cwd, "acceptance.run", {}) as AcceptanceResult;
-      const unitBlocked = await runIndependent();
-      expect(unitBlocked).toMatchObject({ ran: true, passed: false, layered: { complete: false } });
-      expect([...(unitBlocked.layered?.uncovered_runs ?? [])].sort()).toEqual([...blocked, "unit_parent_label"].sort());
-      assertRunEvents(fixture, plan, [], ["unit_engine", "unit_normalizer", "unit_parent_label", "module_leaf", "module_leaf_contract"]);
-      const unitFailed = data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION }), "failed parent unit and blocked module runs");
-      expect(unitFailed.check).toMatchObject({ passed: false, issues: expect.arrayContaining([
-        expect.objectContaining({ code: "ACCEPTANCE_FAILED", field: "runs.unit_parent_label" }),
-        expect.objectContaining({ code: "ACCEPTANCE_NOT_RUN", field: "runs.module_parent" }),
-      ]) });
-      assertRunResults(unitFailed.evidence, [
-        { runId: "unit_engine", status: "passed", exitCode: 0 },
-        { runId: "unit_normalizer", status: "passed", exitCode: 0 },
-        { runId: "unit_parent_label", status: "failed", exitCode: 23 },
-        { runId: "module_leaf", status: "passed", exitCode: 0 },
-        { runId: "module_leaf_contract", status: "passed", exitCode: 0 },
-        ...blocked.map((runId) => ({ runId, status: "not-run" as const, exitCode: null })),
-      ], plan);
-      const independentRound = await assertRecordedRuns(fixture, plan, unitFailed, "acceptance.run", unitFailed.ledger);
-
-      fs.unlinkSync(unitFailure);
-      const beforeRepair = events(fixture);
-      const publicRun = await runIndependent();
-      expect(publicRun).toMatchObject({ ran: true, passed: true, exitCode: 0, layered: { complete: true, uncovered_runs: [] } });
-      const repairRuns = ["unit_parent_label", ...blocked];
-      assertRunEvents(fixture, plan, beforeRepair, repairRuns);
-      const independent = data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION }), "repaired independent direct TEST round");
-      expect(independent.check.passed).toBe(true);
-      const currentIds = new Set(publicRun.layered?.evidence.map(({ evidence_id }) => evidence_id));
-      const currentEvidence = independent.evidence.filter(({ id }) => currentIds.has(id));
-      assertRunResults(currentEvidence, expected.map(({ id: runId }) => ({ runId, status: "passed", exitCode: 0 })), plan);
-      expect(evidenceByRun(currentEvidence.filter(({ runId }) => !repairRuns.includes(runId))))
-        .toEqual(evidenceByRun(unitFailed.evidence.filter(({ status }) => status === "passed")));
-      expect(await assertRecordedRuns(fixture, plan, { evidence: currentEvidence }, "acceptance.run", independent.ledger)).toEqual(independentRound);
-      const beforeConfirmation = events(fixture);
-
-      const skip = path.join(fixture.project.cwd, "skip-unit_normalizer");
-      const fail = path.join(fixture.project.cwd, "fail-module_leaf");
-      fs.writeFileSync(skip, "temporarily skip the bound unit\n");
-      fs.writeFileSync(fail, "temporarily fail the bound leaf scene\n");
-      await withoutSpecBodyReads(fixture, "first version.confirm", async () => {
-        await expect(publicConfirm(fixture)).rejects.toMatchObject({ code: "ACCEPTANCE_FAILED", details: { issues: expect.arrayContaining([
-          expect.objectContaining({ code: "ACCEPTANCE_SKIPPED" }),
-        ]) } });
-      }, { runs: configuredRuns, expectedFirst: ["unit_engine", "unit_normalizer", "unit_parent_label"] });
-      assertRunEvents(fixture, plan, beforeConfirmation, ["unit_engine", "unit_normalizer", "unit_parent_label"], "parallel");
-      const skipped = data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION }), "direct skip and blocked successors");
-      expect(skipped.check.passed).toBe(false);
-      const explicitIds = new Set(independent.evidence.map(({ id }) => id));
-      const skippedEvidence = skipped.evidence.filter(({ id }) => !explicitIds.has(id));
-      assertRunResults(skippedEvidence, [
-        { runId: "unit_engine", status: "passed", exitCode: 0 },
-        { runId: "unit_normalizer", status: "skipped", exitCode: 0 },
-        { runId: "unit_parent_label", status: "passed", exitCode: 0 },
-        ...["module_leaf", "module_leaf_contract", ...blocked].map((runId) => ({ runId, status: "not-run" as const, exitCode: null })),
-      ], plan);
-      const unitAttempt = childIntervals(fixture, events(fixture).slice(beforeConfirmation.length));
-      const skippedRound = await assertRecordedRuns(fixture, plan, { evidence: skippedEvidence }, "version.confirm", skipped.ledger);
-      expect(skippedRound.roundId).not.toBe(independentRound.roundId);
-      expect(skippedRound.codeFingerprint).toBe(independentRound.codeFingerprint);
-
-      fs.unlinkSync(skip);
-      const beforeLeaf = events(fixture);
-      await withoutSpecBodyReads(fixture, "version.confirm retry with failing leaf", async () => {
-        await expect(publicConfirm(fixture)).rejects.toMatchObject({ code: "ACCEPTANCE_FAILED", details: { issues: expect.arrayContaining([
-          expect.objectContaining({ code: "ACCEPTANCE_FAILED", message: expect.stringContaining("23") }),
-        ]) } });
-      }, { runs: configuredRuns, expectedFirst: ["unit_normalizer"] });
-      assertRunEvents(fixture, plan, beforeLeaf, ["unit_normalizer", "module_leaf", "module_leaf_contract"], "parallel");
-      const failed = data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION }), "direct leaf failure and blocked parent");
-      const priorIds = new Set(skipped.evidence.map(({ id }) => id));
-      const retryEvidence = failed.evidence.filter(({ id }) => !priorIds.has(id));
-      expect(failed.check).toMatchObject({ passed: false, issues: expect.arrayContaining([
-        expect.objectContaining({ code: "ACCEPTANCE_FAILED", field: "runs.module_leaf" }),
-        expect.objectContaining({ code: "ACCEPTANCE_NOT_RUN", field: "runs.module_parent" }),
-      ]) });
-      assertRunResults(retryEvidence, [
-        { runId: "unit_normalizer", status: "passed", exitCode: 0 },
-        { runId: "module_leaf", status: "failed", exitCode: 23 },
-        { runId: "module_leaf_contract", status: "passed", exitCode: 0 },
-        ...blocked.map((runId) => ({ runId, status: "not-run" as const, exitCode: null })),
-      ], plan);
-      const leafAttempt = childIntervals(fixture, events(fixture).slice(beforeLeaf.length));
-      for (const runId of ["module_leaf", "module_leaf_contract"]) {
-        expect(leafAttempt.get(runId)!.start, runId).toBeGreaterThanOrEqual(Math.max(
-          unitAttempt.get("unit_engine")!.finish, leafAttempt.get("unit_normalizer")!.finish,
-        ));
-      }
-      expect(data(await VersionOwner.readFinalConfirmation({ project: fixture.project, version: VERSION }), "blocked direct confirmation")).toBeNull();
-
-      fs.unlinkSync(fail);
-      const beforeParent = events(fixture);
-      const retained = [...skippedEvidence, ...retryEvidence].filter(({ status }) => status === "passed");
-      const result = await withoutSpecBodyReads(fixture, "version.confirm retry after repair", () => publicConfirm(fixture),
-        { runs: configuredRuns, expectedFirst: ["module_leaf"] });
-      const confirmed = await assertPublicConfirmation(fixture, plan, result, retained);
-      assertRunEvents(fixture, plan, beforeParent, ["module_leaf", ...blocked], "parallel");
-      for (const event of events(fixture)) {
-        expect(event.cwd).toBe(fixture.project.cwd);
-        expect(event.testFile).toBe(expected.find(({ id }) => id === event.runId)?.targetFile);
-      }
-      expect(new Set(events(fixture).map(({ testFile }) => testFile)).size).toBe(6);
-      const finalAttempt = childIntervals(fixture, events(fixture).slice(beforeParent.length));
-      const intervals = new Map([...unitAttempt, ...leafAttempt, ...finalAttempt]);
-      expect(intervals.size).toBe(expected.length);
-      const byRun = new Map(confirmed.evidence.map((entry) => [entry.runId, entry]));
-      for (const { id, prerequisites } of expected) {
+      const confirmation = await withoutSpecBodyReads(fixture, "first graph version.confirm", () => publicConfirm(fixture),
+        { runs: publicPlan.runs, expectedFirst: ["unit_engine", "unit_normalizer", "unit_parent_label"] });
+      const outcome = await assertPublicConfirmation(fixture, plan, confirmation);
+      assertRunEvents(fixture, plan, [], expected.map(({ id }) => id), "parallel");
+      const started = events(fixture);
+      const intervals = childIntervals(fixture, started);
+      for (const { id, file, prerequisites } of expected) {
+        expect(started.find(({ runId }) => runId === id)?.testFile, id).toBe(file);
         for (const prerequisite of prerequisites) {
-          expect(Date.parse(byRun.get(id)!.startedAt!), id).toBeGreaterThanOrEqual(Date.parse(byRun.get(prerequisite)!.finishedAt!));
           expect(intervals.get(id)!.start, id).toBeGreaterThanOrEqual(intervals.get(prerequisite)!.finish);
         }
       }
-      const recorded = await assertRecordedRuns(fixture, plan, confirmed, "version.confirm");
-      expect(recorded).toEqual(skippedRound);
-      expect(confirmed.evidence.filter(({ id }) => explicitIds.has(id))).toEqual([]);
-      const queried = data(await Acceptance.readAcceptanceView({ project: fixture.project, version: VERSION }), "query each direct result");
-      expect(queried.check.passed).toBe(true);
-      for (const entry of confirmed.evidence) expect(queried.evidence.find(({ id }) => id === entry.id)).toEqual(entry);
-      for (const missing of ["module_parent", "root_system_contract"]) {
-        const incomplete = data(Acceptance.verifyAcceptance({ plan, currentFingerprint: plan.fingerprint,
-          evidence: confirmed.evidence.filter(({ runId }) => runId !== missing) }), "incomplete direct TEST coverage");
-        expect(incomplete).toMatchObject({ passed: false, issues: expect.arrayContaining([
-          expect.objectContaining({ code: "ACCEPTANCE_NOT_RUN", field: `runs.${missing}`, message: expect.stringContaining(missing) }),
-        ]) });
+      const preparations = readTrace<{ argument: string; exitCode: number; finishedAt: number }>(preparationFile);
+      expect(preparations).toEqual([{ argument: PREPARATION_ARGUMENT, exitCode: 0, finishedAt: expect.any(Number) }]);
+      for (const id of ["module_leaf", "unit_parent_label"]) {
+        expect(intervals.get(id)!.start, id).toBeGreaterThanOrEqual(preparations[0]!.finishedAt);
+      }
+      const queried = data(await Acceptance.readAcceptanceView({ project: fixture.project, version: VERSION }), "verified graph results");
+      expect(queried.check).toMatchObject({ passed: true, issues: [] });
+      expect(evidenceByRun(queried.evidence)).toEqual(evidenceByRun(outcome.evidence));
+      expect(events(fixture)).toEqual(started);
+    });
+  });
+
+  it("reports the missing runner entries, bound file, and declared group before running the plan", { timeout: 300_000 }, async () => {
+    await directFixture(async (fixture) => {
+      const leaf = fixture.modules[2]!;
+      const { group: _group, list: _list, ...fileRunner } = SHARED_RUNNER;
+      const missingCommands = await saveSharedRunner(fixture, fileRunner);
+      expect(missingCommands.layered).toMatchObject({ version: VERSION, plan: null, complete: false });
+      await expect(executeOperation(fixture.project.cwd, "acceptance.run", {})).rejects.toMatchObject({
+        code: "ACCEPTANCE_PLAN_REQUIRED", details: { issues: expect.arrayContaining([
+          expect.objectContaining({ code: "ACCEPTANCE_RUN_NOT_CONFIGURED", field: "runs.module_leaf", chunk: leaf.test,
+            message: expect.stringContaining("acceptance_runner.group and acceptance_runner.list") }),
+        ]) },
+      });
+      expect(await saveSharedRunner(fixture)).toMatchObject({ layered: { plan: { version: VERSION } } });
+      const leafFile = path.join(fixture.project.cwd, leaf.artifact);
+      const original = fs.readFileSync(leafFile);
+      fs.unlinkSync(leafFile);
+      try {
+        await expect(publicConfirm(fixture)).rejects.toMatchObject({ code: "GENERATION_INVALID", details: {
+          issues: expect.arrayContaining([expect.objectContaining({ code: "GENERATION_ARTIFACT_CHANGED", file: leaf.artifact, chunk: leaf.test })]),
+        } });
+      } finally {
+        fs.writeFileSync(leafFile, original);
+      }
+
+      const prepared = data(await prepareGeneration({ project: fixture.project, owner: leaf.test }), "prepare grouped artifact");
+      if (prepared.mode !== "prepare") throw new Error("Expected the leaf TEST delivery");
+      writeFile(fixture.project.cwd, leaf.artifact, groupedDirectTestProgram({ module_leaf: "assert.equal(require('../src/engine.cjs').sum(2, 3), 5);" }));
+      const missingGroup = failure(await completeGeneration({ project: fixture.project, generationToken: prepared.delivery.token,
+        changedFiles: [leaf.artifact] }), "GENERATION_INVALID");
+      expect(missingGroup.details?.issues).toEqual(expect.arrayContaining([
+        expect.objectContaining({ file: leaf.artifact, chunk: leaf.test, field: "module_leaf_contract",
+          message: expect.stringContaining(DIRECT_GROUPS.module_leaf_contract!) }),
+      ]));
+      expect(events(fixture)).toEqual([]);
+      expect(fs.existsSync(path.join(fixture.project.cwd, "preparation-events.jsonl"))).toBe(false);
+    });
+  });
+
+  it("keeps unrelated results when preparation fails and resumes only missing confirmation work", { timeout: 300_000 }, async () => {
+    await directFixture(async (fixture) => {
+      const configured = data(await Acceptance.readAcceptanceConfiguration({ project: fixture.project }), "retry graph plan");
+      if (configured.plan === null) throw new Error("The retry fixture has no derived plan");
+      const { plan } = configured;
+      const preparationFile = path.join(fixture.project.cwd, "preparation-events.jsonl");
+      const stopPreparation = path.join(fixture.project.cwd, "fail-preparation");
+      fs.writeFileSync(stopPreparation, "temporarily fail fixture preparation\n");
+      await expect(publicConfirm(fixture)).rejects.toMatchObject({ code: "ACCEPTANCE_FAILED" });
+      const independentRuns = ["unit_engine", "unit_normalizer", "module_leaf_contract"];
+      const blockedByPreparation = ["unit_parent_label", "module_leaf"];
+      const blockedAncestors = ["module_parent", "root_dogfood", "root_system_contract"];
+      assertRunEvents(fixture, plan, [], independentRuns, "parallel");
+      const failed = data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION }), "failed preparation results");
+      expect(failed.check.passed).toBe(false);
+      assertRunResults(failed.evidence, [
+        ...independentRuns.map((runId) => ({ runId, status: "passed" as const, exitCode: 0 })),
+        ...blockedByPreparation.map((runId) => ({ runId, status: "not-run" as const, exitCode: null,
+          reason: `Required preparation ${PREPARATION_NAME} did not pass: Process exited with 19` })),
+        ...blockedAncestors.map((runId) => ({ runId, status: "not-run" as const, exitCode: null,
+          reason: "A required prerequisite did not pass" })),
+      ], plan);
+      expect(readTrace<{ exitCode: number }>(preparationFile).map(({ exitCode }) => exitCode)).toEqual([19]);
+      expect(data(await VersionOwner.readFinalConfirmation({ project: fixture.project, version: VERSION }), "failed preparation confirmation")).toBeNull();
+      const retained = failed.evidence.filter(({ status }) => status === "passed");
+      const originalRound = evidenceRound(failed, retained[0]!);
+      expect(originalRound.purpose).toBe("version.confirm");
+
+      fs.unlinkSync(stopPreparation);
+      const skipLeaf = path.join(fixture.project.cwd, "skip-module_leaf");
+      fs.writeFileSync(skipLeaf, "temporarily skip the prepared leaf group\n");
+      const beforeSkip = events(fixture);
+      await expect(publicConfirm(fixture)).rejects.toMatchObject({ code: "ACCEPTANCE_FAILED", details: {
+        issues: expect.arrayContaining([expect.objectContaining({ code: "ACCEPTANCE_SKIPPED", field: "runs.module_leaf" })]),
+      } });
+      assertRunEvents(fixture, plan, beforeSkip, blockedByPreparation, "parallel");
+      const skipped = data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION }), "skipped prepared group");
+      const skippedLeaf = skipped.evidence.filter(({ runId }) => runId === "module_leaf").at(-1);
+      expect(skippedLeaf).toMatchObject({ status: "skipped", exitCode: 0 });
+      expect(evidenceRound(skipped, skippedLeaf!)).toEqual(originalRound);
+      const parentUnit = skipped.evidence.filter(({ runId }) => runId === "unit_parent_label").at(-1);
+      expect(parentUnit).toMatchObject({ status: "passed", exitCode: 0 });
+      expect(data(await VersionOwner.readFinalConfirmation({ project: fixture.project, version: VERSION }), "skipped group confirmation")).toBeNull();
+
+      fs.unlinkSync(skipLeaf);
+      const beforeRepair = events(fixture);
+      const outcome = await assertPublicConfirmation(fixture, plan, await publicConfirm(fixture), [...retained, parentUnit!]);
+      assertRunEvents(fixture, plan, beforeRepair, ["module_leaf", ...blockedAncestors], "parallel");
+      expect(readTrace<{ exitCode: number }>(preparationFile).map(({ exitCode }) => exitCode)).toEqual([19, 0]);
+      const repaired = data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION }), "completed graph retry");
+      expect(repaired.check.passed).toBe(true);
+      for (const result of outcome.evidence) {
+        expect(repaired.evidence.find(({ id }) => id === result.id)).toEqual(result);
+        expect(evidenceRound(repaired, result)).toEqual(originalRound);
       }
     });
   });

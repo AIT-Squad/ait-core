@@ -8,8 +8,9 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { parse } from "yaml";
 import type {
-  AcceptanceOutcome, DocumentResult, GenerationVerification, GraphChanges,
-  InterfaceReviewContext, LayerConfirmResult, ModelDiscussion, ModelInput, ModelInterfaceReviewContext, SpecGraph, TestBinding,
+  AcceptanceConfigResult, AcceptanceOutcome, AcceptanceSetInput, DocumentResult, FailureDetails,
+  GenerationVerification, GraphChanges, InterfaceReviewContext, LayerConfirmResult, ModelDiscussion,
+  ModelInput, ModelInterfaceReviewContext, SpecGraph, TestBinding, VersionConfirmResult, VersionMergeResult,
 } from "../src/index.js";
 import { copyOrdinaryProjectFiles, ordinaryProjectRoot } from "./fixtures/lifecycle.js";
 
@@ -275,7 +276,16 @@ function flagNames(object: ts.ObjectLiteralExpression): string[] {
 
 
 type TextRef = { text_index: number; start_byte: number; end_byte: number };
-type CliFailure = { ok: false; code: string; error: string };
+type CliFailure = { ok: false; code: string; error: string; details?: FailureDetails };
+type ProjectRunner = NonNullable<AcceptanceSetInput["runner"]>;
+const fixtureArgument = "示例 数据/输入 & 输出.json";
+
+function documentedRunner(markdown: string): ProjectRunner {
+  const examples = fences(markdown).filter(({ language, text }) =>
+    language === "json" && /"protocol"\s*:\s*"ait-test-runner\/1"/u.test(text));
+  expect(examples, "one CLI project runner JSON example").toHaveLength(1);
+  return JSON.parse(examples[0]!.text) as ProjectRunner;
+}
 
 function readTextRef(texts: string[], { text_index, start_byte, end_byte }: TextRef): string {
   expect(Number.isSafeInteger(text_index) && text_index >= 0 && text_index < texts.length).toBe(true);
@@ -333,9 +343,12 @@ function assertModelGeneration(carrier: string, version: string, owner: string, 
 
 type ExpectedBundleArtifact = { kind: "tested" | "target"; file: string; content?: string };
 
-function assertReferencedGenerationParts(parts: readonly string[], artifacts: readonly ExpectedBundleArtifact[]): void {
+function assertReferencedGenerationParts(
+  parts: readonly string[], artifacts: readonly ExpectedBundleArtifact[],
+  expectedExecution: object, expectedRunner: Partial<ProjectRunner>,
+): void {
   expect(parts[0]).toBe("# AIT source bundle\n\n");
-  expect(JSON.parse(parts[1]!)).toMatchObject({ edges: expect.any(Array) });
+  expect(JSON.parse(parts[1]!)).toMatchObject({ edges: expect.any(Array), fingerprint: expect.stringMatching(/^[a-f0-9]{64}$/u) });
   let index = 2;
   while (parts[index]?.startsWith("\n## Source ")) {
     const header = /^\n## Source ([0-9a-f]{64})\n(\{[^\n]*\})\n\n$/u.exec(parts[index]!);
@@ -349,6 +362,10 @@ function assertReferencedGenerationParts(parts: readonly string[], artifacts: re
     index += 3;
   }
   expect(index).toBeGreaterThan(2);
+  expect(parts[index++]).toBe("\n\n## Current TEST execution\n\n");
+  const execution = parts[index++];
+  expect(execution).toMatch(/^\{[^\r\n]*\}(?![\s\S])/u);
+  expect(JSON.parse(execution!)).toEqual(expectedExecution);
   for (const { kind, file, content } of artifacts) {
     const prefix = "\n\n## Current " + kind + " artifact\n\n";
     const segment = parts[index++];
@@ -364,6 +381,9 @@ function assertReferencedGenerationParts(parts: readonly string[], artifacts: re
       expect(parts[index++]).toBe(content);
     }
   }
+  const runnerSection = /^\n\n## Current TEST runner selection\n\n(\{[^\r\n]*\})\n(?![\s\S])/u.exec(parts[index++] ?? "");
+  if (runnerSection === null) throw new Error("Missing the ordered TEST runner selection");
+  expect(JSON.parse(runnerSection[1]!)).toEqual(expectedRunner);
   expect(index).toBe(parts.length);
 }
 
@@ -374,7 +394,7 @@ function emptyGraph(): GraphChanges {
   };
 }
 
-function exerciseDocumentedCli(analyzeExample: string, analyzeCommand: string): void {
+function exerciseDocumentedCli(analyzeExample: string, analyzeCommand: string, runnerExample: ProjectRunner): void {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "ait-cli-reference-"));
   let cwd = path.join(temp, "project");
   const home = path.join(temp, "home");
@@ -413,7 +433,10 @@ function exerciseDocumentedCli(analyzeExample: string, analyzeCommand: string): 
     return result.data;
   };
   const reject = (args: string[], code = "USAGE_ERROR") => {
-    expect(envelope(args, 1)).toMatchObject({ ok: false, code, error: expect.any(String) });
+    const result = envelope(args, 1);
+    expect(result).toMatchObject({ ok: false, code, error: expect.any(String) });
+    if (result.ok) throw new Error("Expected a CLI failure");
+    return result;
   };
   const jsonFile = (name: string, body: unknown): string => {
     const file = path.join(temp, name);
@@ -457,8 +480,28 @@ function exerciseDocumentedCli(analyzeExample: string, analyzeCommand: string): 
   const fsdFile = 'fsd/' + fsd + '.md';
   const tddFile = 'tdd/' + tdd + '.md';
   const implementation = "src/report.txt";
-  const unitFile = "tests/report.unit.mjs";
-  const moduleFile = "tests/report.module.mjs";
+  const unitFile = "tests/报告 & 单测.mjs";
+  const moduleFile = "tests/报告 & 验收.mjs";
+  const preparedInput = path.join(temp, "prepared-input.txt");
+  const rejectUnit = path.join(temp, "reject-unit");
+  const prepareScript = "scripts/prepare test fixtures.mjs";
+  // Use the documented object shape with the isolated project's Node scripts.
+  const runner: ProjectRunner = {
+    ...runnerExample,
+    file: ["node", "{file}", fixtureArgument],
+    group: ["node", "{file}", "{group}"],
+    list: ["node", "{file}", "--list"],
+    prepare: { fixtures: ["node", prepareScript, fixtureArgument] },
+  };
+  const { prepare: _prepare, ...incompleteRunner } = runner;
+  const runnerFile = jsonFile("test runner 配置.json", runner);
+  const incompleteRunnerFile = jsonFile("runner with missing preparation.json", incompleteRunner);
+  const runnerSelection = (file: string) => ["acceptance", "set", "--runner-file", file];
+  const unitExecutions = [
+    { id: "unit_report", scenario_chunk: null, execution: { select: { group: "exact report bytes" } } },
+    { id: "unit_rejected", scenario_chunk: null, execution: { select: { group: "reject invalid report" } } },
+  ] satisfies TestBinding["runs"];
+  const moduleExecution = { select: "file" as const, prepare: ["fixtures"] };
   const report = "报告：雪🌏\n";
   const requestedVersion = "v0.1";
   const prdArgs = ["prd", "create", prd];
@@ -466,7 +509,7 @@ function exerciseDocumentedCli(analyzeExample: string, analyzeCommand: string): 
   const tddArgs = ["tdd", "create", tdd, "--file", tddFile, "--parent", responsibility];
   const moduleCoverage = (targets: string[]): TestBinding => ({
     test_chunk: module, kind: "module", test_tdd_roots: [], subjects: [responsibility], child_tests: [], unit_targets: targets,
-    runs: [{ id: "module_report", scenario_chunk: module }],
+    runs: [{ id: "module_report", scenario_chunk: module, execution: moduleExecution }],
   });
   const graphExport = (...args: string[]) => invoke<SpecGraph>("specgraph", "export", ...args);
   const preparation = (owner: string, ...options: string[]) => ["codegen", "prepare", owner, ...options];
@@ -483,7 +526,7 @@ function exerciseDocumentedCli(analyzeExample: string, analyzeCommand: string): 
     expect(invoke<{ok: boolean}>("init", "--check").ok).toBe(false);
     invoke("init", "--name", "demo");
     expect(invoke("version", "status", "--capabilities")).toMatchObject({
-      capabilities: { direct_test_artifacts: 1, context_references: 1, model_input: 1 },
+      capabilities: { direct_test_artifacts: 1, context_references: 1, model_input: 1, graph_test_execution: 1 },
     });
     for (const args of [
       ["unknown"], ["--version", "extra"], ["init", "--check=true"], ["init", "--check", "--refresh-wrapper"],
@@ -503,9 +546,27 @@ function exerciseDocumentedCli(analyzeExample: string, analyzeCommand: string): 
     ]) reject(args);
     reject(preparation(tdd), "NO_ACTIVE_VERSION");
     reject(registration("unissued"), "NO_ACTIVE_VERSION");
+    reject(runnerSelection(runnerFile), "NO_ACTIVE_VERSION");
     const opened = invoke<{ version: string; graph_schema: string }>("version", "create", requestedVersion);
     expect(opened).toMatchObject({ version: requestedVersion, graph_schema: "ait-specgraph/2" });
     const { version } = opened;
+    const meta = path.join(cwd, "project-docs", ".meta");
+    const sharedConfig = path.join(meta, "config.yaml");
+    const readSharedConfig = () => fs.existsSync(sharedConfig) ? fs.readFileSync(sharedConfig) : null;
+    const planFile = path.join(meta, "acceptance", version, "plan.local.json");
+    const originalConfig = readSharedConfig();
+    const unreadRunner = path.join(temp, "nonexistent runner.json");
+    for (const args of [
+      ["acceptance", "set", "node --test", "--runner-file", unreadRunner],
+      [...runnerSelection(unreadRunner), "--plan-file", path.join(temp, "nonexistent plan.json")],
+      [...runnerSelection(unreadRunner), "--runner-file", runnerFile],
+    ]) reject(args);
+    expect(readSharedConfig()).toEqual(originalConfig);
+    const configured = invoke<AcceptanceConfigResult>(...runnerSelection(incompleteRunnerFile));
+    expect(configured).toMatchObject({ command: null, layered: { version, plan: null, evidence: [], complete: false } });
+    expect(parse(readSharedConfig()!.toString("utf8"))).toMatchObject({ acceptance_runner: incompleteRunner });
+    expect(fs.existsSync(planFile)).toBe(false);
+    expect(fs.existsSync(preparedInput)).toBe(false);
     reject(preparation(tdd, "--version", "baseline"), "PHASE_NOT_OPEN");
     reject(preparation(tdd, "--version", "v0.99"), "VERSION_NOT_FOUND");
     const prdContext = documentedPrd(prd);
@@ -557,7 +618,7 @@ function exerciseDocumentedCli(analyzeExample: string, analyzeCommand: string): 
     tddGraph.add.push({ src: responsibility, dst: tdd, rel: "details" });
     tddGraph.artifacts.set.push({ owner_chunk: tdd, target_file: implementation }, { owner_chunk: unit, target_file: unitFile });
     tddGraph.tests.set.push({ test_chunk: unit, kind: "unit", test_tdd_roots: [], subjects: [tdd], child_tests: [], unit_targets: [],
-      runs: [{ id: "unit_report", scenario_chunk: null }, { id: "unit_rejected", scenario_chunk: null }] }, moduleCoverage([unit]));
+      runs: unitExecutions }, moduleCoverage([unit]));
     apply(tddArgs, tddContext.context_token, [
       add(tdd, tddFile, null, "UTF-8 report implementation", "Write 报告：雪🌏 with one LF."),
       add(unit, tddFile, tdd, "Report unit TEST", "1. WHEN generated THEN check its complete bytes."),
@@ -576,10 +637,30 @@ function exerciseDocumentedCli(analyzeExample: string, analyzeCommand: string): 
       return binding?.owner === node.chunk_id;
     });
     expect(owners.map(({ chunk_id }) => chunk_id).sort()).toEqual([tdd, unit, module].sort());
-    const testBody = 'import assert from "node:assert/strict";\nimport fs from "node:fs";\n' +
-      'assert.equal(fs.readFileSync(new URL("../src/report.txt", import.meta.url), "utf8"), ' + JSON.stringify(report) + ');\n';
-    const failingBody = testBody + 'if (process.argv.includes("--reject")) process.exitCode = 7;\n';
-    const bodies = new Map([[implementation, report], [unitFile, failingBody], [moduleFile, testBody]]);
+    const imports = 'import assert from "node:assert/strict";\nimport fs from "node:fs";\n';
+    const reportCheck = 'assert.equal(fs.readFileSync(new URL("../src/report.txt", import.meta.url), "utf8"), ' + JSON.stringify(report) + ');';
+    const unitBody = imports + [
+      'const group = process.argv[2];',
+      'const names = ' + JSON.stringify(unitExecutions.map(({ execution }) => execution.select.group)) + ';',
+      'if (group === "--list") {',
+      '  console.log(JSON.stringify({ groups: names.map(id => ({ id, cases: [id] })) }));',
+      '} else {',
+      '  assert.equal(process.argv.length, 3);',
+      '  assert.ok(names.includes(group));',
+      '  ' + reportCheck,
+      '  if (group === names[1] && fs.existsSync(' + JSON.stringify(rejectUnit) + ')) process.exitCode = 7;',
+      '}', '',
+    ].join("\n");
+    const moduleBody = imports + [
+      reportCheck,
+      'assert.deepEqual(process.argv.slice(2), ' + JSON.stringify([fixtureArgument]) + ');',
+      'assert.equal(fs.readFileSync(' + JSON.stringify(preparedInput) + ', "utf8"), process.argv[2]);', '',
+    ].join("\n");
+    fs.mkdirSync(path.join(cwd, "scripts"));
+    fs.writeFileSync(path.join(cwd, prepareScript), imports +
+      'assert.deepEqual(process.argv.slice(2), ' + JSON.stringify([fixtureArgument]) + ');\n' +
+      'fs.writeFileSync(' + JSON.stringify(preparedInput) + ', process.argv[2]);\n', "utf8");
+    const bodies = new Map([[implementation, report], [unitFile, unitBody], [moduleFile, moduleBody]]);
     type Delivery = { bundle_path: string; bytes: number; sha256: string; generation_token: string; target_file: string;
       owner_chunk_id: string; owner_kind: string; owner_file: string; tdd_root?: string; version: string; source_file: string };
     const verification = () => invoke<GenerationVerification>("codegen", "verify", "--version", version);
@@ -607,37 +688,40 @@ function exerciseDocumentedCli(analyzeExample: string, analyzeCommand: string): 
       expect(bytes.length).toBe(delivery.bytes);
       expect(createHash("sha256").update(bytes).digest("hex")).toBe(delivery.sha256);
       const carrier = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-      let bundle = carrier;
       if (mode.length > 0) {
         const encoded = JSON.parse(carrier) as { mode: string; texts: string[]; content_refs: TextRef[] };
         expect(encoded.mode).toBe("generation-content-references");
         expect(encoded.content_refs.length).toBeGreaterThan(0);
         const parts = encoded.content_refs.map((ref) => readTextRef(encoded.texts, ref));
         expect(encoded.texts.every((text) => typeof text === "string")).toBe(true);
+        expect(new Set(encoded.texts).size).toBe(encoded.texts.length);
         const containing = node.metadata.containingChunk;
         const testedRoots = exported.specs.filter(({ chunk_id, type, metadata }) => chunk_id === containing &&
           type === "tdd" && metadata.role === "root" &&
           (metadata.artifact_binding as { owner?: string } | undefined)?.owner === chunk_id);
-        const target: ExpectedBundleArtifact = { kind: "target", file: delivery.target_file };
-        if (node.chunk_id === unit) {
+        const artifacts: ExpectedBundleArtifact[] = [{ kind: "target", file: delivery.target_file }];
+        const unitOwner = node.chunk_id === unit;
+        if (unitOwner) {
           expect(testedRoots).toHaveLength(1);
           const tested = testedRoots[0]!.metadata.artifact_binding as { target: string };
           expect(tested.target).toBe(implementation);
-          assertReferencedGenerationParts(parts, [{ kind: "tested", file: tested.target, content: report }, target]);
-        } else {
-          assertReferencedGenerationParts(parts, [target]);
+          artifacts.unshift({ kind: "tested", file: tested.target, content: report });
         }
-        bundle = parts.join("");
-      }
-      expect(bundle).toMatch(/^# AIT source bundle/u);
-      const targetState = bundle.split("\n## Current target artifact\n").at(-1);
-      expect(JSON.parse(targetState!)).toMatchObject({ target_file: delivery.target_file, state: "absent" });
-      if (node.chunk_id === unit) {
-        const tested = bundle.split("\n## Current tested artifact\n")[1];
-        const [metadata, exact] = tested?.split("\n### Exact current tested content\n") ?? [];
-        expect(JSON.parse(metadata!)).toEqual({ tested_file: implementation, state: "loaded",
-          bytes: Buffer.byteLength(report), sha256: createHash("sha256").update(report).digest("hex") });
-        expect(exact?.startsWith("\n" + report)).toBe(true);
+        const selections = unitOwner
+          ? [...unitExecutions].sort((left, right) => left.id.localeCompare(right.id)).map(({ id, execution }) => ({
+            select: execution.select, requiredRuns: [{ id, scenario: null }],
+          }))
+          : [{ select: "file", requiredRuns: [{ id: "module_report", scenario: module, prepare: ["fixtures"] }] }];
+        assertReferencedGenerationParts(parts, artifacts, {
+          owner: node.chunk_id, target_file: delivery.target_file, childTests: [], unitTargets: unitOwner ? [] : [unit], selections,
+        }, {
+          protocol: runner.protocol, timeoutMs: runner.timeoutMs ?? 600_000,
+          ...(unitOwner ? { group: runner.group!, list: runner.list! } : { file: runner.file }),
+        });
+      } else {
+        expect(carrier).toMatch(/^# AIT source bundle/u);
+        const targetState = carrier.split("\n## Current target artifact\n").at(-1);
+        expect(JSON.parse(targetState!)).toMatchObject({ target_file: delivery.target_file, state: "absent" });
       }
       const useModel = node.chunk_id === unit;
       const resultDelivery = useModel ? invoke<Delivery>(...documentedModelArgs("$delivery", {
@@ -671,28 +755,67 @@ function exerciseDocumentedCli(analyzeExample: string, analyzeCommand: string): 
     const verified = verification();
     expect(verified).toMatchObject({ passed: true, findings: [] });
 
-    const required = invoke<{ layered: { required_runs: { id: string; test_chunk: string; test_tdd_root?: string }[] } }>("acceptance", "show");
-    const unitRunIds = ["unit_report", "unit_rejected"];
-    const requiredRunIds = [...unitRunIds, "module_report"].sort();
-    expect(required.layered.required_runs.map(({ id }) => id).sort()).toEqual(requiredRunIds);
-    expect(required.layered.required_runs).toEqual(expect.arrayContaining([
-      ...unitRunIds.map((id) => expect.objectContaining({ id, test_chunk: unit })),
-      expect.objectContaining({ id: "module_report", test_chunk: module }),
+    const missing = invoke<AcceptanceConfigResult>("acceptance", "show");
+    expect(missing).toMatchObject({ command: null, layered: { version, plan: null, plan_fingerprint: null,
+      uncovered_runs: expect.arrayContaining(["module_report"]), complete: false, evidence: [] } });
+    const requiredRunIds = [...unitExecutions.map(({ id }) => id), "module_report"].sort();
+    const blocked = reject(["version", "confirm", version], "ACCEPTANCE_PLAN_REQUIRED");
+    expect(blocked.details?.issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: "ACCEPTANCE_RUN_NOT_CONFIGURED", chunk_id: module,
+        message: expect.stringContaining("undefined preparation fixtures") }),
     ]));
-    for (const run of required.layered.required_runs) expect(run).not.toHaveProperty("test_tdd_root");
-    const plan = { protocol, version, runs: required.layered.required_runs.map(({ id, test_chunk }) => ({
-      id, testChunkId: test_chunk,
-      command: id === "unit_rejected" ? "node " + unitFile + " --reject" : id === "module_report" ? "node --test " + moduleFile : undefined,
-      after: id === "module_report" ? unitRunIds : [],
-    })) };
-    invoke("acceptance", "set", "node --test " + unitFile, "--plan-file", jsonFile("plan.json", plan));
+    expect(fs.existsSync(preparedInput)).toBe(false);
+
+    invoke<AcceptanceConfigResult>(...runnerSelection(runnerFile));
+    expect(parse(readSharedConfig()!.toString("utf8"))).toMatchObject({ acceptance_runner: runner });
+    const configuredBytes = readSharedConfig();
+    const required = invoke<AcceptanceConfigResult>("acceptance", "show");
+    expect(readSharedConfig()).toEqual(configuredBytes);
+    expect(fs.existsSync(planFile)).toBe(false);
+    expect(fs.existsSync(preparedInput)).toBe(false);
+    const currentPlan = required.layered?.plan;
+    if (currentPlan === undefined || currentPlan === null) throw new Error("The current graph must supply an execution plan");
+    expect(currentPlan.version).toBe(version);
+    const requiredRuns = required.layered!.required_runs;
+    expect(requiredRuns.map(({ id }) => id).sort()).toEqual(requiredRunIds);
+    expect(requiredRuns).toEqual(expect.arrayContaining([
+      ...unitExecutions.map((run) => expect.objectContaining({ ...run, test_chunk: unit, file: unitFile })),
+      expect.objectContaining({ id: "module_report", test_chunk: module, file: moduleFile, execution: moduleExecution }),
+    ]));
+    for (const run of requiredRuns) expect(run).not.toHaveProperty("test_tdd_root");
+    expect(currentPlan.runs).toEqual(expect.arrayContaining([
+      ...unitExecutions.map(({ id, execution }) => expect.objectContaining({ id, argv: ["node", unitFile, execution.select.group] })),
+      expect.objectContaining({ id: "module_report", argv: ["node", moduleFile, fixtureArgument],
+        after: expect.arrayContaining(unitExecutions.map(({ id }) => id)) }),
+    ]));
+    fs.writeFileSync(rejectUnit, "fail the selected group");
     const failed = invoke<AcceptanceOutcome>("acceptance", "run");
     expect(failed).toMatchObject({ ran: true, passed: false, exitCode: 7, layered: { complete: false } });
     expect(failed.layered?.evidence).toEqual(expect.arrayContaining([
       expect.objectContaining({ run_id: "unit_report", status: "passed", log_ref: null }),
       expect.objectContaining({ run_id: "unit_rejected", status: "failed", exit_code: 7, log_ref: null }),
-      expect.objectContaining({ run_id: "module_report", status: "not_run", started_at: null }),
+      expect.objectContaining({ run_id: "module_report", status: "not_run", reason: expect.any(String),
+        started_at: null, finished_at: null, exit_code: null }),
     ]));
+    fs.unlinkSync(rejectUnit);
+    const confirmed = invoke<VersionConfirmResult>("version", "confirm", version);
+    expect(confirmed).toMatchObject({ version, passed: true, acceptance: {
+      ran: true, passed: true, exitCode: 0, layered: { complete: true, uncovered_runs: [] },
+    } });
+    const evidence = confirmed.acceptance.layered!.evidence;
+    expect(evidence.map(({ run_id }) => run_id)).toEqual(currentPlan.runs.map(({ id }) => id));
+    const standaloneEvidenceIds = new Set(failed.layered?.evidence.map(({ evidence_id }) => evidence_id));
+    for (const entry of evidence) {
+      expect(entry).toMatchObject({ status: "passed", exit_code: 0, started_at: expect.any(String), finished_at: expect.any(String) });
+      expect(standaloneEvidenceIds.has(entry.evidence_id)).toBe(false);
+    }
+    expect(fs.readFileSync(preparedInput, "utf8")).toBe(fixtureArgument);
+    expect(invoke<VersionMergeResult>("version", "merge", version)).toMatchObject({
+      version, git: "committed", tag_created: true, generation_receipts: { passed: true, findings: [] },
+    });
+    expect(invoke("version", "status", version, "--inspect")).toMatchObject({ phase: "merged",
+      acceptance: { evidence: expect.arrayContaining(evidence) } });
+    expect(fs.existsSync(planFile)).toBe(false);
 
     // Reuse the checked-in merged project for historical and inherited inputs.
     cwd = path.join(temp, "inherited-project");
@@ -804,6 +927,7 @@ describe("unit_cli_docs", () => {
     expect(documentedMethodRow(file, "version status", "pending[].targets")).toMatch(/ready.*blocked.*blocked_by.*source_id.*confirmation_id.*batch_id/u);
     const capabilities = documentedMethodRow(file, "version status", "--capabilities 的能力位");
     expect(capabilities).toMatch(/chunk_readiness\?:1.*context_references\?:1.*model_input\?:1.*direct_test_artifacts\?:1/u);
+    expect(capabilities).toMatch(/graph_test_execution\?:1[^。]*共享项目运行器[^。]*ait-specgraph\/2/u);
     expect(documentedMethodRow(file, "specgraph export", "--version <v>")).toMatch(/正式基线.*完整有效图.*继承/u);
     expect(documentedMethodRow(file, "codegen prepare", "--content-mode <inline|references|model>"))
       .toMatch(/默认.*inline.*references.*model_input.*model.*缺值.*空值.*未知值.*重复.*USAGE_ERROR/u);
@@ -822,7 +946,7 @@ describe("unit_cli_docs", () => {
     expect(template?.text).toContain("$text.GetString()");
     expect(template?.text).toContain("$sourceMeta.textSha256");
     expect(template?.text).toContain("$Owner.metadata.containingChunk");
-    expect(template?.text).toContain("if ($i -ne $parts.Count)");
+    expect(template?.text).toMatch(/Current TEST execution[\s\S]*Current \$kind artifact[\s\S]*Current TEST runner selection[\s\S]*if \(\$i -ne \$parts\.Count\)/u);
     expect(documentedMethodRow(file, "codegen prepare", "<ownerChunkId>")).toMatch(/specgraph export.*普通 TDD 根.*FSD 模块 TEST.*TDD 单测 TEST/u);
     expect(documentedMethodRow(file, "codegen prepare", "/2 直接 TEST")).toMatch(/owner_chunk_id.*owner_file.*owner_kind.*fsd-test.*tdd-test.*省略.*tdd_root/u);
     expect(documentedMethodRow(file, "codegen prepare", "原图 TDD")).toMatch(/tdd_root.*原版实际文件属主.*省略.*owner_\*/u);
@@ -866,6 +990,26 @@ describe("unit_cli_docs", () => {
     const text = document(CLI_DOC);
     for (const term of ["--evolution-file", "--migration-file", "--review-file", "--review-context", "--plan-file", "--rollback-file", "--include-review-context", "--artifact-action delete", "expected-fingerprint", "stdout", "stderr", "baseline-summary"]) expect(text).toContain(term);
     const set = "acceptance set";
+    expect(documentedMethodRow(CLI_DOC, set, "--runner-file <path>"))
+      .toMatch(/UTF-8 JSON[^。]*ProjectTestRunner[^。]*。[^。]*<command>[^。]*--plan-file[^。]*互斥[^。]*重复[^。]*USAGE_ERROR/u);
+    const configure = documentedMethodRow(CLI_DOC, set, "副作用/错误/重试");
+    expect(configure).toMatch(/唯一活动[^。]*共享运行定义[^。]*acceptance_runner/u);
+    expect(configure).toMatch(/后续版本[^。]*不会写逐版显式计划或启动测试/u);
+    expect(documentedMethodRow(CLI_DOC, "acceptance show", "副作用/错误/重试"))
+      .toMatch(/当前有效图[^。]*。[^。]*。[^。]*不会启动 TEST、枚举测试组、执行准备或写入计划/u);
+    expect(documentedMethodRow(CLI_DOC, "version confirm", "副作用/错误/重试"))
+      .toMatch(/有效图和共享配置[^。]*旧显式模式[^。]*。.*ACCEPTANCE_PLAN_REQUIRED.*details\.issues.*ACCEPTANCE_FAILED/u);
+    const runner = documentedRunner(text);
+    expect(runner).toEqual({
+      protocol: "ait-test-runner/1",
+      file: ["node", "node_modules/vitest/vitest.mjs", "run", "{file}"],
+      group: ["node", "node_modules/vitest/vitest.mjs", "run", "{file}", "-t", "{groupPattern}"],
+      list: ["node", "node_modules/vitest/vitest.mjs", "list", "{file}", "--json"],
+      prepare: { fixtures: ["node", "scripts/prepare test fixtures.mjs", fixtureArgument] },
+      timeoutMs: 120_000,
+    } satisfies ProjectRunner);
+    expect(text).toMatch(/Windows PowerShell[^\n]*acceptance set --runner-file[^\n]*test-runner\.json/u);
+    expect(text).toMatch(/Linux \/ macOS[^\n]*acceptance set --runner-file[^\n]*test-runner\.json/u);
     expect(documentedMethodRow(CLI_DOC, set, "plan.version")).toMatch(/"current".*唯一活动版本.*vMAJOR\.MINOR/u);
     expect(documentedMethodRow(CLI_DOC, set, "runs[].command")).toMatch(/argv.*互斥/u);
     expect(documentedMethodRow(CLI_DOC, set, "runs[].argv")).toMatch(/非空字符串数组.*工具名.*原样.*项目根/u);
@@ -884,7 +1028,7 @@ describe("unit_cli_docs", () => {
     const profile = publicTypes.statements.find((node): node is ts.TypeAliasDeclaration =>
       ts.isTypeAliasDeclaration(node) && node.name.text === "Profile");
     if (profile === undefined) throw new Error("Missing the public acceptance protocol");
-    for (const name of ["AcceptanceRun", "AcceptancePlan"]) {
+    for (const name of ["AcceptanceRun", "AcceptancePlan", "TestRunExecution"]) {
       const documented = documentedTypes.statements.find((node): node is ts.TypeAliasDeclaration =>
         ts.isTypeAliasDeclaration(node) && node.name.text === name);
       const actual = publicTypes.statements.find((node): node is ts.InterfaceDeclaration =>
@@ -894,7 +1038,8 @@ describe("unit_cli_docs", () => {
       }
       const fields = (members: ts.NodeArray<ts.TypeElement>) => members.filter(ts.isPropertySignature).map((member) => ({
         name: propertyName(member.name), optional: member.questionToken !== undefined,
-        type: member.type?.getText().replace(/^Profile$/u, () => profile.type.getText()).replaceAll("'", '"'),
+        type: member.type?.getText().replace(/^Profile$/u, () => profile.type.getText()).replaceAll("'", '"')
+          .replace(/\s+/gu, "").replace(/;(?=\})/gu, ""),
       }));
       expect(fields(documented.type.members), name).toEqual(fields(actual.members));
     }
@@ -905,6 +1050,7 @@ describe("unit_cli_docs", () => {
     expect(workflow).toContain("$context.context_token");
     const steps = [
       "$opened=Invoke-Ait @('version','create',$Version)",
+      "if ($RunnerFile) { $null=Invoke-Ait @('acceptance','set','--runner-file',$RunnerFile) }",
       "$openingGraph=Invoke-Ait @('specgraph','export','--version',$opened.version",
       "$tddConfirmed=Invoke-Ait @('tdd','confirm')",
       "$generationGraph=Invoke-Ait @('specgraph','export','--version',$Version)",
@@ -915,8 +1061,6 @@ describe("unit_cli_docs", () => {
       "$null=Invoke-Ait $receiptArgs",
       "$verified=Invoke-Ait @('codegen','verify','--version',$Version)",
       "$requirements=Invoke-Ait @('acceptance','show')",
-      "@('acceptance','set'",
-      "$tested=Invoke-Ait @('acceptance','run')",
       "$confirmed=Confirm-Current $Version",
       "$merged=Invoke-Ait @('version','merge',$Version)",
     ];
@@ -926,6 +1070,16 @@ describe("unit_cli_docs", () => {
       expect(current, step).toBeGreaterThan(previous);
       previous = current;
     }
+    expect(workflow).toContain("if ($RunnerFile -and $AcceptanceCommand)");
+    const configurationBranch = workflow.split("$opened=Invoke-Ait")[1]?.split("$openingGraph=Invoke-Ait")[0];
+    expect(configurationBranch).toMatch(/if \(-not \$AcceptanceCommand\)[\s\S]*graph_test_execution[\s\S]*ait-specgraph\/2/u);
+    const middle = workflow.split("$requirements=Invoke-Ait @('acceptance','show')")[1]?.split("$confirmed=Confirm-Current $Version")[0];
+    const oldBranch = /if \(\$AcceptanceCommand\) \{([\s\S]*?)\n\} elseif/u.exec(middle ?? "");
+    expect(oldBranch?.[1]).toMatch(/'acceptance','set',\$AcceptanceCommand,'--plan-file'[^\n]*\n[^\n]*'acceptance','run'/u);
+    const graphBranch = middle?.slice((oldBranch?.index ?? 0) + (oldBranch?.[0].length ?? 0));
+    expect(graphBranch).toMatch(/\$requirements\.layered\.plan[\s\S]*required_runs[\s\S]*uncovered_runs/u);
+    expect(graphBranch).not.toMatch(/'acceptance','(?:set|run)'/u);
+    expect(workflow).toMatch(/function Confirm-Current[^\n]*\n[^\n]*'version','confirm',\$Version/u);
     expect(documentedMethodRow(CLI_DOC, "version revert", "按实际属主回退")).toMatch(/ownerChunkIds.*普通 TDD 根.*FSD TEST.*TDD TEST/u);
     expect(documentedMethodRow(CLI_DOC, "version revert", "按 TDD 根回退")).toMatch(/tddRootIds.*旧图.*ownerChunkIds.*互斥/u);
     expect(documentedMethodRow(CLI_DOC, "version revert", "--expected-fingerprint <sha>")).toMatch(/可省略.*真实预览.*SHA-256.*STALE_INPUT/u);
@@ -955,7 +1109,7 @@ describe("unit_cli_docs", () => {
     const analyzeCommand = examples.find((fence) => fence.language === "powershell" &&
       /^ait prd create \$PrdRoot --evolution-file /u.test(fence.text));
     expect(analyzeCommand).toBeDefined();
-    exerciseDocumentedCli(analyze!.text, analyzeCommand!.text);
+    exerciseDocumentedCli(analyze!.text, analyzeCommand!.text, runner);
   }, 180_000);
 });
 

@@ -30,7 +30,7 @@ npm install --global ait-core
 
 ## 参数、输出与退出码
 
-语法中的 `<值>` 必填，`[选项]` 可省略，`a|b` 表示二选一。含空格的查询、命令正文和路径应按所用 shell 引号规则传成一个参数。带值选项支持 `--name value` 和 `--name=value`；布尔选项只写名称，例如 `--check`，不接受 `--check=true`。普通路由重复带值选项采用最后一次值；`version status` 的全部选项、图查询和导出的 `--include-pending-origins`、`codegen prepare` 和 `fsd confirm` 的 `--content-mode` 均拒绝重复。
+语法中的 `<值>` 必填，`[选项]` 可省略，`a|b` 表示二选一。含空格的查询、命令正文和路径应按所用 shell 引号规则传成一个参数。带值选项支持 `--name value` 和 `--name=value`；布尔选项只写名称，例如 `--check`，不接受 `--check=true`。普通路由重复带值选项采用最后一次值；`version status` 的全部选项、图查询和导出的 `--include-pending-origins`、`codegen prepare` 和 `fsd confirm` 的 `--content-mode`、以及 `acceptance set` 的 `--runner-file` 均拒绝重复。
 
 未知命令、未知选项、多余位置参数、缺少必填参数和非法枚举返回 `USAGE_ERROR`。没有通用 `--help`、短选项、`--root` 或取消选项。各命令仅接受本页列出的参数。按项目以单写者顺序执行命令。普通规格读写、图和索引、生成与回执、状态读取及 TEST 验收直接使用当前业务来源。AIT 自身只在明确的版本或仓库操作中调用 Git。
 
@@ -249,13 +249,13 @@ ait version status --capabilities
 | 领取设计待办 | 使用 `--inspect` 的 `data.evolution.pending[]`，按 `layer`、`root_id` 和 `file` 选定讨论范围。`causes` 和 `reason` 继续用于概览。读同版图确认父职责、子模块或模块 TEST，再用对应的 `create` 或 `fsd decompose` 取得完整来源。 |
 | `pending[].targets` | 可选。每项 `{id,state:"ready"\|"blocked",blocked_by:string[],sources:{source_id:string,confirmation_id:string\|null,batch_id:string}[]}`。同文件不同目标分别判断。`ready` 可受理，`blocked_by` 列实际提供方。按 `source_id` 和 `batch_id` 对照讨论的 `upstream_changes`，按 `confirmation_id` 区分确认。旧结果、历史、迁移及独立原来源待办可省略 `targets`。旧文件身份另见 `pending_origins`。 |
 | `graph_schema` | 普通状态在适用的 Node 版本返回 `ait-specgraph/1` 或 `ait-specgraph/2`，对应查询的工作版或历史已合入版。 |
-| `--capabilities` 的能力位 | `chunk_readiness?:1` 表示支持逐目标就绪，`context_references?:1` 表示可选择引用正文，`model_input?:1` 表示可在讨论、只读接口审阅和生成交付中选择模型正文，`direct_test_artifacts?:1` 表示安装包支持直接 TEST 属主。用版本普通状态的 `graph_schema` 判断所选版本是否已采用此格式。`data.capabilities.package_version` 是实际安装包版本。 |
+| `--capabilities` 的能力位 | `chunk_readiness?:1` 表示支持逐目标就绪，`context_references?:1` 表示可选择引用正文，`model_input?:1` 表示可在讨论、只读接口审阅和生成交付中选择模型正文，`direct_test_artifacts?:1` 表示安装包支持直接 TEST 属主。`graph_test_execution?:1` 表示支持共享项目运行器及 `ait-specgraph/2` 的逐项运行定义。用版本普通状态的 `graph_schema` 判断所选版本是否已采用此格式。`data.capabilities.package_version` 是实际安装包版本。 |
 | `--capabilities` 的迁移预检 | `data.migration` 若有，包含 `source_profile:"legacy-v019"\|"spec-evolution/1"`、`target_profile:"spec-evolution/1"`、`baseline_fingerprint:string`、`eligible:boolean`、`blockers:{code:string,message:string}[]`。已合入原 Node 图的转换候选还返回 `source_graph_schema:"ait-specgraph/1"`、`target_graph_schema:"ait-specgraph/2"`。已有活动版本时读取 `blockers`，预检不改变原基线指纹。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
 | 副作用/错误/重试 | 只读；`--capabilities` 与 `--inspect` 互斥；`--include-review-context` 仅与 inspect 同用；全部选项拒绝重复，显式版本不存在报 `VERSION_NOT_FOUND`。 通用输入错误为 `USAGE_ERROR`；来源损坏保留实际 code 和定位；失败先核对公开业务状态与 details，再决定后续调用。 |
 
-普通/inspect 可附 pending_origins 完整原来源数组；旧缺字段保持缺失，不伪造空完成。每项 id/root_id/file/layer 明确所待层，仅 active 图下层为空不能当完成。inspect 的 recovery 仅为旧历史只读摘要，新格式固定 `{state:"none",phase:null,diagnostic:null}`。普通状态及 JSON `state` 的 `by_action` 统计所查版本实际登记的变更。新普通版本只记录实际 `add` 和 `modify`，省略的块不计数，旧版 `keep` 和 `delete` 仍按原记录解释。历史 TEST 从所查版本的 `acceptance.evidence` 读取。
+普通/inspect 可附 pending_origins 完整原来源数组；旧缺字段保持缺失，不伪造空完成。每项 id/root_id/file/layer 明确所待层，仅 active 图下层为空不能当完成。inspect 的 recovery 仅为旧历史只读摘要，新格式固定 `{state:"none",phase:null,diagnostic:null}`。普通状态及 JSON `state` 的 `by_action` 统计所查版本实际登记的变更。新普通版本只记录实际 `add` 和 `modify`，省略的块不计数，旧版 `keep` 和 `delete` 仍按原记录解释。历史 TEST 从所查版本的 `acceptance.evidence` 读取，当时的命令、实际版本与运行项在 `acceptance.plan` 中按原记录查询。
 
 ### `version confirm`
 
@@ -271,14 +271,14 @@ ait version confirm <version>
 | --- | --- |
 | Node映射 | `core.version.confirm` |
 | 成功data | {version,passed:true,plan_fingerprint,planned_operations,conflict_policy,acceptance,generation_receipts,warnings,code_result}。 |
-| 最终确认调度 | 运行前读取执行机器的物理 CPU 核心总数，并以该数限制同时运行的 TEST。各 run 的图自动前置和计划 `after` 全部有效通过后才就绪。本模块的直属 TDD 单测和直接子模块 TEST 均须先实际通过，再执行本模块自己的 TEST。同一个模块可以同时拥有这两类前置。每项结束即将空位分配给就绪项。失败或超时只阻断其依赖分支，受阻项在 `acceptance.layered.evidence` 中记 `not_run` 及原因，其他就绪分支继续。 |
-| 逐项结果 | 以 `run_id` 对应原计划，`acceptance.layered.evidence` 按计划顺序返回。`ran` 表示本次调用有启动项，`passed` 与 `layered.complete` 判断整轮覆盖。失败用 `version status <version> --inspect` 的 `data.acceptance.evidence` 读取该轮的失败和受阻状态。 |
+| 最终确认调度 | 运行前读取执行机器的物理 CPU 核心总数，并以该数限制同时运行的 TEST。各 run 的图自动前置及声明的 `after` 全部有效通过后才就绪。使用项目运行器时，每轮按需执行同名准备一次，只有消费该准备的运行项等待它。准备失败的消费者和依赖其通过的后继均未运行，独立分支继续。本模块的直属 TDD 单测和直接子模块 TEST 均须先实际通过，再执行本模块自己的 TEST。同一个模块可以同时拥有这两类前置。每项结束即将空位分配给就绪项。失败或超时只阻断其依赖分支，受阻项在 `acceptance.layered.evidence` 中记 `not_run` 及原因，其他就绪分支继续。 |
+| 逐项结果 | 以 `run_id` 对应本轮清单，`acceptance.layered.evidence` 按计划顺序返回。`ran` 表示本次调用有启动项，`passed` 与 `layered.complete` 判断整轮覆盖。失败用 `version status <version> --inspect` 的 `data.acceptance.evidence` 读取该轮的失败和受阻状态。 |
 | 旧版确定验收失败 | legacy-v019 的验收进程正常正整数退出、无启动错误且无信号时，返回 `{ok:false,code:"ACCEPTANCE_FAILED",error}`，CLI退出1且省略details，不生成有效新确认。实际命令可能已改文件；不能据此自动重试或推断无效果。其它不确定终态和执行后的失败仍按权威原结果／TRANSPORT_RESULT_UNKNOWN处理，spec-evolution/1不变。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
-| 副作用/错误/重试 | 校验完整图、来源、审阅、实际制品与生成回执。首次确认从本版完整 TEST 计划开始。同一未完成确认轮中，产品与测试代码未变时补跑尚未通过的项和前置解除后可运行的项。整轮必需项全部实际通过后保存有效确认及代码绑定，必要时提交宿主仓。验收失败返回 `ACCEPTANCE_FAILED`，其他失败保留实际的来源、回执、配置、Git 或存储错误。 |
+| 副作用/错误/重试 | 校验完整图、来源、审阅、实际制品与生成回执。首次确认执行本版完整 TEST 清单。启用共享运行器时从本版有效图和共享配置派生，旧显式模式使用该版已登记计划。同一未完成确认轮中，产品与测试代码未变时补跑尚未通过的项和前置解除后可运行的项。整轮必需项全部实际通过后保存有效确认及代码绑定，必要时提交宿主仓。缺完整运行清单报 `ACCEPTANCE_PLAN_REQUIRED`，读取 `details.issues` 定位入口、工具或准备缺项。实际验收失败返回 `ACCEPTANCE_FAILED`，其他失败保留真实来源、回执、配置、Git 或存储诊断。 |
 
-`version confirm` 与 `acceptance run` 各自计轮。某版本首次确认即使刚完成独立验收，也从全量开始。已成功后主动再次确认、产品或测试代码发生变化、新版本首次确认，也从全量开始。轮次由入口和实际业务状态确定，重试仍调用同一个 `ait version confirm <version>`。
+`version confirm` 与 `acceptance run` 各自计轮。某版本首次确认即使刚完成独立验收，也从全量开始。已成功后主动再次确认、产品或测试代码发生变化、新版本首次确认，也从全量开始。轮次由入口和实际业务状态确定。处理失败原因后，可从同一项目根在新进程执行相同的 `ait version confirm <version>`。
 
 同轮补验保留先前实际通过且当前适用的 run 的 `evidence_id`、`started_at` 和 `finished_at`。失败、超时及前置就绪后实际启动的项有各自的新执行证据。新格式成功时，`acceptance.ran=true` 表示本次实际启动过 TEST，`acceptance.passed=true`、`acceptance.exitCode=0`、`acceptance.layered.complete=true` 表示整轮全部必需 run 均有真实有效的通过证据。
 
@@ -451,7 +451,7 @@ ait fsd create <id> [--parent <chunk>] [--evolution-file <path>] [--context-toke
 | 成功data | 省略 `contentMode` 或选择 `"inline"` 的 analyze 返回 `{mode:"discussion-context",version,layer,id,parent,background,context_token,evolution}`。apply 返回 `{mode:"written",layer,id,file,chunks,edges,phase,audit?,evolution}`。旧调用的 `evolution` 可省略。 |
 | references 成功结果 | `mode:"discussion-context-references"`，保留 `version`、`layer`、`id`、`parent` 和 `context_token`。完整背景由 `texts` 与有序 `background_refs` 还原，`evolution.sources[].content_ref` 和上游可空的 `before_ref`、`after_ref` 使用同一 UTF-8 字节表。还原方法见 [fsd create](#fsd-create)。 |
 | model 成功结果 | `mode:"discussion-context-model"`，保留 `version`、`layer`、`id`、`parent`、`context_token` 和 `evolution`。直接将 `model_input.text` 交给模型。`content_ref` 及非空的 `before_ref`、`after_ref` 指向该次 `model_input.sources` 中从零起算的索引。字段和调用示例见 [模型阅读载体](#模型阅读载体)。 |
-| /2 模块 TEST 绑定 | `graph.artifacts.set` 的 `{owner_chunk,target_file}` 将该 FSD 的实际 TEST 绑定到模块验收文件，`graph.tests.set` 声明覆盖及 runs。转换讨论返回所选旧测试文件的 `evolution.migration.artifact_sources`，逐文件按原 `source_path` 和 `before_sha256` 写入实际新 `target_owner_chunk`。 |
+| /2 模块 TEST 绑定 | `graph.artifacts.set` 的 `{owner_chunk,target_file}` 将该 FSD 的实际 TEST 绑定到模块验收文件，`graph.tests.set` 声明覆盖和必需运行项。启用共享运行器时，通过 `runs[].execution` 声明整文件或组及可选前置、准备和超时，见 [acceptance set](#acceptance-set)。转换讨论返回所选旧测试文件的 `evolution.migration.artifact_sources`，逐文件按原 `source_path` 和 `before_sha256` 写入实际新 `target_owner_chunk`。 |
 | 目标就绪 | 普通讨论从 `data.evolution.pending[].targets` 读取每个目标的 `id`、`state`、`blocked_by` 和 `sources`。`required_decisions` 列本次可受理的已有目标。完整正文还包含只读依据。越序提交 `blocked` 目标返回 `SPEC_INVALID`，其 `details.effect` 为 `none`。 |
 | 普通 analyze 的上游来源 | `data.evolution.upstream_changes` 必有。根据已确认 PRD 的变更、根规划和图关系选择当前文件需要承接的来源。同一批次的同一来源通过多条路径影响当前文件时，去重合并责任与原因。不同确认保留各自条目。确无相关已确认变化返回 `[]`。PRD、历史兼容及迁移原来源讨论允许省略该字段。 |
 | `batch_id` / `source_id` | 均为 `string`。`batch_id` 是上层实际确认的批次 ID，可与上层确认返回的 `confirmed_batches` 对照。`source_id` 是上层变更 chunk 的稳定 ID。 |
@@ -583,7 +583,7 @@ ait fsd confirm [--review-context [--content-mode model] | --review-file <path>]
 | 成功data | 内联上下文分支 `{protocol,version,rule_version,request_fingerprint,targets,sources}`。`model` 保留相同审阅指纹、目标、判据及场景，另有 `model_input`，每项 `sources` 保留身份和摘要，以 `content_ref` 指向本次 `model_input.sources` 的从零起算索引。见[模型阅读载体](#模型阅读载体)。确认分支 `{version,confirmed:string[],phase,confirmed_batches?:string[],interface_review?}`。普通规格实际确认必返 `confirmed_batches`，按生效顺序列出本次确认的实际变更批次 ID，确无新增变更时为 `[]`。历史兼容结果可省略。`--review-context` 只提供审阅来源，无批次字段。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
-| 副作用/错误/重试 | 确认根 FSD 和所有递归模块的现行设计、模块 TEST 与接口审阅。完成实际 FSD 待办后，可用 `--review-context` 取得完整审阅来源。必需审阅记录缺失或失效时，通过 `--review-file` 提交本次审阅结果。实际确认成功后进入 `fsd-confirm`，再用 `tdd create` 由本层直接实现的普通职责细化。`/2` 的模块验收设计及文件绑定由所属 FSD 管理。旧图保留模块 TEST 到实际测试 TDD 的 `details`。待办、审阅失效或来源错误会阻断确认，保留具体定位。 |
+| 副作用/错误/重试 | 确认根 FSD 和所有递归模块的现行设计、模块 TEST 与接口审阅。完成实际 FSD 待办后，可用 `--review-context` 取得完整审阅来源。必需审阅记录缺失或失效时，通过 `--review-file` 提交本次审阅结果。实际确认成功后进入 `fsd-confirm`，再用 `tdd create` 由本层直接实现的普通职责细化。`/2` 的模块验收设计及文件绑定由所属 FSD 管理。项目采用共享运行器时，本层还收口其各 TEST 的运行入口定义。旧图保留模块 TEST 到实际测试 TDD 的 `details`。待办、审阅失效或来源错误会阻断确认，保留具体定位。 |
 
 ### `fsd revert`
 
@@ -632,7 +632,7 @@ ait tdd create <id> [--parent <chunk>] [--evolution-file <path>] [--context-toke
 | references 成功结果 | `mode:"discussion-context-references"`，保留 `version`、`layer`、`id`、`parent` 和 `context_token`。完整背景由 `texts` 与有序 `background_refs` 还原，`evolution.sources[].content_ref` 和上游可空的 `before_ref`、`after_ref` 使用同一 UTF-8 字节表。还原方法见 [fsd create](#fsd-create)。 |
 | model 成功结果 | `mode:"discussion-context-model"`，保留 `version`、`layer`、`id`、`parent`、`context_token` 和 `evolution`。直接将 `model_input.text` 交给模型。`content_ref` 及非空的 `before_ref`、`after_ref` 指向该次 `model_input.sources` 中从零起算的索引。字段和调用示例见 [模型阅读载体](#模型阅读载体)。 |
 | 目标就绪 | 普通讨论从 `data.evolution.pending[].targets` 读取每个目标的 `id`、`state`、`blocked_by` 和 `sources`。`required_decisions` 列本次可受理的已有目标。完整正文还包含只读依据。越序提交 `blocked` 目标返回 `SPEC_INVALID`，其 `details.effect` 为 `none`。 |
-| /2 文件属主 | 同一 TDD 的普通根绑定普通制品，`role:"test"` 的 TEST 绑定单测文件。分别在 `graph.artifacts.set` 提交自己的 `owner_chunk` 和 `target_file`。兼容 `tdd_root` 仅指实际普通根。单测覆盖通过 `graph.tests.set` 声明。 |
+| /2 文件属主 | 同一 TDD 的普通根绑定普通制品，`role:"test"` 的 TEST 绑定单测文件。分别在 `graph.artifacts.set` 提交自己的 `owner_chunk` 和 `target_file`。兼容 `tdd_root` 仅指实际普通根。单测覆盖通过 `graph.tests.set` 声明。启用共享运行器时，`runs[].execution` 使用整文件或分组选择，见 [acceptance set](#acceptance-set)。 |
 | 转换的旧制品处置 | `migration.artifacts` 给出原路径、原摘要和 `old_tdd_root`。`migration.artifact_sources` 提供本次选择的完整旧字节。向 `/2` 转换的处置使用 `target_owner_chunk`；`reuse` 和 `regenerate` 写实际新属主，`retire` 写 `null`。与旧 `target_tdd_root` 互斥。 |
 | 普通 analyze 的上游来源 | `data.evolution.upstream_changes` 必有，字段和空值规则同 [fsd create](#fsd-create)。`/1` 的测试 TDD 沿 `details` 从已确认 FSD 的模块 TEST 取得本文件所需的确认变化；普通 TDD 从已确认的实际实现职责取得。`/2` 按每个具体功能 chunk 分别判断去向。同一个职责不能同时分解子 FSD 并细化普通 TDD。模块 TEST 直接拥有验收文件，无须创建测试 TDD。讨论上溯需求和祖先，并提供完整目标设计、依赖公开接口与类型。原图的测试 TDD 还可取得已绑定测试制品的实际路径和正文。引用分支还原 `background_refs` 后可读同一段。确无相关确认变化为 `[]`。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
@@ -829,7 +829,7 @@ ait tdd confirm
 | 成功data | `{version:string,confirmed:string[],phase:VersionPhase,confirmed_batches?:string[]}`。`confirmed` 是本层确认的 chunk ID。普通规格确认必返 `confirmed_batches`，按生效顺序列出本次确认的实际变更批次 ID。无新增变更时为 `[]`。历史兼容结果可省略。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
-| 副作用/错误/重试 | 确认全部现行规格处置、每个文件的实际唯一属主、单元 TEST 和模块 TEST 设计。本层尚有待办、来源或属主不合法时按实际错误阻断确认。成功进入 `tdd-confirm`，再用 `codegen prepare` 为每个有效目标取得独立交付。经过本层确认且仍有效的继承 TDD 与本版修改的 TDD 同样可交付。`version confirm` 在生成回执核验后执行实际验收。 |
+| 副作用/错误/重试 | 确认全部现行规格处置、每个文件的实际唯一属主、单元 TEST 和模块 TEST 设计。启用共享运行器时，单测须完成当版的运行定义。本层尚有待办、来源或属主不合法时按实际错误阻断确认。成功进入 `tdd-confirm`，再用 `codegen prepare` 为每个有效目标取得独立交付。经过本层确认且仍有效的继承 TDD 与本版修改的 TDD 同样可交付。`version confirm` 在生成回执核验后执行实际验收。 |
 
 确认前用`ait version status <version> --inspect`核对`evolution.pending`及`pending_origins`。正文修改后出现的本文件 TEST 待办须用最新来源重新 analyze。判据仍适用时提交空差异，需要修改时只提交实际 `modify`。处理真实待办后才confirm，不以重复confirm或无条件revert消除待办。
 
@@ -915,7 +915,7 @@ ait codegen prepare <ownerChunkId> [--version <v>] [--artifact-action delete] [-
 | 文件载体 | `inline` 使用原完整生成文档。`references` 使用 `{mode:"generation-content-references",texts:string[],content_refs:TextRef[]}`，按 `content_refs` 顺序取 UTF-8 半开字节区间并连接，还原同一份完整正文。`model` 的 `bundle_path` 文件保存 `{mode:"model-input",text,sources}`。直接将 `text` 交给模型，用 `sources` 核对各原文。指针的 `bytes`、`sha256` 和令牌绑定本次实际文件字节。 |
 | 交付准入 | 普通写入和已批准退役均要求唯一活动版本，且该版本的 TDD 层已有效确认。允许该版本中仍有效的继承设计。上游再次确认使目标待分析时，返回未承接的来源和位置。 |
 | 版本和阶段错误 | 有效输入下，无活动版本返回 `NO_ACTIVE_VERSION`，多个活动版本返回 `ACTIVE_VERSION_CONFLICT`。已有唯一活动版本时，显式指定基线（`--version baseline`）或已合入版本返回 `PHASE_NOT_OPEN`，指定不存在的版本返回 `VERSION_NOT_FOUND`。活动版本的 TDD 层未有效确认时返回 `TDD_NOT_CONFIRMED`。这些错误在读取生成正文前返回，交付文件和记录均未写入，也无令牌。 |
-| 交付正文与写入范围 | 普通制品取得完整目标 TDD。单测取得完整所属 TDD、只读被测普通文件和测试目标现状，以及必要接口；模块验收取得所属 FSD 根、自己的 TEST 判据、模块公开能力的调用契约、必要类型及验收文件现状。仅用于执行前置的子模块 TEST 和文件单测按 ID 参与调度，其正文不作为本模块的生成依据。`/2` 下层取本版有效 PRD 变化和真实父职责。纯导航根只使用 ID。完整相关接口、类型及实际来源按用途保留，重复正文共享。只处理 `target_file`。 |
+| 交付正文与写入范围 | 普通制品取得完整目标 TDD。单测取得完整所属 TDD、只读被测普通文件和测试目标现状，以及必要接口；模块验收取得所属 FSD 根、自己的 TEST 判据、模块公开能力的调用契约、必要类型及验收文件现状。仅用于执行前置的子模块 TEST 和文件单测按 ID 参与调度，其正文不作为本模块的生成依据。`/2` 下层取本版有效 PRD 变化和真实父职责。纯导航根只使用 ID。完整相关接口、类型及实际来源按用途保留，重复正文共享。测试制品交付一并列出该文件的必需运行项和整文件或分组选择。只处理 `target_file`。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
 | 副作用/错误/重试 | 输出固定为文件。命令组装并登记交付。宿主核对指针的实际 `bytes`、`sha256` 后完整读取载体，引用模式先还原正文，再核对 `Current target artifact` 中的 `target_file` 和 `state`。模型模式从 `Generation context` 来源核对同一目标和状态，见[模型阅读载体](#模型阅读载体)。`loaded` 包含原文，`absent` 允许新建，`unreadable` 停止生成。非法输入为 `USAGE_ERROR`。不存在的 `/2` 属主为 `MISSING_ENDPOINT`，旧根未命中为 `TDD_NOT_FOUND`。非法属主角色、缺绑定、目标设计失效分别检查 `SPEC_INVALID`、`TARGET_FILE_MISSING`、`TDD_NOT_CONFIRMED`。同一目标再次成功交付后，旧令牌失效。 |
@@ -926,7 +926,7 @@ ait codegen prepare <ownerChunkId> [--version <v>] [--artifact-action delete] [-
 
 复用 [完整调用模板](#完整-powershell-调用模板) 中的 `Invoke-Ait`、`Read-AitTextRef`、`Get-AitSha256`、`Read-AitGenerationBundle` 和 `Get-AitTestedFile`。运行模板到 `tdd confirm` 成功后可改用本节片段，从仍处于活动状态的 `/2` 版本图选出实际文件属主。初建示例依次选 `tdd` 的 `root`、`fsd` 的 `test` 和 `tdd` 的 `test`，分别交付普通文件、模块验收和单测。每次调用只处理自己绑定的文件。
 
-PowerShell 7 示例用 .NET 的 JSON 读取器原样取得正文字符串，保留看起来像日期的内容。复制完整调用模板中的上述函数定义到当前会话后，再运行本节的调用片段。解析器先核对指针的实际文件字节，然后按引用顺序读取来源段、可选的被测制品段、目标制品段。每段正文用自己的字节数和 SHA-256 核验。只有 TDD 单测的普通交付带被测制品，文件路径从同版图的所属 TDD 根取得。
+PowerShell 7 示例用 .NET 的 JSON 读取器原样取得正文字符串，保留看起来像日期的内容。复制完整调用模板中的上述函数定义到当前会话后，再运行本节的调用片段。解析器先核对指针的实际文件字节，再按引用顺序还原与 `inline` 相同的正文。来源段之后，已声明执行定义的直接 TEST 写入交付含 `Current TEST execution`，随后依次是可选的被测制品和必需的目标制品。启用共享运行器时，实际选择规则在末尾的 `Current TEST runner selection`。已有旧交付按各自的段结构读取。来源和已加载制品正文使用各段声明的字节数和 SHA-256 核验；两个 TEST 段与同版图的运行定义及本次公开交付指针对照。只有 TDD 单测的写入交付带被测制品，文件路径从同版图的所属 TDD 根取得。
 
 ```powershell
 $Version = $tddConfirmed.version
@@ -956,7 +956,7 @@ if ($delivery.version -cne $Version -or $delivery.owner_chunk_id -cne $owner.chu
     throw '交付与该版图的属主不符'
 }
 $testedFile = Get-AitTestedFile $delivery $ownerGraph.specs $owner
-$bundle = Read-AitGenerationBundle $delivery $testedFile
+$bundle = Read-AitGenerationBundle $delivery $testedFile $owner.metadata.test_coverage (-not $AcceptanceCommand)
 Write-Host $bundle
 $null = Read-Host "完整读取正文并完成唯一制品 $($delivery.target_file) 后按 Enter"
 $receipt = Invoke-Ait @('codegen', 'receipt', '--generation-token', $delivery.generation_token)
@@ -987,6 +987,7 @@ ait codegen receipt --generation-token <token> [--artifact-action delete]
 | Node映射 | `core.generation.registerReceipt` |
 | 成功data | 普通回执为 `{version:string,target_file:string,bundle_sha256:string,artifact_sha256:string,generated_at:string}` 加真实属主。删除回执为 `{version:string,target_file:string,bundle_sha256:string,artifact_action:"delete",artifact_state:"absent",before_artifact_sha256:string,deleted_at:string}` 加原属主。 |
 | 结果属主 | `/2` 返回 `owner_chunk_id`、`owner_file`、`owner_kind`。普通根还返回 `tdd_root`，两类 TEST 省略。纠正分支的删除回执使用外层 `tdd-test` 的原身份。旧图返回该版真实 `tdd_root`。 |
+| 图模式 TEST 入口核验 | 签收普通 TEST 文件时核对实际文件及运行项。整文件项使用绑定文件，分组项使用项目运行器的 `list` 核对实际文件中的唯一非空组和用例。错绑、歧义、空组或枚举失败返回 `GENERATION_INVALID`，诊断指明 TEST、运行项及文件。枚举只核对入口。 |
 | 登记准入 | 普通写入和退役均要求唯一活动版本，且该版本的 TDD 层已有效确认。AIT 先核对活动版本和阶段，再核对令牌属于该版本的有效交付。 |
 | 版本和阶段错误 | 有效输入下，无活动版本返回 `NO_ACTIVE_VERSION`，多个活动版本返回 `ACTIVE_VERSION_CONFLICT`，活动版本的 TDD 层未有效确认返回 `TDD_NOT_CONFIRMED`。这些错误在读取生成正文或核验制品前返回，回执未登记。基线、已合入版本或已被替换的交付令牌按现有令牌错误拒绝。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
@@ -1028,7 +1029,7 @@ if ((Get-AitSha256 ([IO.File]::ReadAllBytes((Join-Path (Get-Location).Path $inpu
 $receipt
 ~~~
 
-登记后用 `ait codegen verify --version <v>` 检查整版回执。为新的 `required_runs` 登记计划，再执行 `version confirm`。最终确认核对保留输入的实际原字节、外层 TEST 的有效删除回执及本轮所有必需运行。已合入的历史版本仍可查当时的绑定和验收结果。
+登记后用 `ait codegen verify --version <v>` 检查整版回执。用 `ait acceptance show` 确认当版 `required_runs` 已反映退役决定，再执行 `version confirm`。兼容显式模式仍为该版登记覆盖全部必需项的计划。最终确认核对保留输入的实际原字节、外层 TEST 的有效删除回执及本轮所有必需运行。已合入的历史版本仍可查当时的绑定和验收结果。
 
 ### `codegen verify`
 
@@ -1162,7 +1163,7 @@ ait specgraph export [--version <v>] [--include-pending-origins]
 | 成功data | `{version,updated,specs,edges}` 是所选版本完整有效图，`version` 为数字存储格式。`edges[].src`、`dst` 指向 `specs[].uri`，`chunk_id` 可用于同版查询及属主选择。显式 `--include-pending-origins` 附上同版的两组原来源数组。 |
 | `specs[].metadata.role` / `containingChunk` | Node 图的角色是 `root`、`responsibility` 或 `test`，所属根字段为实际 ID（根为 `null`）。结合节点 `type` 判断具体角色，`file` 为所在规格文件。 |
 | `specs[].metadata.artifact_binding` | 文件属主节点有 `{owner:string,target:string,tdd?:string}`。`owner` 等于节点 `chunk_id`，`target` 为宿主根相对路径。旧图含原 `tdd` 规格路径，`/2` 按节点 `file` 定位。 |
-| `specs[].metadata.test_coverage` | 已登记覆盖的 TEST 有 `{test,kind,subjects,testTdds,childTests,unitTargets,requiredRuns}`。`requiredRuns[]` 包含 `id`、`scenario` 和旧格式的 `testTdd`。`/2` 的 `testTdds` 为空，run 省略 `testTdd`，测试文件用 TEST 自己的 `artifact_binding.target` 定位。 |
+| `specs[].metadata.test_coverage` | 已登记覆盖的 TEST 有 `{test,kind,subjects,testTdds,childTests,unitTargets,requiredRuns}`。`requiredRuns[]` 包含 `id`、`scenario` 和旧格式的 `testTdd`。`/2` 的 `testTdds` 为空，run 省略 `testTdd`，测试文件用 TEST 自己的 `artifact_binding.target` 定位，已声明的 `requiredRuns[].execution` 返回文件或分组选择、额外前置、准备和超时。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
 | 副作用/错误/重试 | 只读，按所选版本还原实际增删和继承关系。合法空基线返回空节点与边。坏图返回 `GRAPH_UNREADABLE`，缺失、损坏或不可读的其他来源保留具体定位和错误码。旧存储图缺失可返回空图，版本存在性可用 `version status <version> --inspect` 核对。 |
@@ -1315,37 +1316,39 @@ ait reindex
 
 ~~~text
 ait acceptance set <command> [--plan-file <path>]
+ait acceptance set --runner-file <path>
 ~~~
 
 | 参数 | 必填/默认/语义 |
 | --- | --- |
-| `<command>` | 必填。把非空的默认 shell 命令作为一个位置参数传入。某个 run 同时省略 `command` 和 `argv` 时使用此命令。 |
-| `--plan-file <path>` | 可省略。传入新格式完整分层验收的 UTF-8 JSON `AcceptancePlan`，仅含 `protocol:"spec-evolution/1"`、`version` 和非空 `runs`。每项绑定实际 TEST。省略文件时只设置默认命令。 |
+| `--runner-file <path>` | 读取 UTF-8 JSON `ProjectTestRunner`，文件正文为运行器对象。与 `<command>` 和 `--plan-file` 互斥，重复该选项为 `USAGE_ERROR`。配置与绑定示例见[配置项目运行器并绑定 TEST](#配置项目运行器并绑定-test)。 |
+| `<command>` | 旧显式模式必填。把非空的默认 shell 命令作为一个位置参数传入。某个 run 同时省略 `command` 和 `argv` 时使用此命令。 |
+| `--plan-file <path>` | 可省略。传入新格式完整分层验收的 UTF-8 JSON `AcceptancePlan`，仅含 `protocol:"spec-evolution/1"`、`version` 和非空 `runs`。每项绑定实际 TEST。兼容仅用旧命令的项目可以省略文件。采用直接 TEST 的显式计划模式需要完整计划。 |
 | `plan.version` | 必填。`"current"` 在登记时绑定唯一活动版本。显式传入 `vMAJOR.MINOR` 时须与该活动版本相同。 |
 | `runs[].command` | 可选的显式 shell 命令字符串，与同一项的 `argv` 互斥。既有字符串命令继续适用。 |
 | `runs[].argv` | 可选的非空字符串数组。首项为本机可解析的工具名，例如 `"node"`，须省略路径，且不能包含空白或以 `-` 开头。其余每项原样作为一个参数传给本机可执行程序，允许空格、Unicode 和 shell 特殊字符，禁止 NUL。运行目录为项目根，相对路径参数以此为基准。 |
 
 | 结果与执行 | 规约 |
 | --- | --- |
-| Node映射 | `core.acceptance.set` |
-| 成功data | `{command,layered?:AcceptanceStatus}`。成功登记计划后，`data.layered.version` 和 `data.layered.plan.version` 返回本次实际活动版本号。每个 `plan.runs` 项保留本次使用的 `argv` 或适用的 shell 命令。 |
+| Node映射 | `core.acceptance.set({runner})` 或旧 `core.acceptance.set({command,plan})`。 |
+| 成功data | `{command,layered?:AcceptanceStatus}`。`command` 为有效旧式命令或 `null`。工作版 `data.layered.version` 为实际版本。清单可组成时，`data.layered.plan.version` 为实际活动版本号，`plan.runs` 返回使用的 `argv` 或适用的 shell 命令。图尚有缺项时 `plan` 可为 `null`，覆盖缺项仍可查询。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
-| 副作用/错误/重试 | 写本机有效验收命令与计划，测试由 `acceptance run` 或 `version confirm` 执行。每个 run 的 `id` 与 `testChunkId` 精确对应公开 `required_runs`。`/2` 用同版图中的 `test_chunk` 定位测试文件及场景，旧图保留测试 TDD 的身份。改变命令或计划可使相关旧证据失效。 |
-| 计划拒绝 | 同一项同时提供 `command` 和 `argv`、空 `argv` 或非法输入形状返回 `USAGE_ERROR`。登记计划时无活动版本返回 `NO_ACTIVE_VERSION`。显式版本不匹配、工具名不合规、无法找到本机工具、命令指定另一平台的绝对程序路径，或计划缺项、重复、目标不存在、依赖成环时返回 `ACCEPTANCE_PLAN_INVALID`。配置或来源损坏沿用其实际诊断。 |
+| 副作用/错误/重试 | `--runner-file` 在唯一活动的直接 TEST 版本登记项目共享运行定义 `acceptance_runner`，可在开版后、规格绑定尚未建立时设置。它适用于后续版本，命令不会写逐版显式计划或启动测试。旧显式模式保存本机有效验收命令与计划。测试由 `acceptance run` 或 `version confirm` 执行。每个 run 的 `id` 与 `testChunkId` 精确对应公开 `required_runs`。`/2` 用同版图中的 `test_chunk` 定位测试文件及场景，旧图保留测试 TDD 的身份。改变命令或计划可使相关旧证据失效。 |
+| 计划拒绝 | 同一项同时提供 `command` 和 `argv`、空 `argv` 或非法输入形状返回 `USAGE_ERROR`。登记项目运行器或显式计划时，无活动版本返回 `NO_ACTIVE_VERSION`，多活动版本返回 `ACTIVE_VERSION_CONFLICT`。显式版本不匹配、工具名不合规、无法找到本机工具、命令指定另一平台的绝对程序路径，或计划缺项、重复、目标不存在、依赖成环时返回 `ACCEPTANCE_PLAN_INVALID`。现行图不支持共享运行器、运行器工具不可解析、模板缺所需占位符，或启用共享运行器后另行登记显式计划时，返回 `ACCEPTANCE_PLAN_INVALID`。图内仍缺少有效运行入口或准备的对象由 `layered` 报告。配置或来源损坏沿用其实际诊断。 |
 
 #### 以已合入版本跨平台交接
 
-上一台机器先完成 `version confirm` 和 `version merge`，再用 `ait push` 发布到已配置的双仓远端。接手者使用自己的空项目目录，运行 `ait clone "$docs_url"`（PowerShell 中变量写作 `$DocsUrl`，均填写实际已发布的文档仓地址）。如分支不同，用 `clone` 的原有分支参数选择。两仓 Git 历史、文档标签及绑定的代码提交随项目取得，未合入的工作态和机器特定的 TEST 配置留在原机器。接手机器按项目要求准备本机依赖及工具。
+上一台机器先完成 `version confirm` 和 `version merge`，再用 `ait push` 发布到已配置的双仓远端。接手者使用自己的空项目目录，运行 `ait clone "$docs_url"`（PowerShell 中变量写作 `$DocsUrl`，均填写实际已发布的文档仓地址）。如分支不同，用 `clone` 的原有分支参数选择。两仓 Git 历史、文档标签和绑定的代码提交随项目取得，已经合入的共享项目运行器随文档仓获得。未合入工作态和旧显式模式的本地输入留在原机器。接手机器按项目要求准备本机依赖、工具和数据。
 
-在克隆返回的 `data.directory` 中使用当前平台的 wrapper。`previous_version` / `$PreviousVersion` 取前一台机器成功合入的 `data.version`，`next_version` / `$NextVersion` 由接手者选择。先查看 `version status --inspect` 的原文档和代码绑定，再开版并核对 `version create` 返回的 `data.based_on`。新一轮从 PRD 讨论开始，按[完整调用模板](#完整-powershell-调用模板)完成逐层确认及所需生成回执。若已按下表完成开版，从模板的 PRD 步骤继续。
+在克隆返回的 `data.directory` 中使用当前平台的 wrapper。`previous_version` / `$PreviousVersion` 取前一台机器成功合入的 `data.version`，`next_version` / `$NextVersion` 由接手者选择。先查看 `version status --inspect` 的原文档和代码绑定，再开版并核对 `version create` 返回的 `data.based_on`。新一轮从 PRD 讨论开始，按[完整调用模板](#完整-powershell-调用模板)完成逐层确认及所需生成回执。采用已继承的项目运行器时，通过 `acceptance show` 读取当前图清单，再直接执行本版最终确认。若已按下表完成开版，从模板的 PRD 步骤继续。
 
 | 平台 | 核对已合入版 | 开下一版 |
 | --- | --- | --- |
 | Windows PowerShell | `& .\project-docs\.ait\ait-cli.cmd version status $PreviousVersion --inspect` | `& .\project-docs\.ait\ait-cli.cmd version create $NextVersion` |
 | Linux / macOS | `./project-docs/.ait/ait-cli version status "$previous_version" --inspect` | `./project-docs/.ait/ait-cli version create "$next_version"` |
 
-下面是三平台共用的项目根 `acceptance-plan.json` 示例。先从本版 `acceptance show` 的 `data.layered.required_runs` 核对实际 `id` 和 `test_chunk`，并为全部必需项填写计划。只有项目确实声明了对应运行项并包含示例脚本时，才能原样使用示例。`示例 数据/输入 & 输出.json` 是交给验收脚本的一个字面参数。
+兼容旧显式模式时，可将下面的项目根 `acceptance-plan.json` 示例用于三个平台。先从本版 `acceptance show` 的 `data.layered.required_runs` 核对实际 `id` 和 `test_chunk`，并为全部必需项填写计划。只有项目确实声明了对应运行项并包含示例脚本时，才能原样使用示例。`示例 数据/输入 & 输出.json` 是交给验收脚本的一个字面参数。
 
 ```json
 {
@@ -1375,6 +1378,70 @@ Linux 和 macOS：
 
 核对成功输出中 `data.layered.plan.version` 等于新版本的实际 ID，再通过本机入口执行 `version confirm`。本轮所有必需项实际通过后调用 `version merge`。前一版本的计划及证据仍可用 `version status <前版版本> --inspect` 只读查询，按原运行环境解释。跨机器交接以已完整合入并发布的版本为边界。
 
+### 配置项目运行器并绑定 TEST
+
+在项目根运行 `ait version status --capabilities`，确认 `data.capabilities.graph_test_execution === 1`。先用 `version create` 开版并查看返回的 `graph_schema`。工作版采用 `ait-specgraph/2` 时，使用 `--runner-file` 登记一次项目工具。配置文件正文如下，保存到项目根的 `test-runner.json`。示例需要项目实际安装 Vitest，并提供准备脚本与它消费的输入文件。
+
+~~~json
+{
+  "protocol": "ait-test-runner/1",
+  "file": ["node", "node_modules/vitest/vitest.mjs", "run", "{file}"],
+  "group": ["node", "node_modules/vitest/vitest.mjs", "run", "{file}", "-t", "{groupPattern}"],
+  "list": ["node", "node_modules/vitest/vitest.mjs", "list", "{file}", "--json"],
+  "prepare": {
+    "fixtures": ["node", "scripts/prepare test fixtures.mjs", "示例 数据/输入 & 输出.json"]
+  },
+  "timeoutMs": 120000
+}
+~~~
+
+| 平台 | 从项目根登记共享运行器 |
+| --- | --- |
+| Windows PowerShell | `& .\project-docs\.ait\ait-cli.cmd acceptance set --runner-file .\test-runner.json` |
+| Linux / macOS | `./project-docs/.ait/ait-cli acceptance set --runner-file ./test-runner.json` |
+
+`file`、`group`、`list` 及每个 `prepare` 值都是非空参数数组。首项为本机可解析且不带路径、不含空白、不以 `-` 开头的可执行工具名。命令在项目根直接启动工具，其余元素按原样分别传入，禁止 NUL。相对路径以项目根为准，路径中的空格、Unicode 及 `&` 等字符保留原参数边界。AIT 替换完全等于 `{file}`、`{group}`、`{groupPattern}`、`{runId}` 的整个元素。`{groupPattern}` 将组名转义为按空白边界匹配的正则。`file` 使用 `{file}`，分组使用 `group` 并传 `{file}` 和组名或组模式。`list` 按 `{file}` 列举整个文件的用例，它不接收组名或运行项占位符。组模式须提供 `group` 和 `list`。`prepare` 的名称必须以字母或数字开头，其余字符限字母、数字、下划线及连字符。`timeoutMs` 缺省 600000 毫秒，接受 1..2147483647 的整数，同时用于准备和组枚举。运行项可单独覆盖超时。
+
+`fsd create`、`fsd decompose` 和 `tdd create` 的 apply JSON 仍使用原 `--evolution-file` 和同次讨论的 `--context-token`。在该份规格的 `graph.artifacts.set` 写入 TEST 的实际文件绑定，同时在 `graph.tests.set` 为该 TEST 声明运行项。下例是两次提交各自的 `graph.tests.set` 中的一项。使用项目中真实 TEST、被测职责及已声明的组。将文件 `tests/订单 验收.test.ts` 绑定到模块 TEST，将 `tests/订单 单测.test.ts` 绑定到单测 TEST。
+
+~~~json
+{
+  "test_chunk": "[FSD]-orders:TEST",
+  "kind": "module",
+  "subjects": ["[FSD]-orders:orders"],
+  "child_tests": [],
+  "unit_targets": [],
+  "test_tdd_roots": [],
+  "runs": [
+    { "id": "orders-read", "scenario_chunk": null,
+      "execution": { "select": { "group": "orders-read" }, "prepare": ["fixtures"] } },
+    { "id": "orders-write", "scenario_chunk": null,
+      "execution": { "select": { "group": "orders-write" }, "prepare": ["fixtures"],
+        "after": [{ "test": "[FSD]-orders:TEST", "run": "orders-read" }], "timeoutMs": 90000 } }
+  ]
+}
+~~~
+
+~~~json
+{
+  "test_chunk": "[TDD]-orders:TEST",
+  "kind": "unit",
+  "subjects": ["[TDD]-orders"],
+  "child_tests": [],
+  "unit_targets": [],
+  "test_tdd_roots": [],
+  "runs": [
+    { "id": "orders-unit", "scenario_chunk": null, "execution": { "select": "file" } }
+  ]
+}
+~~~
+
+示例 FSD 首次提交尚无下游 TDD，因而 `unit_targets` 为空。TDD 细化后，单测按实际 `details` 关系纳入所属模块的前置。若更新已有模块，取同版有效图的真实直属单测与直接子模块 TEST。`execution.after` 和 `execution.prepare` 都可省略，缺省为空。显式前置由真实 TEST 与运行 ID 组成，错误归属、自指、重复及成环会拒绝本次写入。AIT 合并自动推导与显式前置。多个运行项等待同名准备时，展开到的命令须一致，准备通过后，各消费者仍按自己的前置和选择实际执行。
+
+本例的 Vitest 文件用两个稳定的 `describe` 名 `orders-read`、`orders-write` 分组，每组须含真实用例。签收时 `list` 可返回 Vitest 的 `[{name,file}, ...]` JSON 列表，或者由项目工具输出 `{"groups":[{"id":"orders-read","cases":["returns existing orders"]}]}` 这种形状的 JSON 对象，包含所有已声明组及其实际非空用例集合。签收验证文件和实际选择，轮次执行前不会为每次确认重新枚举用例。这一步只核对入口。
+
+从 PRD 开始逐层确认，完成实际制品及 TEST 的生成和回执后执行 `ait acceptance show`。在 `data.layered.required_runs` 查看 `id`、`test_chunk`、`file` 和 `execution`，并用同版 `ait specgraph export --version <版本>` 查对应 TEST 的绑定与覆盖。`data.layered.plan` 提供当版组合清单，缺少清单时 `plan` 和 `plan_fingerprint` 均为 `null`，`uncovered_runs` 与 `uncovered_targets` 定位当前还未通过的对象。运行 `ait version confirm <本次开版返回的版本>`，完整通过后用同一 ID 执行 `ait version merge <版本>`。按图执行无需逐版登记计划。命令和出错后的实际查询见 [同轮补验](#同轮补验再次确认与历史结果)。
+
 ### `acceptance run`
 
 ~~~text
@@ -1391,7 +1458,7 @@ ait acceptance run
 | 成功data | `{ran:boolean,passed:boolean,exitCode:number\|null,layered?:AcceptanceStatus}`。完整字段见 [验收结果字段](#验收结果字段)。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
-| 副作用/错误/重试 | 新轮按合法依赖顺序执行完整计划。相同工作版本的同一未完成独立验收轮，产品与测试代码未变时只补跑未通过项及前置解除后可运行的项，保留本轮已经实际通过且仍适用的证据。保存逐 run 结构化结果，新执行的 `log_ref` 为 `null`。命令可能修改文件。缺配置、缺 run、跳过或失败均无法完成新格式验收。 |
+| 副作用/错误/重试 | 新轮按合法依赖顺序执行完整计划。相同工作版本的同一未完成独立验收轮，产品与测试代码未变时只补跑未通过项及前置解除后可运行的项，保留本轮已经实际通过且仍适用的证据。保存逐 run 结构化结果，新执行的 `log_ref` 为 `null`。命令可能修改文件。有共享运行器时，从当版图与项目配置派生清单，按名称准备运行环境。准备失败时，仅其消费者及受其前置影响的运行项受阻。无活动版本报 `NO_ACTIVE_VERSION`，清单缺项报 `ACCEPTANCE_PLAN_REQUIRED`，从 `details.issues` 查看对应运行项或配置。跳过或失败均无法完成新格式验收。 |
 
 首次独立验收、上一轮成功后的主动重验、代码或测试代码变动、新版本，均从完整计划开始。已知失败先查看 `layered.evidence`、`layered.uncovered_runs` 及 `ait acceptance show`。在同一未完成轮内，可在处理失败原因后再次调用 `ait acceptance run`。仅增加失败项的 `timeoutMs` 时，仍适用的其他通过结果可以承接。结果未知时先等待已启动工作结束并查看公开状态。
 
@@ -1410,10 +1477,10 @@ ait acceptance show
 | 结果与执行 | 规约 |
 | --- | --- |
 | Node映射 | `core.acceptance.show()` |
-| 成功data | `{command:string\|null,layered?:AcceptanceStatus}`，含实际计划和逐 run 证据。`layered.required_runs[]` 为 `{id:string,test_chunk:string,scenario_chunk:string\|null,test_tdd_root?:string}`。`/2` 以 `test_chunk` 到同版图查唯一测试文件，省略 `test_tdd_root`；旧图返回真实测试 TDD 根。 |
+| 成功data | `{command:string\|null,layered?:AcceptanceStatus}`，含实际计划和逐 run 证据。`layered.required_runs[]` 为 `{id:string,test_chunk:string,scenario_chunk:string\|null,test_tdd_root?:string}`。`/2` 以 `test_chunk` 到同版图查唯一测试文件，省略 `test_tdd_root`；旧图返回真实测试 TDD 根。图运行模式另按实际来源提供可选 `file:string` 和 `execution:TestRunExecution`，用于查看绑定文件、选择、前置和准备。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
-| 副作用/错误/重试 | 只读。新格式活动版即使尚未配置计划，也提供 `required_runs` 等真实范围。无适用活动版本时 `layered` 可省略。历史证据由 `version status <version> --inspect` 读取，旧控制台文件的可达性不影响查询。 通用输入错误为 `USAGE_ERROR`；来源损坏保留实际 code 和定位；失败先核对公开业务状态与 details，再决定后续调用。 |
+| 副作用/错误/重试 | 只读。图运行模式从当前有效图和共享配置构造清单，缺失的运行项、文件或准备定义可从覆盖缺项定位。显式模式读取已登记计划。命令不会启动 TEST、枚举测试组、执行准备或写入计划。新格式活动版即使尚未配置计划，也提供 `required_runs` 等真实范围。无适用活动版本时 `layered` 可省略。历史证据由 `version status <version> --inspect` 读取，旧控制台文件的可达性不影响查询。 通用输入错误为 `USAGE_ERROR`；来源损坏保留实际 code 和定位；失败先核对公开业务状态与 details，再决定后续调用。 |
 
 ### `push`
 
@@ -1543,8 +1610,9 @@ ait repos show
 | 原来源结果 | pending_origins项含{id,status:"pending-origin",version,source_revision,slice_id,root_id,file,layer,document_sha256,isolation,chunks,artifact,caused_by}；完整字段/UTF-8 range 见本页后文。origin_edges每项含origin_id/version/source_revision/src/dst/rel，不是另一种边。 |
 | Decision | add:{id,action:'add',reason,content,placement:{file,after_chunk:string\|null}}。普通 modify:{id,action:'modify',reason,content,before_hash?,placement?}。提交变化后的完整 chunk。省略 `placement` 时保留原位置。普通修改可省略 `before_hash`，core 以本次令牌绑定的讨论来源核对前态。显式传入时按相同 ID 取 `evolution.required_decisions[].before_hash`。迁移和原来源处置的前态要求见各自命令。 |
 | GraphChanges | nodes:{set:[{id,file,layer,containing_chunk,role}],remove:[]}；add/remove:[{src,dst,rel}]；artifacts:{set:[ArtifactBinding],remove:[]}；tests:{set:[TestBinding],remove:[]}；interfaces:{set:[InterfaceBinding],remove:[]}；uses:{set:[DependencyUse],remove:[]}。所有集合显式提供，无差异用 `[]`。`nodes.remove` 必须为空。 |
-| TestBinding | `{test_chunk,kind,subjects,child_tests,unit_targets,test_tdd_roots,runs}`。`/2` 使用 `test_tdd_roots:[]`，run 为 `{id,scenario_chunk}`；旧图填写真实根 ID 的 `test_tdd_roots` 和各 run 的 `test_tdd_root`。两版 `scenario_chunk` 均允许 `null`。 |
+| TestBinding | `{test_chunk,kind,subjects,child_tests,unit_targets,test_tdd_roots,runs}`。`/2` 使用 `test_tdd_roots:[]`，run 为 `{id,scenario_chunk,execution?}`。启用共享运行器时须为每项提供 `execution`。旧图填写真实根 ID 的 `test_tdd_roots` 和各 run 的 `test_tdd_root`。两版 `scenario_chunk` 均允许 `null`。 |
 | InterfaceBinding | {boundary_chunk,symbol,definition_chunk,implementation_chunk}；DependencyUse:{consumer_chunk,provider_chunk,symbols,boundary_consumer,boundary_provider}。 |
+| ProjectTestRunner | `--runner-file` 的完整 JSON 对象，字段为 `protocol:"ait-test-runner/1"`、`file`、可选 `group`、`list`、`prepare`、`timeoutMs`。默认及组合见 [acceptance set](#acceptance-set)。 |
 | AcceptancePlan | `{protocol:'spec-evolution/1',version,runs:[{id,testChunkId,command?,argv?:string[],after?:string[],timeoutMs?}]}`。`version` 可为 `current` 或实际活动版本。`command` 与 `argv` 互斥，均省略时使用命令位置参数。`after` 缺省 `[]`，`timeoutMs` 缺省 600000 且为 1..2147483647 的整数。`id` 和 `testChunkId` 取当前必需运行项。 |
 | Review | `fsd confirm --review-context` 返回 `{protocol,version,rule_version,request_fingerprint,targets,sources}`。加 `--content-mode model` 使用 `ModelReviewContext`。submission:{protocol:'interface-review/1',mutationId,requestFingerprint,reviewer:{kind,identity},items}。每个item匹配targetChunk/sourceFingerprint，完整 checks/scenarios/anchors 见本页后文。 |
 | Migration | version create的baselineFingerprint来自preflight；每层 apply 的 `migration` 只处置本层分析返回的真实旧 `chunks`、`artifacts` 和 `auxiliary_files`。`migration.chunks` 的动作是 `retain`、`replace`、`retire`，均不可用来移除当前有效节点。 |
@@ -1604,11 +1672,14 @@ type ArtifactBinding = {target_file:string} & (
   | {tdd_root:string;owner_chunk?:never}
   | {owner_chunk:string;tdd_root?:never}
 );
+type TestRunExecution = {
+  select:"file"|{group:string};after?:{test:string;run:string}[];prepare?:string[];timeoutMs?:number
+};
 type TestBinding = {
   test_chunk:string;kind:'unit'|'module';subjects:string[];child_tests:string[];unit_targets:string[]
 } & (
-  | {test_tdd_roots:string[];runs:{id:string;test_tdd_root:string;scenario_chunk:string|null}[]}
-  | {test_tdd_roots:[];runs:{id:string;test_tdd_root?:never;scenario_chunk:string|null}[]}
+  | {test_tdd_roots:string[];runs:{id:string;test_tdd_root:string;scenario_chunk:string|null;execution?:never}[]}
+  | {test_tdd_roots:[];runs:{id:string;test_tdd_root?:never;scenario_chunk:string|null;execution?:TestRunExecution}[]}
 );
 type InterfaceBinding = {boundary_chunk:string;symbol:string;definition_chunk:string;implementation_chunk:string};
 type DependencyUse = {consumer_chunk:string;provider_chunk:string;symbols:string[];boundary_consumer:string;boundary_provider:string};
@@ -1746,6 +1817,10 @@ type ReviewSubmission = {
 type ReviewStatus = {protocol:'interface-review/1';state:'stale'|'missing'|'blocked'|'pending'|'valid';
   request_fingerprint:string;required_targets:string[];valid_targets:string[];
   issues:{code:string;message:string;severity:'block'|'warning';file?:string;chunk?:string;field?:string;line?:number}[]};
+type ProjectTestRunner = {
+  protocol:'ait-test-runner/1';file:string[];group?:string[];list?:string[];
+  prepare?:Record<string,string[]>;timeoutMs?:number
+};
 type AcceptanceRun = {id:string;testChunkId:string;command?:string;argv?:string[];after?:string[];timeoutMs?:number};
 type AcceptancePlan = {protocol:'spec-evolution/1';version:string;runs:AcceptanceRun[]};
 type TestEvidence = {
@@ -1757,7 +1832,7 @@ type TestEvidence = {
 type AcceptanceStatus = {
   protocol:'spec-evolution/1';version:string;plan_fingerprint:string|null;
   required_targets:string[];uncovered_targets:string[];
-  required_runs:{id:string;test_chunk:string;test_tdd_root?:string;scenario_chunk:string|null}[];
+  required_runs:{id:string;test_chunk:string;test_tdd_root?:string;scenario_chunk:string|null;file?:string;execution?:TestRunExecution}[];
   uncovered_runs:string[];plan:AcceptancePlan|null;evidence:TestEvidence[];complete:boolean
 };
 ```
@@ -1768,14 +1843,14 @@ type AcceptanceStatus = {
 
 #### 验收结果字段
 
-`AcceptanceRun.id` 使用 1–128 个字母、数字、下划线或连字符。`id` 和 `testChunkId` 精确匹配 `required_runs`。`command` 与 `argv` 均省略时使用 `acceptance set` 的命令，`after` 缺省 `[]`，`timeoutMs` 缺省 600000 毫秒且为 1..2147483647 的整数。core 根据覆盖绑定自动加入由单元到模块再到父模块的前置关系，消费这些子项的实际通过结果后才启动本模块的独立 run。每个进程对应一个声明的 run，逐项记录实际运行、退出状态及失败或未运行原因。混合模块的 `unit_targets` 与 `child_tests` 共同提供前置，模块自身的 run 在两组实际前置全部通过后才启动。
+旧显式计划的 `AcceptanceRun.id` 使用 1–128 个字母、数字、下划线或连字符。`id` 和 `testChunkId` 精确匹配 `required_runs`。`command` 与 `argv` 均省略时使用 `acceptance set` 的命令，`after` 缺省 `[]`，`timeoutMs` 缺省 600000 毫秒且为 1..2147483647 的整数。core 根据覆盖绑定自动加入由单元到模块再到父模块的前置关系，消费这些子项的实际通过结果后才启动本模块的独立 run。每个进程对应一个声明的 run，逐项记录实际运行、退出状态及失败或未运行原因。混合模块的 `unit_targets` 与 `child_tests` 共同提供前置，模块自身的 run 在两组实际前置全部通过后才启动。
 
 | 字段 | 含义 |
 | --- | --- |
 | `ran` | 本次调用是否实际启动至少一个 TEST 进程。legacy 在没有配置命令时可返回 `ran:false, passed:true, exitCode:null`。 |
 | `passed`、`layered.complete` | 新格式下表示当前轮所有 `required_runs` 都有有效的实际通过。相同未完成轮次的补验可承接本轮此前已有的通过。 |
-| `exitCode` | 完整通过为 0。失败时按计划的稳定顺序取首个失败进程的退出码。没有失败进程码且证据未齐时为 `null`。 |
-| `layered.required_runs`、`layered.uncovered_runs`、`layered.evidence` | 分别是完整必需项、尚未覆盖的项，以及整轮的逐项证据。最终确认的逐项证据以 `run_id` 按计划顺序返回。前置失败或超时使依赖项为 `not_run`，并给出原因。其他就绪分支继续。`not_run`、`skipped` 和 `stale` 无法计入通过。 |
+| `exitCode` | 完整通过为 0。失败时按计划的稳定顺序取首个失败进程的退出码。没有非零进程码时取本次调用按计划顺序的最后一个实际启动项的退出码，未启动为 `null`。 |
+| `layered.required_runs`、`layered.uncovered_runs`、`layered.evidence` | 分别是完整必需项、尚未覆盖的项，以及整轮的逐项证据。最终确认的逐项证据以 `run_id` 按计划顺序返回。前置 TEST 失败、超时或所需准备未通过时，受阻项为 `not_run`，`reason` 记录原因，起止时间和退出码为 `null`。其他就绪分支继续。`not_run`、`skipped` 和 `stale` 无法计入通过。 |
 | `evidence_id`、`started_at`、`finished_at` | 同轮沿用的通过项保留原执行身份及起止时间。新实际启动的项带本次执行证据。按 `run_id` 比较前后身份和启动时间可以识别实际补跑项。 |
 
 `TestEvidence` 保留 run 身份、状态、退出码、信号、原因与起止时间。新执行只保留结构化证据，`log_ref` 固定为 `null`。旧记录可能保留原路径。异地取得双仓后，可用 `ait version status <记录所属版本> --inspect` 读取 `acceptance.evidence`。历史结果以原记录的状态和时间为准，原机器控制台文件是否存在不影响读取。历史记录用于查证当时的运行，当前版本仍按自己的确认轮验收。
@@ -1797,7 +1872,7 @@ type AcceptanceStatus = {
 | 存储图 SpecGraph | `{version:number,updated:string\|null,specs:{uri,title,type,version,chunk_id,file,metadata:Record<string,unknown>}[],edges:{src,dst,rel,weight:number,metadata:Record<string,unknown>}[]}`；除标注 number/null/Record 的字段外均为 string。query 的 ViewEdge 为 `{src,dst,rel,metadata}`，不含 weight。 |
 | GenerationVerification | `{enforcement:"report"\|"block",passed:boolean,findings:object[]}`，逐属主完整字段见 [codegen verify](#codegen-verify)。 |
 | GovernanceFinding | `{code:string,message:string,chunkId?:string,file?:string,targetFile?:string,enforcement:'warn'\|'block'}`；Violation 为 `{code,message,chunkId?,file?,enforcement?}`。 |
-| capabilities | 八个能力 spec_evolution、structured_graph、layered_acceptance、scoped_revert、failure_details、interface_review、publication_details、legacy_migration 均为 1。`chunk_readiness?:1`、`context_references?:1`、`direct_test_artifacts?:1` 分别表示逐目标就绪、引用正文和直接 TEST 文件属主。`model_input?:1` 表示支持模型阅读载体。`package_version` 是实际安装包版本。 |
+| capabilities | 八个能力 spec_evolution、structured_graph、layered_acceptance、scoped_revert、failure_details、interface_review、publication_details、legacy_migration 均为 1。`chunk_readiness?:1`、`context_references?:1`、`direct_test_artifacts?:1` 分别表示逐目标就绪、引用正文和直接 TEST 文件属主。`model_input?:1` 表示支持模型阅读载体。`graph_test_execution?:1` 表示支持项目运行器和按图执行。`package_version` 是实际安装包版本。 |
 | 有效 policy | `{generation_receipts:{enforcement:'report'\|'block'},target_file_existence:{enforcement:'warn'\|'block'},derives_residue:{enforcement:'warn'\|'block'},artifact_scopes:{prefix:string,parent_suffix:string,enforcement:'warn'\|'block',exempt_paths:string[],exempt_test_splits:string[]}[],capabilities?,migration?}`；损坏配置报错，不返回空策略。 |
 | policy.migration | 含适用来源格式、转换目标、基线指纹及阻断原因。完整字段见 [version status](#version-status)。 |
 
@@ -1968,14 +2043,15 @@ $verification.findings | Select-Object owner_chunk_id,tdd_root,target_file,code,
 
 ## 完整 PowerShell 调用模板
 
-这段 PowerShell 7 脚本只通过 CLI 调用 AIT。规划和生成由调用方的人或模型完成；core 不提供模型 API。脚本在取得本次完整上下文、审阅和交付后暂停，待真实草稿或制品完成才继续，不能直接把注释当作已执行。Version、PrdRoot、原始 UserRequest 与项目实际 AcceptanceCommand 由调用方明确提供。所有草稿JSON放在宿主草稿目录，避开project-docs。先完整读取每次公开context，再填写本层完整Proposal文件；fsd-tasks.json/tdd-tasks.json是调用方任务清单，不是AIT元数据或新命令。每个 task 包含 `id`、`proposalFile`，可选 `parent`、`file` 和实际只读补充来源 `includeChunkIds`。子模块使用 `parentSplit` 与 `childRootId`。原来源任务还使用真实 `originId`，Proposal 回传同一身份与 `originResolution`。清单覆盖真实 pending。
+这段 PowerShell 7 脚本只通过 CLI 调用 AIT。规划和生成由调用方的人或模型完成；core 不提供模型 API。脚本在取得本次完整上下文、审阅和交付后暂停，待真实草稿或制品完成才继续，不能直接把注释当作已执行。调用方提供 `Version`、`PrdRoot` 和原始 `UserRequest`。首次配置共享运行器时提供 `RunnerFile`，按图模式的后续版本沿用共享配置并省略该参数。使用旧显式模式时提供项目实际的 `AcceptanceCommand`。所有草稿JSON放在宿主草稿目录，避开project-docs。先完整读取每次公开context，再填写本层完整Proposal文件；fsd-tasks.json/tdd-tasks.json是调用方任务清单，不是AIT元数据或新命令。每个 task 包含 `id`、`proposalFile`，可选 `parent`、`file` 和实际只读补充来源 `includeChunkIds`。子模块使用 `parentSplit` 与 `childRootId`。原来源任务还使用真实 `originId`，Proposal 回传同一身份与 `originResolution`。清单覆盖真实 pending。
 
 ~~~powershell
 param(
     [Parameter(Mandatory)][string]$Version,
     [Parameter(Mandatory)][string]$PrdRoot,
     [Parameter(Mandatory)][string]$UserRequest,
-    [Parameter(Mandatory)][string]$AcceptanceCommand,
+    [string]$AcceptanceCommand,
+    [string]$RunnerFile,
     [string]$DraftRoot='.cli-drafts'
 )
 function Invoke-Ait([string[]]$CliArgs) {
@@ -2012,7 +2088,7 @@ function Get-AitSha256([byte[]]$Bytes) {
     try { return [BitConverter]::ToString($sha256.ComputeHash($Bytes)).Replace('-', '').ToLowerInvariant() }
     finally { $sha256.Dispose() }
 }
-function Read-AitGenerationBundle($Delivery, [string]$TestedFile = '') {
+function Read-AitGenerationBundle($Delivery, [string]$TestedFile = '', $TestCoverage = $null, [bool]$GraphRunner = $false) {
     [byte[]]$raw = [IO.File]::ReadAllBytes($Delivery.bundle_path)
     $sha256 = Get-AitSha256 $raw
     if ($raw.Length -ne $Delivery.bytes -or $sha256 -cne $Delivery.sha256) { throw '交付指针与实际文件字节不符' }
@@ -2036,7 +2112,9 @@ function Read-AitGenerationBundle($Delivery, [string]$TestedFile = '') {
     $refs = @(ConvertFrom-Json -InputObject $referenceJson)
     $parts = @($refs | ForEach-Object { Read-AitTextRef $texts $_ })
     if ($parts.Count -lt 3 -or $parts[0] -cne "# AIT source bundle`n`n") { throw '缺少交付来源头' }
-    $null = ConvertFrom-Json -InputObject $parts[1]
+    $sourceHeader = ConvertFrom-Json -InputObject $parts[1]
+    if ($sourceHeader.fingerprint -isnot [string] -or $sourceHeader.fingerprint -cnotmatch '\A[0-9a-f]{64}\z' -or
+        $sourceHeader.edges -isnot [array]) { throw '来源摘要或图边声明不完整' }
     $i = 2
     while ($i -lt $parts.Count) {
         $source = [regex]::Match($parts[$i], '\A\n## Source (?<id>[0-9a-f]{64})\n(?<json>\{[^\n]*\})\n\n\z')
@@ -2047,6 +2125,37 @@ function Read-AitGenerationBundle($Delivery, [string]$TestedFile = '') {
             $utf8.GetByteCount($parts[$i+1]) -ne $sourceMeta.textBytes -or
             (Get-AitSha256 ($utf8.GetBytes($parts[$i+1]))) -cne $sourceMeta.textSha256) { throw '来源正文与边界不符' }
         $i += 3
+    }
+    $hasTestExecution = $Delivery.artifact_action -cne 'delete' -and $Delivery.owner_kind -cin @('fsd-test', 'tdd-test') -and
+        @($TestCoverage.requiredRuns | Where-Object { $null -ne $_.execution }).Count -gt 0
+    $hasFiles = $false
+    $hasGroups = $false
+    if ($hasTestExecution) {
+        if ($i + 1 -ge $parts.Count -or $parts[$i] -cne "`n`n## Current TEST execution`n`n" -or
+            $parts[$i+1] -cnotmatch '\A\{[^\r\n]*\}\z') { throw '缺少同版图声明的 TEST 执行段' }
+        $execution = ConvertFrom-Json -InputObject $parts[$i+1]
+        $i += 2
+        if ($execution.owner -cne $Delivery.owner_chunk_id -or $execution.owner -cne $TestCoverage.test -or
+            $execution.target_file -cne $Delivery.target_file -or $execution.selections -isnot [array] -or
+            (ConvertTo-Json -Compress -InputObject $execution.childTests) -cne (ConvertTo-Json -Compress -InputObject $TestCoverage.childTests) -or
+            (ConvertTo-Json -Compress -InputObject $execution.unitTargets) -cne (ConvertTo-Json -Compress -InputObject $TestCoverage.unitTargets)) {
+            throw 'TEST 执行段与同版覆盖或目标不符'
+        }
+        $seenRuns = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($selection in $execution.selections) {
+            if ($selection.requiredRuns -isnot [array] -or $selection.requiredRuns.Count -eq 0) { throw 'TEST 选择缺少运行项' }
+            $selector = ConvertTo-Json -Compress -InputObject $selection.select
+            foreach ($run in $selection.requiredRuns) {
+                $declared = @($TestCoverage.requiredRuns | Where-Object { $_.id -ceq $run.id })
+                if ($run.id -isnot [string] -or $declared.Count -ne 1 -or $null -eq $declared[0].execution -or
+                    -not $seenRuns.Add($run.id) -or $run.scenario -cne $declared[0].scenario -or
+                    $selector -cne (ConvertTo-Json -Compress -InputObject $declared[0].execution.select)) {
+                    throw 'TEST 运行身份、场景或文件/组选择与同版图不符'
+                }
+            }
+            if ($selection.select -ceq 'file') { $hasFiles = $true } else { $hasGroups = $true }
+        }
+        if ($seenRuns.Count -ne $TestCoverage.requiredRuns.Count) { throw 'TEST 执行段缺少必需运行项' }
     }
     $kinds = if ($TestedFile) { @('tested', 'target') } else { @('target') }
     foreach ($kind in $kinds) {
@@ -2070,6 +2179,36 @@ function Read-AitGenerationBundle($Delivery, [string]$TestedFile = '') {
         } elseif ($observed.bytes -ne 0 -or $null -ne $observed.sha256) {
             throw '不存在的制品包含字节或摘要'
         }
+    }
+    if ($hasTestExecution -and $GraphRunner) {
+        if ($i -ge $parts.Count) { throw '缺少项目运行器选择段' }
+        $runnerSection = [regex]::Match($parts[$i], '\A\n\n## Current TEST runner selection\n\n(?<json>\{[^\r\n]*\})\n\z')
+        if (-not $runnerSection.Success) { throw '项目运行器选择段边界不符' }
+        $entries = @(
+            if ($hasFiles) { 'file' }
+            if ($hasGroups) { 'group'; 'list' }
+        )
+        $fields = @('protocol', 'timeoutMs') + $entries
+        $runnerDocument = [System.Text.Json.JsonDocument]::Parse($runnerSection.Groups['json'].Value,
+            [System.Text.Json.JsonDocumentOptions]::new())
+        try {
+            $runner = $runnerDocument.RootElement
+            $names = @($runner.EnumerateObject() | ForEach-Object { $_.Name })
+            if ($names.Count -ne $fields.Count -or @($names | Where-Object { $_ -cnotin $fields }).Count) {
+                throw '运行器字段与本 TEST 选择不符'
+            }
+            if ($runner.GetProperty('protocol').GetString() -cne 'ait-test-runner/1' -or
+                $runner.GetProperty('timeoutMs').GetInt32() -lt 1) { throw '运行器协议或超时不符' }
+            foreach ($entry in $entries) {
+                $argv = @(foreach ($argument in $runner.GetProperty($entry).EnumerateArray()) {
+                    if ($argument.ValueKind -ne [System.Text.Json.JsonValueKind]::String) { throw '运行器参数须为字符串' }
+                    $argument.GetString()
+                })
+                if ('{file}' -cnotin $argv) { throw '运行器缺少绑定文件参数' }
+                if ($entry -ceq 'group' -and '{group}' -cnotin $argv -and '{groupPattern}' -cnotin $argv) { throw '运行器缺少组参数' }
+            }
+        } finally { $runnerDocument.Dispose() }
+        $i++
     }
     if ($i -ne $parts.Count) { throw '交付末尾有无法匹配的正文段' }
     if ($Delivery.artifact_action -ceq 'delete' -and
@@ -2144,6 +2283,7 @@ function Confirm-Current([string]$Version) {
     }
     return $result
 }
+if ($RunnerFile -and $AcceptanceCommand) { throw '请只选择共享运行器或旧显式命令' }
 New-Item -ItemType Directory -Force -Path $DraftRoot | Out-Null
 $null=Invoke-Ait @('init')
 $policy=Invoke-Ait @('version','status','--capabilities')
@@ -2156,6 +2296,12 @@ $capabilityValues=@(
 if ($null -eq $policy.capabilities -or @($capabilityValues | Where-Object { $_ -ne 1 }).Count) { throw '安装包缺少所需公开能力' }
 if ($policy.capabilities.context_references -ne 1) { throw '交付示例需要正文引用能力' }
 $opened=Invoke-Ait @('version','create',$Version)
+if (-not $AcceptanceCommand) {
+    if ($policy.capabilities.graph_test_execution -ne 1 -or $opened.graph_schema -cne 'ait-specgraph/2') {
+        throw '项目运行器需要支持按图执行并采用 /2 的活动版本'
+    }
+    if ($RunnerFile) { $null=Invoke-Ait @('acceptance','set','--runner-file',$RunnerFile) }
+}
 $openingGraph=Invoke-Ait @('specgraph','export','--version',$opened.version,'--include-pending-origins')
 Write-JsonUtf8 $openingGraph (Join-Path $DraftRoot 'opening-graph.json')
 $prd=Apply-Spec @('prd','create',$PrdRoot) (Join-Path $DraftRoot 'prd-apply.json') $true
@@ -2204,6 +2350,7 @@ foreach ($task in $deliveryTasks) {
     if ($reportedId -cne $task.id -or $delivery.version -cne $Version -or
         ($delivery.artifact_action -ceq 'delete') -ne $deleting) { throw '交付属主、版本或动作不符' }
     $testedFile = ''
+    $testCoverage = $null
     if (-not $deleting) {
         $selected = @($artifactOwners | Where-Object { $_.chunk_id -ceq $task.id })
         if ($selected.Count -ne 1 -or $selected[0].metadata.artifact_binding.target -cne $delivery.target_file) {
@@ -2217,8 +2364,9 @@ foreach ($task in $deliveryTasks) {
             }
         }
         $testedFile = Get-AitTestedFile $delivery $generationGraph.specs $boundOwner
+        $testCoverage = $boundOwner.metadata.test_coverage
     }
-    $bundle = Read-AitGenerationBundle $delivery $testedFile
+    $bundle = Read-AitGenerationBundle $delivery $testedFile $testCoverage (-not $AcceptanceCommand)
     Write-Host $bundle
     # 完整正文必须进入本次人/模型上下文；只生成/删除 delivery.target_file。
     # 此阶段不运行 npm/Vitest/构建/临时测试；所有 TEST 随后由 AIT acceptance 执行。
@@ -2235,17 +2383,24 @@ if (-not $verified.passed -or $verified.findings.Count -ne 0) { throw '回执未
 $requirements=Invoke-Ait @('acceptance','show')
 if ($null -eq $requirements.layered) { throw '缺少完整分层 TEST/run 范围' }
 Write-JsonUtf8 $requirements (Join-Path $DraftRoot 'acceptance-requirements.json')
-$null=Read-Host '按真实 required_runs 为单元及各模块计划独立 run，模块只验自身对外能力，填写 acceptance-plan.json 后按 Enter'
-$null=Invoke-Ait @('acceptance','set',$AcceptanceCommand,'--plan-file',(Join-Path $DraftRoot 'acceptance-plan.json'))
-$tested=Invoke-Ait @('acceptance','run')
-if (-not $tested.ran -or -not $tested.passed -or $tested.exitCode -ne 0 -or
-    $tested.layered.complete -ne $true) { throw '单元、模块及根模块验收未完整通过' }
+if ($AcceptanceCommand) {
+    $null=Read-Host '旧显式模式按真实 required_runs 填写 acceptance-plan.json 后按 Enter'
+    $null=Invoke-Ait @('acceptance','set',$AcceptanceCommand,'--plan-file',(Join-Path $DraftRoot 'acceptance-plan.json'))
+    $tested=Invoke-Ait @('acceptance','run')
+    if (-not $tested.ran -or -not $tested.passed -or $tested.exitCode -ne 0 -or
+        $tested.layered.complete -ne $true) { throw '单元、模块及根模块验收未完整通过' }
+} elseif ($null -eq $requirements.layered.plan) {
+    $requirements.layered.required_runs |
+        Where-Object { $_.id -cin $requirements.layered.uncovered_runs } |
+        Select-Object id,test_chunk,file,execution | Write-Host
+    throw '当前图的运行入口或项目准备未齐，查看真实覆盖缺项'
+}
 $confirmed=Confirm-Current $Version
 $merged=Invoke-Ait @('version','merge',$Version)
 $merged
 ~~~
 
-第一轮用新版本新增实际设计，按普通 TDD 根、FSD TEST 和 TDD TEST 分别绑定制品。旧图沿用原普通或测试 TDD 的根。第二轮同样从 `version create` 和完整 PRD analyze 开始，沿用唯一现行 PRD 根。可用 `ait baseline-summary --scope prd --format json` 取得已有根 ID。后续只提交实际 `modify` 与必要 `add`，未改文件可以用空差异承接真实影响。`context_token`、`revision`、`generation_token` 和预览 `fingerprint` 均取自对应公开响应。普通修改可省略 `before_hash`。显式填写时使用本次讨论返回的真实值。审阅 submission 的 `mutationId` 是普通审阅记录 ID。
+采用项目运行器的第一轮在开版后使用 `RunnerFile`，按[配置项目运行器并绑定 TEST](#配置项目运行器并绑定-test)的整文件和分组示例提交运行定义。回执核验后，`acceptance show` 取得当版清单，随后直接进入首轮最终确认。`AcceptanceCommand` 分支保留旧显式流程。第一轮用新版本新增实际设计，按普通 TDD 根、FSD TEST 和 TDD TEST 分别绑定制品。旧图沿用原普通或测试 TDD 的根。第二轮同样从 `version create` 和完整 PRD analyze 开始，沿用唯一现行 PRD 根。可用 `ait baseline-summary --scope prd --format json` 取得已有根 ID。后续只提交实际 `modify` 与必要 `add`，未改文件可以用空差异承接真实影响。`context_token`、`revision`、`generation_token` 和预览 `fingerprint` 均取自对应公开响应。普通修改可省略 `before_hash`。显式填写时使用本次讨论返回的真实值。审阅 submission 的 `mutationId` 是普通审阅记录 ID。
 
 开版后的 `opening-graph.json` 来自该工作版的完整有效图，可用其中的 URI 端点定位继承模块和 TDD。`Review-CurrentPending` 重新取得当前有效文件的实际同层待办。遇到阻塞项时，按 [fsd create](#fsd-create) 的逐目标示例先受理提供方，再为剩余目标取得新讨论。调用方须依据刚返回的`current-context.json`生成新的对应`*-pending-*-apply.json`，依据最新来源提交实际修改或空差异。原来源由 task 中的真实 `originId` 单独处理，仍有本层待办时先完成其分析和处置。
 
@@ -2378,7 +2533,7 @@ $moduleDelivery=Invoke-Ait @('codegen','prepare',$moduleTest.chunk_id,'--version
 if ($moduleDelivery.version -cne $Version -or $moduleDelivery.owner_kind -cne 'fsd-test' -or
     $moduleDelivery.owner_chunk_id -cne $moduleTest.chunk_id -or $moduleDelivery.owner_file -cne $moduleTest.file -or
     $moduleDelivery.target_file -cne $moduleTest.metadata.artifact_binding.target) { throw '模块验收交付与同版图不符' }
-Write-Host (Read-AitGenerationBundle $moduleDelivery)
+Write-Host (Read-AitGenerationBundle $moduleDelivery '' $moduleTest.metadata.test_coverage (-not $AcceptanceCommand))
 $null=Read-Host "完整读取正文并完成唯一制品 $($moduleDelivery.target_file) 后按 Enter"
 Invoke-Ait @('codegen','receipt','--generation-token',$moduleDelivery.generation_token)
 ```
@@ -2387,7 +2542,7 @@ Invoke-Ait @('codegen','receipt','--generation-token',$moduleDelivery.generation
 
 ## 同轮补验、再次确认与历史结果
 
-下面用独立验收观察一次真实的同轮补验。用它替换上方模板中的单次 `acceptance run` 检查。示例从实际业务失败继续，适用于同一工作版本且产品和测试代码字节未变的情况，例如某个进程超时且只需要增加该项的 `timeoutMs`。如果修复了代码，下一次调用会执行全套。完成补验后再执行首次 `Confirm-Current $Version`，该确认另起全量轮。
+下面用独立验收观察真实的同轮补验。可用它替换模板旧显式模式的单次 `acceptance run`，或在已有有效当前图清单时单独运行。示例从实际业务失败继续，适用于同一工作版本且产品和测试代码字节未变的情况，例如某个进程超时且只需要增加该项的 `timeoutMs`。如果修复了代码，下一次调用会执行全套。完成补验后再执行首次 `Confirm-Current $Version`，该确认另起全量轮。
 
 ```powershell
 $firstRun=Invoke-Ait @('acceptance','run')
@@ -2414,7 +2569,7 @@ if (-not $tested.ran -or -not $tested.passed -or $tested.exitCode -ne 0 -or
 
 `started_in_retry` 是脚本根据结构化证据计算的显示列。首次尝试的通过项沿用原证据 ID 和时间。失败项和前置完成后实际运行的后继有新证据。整轮通过时，`layered.evidence` 仍覆盖所有必需项。最终确认的同轮补验使用相同的判断。若 `version confirm` 返回已知的 `ACCEPTANCE_FAILED`，查阅 `version status <version> --inspect` 的 `acceptance.evidence` 保存本轮失败状态，处理真实原因，再调用 `version confirm <version>`，对照成功结果的 `acceptance.layered.evidence`。
 
-对于最终确认，可在真实计划中观察两个独立 run 汇合到一个后继。对应后继的 `after` 使用计划中实际存在的两个前置 run ID。物理核上限允许时，两个就绪项可同时开始。一个前置失败或超时时，另一个及其他独立分支可继续，汇合项报告 `not_run` 及原因。以下片段替换模板中的单次 `Confirm-Current`，读取实际失败和补验结果。
+对于最终确认，可在真实计划中观察两个独立 run 汇合到一个后继。图模式下，后继的 `execution.after` 分别提交两个真实的 `{test,run}` 对象。读回的 `plan.runs[].after` 是合并后的前置 run ID，旧显式模式直接在 `plan` 中填该数组。物理核上限允许时，两个就绪项可同时开始。一个前置失败或超时时，另一个及其他独立分支可继续，汇合项报告 `not_run` 及原因。以下片段替换模板中的单次 `Confirm-Current`，读取实际失败和补验结果。重试可以从另一进程在同一项目根进行，使用原实际版本号。
 
 ```powershell
 $firstConfirm=(& ait version confirm $Version) | ConvertFrom-Json
@@ -2433,7 +2588,7 @@ if ($firstConfirm.ok) {
 }
 ```
 
-比较计划 `runs[].id` 与结果 `evidence[].run_id` 可核对返回顺序。代码未变且证据仍适用的同轮重验保留通过项的原身份与起止时间，补齐失败项和前置通过后实际启动的汇合项。代码发生变化时，这次确认开始全量新轮。
+比较计划 `runs[].id` 与结果 `evidence[].run_id` 可核对返回顺序。缺环境、准备未通过或被阻断的运行项读取 `reason`；未启动项的 `started_at`、`finished_at` 与 `exit_code` 为 `null`。代码未变且证据仍适用的同轮重验保留通过项的原身份与起止时间，补齐失败项和前置通过后实际启动的汇合项。代码发生变化时，这次确认开始全量新轮。
 
 若要观察相同版本的两次执行，在上方模板合入前用以下两次明确调用替换单次确认。两次成功的确认分别有各自整轮所有必需 run 的证据，`run_id` 对应同一个计划声明，`evidence_id` 及起止时间来自各次实际执行。首次最终确认已经通过时，新的确认仍从全套 TEST 开始。若新的验收失败，须处理该次失败并取得有效确认后再合入。
 
@@ -2562,6 +2717,9 @@ $reverted=Invoke-Ait @('version','revert',$preview.version,'--confirm',
 | 无活动版本时执行 `ait codegen prepare <真实属主>` 或以同项目先前真实令牌调用 `ait codegen receipt --generation-token <token>` | `NO_ACTIVE_VERSION`，CLI 退出 1。 |
 | 唯一活动版本尚未取得有效 TDD 确认时执行上述两种调用 | `TDD_NOT_CONFIRMED`，CLI 退出 1。 |
 | 存在唯一活动版本时执行 `ait codegen prepare <真实属主> --version baseline` | `PHASE_NOT_OPEN`，CLI 退出 1。 |
+| `ait acceptance set "node --test" --runner-file test-runner.json`，或 `ait acceptance set --runner-file test-runner.json --plan-file acceptance-plan.json` | `USAGE_ERROR`，两种输入分支互斥，未写入配置。 |
+| `ait acceptance set --runner-file test-runner.json --runner-file second.json` | `USAGE_ERROR`，重复运行器选项在读取和写入前拒绝。 |
+| `ait version confirm <活动版本>` 所需的运行入口或准备定义缺失 | `ACCEPTANCE_PLAN_REQUIRED`，CLI 退出 1。结合 `details.issues` 与 `ait acceptance show` 定位。 |
 | JSON 未知字段、null 冒充必填字符串、无效 origin/source/hash/token | 形状错误为 `USAGE_ERROR`；真实来源、图或过期问题返回相应领域 code，不能吞错后降级。 |
 
 ## 效果、短标签与失败处理

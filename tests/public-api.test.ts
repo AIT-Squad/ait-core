@@ -1494,7 +1494,7 @@ const runs=inspection.acceptance.required_runs.map(run=>{
   const command=process.platform==='win32'?'set "'+setting+'"&& '+invocation:setting+' '+invocation;
   return {id:run.id,testChunkId:run.test_chunk,command,timeoutMs:20000,after:run.id==='unit_new_api'?['quality_new_api']:[]};
 });
-value(await core.acceptance.set({command:'node --test',plan:{protocol:'spec-evolution/1',version,runs}}));
+const registeredPlan=value(await core.acceptance.set({command:'node --test',plan:{protocol:'spec-evolution/1',version,runs}})).layered.plan;
 if(process.platform==='win32'){const saved=JSON.parse(fs.readFileSync(path.join('project-docs','.meta','acceptance',version,'plan.local.json'),'utf8'));assert.equal(saved.plan.runs.length,runs.length);for(const run of saved.plan.runs){assert.equal(path.win32.isAbsolute(run.command.executable),true);assert.equal(run.command.executable.toLowerCase(),path.win32.normalize(expectedWindowsShell).toLowerCase());assert.deepEqual(run.command.args,['/d','/s','/c',runs.find(item=>item.id===run.id).command]);assert.equal(fs.statSync(run.command.executable).isFile(),true);}}
 const requiredIds=[...expectedRuns.keys()];
 const observedEvidenceIds=new Set();
@@ -1567,6 +1567,8 @@ const merged=value(await core.version.merge({version}));assert.equal(merged.vers
 const history=value(await core.version.list());assert.equal(history.versions.length,1);assert.equal(history.versions[0].merged,true);assert.equal(value(await core.session.get()).active_version,null);
 assert.equal(value(await core.version.status({version})).graph_schema,'ait-specgraph/1');
 const historical=value(await core.version.inspect({version})).acceptance;
+assert.equal(historical.plan.version,version);
+assert.deepEqual(historical.plan,registeredPlan);
 assert.deepEqual(historical.evidence,retried.acceptance.layered.evidence);
 assert.equal(historical.complete,true);assert.deepEqual(historical.uncovered_runs,[]);
 assert.equal(countRuns()-before,2);
@@ -1578,6 +1580,7 @@ try{
   process.chdir(relocated);
   const remoteHistory=value(await createCoreApi().version.inspect({version})).acceptance;
   const remoteCli=value(await dispatch(['version','status',version,'--inspect'])).acceptance;
+  assert.deepEqual(remoteHistory.plan,historical.plan);assert.deepEqual(remoteCli.plan,historical.plan);
   assert.deepEqual(remoteHistory.evidence,historical.evidence);assert.deepEqual(remoteCli.evidence,historical.evidence);
   assert.deepEqual(remoteHistory.required_runs,historical.required_runs);assert.equal(remoteHistory.complete,true);assert.equal(remoteCli.complete,true);
 }finally{process.chdir(home);}
@@ -1665,7 +1668,9 @@ const testCarrier=JSON.parse(testBundle);
 assert.equal(testCarrier.mode,'generation-content-references');
 assert.ok(testCarrier.content_refs.map(referenceReader(testCarrier.texts)).join('').includes(originalTest.toString('utf8')));
 value(await core.generation.registerReceipt({generationToken:inheritedTest.generation_token}));
-value(await core.acceptance.set({command:'node --test',plan:{protocol:'spec-evolution/1',version:next,runs}}));
+const nextPlan=value(await core.acceptance.set({command:'node --test',plan:{protocol:'spec-evolution/1',version:next,runs}})).layered.plan;
+assert.equal(nextPlan.version,next);
+assert.deepEqual(value(await core.version.inspect({version})).acceptance.plan,registeredPlan);
 const beforeNext=countRuns();
 const confirmedNext=value(await dispatch(['version','confirm',next]));
 assert.equal(confirmedNext.passed,true);
@@ -1676,7 +1681,7 @@ process.stdout.write(JSON.stringify({profile:'spec-evolution/1',merged:true,arti
     expect(actual).toEqual({ profile: "spec-evolution/1", merged: true, artifacts: 2, requiredRuns: 3 });
   }, 510_000);
 
-  it("uses a CLI delivery in the public Node API and independently executes the /2 layer tests", async () => {
+  it("confirms the first /2 version from declared TEST runs and registers CLI deliveries through the public Node API", async () => {
     const cwd = directory();
     const carriers = directory();
     const graph = trackedApiGraph();
@@ -1730,12 +1735,17 @@ const snapshot = () => {
   visit('.');
   return rows;
 };
+const moduleRun = 'owned_module', childRun = 'owned_child', unitRun = 'owned_unit';
+const childGroup = 'child greeting';
 const moduleCoverage = { test_chunk: moduleTest, kind: 'module', subjects: [implementation],
-  child_tests: [], unit_targets: [], test_tdd_roots: [], runs: [{ id: 'owned_module', scenario_chunk: null }] };
+  child_tests: [], unit_targets: [], test_tdd_roots: [],
+  runs: [{ id: moduleRun, scenario_chunk: null, execution: { select: 'file' } }] };
 const childCoverage = { test_chunk: childTest, kind: 'module', subjects: [leaf],
-  child_tests: [], unit_targets: [], test_tdd_roots: [], runs: [{ id: 'owned_child', scenario_chunk: null }] };
+  child_tests: [], unit_targets: [], test_tdd_roots: [],
+  runs: [{ id: childRun, scenario_chunk: null, execution: { select: { group: childGroup } } }] };
 const unitCoverage = { test_chunk: unitTest, kind: 'unit', subjects: [tdd],
-  child_tests: [], unit_targets: [], test_tdd_roots: [], runs: [{ id: 'owned_unit', scenario_chunk: null }] };
+  child_tests: [], unit_targets: [], test_tdd_roots: [],
+  runs: [{ id: unitRun, scenario_chunk: null, execution: { select: 'file' } }] };
 const binding = (owner_chunk, target_file) => ({ owner_chunk, target_file });
 async function assertPreparationBlocked() {
   const before = snapshot(), carrierEntries = fs.readdirSync(carrierRoot).sort();
@@ -1799,11 +1809,24 @@ async function apply(layer, id, parent, chunks, edges, artifacts = [], tests = [
   assert.deepEqual([...written.chunks].sort(), [...expectedChanged].sort());
 }
 value(await core.project.init({ name: 'owned_files' }));
-assert.equal(value(await core.governance.getPolicy()).capabilities.direct_test_artifacts, 1);
+const { capabilities } = value(await core.governance.getPolicy());
+assert.equal(capabilities.direct_test_artifacts, 1);
+assert.equal(capabilities.graph_test_execution, 1);
 for (const key of ['TMP', 'TEMP', 'TMPDIR']) process.env[key] = carrierRoot;
 assert.equal(value(await core.session.get()).active_version, null);
-assert.equal(value(await core.version.create({ version })).graph_schema, 'ait-specgraph/2');
+const opened = value(await core.version.create({ version }));
+assert.equal(opened.graph_schema, 'ait-specgraph/2');
+assert.equal(opened.based_on, null);
 assert.equal(value(await core.session.get()).active_version, version);
+const runnerFile = path.join(carrierRoot, 'runner.json');
+fs.writeFileSync(runnerFile, JSON.stringify({
+  protocol: 'ait-test-runner/1',
+  file: ['node', '--test', '{file}'],
+  group: ['node', '--test', '--test-name-pattern', '{groupPattern}', '{file}'],
+  list: ['node', '{file}', '--list-groups'],
+  timeoutMs: 20_000,
+}));
+value(cli(['acceptance', 'set', '--runner-file', runnerFile]));
 await apply('prd', prd, null, [
   [prd, 'root', '独立制品交付', '交付一份实现和两份独立测试。'],
   [requirement, 'responsibility', '核验三类交付', '**用户故事:** 作为开发者，我希望分别核验实现和测试，以便确定每份文件的属主。\n#### 验收标准\n1. WHEN 登记实际制品 THEN 系统 SHALL 返回所选文件的唯一属主。'],
@@ -1885,18 +1908,34 @@ const runTrace = path.join(carrierRoot, 'acceptance-runs.txt');
 const failureControl = path.join(carrierRoot, 'fail-run.txt');
 const observedRuns = () => fs.existsSync(runTrace) ? fs.readFileSync(runTrace, 'utf8').trimEnd().split('\n') : [];
 const script = (id, api, assertion) => [
-  'import test from "node:test";',
+  'import test, { describe } from "node:test";',
   'import assert from "node:assert/strict";',
   'import fs from "node:fs";',
   'import { ' + api + ' } from "../src/owned_files.mjs";',
-  'test(' + JSON.stringify(id) + ', () => {',
-  '  fs.appendFileSync(' + JSON.stringify(runTrace) + ', ' + JSON.stringify(id + '\n') + ');',
+  'const trace = ' + JSON.stringify(runTrace) + ';',
+  'const caseName = ' + JSON.stringify(id) + ';',
+  'const run = () => test(caseName, () => {',
+  '  fs.appendFileSync(trace, caseName + "\\n");',
   '  ' + assertion,
   '  const control = ' + JSON.stringify(failureControl) + ';',
-  '  if (fs.existsSync(control)) assert.notEqual(fs.readFileSync(control, "utf8"), ' + JSON.stringify(id) + ');',
+  '  if (fs.existsSync(control)) assert.notEqual(fs.readFileSync(control, "utf8"), caseName);',
   '});',
+  ...(id === childRun ? [
+    'const group = ' + JSON.stringify(childGroup) + ';',
+    'const otherGroup = "other greetings", otherCase = "another child scenario";',
+    'if (process.argv[2] === "--list-groups") {',
+    '  process.stdout.write(JSON.stringify({ groups: [',
+    '    { id: group, cases: [caseName] }, { id: otherGroup, cases: [otherCase] },',
+    '  ] }));',
+    '} else {',
+    '  describe(group, run);',
+    '  describe(otherGroup, () => test(otherCase, () => {',
+    '    fs.appendFileSync(trace, "unselected_child\\n");',
+    '    assert.equal(childGreeting(), "雪 🧪");',
+    '  }));',
+    '}',
+  ] : ['run();']),
 ].join('\n') + '\n';
-const moduleRun = 'owned_module', childRun = 'owned_child', unitRun = 'owned_unit';
 const implementationCode = [
   'export const greeting = "雪 🧪";',
   'export function childGreeting(...args) {',
@@ -1980,16 +2019,19 @@ const verification = value(cli(['codegen', 'verify', '--version', version]));
 assert.equal(verification.passed, true);
 assert.deepEqual(verification.findings, []);
 
-const required = value(await core.version.inspect({ version })).acceptance.required_runs;
+const planned = value(await core.acceptance.show()).layered;
 const runs = [
-  [moduleRun, moduleTest, moduleTarget], [childRun, childTest, childTarget], [unitRun, unitTest, unitTarget],
+  [moduleRun, moduleTest, moduleTarget, 'file'],
+  [childRun, childTest, childTarget, { group: childGroup }],
+  [unitRun, unitTest, unitTarget, 'file'],
 ];
-assert.deepEqual(required.map(run => [run.id, run.test_chunk]).sort(), runs.map(([id, test]) => [id, test]).sort());
-for (const run of required) assert.equal(Object.hasOwn(run, 'test_tdd_root'), false);
-value(await core.acceptance.set({ command: 'node --test', plan: {
-  protocol: 'spec-evolution/1', version,
-  runs: runs.map(([id, testChunkId, file]) => ({ id, testChunkId, command: '"' + process.execPath + '" --test "' + file + '"', timeoutMs: 20_000 })),
-} }));
+assert.deepEqual(planned.required_runs.map(run => [run.id, run.test_chunk, run.file, run.execution.select]).sort(), runs.sort());
+for (const run of planned.required_runs) assert.equal(Object.hasOwn(run, 'test_tdd_root'), false);
+assert.equal(planned.plan.version, version);
+assert.deepEqual(planned.evidence, []);
+assert.deepEqual(observedRuns(), []);
+const explicitPlanPath = path.join('project-docs', '.meta', 'acceptance', version, 'plan.local.json');
+assert.equal(fs.existsSync(explicitPlanPath), false);
 const evidenceByRun = outcome => {
   assert.equal(outcome.ran, true);
   assert.equal(outcome.layered.version, version);
@@ -2004,43 +2046,16 @@ function assertExecuted(evidence, status, exitCode) {
   assert.equal(evidence.exit_code, exitCode);
   assert.ok(evidence.started_at && evidence.finished_at);
 }
-fs.writeFileSync(failureControl, childRun);
-const childFailure = value(await core.acceptance.run());
-assert.equal(childFailure.passed, false);
-assert.deepEqual(observedRuns(), [unitRun, childRun]);
-const childEvidence = evidenceByRun(childFailure);
-assertExecuted(childEvidence.get(unitRun), 'passed', 0);
-assertExecuted(childEvidence.get(childRun), 'failed', 1);
-const blocked = childEvidence.get(moduleRun);
-assert.equal(blocked.status, 'not_run');
-assert.deepEqual([blocked.started_at, blocked.finished_at, blocked.exit_code], [null, null, null]);
-assert.ok(blocked.reason);
-const blockedInspection = value(await core.version.inspect({ version }));
-assert.equal(blockedInspection.acceptance.complete, false);
-assert.ok(blockedInspection.acceptance.evidence.some(item => item.evidence_id === blocked.evidence_id && item.status === 'not_run'));
-
-fs.writeFileSync(failureControl, moduleRun);
-let runCount = observedRuns().length;
-const moduleFailure = value(cli(['acceptance', 'run']));
-assert.equal(moduleFailure.passed, false);
-assert.deepEqual(observedRuns().slice(runCount), [childRun, moduleRun]);
-const parentEvidence = evidenceByRun(moduleFailure);
-assert.deepEqual(parentEvidence.get(unitRun), childEvidence.get(unitRun));
-assertExecuted(parentEvidence.get(childRun), 'passed', 0);
-const failed = parentEvidence.get(moduleRun);
-assertExecuted(failed, 'failed', 1);
-assert.notEqual(failed.evidence_id, blocked.evidence_id);
-const inspectedFailure = value(cli(['version', 'status', version, '--inspect']));
-assert.deepEqual(inspectedFailure, value(await core.version.inspect({ version })));
-assert.ok(inspectedFailure.acceptance.evidence.some(item => item.evidence_id === failed.evidence_id && item.status === 'failed'));
-
-fs.unlinkSync(failureControl);
-runCount = observedRuns().length;
 const confirmed = value(await core.version.confirm({ version }));
 assert.equal(confirmed.version, version);
 assert.equal(confirmed.passed, true);
-assert.deepEqual(observedRuns().slice(runCount), [unitRun, childRun, moduleRun]);
-for (const item of evidenceByRun(confirmed.acceptance).values()) assertExecuted(item, 'passed', 0);
+assert.equal(confirmed.acceptance.exitCode, 0);
+assert.equal(confirmed.acceptance.layered.complete, true);
+assert.deepEqual(observedRuns(), [unitRun, childRun, moduleRun]);
+const confirmedEvidence = evidenceByRun(confirmed.acceptance);
+for (const item of confirmedEvidence.values()) assertExecuted(item, 'passed', 0);
+assert.equal(new Set([...confirmedEvidence.values()].map(item => item.evidence_id)).size, runs.length);
+assert.equal(fs.existsSync(explicitPlanPath), false);
 assert.equal(value(await core.version.inspect({ version })).confirmation.state, 'valid');
 const beforeRollback = snapshot();
 const rollback = { kind: 'artifacts', ownerChunkIds: [moduleTest] };
@@ -2062,6 +2077,39 @@ const replacement = value(await core.delivery.prepare({ version, ownerChunkId: m
 assert.equal(replacement.target_file, moduleTarget);
 fs.writeFileSync(moduleTarget, cases.find(([id]) => id === moduleTest)[4]);
 value(await core.generation.registerReceipt({ generationToken: replacement.generation_token }));
+
+fs.writeFileSync(failureControl, childRun);
+let runCount = observedRuns().length;
+const childFailure = value(await core.acceptance.run());
+assert.equal(childFailure.passed, false);
+assert.deepEqual(observedRuns().slice(runCount), [unitRun, childRun]);
+const childEvidence = evidenceByRun(childFailure);
+assertExecuted(childEvidence.get(unitRun), 'passed', 0);
+assertExecuted(childEvidence.get(childRun), 'failed', 1);
+const blocked = childEvidence.get(moduleRun);
+assert.equal(blocked.status, 'not_run');
+assert.deepEqual([blocked.started_at, blocked.finished_at, blocked.exit_code], [null, null, null]);
+assert.ok(blocked.reason);
+const blockedInspection = value(await core.version.inspect({ version }));
+assert.equal(blockedInspection.acceptance.complete, false);
+assert.ok(blockedInspection.acceptance.evidence.some(item => item.evidence_id === blocked.evidence_id && item.status === 'not_run'));
+
+fs.writeFileSync(failureControl, moduleRun);
+runCount = observedRuns().length;
+const moduleFailure = value(cli(['acceptance', 'run']));
+assert.equal(moduleFailure.passed, false);
+assert.deepEqual(observedRuns().slice(runCount), [childRun, moduleRun]);
+const parentEvidence = evidenceByRun(moduleFailure);
+assert.deepEqual(parentEvidence.get(unitRun), childEvidence.get(unitRun));
+assertExecuted(parentEvidence.get(childRun), 'passed', 0);
+const failed = parentEvidence.get(moduleRun);
+assertExecuted(failed, 'failed', 1);
+assert.notEqual(failed.evidence_id, blocked.evidence_id);
+const inspectedFailure = value(cli(['version', 'status', version, '--inspect']));
+assert.deepEqual(inspectedFailure, value(await core.version.inspect({ version })));
+assert.ok(inspectedFailure.acceptance.evidence.some(item => item.evidence_id === failed.evidence_id && item.status === 'failed'));
+
+fs.unlinkSync(failureControl);
 runCount = observedRuns().length;
 const reconfirmed = value(await core.version.confirm({ version }));
 assert.equal(reconfirmed.passed, true);
@@ -2071,6 +2119,7 @@ runCount = observedRuns().length;
 assert.equal(value(await core.version.merge({ version })).version, version);
 assert.equal(value(await core.session.get()).active_version, null);
 assert.deepEqual(observedRuns().slice(runCount), []);
+assert.equal(fs.existsSync(explicitPlanPath), false);
 
 const beforeHistory = snapshot();
 const historical = value(await core.version.status({ version }));

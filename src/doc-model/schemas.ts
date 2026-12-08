@@ -813,6 +813,13 @@ export namespace Specs {
     target: Protocol.ProjectPath;
   }
 
+  export interface TestRunExecution {
+    select: "file" | { group: string };
+    after?: { test: Protocol.ChunkId; run: string }[] | undefined;
+    prepare?: string[] | undefined;
+    timeoutMs?: number | undefined;
+  }
+
   export interface TestCoverage {
     test: Protocol.ChunkId;
     kind: "unit" | "module";
@@ -824,6 +831,7 @@ export namespace Specs {
       id: string;
       testTdd?: Protocol.SpecFile | undefined;
       scenario: Protocol.ChunkId | null;
+      execution?: TestRunExecution | undefined;
     }[];
   }
 
@@ -1584,8 +1592,13 @@ const specsConfiguredPolicyRaw = z
     targetFileExistence: z.enum(["warn", "block"]),
     derivesResidue: z.enum(["warn", "block"]),
     artifactScopes: z.array(specsConfiguredArtifactScopeRaw),
+    graphTestExecution: z.literal(true).optional(),
   })
-  .strict();
+  .strict()
+  .refine((policy) => !Object.hasOwn(policy, "graphTestExecution") || policy.graphTestExecution === true, {
+    path: ["graphTestExecution"],
+    message: "graphTestExecution must be omitted or true",
+  });
 
 const specsPathScopeRaw = z
   .object({
@@ -1732,13 +1745,46 @@ const specsArtifactBindingRaw = z
   })
   .strict();
 
-const specsRequiredRunRaw = z
-  .object({
-    id: specsNonEmptyString,
-    testTdd: specsNonEmptyString.optional(),
-    scenario: specsNonEmptyString.nullable(),
-  })
-  .strict();
+const specsRunIdentity = specsNonEmptyString.refine(
+  (value) => value.trim().length > 0,
+  "a TEST execution identity must not be blank",
+);
+const specsTestRunExecutionRaw = strictObj({
+  select: z.union([z.literal("file"), strictObj({ group: specsRunIdentity })]),
+  after: z.array(strictObj({ test: specsRunIdentity, run: specsRunIdentity })).optional(),
+  prepare: z.array(specsRunIdentity).optional(),
+  timeoutMs: specsPositiveInteger.max(2_147_483_647).optional(),
+}).superRefine(({ after, prepare }, context) => {
+  const references = new Set<string>();
+  for (const [index, { test, run }] of (after ?? []).entries()) {
+    const key = identityKey([test, run]);
+    if (references.has(key)) {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: ["after", index],
+        message: "TEST execution prerequisite references must be unique" });
+    }
+    references.add(key);
+  }
+  const preparations = new Set<string>();
+  for (const [index, name] of (prepare ?? []).entries()) {
+    if (preparations.has(name)) {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: ["prepare", index],
+        message: "TEST execution preparation identities must be unique" });
+    }
+    preparations.add(name);
+  }
+});
+
+const specsRequiredRunRaw = strictObj({
+  id: specsNonEmptyString,
+  testTdd: specsNonEmptyString.optional(),
+  scenario: specsNonEmptyString.nullable(),
+  execution: specsTestRunExecutionRaw.optional(),
+}).superRefine((run, context) => {
+  if (Object.hasOwn(run, "execution") && (Object.hasOwn(run, "testTdd") || run.execution === undefined)) {
+    context.addIssue({ code: z.ZodIssueCode.custom, path: ["execution"],
+      message: "execution requires a direct TEST run without testTdd" });
+  }
+});
 
 const specsTestCoverageRaw = z
   .object({
@@ -2228,6 +2274,16 @@ const specsSnapshotMigrationRaw = z
   .strict()
   .superRefine((migration, context) => {
     const direct = migration.targetGraphSchema === "ait-specgraph/2";
+    if (migration.sourceGraphSchema === "ait-specgraph/1") {
+      for (const [index, coverage] of migration.sourceTestCoverage.entries()) {
+        const run = coverage.requiredRuns.findIndex(({ execution }) => execution !== undefined);
+        if (run !== -1) {
+          context.addIssue({ code: z.ZodIssueCode.custom,
+            path: ["sourceTestCoverage", index, "requiredRuns", run, "execution"],
+            message: "a historical graph source must omit TEST execution" });
+        }
+      }
+    }
     for (const [index, disposition] of migration.dispositions.artifacts.entries()) {
       if (("target_owner_chunk" in disposition) !== direct) {
         context.addIssue({ code: z.ZodIssueCode.custom, path: ["dispositions", "artifacts", index],
@@ -3184,7 +3240,21 @@ function canonicalCoverageRecord(
     testTdds: testTdds.data,
     childTests: childTests.data,
     unitTargets: unitTargets.data,
-    requiredRuns: requiredRuns.data,
+    requiredRuns: requiredRuns.data.map((run) => {
+      if (run.execution === undefined) return run;
+      const { select, after, prepare, timeoutMs } = run.execution;
+      return {
+        ...run,
+        execution: {
+          select,
+          ...(after === undefined ? {} : {
+            after: [...after].sort((left, right) => compareFields([left.test, left.run], [right.test, right.run])),
+          }),
+          ...(prepare === undefined ? {} : { prepare: [...prepare].sort(compareText) }),
+          ...(timeoutMs === undefined ? {} : { timeoutMs }),
+        },
+      };
+    }),
   });
 }
 

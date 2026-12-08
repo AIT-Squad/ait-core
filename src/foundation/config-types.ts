@@ -28,6 +28,7 @@ export interface Policy {
   targetFileExistence: "warn" | "block";
   derivesResidue: "warn" | "block";
   artifactScopes: ArtifactScope[];
+  graphTestExecution?: true;
 }
 
 export interface Snapshot {
@@ -37,6 +38,14 @@ export interface Snapshot {
   local: Layer;
   effective: Readonly<Record<string, JsonValue>>;
   acceptanceCommand: string | null;
+  testRunner?: {
+    protocol: "ait-test-runner/1";
+    file: string[];
+    group?: string[];
+    list?: string[];
+    prepare?: Record<string, string[]>;
+    timeoutMs?: number;
+  };
   acceptanceSource: "shared" | "local" | null;
   configuredPolicy: Policy;
   strictCore: boolean;

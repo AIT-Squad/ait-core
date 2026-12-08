@@ -1,9 +1,11 @@
-// [TDD]-config_change v0.49
+// [TDD]-config_change v0.69
 import { createHash } from "node:crypto";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import type * as Protocol from "../protocol/types.js";
 import type * as Configuration from "./config-types.js";
+import { parseAcceptanceRunner } from "./config.js";
 import type { JsonValue, WriteSet } from "./types.js";
 import { decodeRecord, encodeRecord } from "./yaml.js";
 
@@ -11,6 +13,7 @@ const SHARED_PROJECT_FILE = "project-docs/.meta/config.yaml";
 const LOCAL_PROJECT_FILE = "project-docs/.meta/config.local.yaml";
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const ACCEPTANCE_KEYS = ["acceptance_command", "acceptanceCommand"] as const;
+const ACCEPTANCE_RUNNER = "acceptance_runner";
 const MACHINE_KEYS = ["skillDir", "cliPath", "wrapperPath"] as const;
 const LOCAL_PATCH_KEYS = [...ACCEPTANCE_KEYS, ...MACHINE_KEYS] as const;
 const LOCAL_PATCH_KEY_SET = new Set<string>(LOCAL_PATCH_KEYS);
@@ -371,6 +374,11 @@ function assembleSnapshot(
   if (!sharedCommand.ok) return sharedCommand;
   const localCommand = acceptanceCommand(local.values, local.file);
   if (!localCommand.ok) return localCommand;
+  const sharedRunner = parseAcceptanceRunner(shared.values[ACCEPTANCE_RUNNER], shared.file);
+  if (!sharedRunner.ok) return sharedRunner;
+  const localRunner = parseAcceptanceRunner(local.values[ACCEPTANCE_RUNNER], local.file);
+  if (!localRunner.ok) return localRunner;
+  const testRunner = localRunner.data ?? sharedRunner.data;
   const effective = readonlyRecord({ ...shared.values, ...local.values });
   const policy = configuredPolicy(effective, LOCAL_PROJECT_FILE);
   if (!policy.ok) return policy;
@@ -387,8 +395,11 @@ function assembleSnapshot(
     local,
     effective,
     acceptanceCommand: command,
+    ...(testRunner === undefined ? {} : { testRunner }),
     acceptanceSource: source,
-    configuredPolicy: policy.data,
+    configuredPolicy: testRunner === undefined
+      ? policy.data
+      : Object.freeze({ ...policy.data, graphTestExecution: true as const }),
     strictCore: profile === "spec-evolution/1",
     fingerprint: layerFingerprint(profile, shared, local),
   }));
@@ -450,6 +461,7 @@ function canonicalSnapshot(value: unknown): Protocol.Result<Configuration.Snapsh
     "strictCore",
     "fingerprint",
   ];
+  if (record !== null && Object.hasOwn(record, "testRunner")) fields.push("testRunner");
   if (record === null || !hasExactKeys(record, fields)) {
     return patchFailure("snapshot has an invalid shape", "snapshot");
   }
@@ -476,6 +488,7 @@ function canonicalSnapshot(value: unknown): Protocol.Result<Configuration.Snapsh
   const suppliedDerived = encodeRecord({ format: "json", value: {
     effective: record.effective,
     acceptanceCommand: record.acceptanceCommand,
+    ...(Object.hasOwn(record, "testRunner") ? { testRunner: record.testRunner } : {}),
     acceptanceSource: record.acceptanceSource,
     configuredPolicy: record.configuredPolicy,
     strictCore: record.strictCore,
@@ -486,6 +499,7 @@ function canonicalSnapshot(value: unknown): Protocol.Result<Configuration.Snapsh
   const actualDerived = encodeRecord({ format: "json", value: {
     effective: assembled.data.effective,
     acceptanceCommand: assembled.data.acceptanceCommand,
+    ...(assembled.data.testRunner === undefined ? {} : { testRunner: assembled.data.testRunner }),
     acceptanceSource: assembled.data.acceptanceSource,
     configuredPolicy: assembled.data.configuredPolicy,
     strictCore: assembled.data.strictCore,
@@ -558,22 +572,7 @@ function applyLocalPatch(
   return success(next);
 }
 
-/** Build a before-bound local configuration write set without performing IO. */
-export function proposeLocalConfiguration(input: {
-  snapshot: Configuration.Snapshot;
-  patch: Configuration.LocalPatch;
-  expectedFingerprint: Protocol.Sha256;
-}): Protocol.Result<Configuration.Proposal> {
-  const record = dataRecord(input);
-  if (
-    record === null ||
-    !hasExactKeys(record, ["snapshot", "patch", "expectedFingerprint"])
-  ) {
-    return patchFailure(
-      "proposeLocalConfiguration requires snapshot, patch, and expectedFingerprint only",
-      "input",
-    );
-  }
+function proposalSnapshot(record: Record<string, unknown>): Protocol.Result<Configuration.Snapshot> {
   if (
     typeof record.expectedFingerprint !== "string" ||
     !SHA256_PATTERN.test(record.expectedFingerprint)
@@ -588,59 +587,114 @@ export function proposeLocalConfiguration(input: {
       retryable: true,
     });
   }
-  const patch = canonicalPatch(record.patch);
-  if (!patch.ok) return patch;
-  const updated = applyLocalPatch(snapshot.data.local.values, patch.data);
-  if (!updated.ok) return updated;
-  const changedKeys = changedLocalKeys(snapshot.data.local.values, updated.data);
-  const emptyWrites: WriteSet = {
-    scope: { root: snapshot.data.project.cwd },
-    changes: [],
-  };
+  return snapshot;
+}
+
+function buildProposal(
+  snapshot: Configuration.Snapshot,
+  layer: "shared" | "local",
+  values: Record<string, JsonValue>,
+  changedKeys: string[],
+): Protocol.Result<Configuration.Proposal> {
+  const scope = { root: snapshot.project.cwd };
   if (changedKeys.length === 0) {
     return success(Object.freeze({
-      beforeFingerprint: snapshot.data.fingerprint,
-      after: snapshot.data,
-      writes: emptyWrites,
-      changedKeys: Object.freeze([]) as unknown as string[],
+      beforeFingerprint: snapshot.fingerprint,
+      after: snapshot,
+      writes: { scope, changes: [] },
+      changedKeys: Object.freeze(changedKeys) as string[],
     }));
   }
-  const encoded = encodeRecord({ format: "yaml", value: updated.data });
+  const current = snapshot[layer];
+  const encoded = encodeRecord({ format: "yaml", value: values });
   if (!encoded.ok) {
-    return configFailure(LOCAL_PROJECT_FILE, "candidate local configuration is not encodable");
+    return configFailure(current.file, `candidate ${layer} configuration is not encodable`);
   }
-  const decoded = decodeLayerValues(encoded.data.bytes, LOCAL_PROJECT_FILE);
+  const decoded = decodeLayerValues(encoded.data.bytes, current.file);
   if (!decoded.ok) return decoded;
   const sha256 = createHash("sha256").update(encoded.data.bytes).digest("hex");
-  const local = Object.freeze({
-    file: LOCAL_PROJECT_FILE,
+  const candidate = Object.freeze({
+    file: current.file,
     state: "loaded" as const,
     sha256,
     values: decoded.data,
   });
   const after = assembleSnapshot(
-    snapshot.data.project,
-    snapshot.data.profile,
-    snapshot.data.shared,
-    local,
+    snapshot.project,
+    snapshot.profile,
+    layer === "shared" ? candidate : snapshot.shared,
+    layer === "local" ? candidate : snapshot.local,
   );
   if (!after.ok) return after;
-  const before = snapshot.data.local.state === "loaded"
-    ? { state: "loaded" as const, sha256: snapshot.data.local.sha256! }
+  const before = current.state === "loaded"
+    ? { state: "loaded" as const, sha256: current.sha256! }
     : { state: "absent" as const };
   const writes: WriteSet = {
-    scope: { root: snapshot.data.project.cwd },
+    scope,
     changes: [{
-      path: LOCAL_PROJECT_FILE,
+      path: current.file,
       before,
       action: "write",
       bytes: encoded.data.bytes,
     }],
   };
   return success(Object.freeze({
-    beforeFingerprint: snapshot.data.fingerprint,
+    beforeFingerprint: snapshot.fingerprint,
     after: after.data,
     writes,
     changedKeys: Object.freeze(changedKeys) as string[],
   }));
+}
+
+/** Build a before-bound local configuration write set without performing IO. */
+export function proposeLocalConfiguration(input: {
+  snapshot: Configuration.Snapshot;
+  patch: Configuration.LocalPatch;
+  expectedFingerprint: Protocol.Sha256;
+}): Protocol.Result<Configuration.Proposal> {
+  const record = dataRecord(input);
+  if (record === null || !hasExactKeys(record, ["snapshot", "patch", "expectedFingerprint"])) {
+    return patchFailure(
+      "proposeLocalConfiguration requires snapshot, patch, and expectedFingerprint only",
+      "input",
+    );
+  }
+  const snapshot = proposalSnapshot(record);
+  if (!snapshot.ok) return snapshot;
+  const patch = canonicalPatch(record.patch);
+  if (!patch.ok) return patch;
+  const current = snapshot.data.local.values;
+  const updated = applyLocalPatch(current, patch.data);
+  if (!updated.ok) return updated;
+  return buildProposal(snapshot.data, "local", updated.data, changedLocalKeys(current, updated.data));
+}
+
+/** Propose the project test runner in the shared configuration without performing IO. */
+export function proposeSharedConfiguration(input: {
+  snapshot: Configuration.Snapshot;
+  testRunner: NonNullable<Configuration.Snapshot["testRunner"]>;
+  expectedFingerprint: Protocol.Sha256;
+}): Protocol.Result<Configuration.Proposal> {
+  const record = dataRecord(input);
+  if (record === null || !hasExactKeys(record, ["snapshot", "testRunner", "expectedFingerprint"])) {
+    return patchFailure(
+      "proposeSharedConfiguration requires snapshot, testRunner, and expectedFingerprint only",
+      "input",
+    );
+  }
+  const snapshot = proposalSnapshot(record);
+  if (!snapshot.ok) return snapshot;
+  const encoded = encodeRecord({ format: "json", value: record.testRunner as JsonValue });
+  if (!encoded.ok) return patchFailure("runner must be finite JSON data", ACCEPTANCE_RUNNER);
+  const decoded = decodeRecord({ format: "json", bytes: encoded.data.bytes });
+  if (!decoded.ok) return patchFailure("runner must be finite JSON data", ACCEPTANCE_RUNNER);
+  const runner = parseAcceptanceRunner(decoded.data.value, SHARED_PROJECT_FILE);
+  if (!runner.ok) {
+    const issue = runner.details?.issues[0];
+    return patchFailure(issue?.message ?? runner.error, issue?.field ?? ACCEPTANCE_RUNNER);
+  }
+  const current = snapshot.data.shared.values;
+  const value = decoded.data.value;
+  const changedKeys = isDeepStrictEqual(current[ACCEPTANCE_RUNNER], value) ? [] : [ACCEPTANCE_RUNNER];
+  return buildProposal(snapshot.data, "shared", { ...current, [ACCEPTANCE_RUNNER]: value }, changedKeys);
 }

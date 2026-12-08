@@ -177,6 +177,10 @@ describe("unit_api_reads", () => {
     const tdd = "[TDD]-consumer_file", unitTest = tdd + ":TEST";
     const moduleTarget = "tests/consumer.module.mjs", unitTarget = "tests/consumer.unit.mjs", sourceTarget = "src/consumer.mjs";
     const moduleBytes = "module_bytes", moduleState = "module_state", unitFile = "unit_file";
+    const fileExecution = { select: "file" } as const;
+    const groupExecution: NonNullable<T.AcceptanceStatus["required_runs"][number]["execution"]> = {
+      select: { group: "state" }, after: [{ test: moduleTest, run: moduleBytes }], prepare: ["build"], timeoutMs: 10_000,
+    };
     const writeDesign = async (layer: "fsd" | "tdd", id: string, parent: string, graph: T.GraphChanges,
       chunks: { id: string; role: T.NodeInput["role"]; content: string }[]): Promise<void> => {
       const destination = layer + "/" + id + ".md";
@@ -197,7 +201,8 @@ describe("unit_api_reads", () => {
     };
     const moduleCoverage: T.TestBinding = { test_chunk: moduleTest, kind: "module", subjects: [responsibility],
       test_tdd_roots: [], child_tests: [], unit_targets: [], runs: [
-        { id: moduleBytes, scenario_chunk: responsibility }, { id: moduleState, scenario_chunk: moduleTest },
+        { id: moduleBytes, scenario_chunk: responsibility, execution: fileExecution },
+        { id: moduleState, scenario_chunk: moduleTest, execution: groupExecution },
       ] };
     const moduleGraph = emptyGraph();
     moduleGraph.add.push({ src: prd, dst: fsd, rel: "derives" });
@@ -212,8 +217,11 @@ describe("unit_api_reads", () => {
     const fileGraph = emptyGraph();
     fileGraph.add.push({ src: responsibility, dst: tdd, rel: "details" });
     fileGraph.artifacts.set.push({ owner_chunk: tdd, target_file: sourceTarget }, { owner_chunk: unitTest, target_file: unitTarget });
-    fileGraph.tests.set.push({ test_chunk: unitTest, kind: "unit", subjects: [tdd], test_tdd_roots: [], child_tests: [],
-      unit_targets: [], runs: [{ id: unitFile, scenario_chunk: null }] }, { ...moduleCoverage, unit_targets: [unitTest] });
+    fileGraph.tests.set.push(
+      { test_chunk: unitTest, kind: "unit", subjects: [tdd], test_tdd_roots: [], child_tests: [], unit_targets: [],
+        runs: [{ id: unitFile, scenario_chunk: null, execution: fileExecution }] },
+      { ...moduleCoverage, unit_targets: [unitTest] },
+    );
     await writeDesign("tdd", tdd, responsibility, fileGraph, [
       { id: tdd, role: "root", content: "## Consumer file\nReturn the fixed consumer value.\n" },
       { id: unitTest, role: "test", content: "## TEST file\n1. Verify the exact fixed value.\n" },
@@ -251,8 +259,10 @@ describe("unit_api_reads", () => {
     expect(snapshot.data.graphSchema).toBe(graphSchema);
     const fullView = await readAcceptanceView({ project, version });
     if (!fullView.ok) throw new Error(fullView.code + ": " + fullView.error);
-    const status = projectAcceptanceStatus(savedView, { graphSchema });
-    expect(status).toStrictEqual(projectAcceptanceStatus(fullView.data, snapshot.data));
+    const status = projectAcceptanceStatus(savedView, { graphSchema }, false);
+    expect(status).toStrictEqual(projectAcceptanceStatus(fullView.data, snapshot.data, false));
+    expect(publicData(await api.acceptance.show(), "show the explicit plan on a direct TEST graph").layered).toStrictEqual(status);
+    expect(publicData(await api.version.inspect({ version }), "inspect the direct graph in explicit mode").acceptance).toStrictEqual(status);
     const requiredRuns = [
       { id: moduleBytes, test_chunk: moduleTest, scenario_chunk: responsibility },
       { id: moduleState, test_chunk: moduleTest, scenario_chunk: moduleTest },
@@ -279,8 +289,8 @@ describe("unit_api_reads", () => {
       target: moduleTest, status: "not-run", sourceFingerprint: runFingerprint(moduleState), startedAt: null, finishedAt: null,
       exitCode: null, signal: null, reason: "Prerequisite did not pass", logRef: null };
     const evidence = [passed, notRun];
-    const observedStatus = projectAcceptanceStatus({ ...savedView, evidence }, { graphSchema });
-    expect(observedStatus).toStrictEqual(projectAcceptanceStatus({ ...fullView.data, evidence }, snapshot.data));
+    const observedStatus = projectAcceptanceStatus({ ...savedView, evidence }, { graphSchema }, false);
+    expect(observedStatus).toStrictEqual(projectAcceptanceStatus({ ...fullView.data, evidence }, snapshot.data, false));
     expect(observedStatus).toStrictEqual({ ...status, uncovered_targets: [moduleTest], uncovered_runs: [moduleBytes, moduleState],
       evidence: [
         { evidence_id: passed.id, plan_id: plan.id, run_id: unitFile, test_chunk: unitTest, status: "passed",
@@ -292,6 +302,57 @@ describe("unit_api_reads", () => {
       ],
     });
     expect(bytes(root)).toEqual(before);
+
+    const graphRequiredRuns = [
+      { ...requiredRuns[0]!, file: moduleTarget, execution: fileExecution },
+      { ...requiredRuns[1]!, file: moduleTarget, execution: groupExecution },
+      { ...requiredRuns[2]!, file: unitTarget, execution: fileExecution },
+    ];
+    const runner: NonNullable<T.AcceptanceSetInput["runner"]> = {
+      protocol: "ait-test-runner/1", file: ["node", "--test", "{file}"], timeoutMs: 30_000,
+    };
+    const missingGroup = publicData(await api.acceptance.set({ runner }), "configure a runner without group commands");
+    const beforePendingReads = bytes(root);
+    expect(missingGroup.layered).toStrictEqual({ ...status, plan_fingerprint: null, plan: null, required_runs: graphRequiredRuns });
+    expect(publicData(await api.acceptance.show(), "show the missing group configuration")).toStrictEqual(missingGroup);
+    expect(publicData(await api.version.inspect({ version }), "inspect the missing group configuration").acceptance)
+      .toStrictEqual(missingGroup.layered);
+    const pendingView = await readAcceptanceView({ project, version });
+    if (!pendingView.ok) throw new Error(pendingView.code + ": " + pendingView.error);
+    expect(pendingView.data.check.issues).toContainEqual(expect.objectContaining({
+      code: "ACCEPTANCE_RUN_NOT_CONFIGURED", chunk: moduleTest, field: "runs." + moduleState,
+      message: expect.stringContaining("run " + moduleState + " (" + moduleTarget + "): requires acceptance_runner.group and acceptance_runner.list"),
+    }));
+    expect(bytes(root)).toEqual(beforePendingReads);
+
+    const groupedRunner = { ...runner, group: ["node", "--test", "--test-name-pattern", "{group}", "{file}"],
+      list: ["node", "--test", "{file}"], prepare: { build: ["node", "--check", sourceTarget] } };
+    const configured = publicData(await api.acceptance.set({ runner: groupedRunner }), "configure the current graph runner");
+    const beforeConfiguredReads = bytes(root);
+    expect(configured.layered).toStrictEqual({ ...status, plan_fingerprint: expect.stringMatching(/^[a-f0-9]{64}$/),
+      required_runs: graphRequiredRuns, plan: { protocol: "spec-evolution/1", version, runs: [
+        { id: unitFile, testChunkId: unitTest, argv: ["node", "--test", unitTarget], after: [], timeoutMs: 30_000 },
+        { id: moduleBytes, testChunkId: moduleTest, argv: ["node", "--test", moduleTarget], after: [unitFile], timeoutMs: 30_000 },
+        { id: moduleState, testChunkId: moduleTest, argv: ["node", "--test", "--test-name-pattern", "state", moduleTarget],
+          after: [moduleBytes, unitFile], timeoutMs: 10_000 },
+      ] } });
+    expect(publicData(await api.acceptance.show(), "show the current graph runner")).toStrictEqual(configured);
+    expect(publicData(await api.version.inspect({ version }), "inspect the current graph runner").acceptance)
+      .toStrictEqual(configured.layered);
+
+    const currentView = await readAcceptanceView({ project, version });
+    if (!currentView.ok) throw new Error(currentView.code + ": " + currentView.error);
+    const currentPlan = currentView.data.plan;
+    if (currentPlan === null) throw new Error("Expected the current graph runner's observed plan");
+    for (const { cwd, executable } of [
+      { cwd: "/home/developer/project with spaces", executable: "/opt/node/bin/node" },
+      { cwd: "C:/Dev/project with spaces", executable: "C:/Program Files/nodejs/node.exe" },
+    ]) {
+      const hosted = { ...currentView.data, plan: { ...currentPlan,
+        runs: currentPlan.runs.map((run) => ({ ...run, command: { ...run.command, cwd, executable } })) } };
+      expect(projectAcceptanceStatus(hosted, { graphSchema }, true)).toStrictEqual(configured.layered);
+    }
+    expect(bytes(root)).toEqual(beforeConfiguredReads);
   }, 120_000);
 
   it("uses the historical test TDD root for a legacy graph and diagnoses a missing mapping", () => {
@@ -398,7 +459,7 @@ describe("unit_api_reads", () => {
     expect(result).toMatchObject({ ok: true, data: { capabilities: {
       spec_evolution: 1, structured_graph: 1, layered_acceptance: 1, scoped_revert: 1,
       failure_details: 1, interface_review: 1, publication_details: 1, legacy_migration: 1,
-      chunk_readiness: 1, context_references: 1, model_input: 1, direct_test_artifacts: 1,
+      chunk_readiness: 1, context_references: 1, model_input: 1, direct_test_artifacts: 1, graph_test_execution: 1,
       package_version: expect.any(String),
     } } });
     expect(result).not.toHaveProperty("data.migration");

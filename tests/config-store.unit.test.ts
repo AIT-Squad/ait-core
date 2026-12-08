@@ -1,4 +1,4 @@
-// [TDD]-config_store:TEST v0.49
+// [TDD]-config_store:TEST v0.69
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -6,7 +6,7 @@ import * as path from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { readConfiguration } from "../src/foundation/config.js";
+import { expandAcceptanceRunnerArgv, readConfiguration } from "../src/foundation/config.js";
 import type { Policy, Profile } from "../src/foundation/config-types.js";
 import * as fileIo from "../src/foundation/io.js";
 import { writeRepositories, type SetRepositoriesInput } from "../src/init/repository-config.js";
@@ -458,6 +458,142 @@ describe("unit_config_store", () => {
       expect(failure.details?.issues).toContainEqual(expect.objectContaining({ file, field: key }));
     },
   );
+
+  describe("acceptance runner", () => {
+    const sharedRunner = {
+      protocol: "ait-test-runner/1",
+      file: ["node.exe", "runner.mjs", "{file}"],
+      group: ["node", "runner.mjs", "{file}", "{groupPattern}"],
+      list: ["vitest", "list", "{file}"],
+      prepare: { build: ["node", "build.mjs", "{runId}"] },
+      timeoutMs: 1,
+    };
+
+    it("reads portable commands and gives a complete local runner precedence over the shared runner", async () => {
+      const fixture = makeFixture();
+      const input = { project: fixture.project, profile: "spec-evolution/1" } as const;
+      writeBytes(fixture.sharedPath, `acceptance_runner: ${JSON.stringify(sharedRunner)}\n`);
+      const shared = dataOf(await readConfiguration(input));
+      expect(shared.testRunner).toEqual(sharedRunner);
+      expect(shared.configuredPolicy.graphTestExecution).toBe(true);
+
+      const localRunner = {
+        protocol: sharedRunner.protocol,
+        file: ["node", "local-runner.mjs", "{file}"],
+        timeoutMs: 2_147_483_647,
+      };
+      const localBytes = `graphTestExecution: false\nacceptance_runner: ${JSON.stringify(localRunner)}\n`;
+      writeBytes(fixture.localPath, localBytes);
+      const local = dataOf(await readConfiguration(input));
+      expect(local.testRunner).toEqual(localRunner);
+      expect(local.shared.values.acceptance_runner).toEqual(sharedRunner);
+      expect(local.local.sha256).toBe(rawSha256(localBytes));
+      expect(local.configuredPolicy.graphTestExecution).toBe(true);
+      expect(local.fingerprint).not.toBe(shared.fingerprint);
+      expect(fs.readFileSync(fixture.localPath, "utf8")).toBe(localBytes);
+    });
+
+    it.each(["legacy-v019", "spec-evolution/1"] as const)(
+      "keeps a legacy command and treats a same-named YAML key as ordinary data (%s)",
+      async (profile) => {
+        const fixture = makeFixture();
+        writeBytes(fixture.sharedPath, "acceptance_command: shared-run\n");
+        writeBytes(fixture.localPath, "acceptanceCommand: null\ngraphTestExecution: true\n");
+
+        const snapshot = dataOf(await readConfiguration({ project: fixture.project, profile }));
+        expect(snapshot.acceptanceCommand).toBe("shared-run");
+        expect(snapshot.acceptanceSource).toBe("shared");
+        expect(snapshot.testRunner).toBeUndefined();
+        expect(snapshot.effective.graphTestExecution).toBe(true);
+        expect(snapshot.configuredPolicy).toEqual(defaultPolicy());
+      },
+    );
+
+    it.each([
+      { field: "protocol", value: "ait-test-runner/2", file: SHARED_RELATIVE },
+      { field: "file", value: "node runner.mjs", file: LOCAL_RELATIVE },
+      { field: "file", value: ["/usr/bin/node"], file: SHARED_RELATIVE },
+      { field: "file", value: ["C:\\Tools\\node.exe"], file: LOCAL_RELATIVE },
+      { field: "file", value: [""], file: SHARED_RELATIVE },
+      { field: "file", value: ["node", 1], file: LOCAL_RELATIVE },
+      { field: "group", value: [], file: SHARED_RELATIVE },
+      { field: "list", value: [], file: LOCAL_RELATIVE },
+      { field: "prepare.invalid.name", value: ["node"], file: SHARED_RELATIVE },
+      { field: "timeoutMs", value: 0, file: LOCAL_RELATIVE },
+      { field: "timeoutMs", value: 2_147_483_648, file: SHARED_RELATIVE },
+      { field: "unknown", value: true, file: LOCAL_RELATIVE },
+    ])("locates invalid acceptance_runner.$field in $file", async ({ field, value, file }) => {
+      const fixture = makeFixture();
+      const healthy = `acceptance_runner: ${JSON.stringify(sharedRunner)}\n`;
+      writeBytes(fixture.sharedPath, healthy);
+      writeBytes(fixture.localPath, healthy);
+      const override = field === "prepare.invalid.name"
+        ? { prepare: { "invalid.name": value } }
+        : { [field]: value };
+      writeBytes(path.join(fixture.root, file), `acceptance_runner: ${JSON.stringify({ ...sharedRunner, ...override })}\n`);
+
+      const result = await readConfiguration({ project: fixture.project, profile: "spec-evolution/1" });
+      expect(failureOf(result, "CONFIG_UNREADABLE").details).toMatchObject({
+        effect: "none",
+        issues: [{ file, field: `acceptance_runner.${field}` }],
+      });
+    });
+
+    it("reports duplicate preparation names in the source layer", async () => {
+      const fixture = makeFixture();
+      writeBytes(fixture.sharedPath, `acceptance_runner: ${JSON.stringify(sharedRunner)}\n`);
+      writeBytes(fixture.localPath, [
+        "acceptance_runner:",
+        "  protocol: ait-test-runner/1",
+        "  file: [node, runner.mjs]",
+        "  prepare:",
+        "    build: [node, first.mjs]",
+        "    build: [node, second.mjs]",
+        "",
+      ].join("\n"));
+
+      const result = await readConfiguration({ project: fixture.project, profile: "spec-evolution/1" });
+      expect(failureOf(result, "CONFIG_UNREADABLE").details).toMatchObject({
+        effect: "none",
+        issues: [{ file: LOCAL_RELATIVE }],
+      });
+    });
+
+    it("expands complete arguments and matches the selected group identity at its boundaries", () => {
+      const file = "tests\\fixtures\\..\\含 空格 & 测试.test.ts";
+      const group = "unit_config_store[graph]+";
+      const runId = "unit-config_store";
+      const literal = "--label=含 空格 & | ; < > $HOME";
+      const source = { file: SHARED_RELATIVE, field: "acceptance_runner.group" };
+      const expanded = dataOf(expandAcceptanceRunnerArgv(
+        ["node", "{file}", "{group}", "{groupPattern}", "{runId}", literal, "--file={file}", ""],
+        { file, group, runId },
+        source,
+      ));
+      const groupPattern = "(?:^|\\s)unit_config_store\\[graph\\]\\+(?=\\s|$)";
+      expect(expanded).toEqual([
+        "node", "tests/含 空格 & 测试.test.ts", group, groupPattern, runId, literal, "--file={file}", "",
+      ]);
+      const selected = new RegExp(groupPattern);
+      expect(selected.test(`outer ${group} case name`)).toBe(true);
+      expect(selected.test("outer unit_config_storeg case name")).toBe(false);
+      expect(selected.test(`outer ${group}-other case name`)).toBe(false);
+    });
+
+    it.each([
+      { field: "file", arg: "{file}", file: "../outside.test.ts" },
+      { field: "file", arg: "{file}", file: "C:\\outside.test.ts" },
+      { field: "group", arg: "{group}", group: "" },
+      { field: "list", arg: "{groupPattern}" },
+    ])("locates an unavailable $arg binding in acceptance_runner.$field", ({ field, arg, ...bindings }) => {
+      const source = { file: SHARED_RELATIVE, field: `acceptance_runner.${field}` };
+      const result = expandAcceptanceRunnerArgv(["node", arg], bindings, source);
+      expect(failureOf(result, "CONFIG_UNREADABLE").details).toMatchObject({
+        effect: "none",
+        issues: [source],
+      });
+    });
+  });
 
   it.each(["skillDir", "cliPath", "wrapperPath"] as const)(
     "validates the known local machine field %s",

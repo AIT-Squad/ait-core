@@ -2930,13 +2930,14 @@ describe("module_specgraph_specgraph_tests", () => {
       id: "[FSD]-parent:TEST",
       kind: "module",
       subjectChunks: ["[FSD]-parent:engine"],
-      requiredRuns: [expect.objectContaining({ id: "module_specgraph_specgraph_tests" })],
+      requiredRuns: [{ id: "module_specgraph_specgraph_tests", testTdd: INDEXED_PARENT_TEST_TDD,
+        scenario: "[TDD]-specgraph_tests:TEST" }],
     })]);
     expect(qualityScope.targets).toEqual([expect.objectContaining({
       id: "[TDD]-specgraph_tests:TEST",
       kind: "unit",
       subjectChunks: ["[TDD]-specgraph_tests"],
-      requiredRuns: [expect.objectContaining({ id: "quality_specgraph_tests" })],
+      requiredRuns: [{ id: "quality_specgraph_tests", testTdd: INDEXED_PARENT_TEST_TDD, scenario: null }],
     })]);
 
     const projectDocs = path.join(fixture.project.cwd, "project-docs");
@@ -4365,6 +4366,56 @@ describe("module_specgraph_specgraph_tests | direct TEST graph", () => {
     expect(scope.pending).toEqual([]);
     expect(scope.targets).toEqual([expect.objectContaining({ id: DIRECT_PARENT_TEST, targetFile: target })]);
     expect(parentTreeSnapshot(project.cwd)).toEqual(saved);
+  });
+
+  it("round-trips explicit run prerequisites and rejects dangling or mixed-cycle batches", async () => {
+    const { definitions, changes } = directParentDesign();
+    const parentCoverage = changes.graph.testCoverage.set.find(({ test }) => test === DIRECT_PARENT_TEST)!;
+    const engineCoverage = changes.graph.testCoverage.set.find(({ test }) => test === DIRECT_ENGINE_TEST)!;
+    const parentRuns: Specs.TestCoverage["requiredRuns"] = [{
+      id: "module_specgraph_specgraph_tests", scenario: DIRECT_PARENT_TEST,
+      execution: { select: { group: "module_specgraph_specgraph_tests" } },
+    }];
+    const engineRuns: Specs.TestCoverage["requiredRuns"] = [{
+      id: "unit_parent_engine", scenario: null,
+      execution: { select: "file", after: [{ test: "[TDD]-parent_provider:TEST", run: "unit_parent_provider" }] },
+    }];
+    parentCoverage.requiredRuns = parentRuns;
+    engineCoverage.requiredRuns = engineRuns;
+    const { project, version, before } = await directParentProject([...new Set(definitions.map(({ file }) => file))]);
+    await saveDirectParent(before, changes);
+
+    const readScopes = async () => {
+      const snapshot = parentData(await readSpecSnapshot({ project, version }), "reopen the graph with saved runs");
+      return [DIRECT_PARENT_TEST, DIRECT_ENGINE_TEST].map((target) =>
+        parentData(readTestScope({ snapshot, target }), "query the saved run prerequisites for " + target));
+    };
+    const savedFiles = parentTreeSnapshot(project.cwd);
+    const savedScopes = await readScopes();
+    expect(savedScopes).toEqual([
+      expect.objectContaining({ pending: [], targets: [expect.objectContaining({
+        id: DIRECT_PARENT_TEST, targetFile: "tests/parent-module.test.ts", requiredRuns: parentRuns,
+      })] }),
+      expect.objectContaining({ pending: [], targets: [expect.objectContaining({
+        id: DIRECT_ENGINE_TEST, targetFile: "tests/parent-engine.test.ts", requiredRuns: engineRuns,
+      })] }),
+    ]);
+    const current = parentData(await readMutationSnapshot({ project, version, scope: { ids: [], files: [] } }),
+      "capture the saved graph before rejected run changes");
+    for (const { prerequisite, code } of [
+      { prerequisite: { test: "[TDD]-parent_provider:TEST", run: "unit_parent_missing" }, code: "TEST_COVERAGE_INVALID" },
+      { prerequisite: { test: "[FSD]-parent-engine:TEST", run: "module_parent_child" }, code: "DEPENDENCY_CYCLE" },
+    ]) {
+      const batch = parentEmptyChanges();
+      batch.graph.testCoverage.set.push(
+        { ...parentCoverage, requiredRuns: [{ ...parentRuns[0]!, execution: { select: "file" } }] },
+        { ...engineCoverage, requiredRuns: [{ ...engineRuns[0]!, execution: { select: "file", after: [prerequisite] } }] },
+      );
+      const result = directParentProposal(current, batch);
+      expectIndexedParentBlock(result, { code, severity: "block", field: "requiredRuns.execution.after" });
+      expect(await readScopes()).toEqual(savedScopes);
+      expect(parentTreeSnapshot(project.cwd)).toEqual(savedFiles);
+    }
   });
 
   it("keeps recursive run prerequisites separate from parent TEST design impact", async () => {

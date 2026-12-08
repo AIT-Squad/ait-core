@@ -1229,6 +1229,40 @@ interface GenerationSelection {
   target: GenerationTarget;
   current: GenerationVersion;
   correctedTdd?: Protocol.SpecFile;
+  testExecution?: string;
+}
+
+const TEST_EXECUTION_TITLE = "Current TEST execution";
+
+/** Describe the selected TEST's own runs and share the entry point for each selection. */
+function formatTestExecution(
+  coverage: Specs.TestCoverage,
+  target: Protocol.ProjectPath,
+): Protocol.Result<string> {
+  type Run = Pick<Specs.TestCoverage["requiredRuns"][number], "id" | "scenario"> &
+    Omit<Specs.TestRunExecution, "select">;
+  const selections = new Map<string, { select: Specs.TestRunExecution["select"]; requiredRuns: Run[] }>();
+  const runs = [...coverage.requiredRuns].sort((left, right) => compareText(left.id, right.id));
+  for (const { id, scenario, execution } of runs) {
+    if (execution === undefined) {
+      return failure("SOURCE_INVALID", `TEST ${coverage.test} run ${id} has no graph execution definition`);
+    }
+    const { select, after, prepare, timeoutMs } = execution;
+    const key = canonicalJson(select);
+    let selection = selections.get(key);
+    if (selection === undefined) {
+      selection = { select, requiredRuns: [] };
+      selections.set(key, selection);
+    }
+    selection.requiredRuns.push({ id, scenario, after, prepare, timeoutMs });
+  }
+  return success(canonicalJson({
+    owner: coverage.test,
+    target_file: target,
+    childTests: coverage.childTests,
+    unitTargets: coverage.unitTargets,
+    selections: [...selections.values()],
+  }));
 }
 
 function selectGenerationSources(input: GenerationContextInput): Protocol.Result<GenerationSelection> {
@@ -1248,7 +1282,18 @@ function selectGenerationSources(input: GenerationContextInput): Protocol.Result
   if (action !== "write" && action !== "delete") {
     return failure("USAGE_ERROR", "artifactAction must be write or delete");
   }
-  return usesSelection ? selectFromReadView(input, action) : selectFromSnapshot(input, action);
+  const selected = usesSelection ? selectFromReadView(input, action) : selectFromSnapshot(input, action);
+  if (!selected.ok || action === "delete") return selected;
+  const { owner, tdd, target } = selected.data.target;
+  const graph = usesSelection ? input.selected.view.graph : input.snapshot;
+  // Direct TEST bindings have an owner and omit the ordinary TDD file field.
+  if (graph.graphSchema !== "ait-specgraph/2" || owner === undefined || tdd !== undefined) return selected;
+
+  const coverage = graph.testCoverage.find((candidate) => candidate.test === owner);
+  // Historical direct graphs without execution definitions keep their original carrier.
+  if (coverage === undefined || !coverage.requiredRuns.some((run) => run.execution !== undefined)) return selected;
+  const execution = formatTestExecution(coverage, target);
+  return execution.ok ? success({ ...selected.data, testExecution: execution.data }) : execution;
 }
 
 function selectFromSnapshot(
@@ -1489,8 +1534,16 @@ function assembleGenerationTarget(
   });
 }
 
-/** Preserve the separate artifact observations and raw text in both carriers. */
-function* artifactContentParts(artifact: ArtifactText, testedArtifact?: ArtifactText): Iterable<string> {
+/** Preserve the TEST entry points and separate artifact observations in both text carriers. */
+function* generationContentParts(
+  artifact: ArtifactText,
+  testedArtifact: ArtifactText | undefined,
+  testExecution: string | undefined,
+): Iterable<string> {
+  if (testExecution !== undefined) {
+    yield `\n\n## ${TEST_EXECUTION_TITLE}\n\n`;
+    yield testExecution;
+  }
   const observations = [
     ...(testedArtifact === undefined ? [] : [
       { artifact: testedArtifact, kind: "tested", pathField: "tested_file" },
@@ -1521,7 +1574,7 @@ export function buildGenerationContext(input: SnapshotGenerationContextInput): P
 export function buildGenerationContext(input: GenerationContextInput): Protocol.Result<GenerationContext> {
   const selected = selectGenerationSources(input);
   if (!selected.ok) return selected;
-  const { sources, target, current, correctedTdd } = selected.data;
+  const { sources, target, current, correctedTdd, testExecution } = selected.data;
   const materialized = materializeSources({ bundle: sources });
   if (!materialized.ok) return materialized;
   const actualBytes = Buffer.byteLength(materialized.data.content, "utf8");
@@ -1532,7 +1585,10 @@ export function buildGenerationContext(input: GenerationContextInput): Protocol.
       "Materialized source content, UTF-8 byte count, and SHA-256 do not describe one value",
     );
   }
-  const content = [materialized.data.content, ...artifactContentParts(input.artifact, target.testedArtifact)].join("");
+  const content = [
+    materialized.data.content,
+    ...generationContentParts(input.artifact, target.testedArtifact, testExecution),
+  ].join("");
   return success({
     version: current.version,
     revision: current.revision,
@@ -1582,7 +1638,7 @@ export function buildGenerationContentReferences(input: SnapshotGenerationContex
 export function buildGenerationContentReferences(input: GenerationContextInput): Protocol.Result<ReferencedGenerationContext> {
   const selected = selectGenerationSources(input);
   if (!selected.ok) return selected;
-  const { sources, target, current, correctedTdd } = selected.data;
+  const { sources, target, current, correctedTdd, testExecution } = selected.data;
   const texts: string[] = [];
   const contentRefs: TextRef[] = [];
   const byText = new Map<string, TextRef>();
@@ -1599,7 +1655,7 @@ export function buildGenerationContentReferences(input: GenerationContextInput):
     }
   };
   append(sourceContentParts(sources));
-  append(artifactContentParts(input.artifact, target.testedArtifact));
+  append(generationContentParts(input.artifact, target.testedArtifact, testExecution));
   const content: GenerationContentReferences = { mode: "generation-content-references", texts, content_refs: contentRefs };
   const encoded = encodeGenerationContentReferences(content);
   return success({
@@ -1628,7 +1684,7 @@ export function buildGenerationModelInput(input: SnapshotGenerationContextInput)
 export function buildGenerationModelInput(input: GenerationContextInput): Protocol.Result<ModelGenerationContext> {
   const selected = selectGenerationSources(input);
   if (!selected.ok) return selected;
-  const { sources, target, current, correctedTdd } = selected.data;
+  const { sources, target, current, correctedTdd, testExecution } = selected.data;
   const ownerFile = target.ownerFile ?? target.tdd;
   const modelSources: ModelInputSource<GenerationModelInputRole>[] = [];
   const sourceMetadata = sources.items.map((item) => {
@@ -1657,6 +1713,15 @@ export function buildGenerationModelInput(input: GenerationContextInput): Protoc
       textSha256: sha256Text(text),
     };
   });
+  if (testExecution !== undefined) {
+    modelSources.push({
+      id: TEST_EXECUTION_TITLE,
+      view: "current",
+      roles: ["test"],
+      text: testExecution,
+      preserveWhole: true,
+    });
+  }
   const observations = [
     ...(target.testedArtifact === undefined ? [] : [
       { artifact: target.testedArtifact, kind: "tested" as const, role: "test" as const },

@@ -2599,6 +2599,98 @@ function validateDownwardStructure(
   }
 }
 
+/** Validate the run DAG of the effective direct TEST graph without reading specification bodies. */
+export function validateTestRunPrerequisites(graph: {
+  graphSchema?: Specs.Snapshot["graphSchema"];
+  chunks: readonly Specs.NodeFact[];
+  testCoverage: readonly Specs.TestCoverage[];
+}): Protocol.Issue | undefined {
+  if (graph.graphSchema !== "ait-specgraph/2") return undefined;
+  const nodes = new Map(graph.chunks.map((node) => [node.id, node]));
+  const coverages = [...graph.testCoverage].sort((left, right) => compareText(left.test, right.test));
+  const coverageByTest = new Map<Protocol.ChunkId, Specs.TestCoverage>();
+  const runOwners = new Map<string, Specs.TestCoverage>();
+  const issue = (test: Protocol.ChunkId, message: string, field = "requiredRuns.execution.after",
+    code = "TEST_COVERAGE_INVALID"): Protocol.Issue => {
+    const file = nodes.get(test)?.file;
+    return { code, severity: "block", message, chunk: test, field, ...(file === undefined ? {} : { file }) };
+  };
+
+  for (const coverage of coverages) {
+    const { test, kind, requiredRuns } = coverage;
+    const owner = nodes.get(test);
+    if (owner?.role !== "test" || owner.containingChunk === null || owner.layer !== (kind === "module" ? "fsd" : "tdd")) {
+      return issue(test, `TEST ${test} run ${requiredRuns[0]?.id ?? "<missing>"} has no valid ${kind} TEST owner.`, "requiredRuns");
+    }
+    if (coverageByTest.has(test)) {
+      return issue(test, `TEST ${test} has more than one coverage record.`, "requiredRuns");
+    }
+    coverageByTest.set(test, coverage);
+    for (const { id } of requiredRuns) {
+      const prior = runOwners.get(id);
+      if (prior !== undefined) {
+        return issue(test, `TEST ${test} run ${id} duplicates the run identity owned by ${prior.test}.`, "requiredRuns");
+      }
+      runOwners.set(id, coverage);
+    }
+  }
+
+  const prerequisitesByRun = new Map<string, Set<string>>();
+  for (const { test, kind, childTests, unitTargets, requiredRuns } of coverages) {
+    const structural = new Set<string>();
+    if (kind === "module") {
+      for (const prerequisite of [...childTests, ...unitTargets]) {
+        // Design can establish the TEST before its lower-layer runs exist.
+        for (const { id } of coverageByTest.get(prerequisite)?.requiredRuns ?? []) structural.add(id);
+      }
+    }
+    for (const { id, execution } of requiredRuns) {
+      const explicit = new Set<string>();
+      for (const reference of execution?.after ?? []) {
+        const prerequisite = runOwners.get(reference.run);
+        const target = `${reference.test}/${reference.run}`;
+        const source = `TEST ${test} run ${id}`;
+        if (prerequisite === undefined) return issue(test, `${source} references missing prerequisite ${target}.`);
+        if (prerequisite.test !== reference.test) {
+          return issue(test, `${source} references prerequisite ${target}, whose actual TEST owner is ${prerequisite.test}.`);
+        }
+        if (reference.run === id) return issue(test, `${source} cannot depend on itself.`);
+        if (explicit.has(reference.run)) return issue(test, `${source} repeats prerequisite ${target}.`);
+        explicit.add(reference.run);
+      }
+      prerequisitesByRun.set(id, new Set([...structural, ...explicit].sort(compareText)));
+    }
+  }
+
+  const complete = new Set<string>();
+  for (const root of [...prerequisitesByRun.keys()].sort(compareText)) {
+    if (complete.has(root)) continue;
+    const positions = new Map([[root, 0]]);
+    const stack = [{ id: root, remaining: prerequisitesByRun.get(root)!.values() }];
+    while (stack.length > 0) {
+      const current = stack[stack.length - 1]!;
+      const next = current.remaining.next();
+      if (next.done === true) {
+        complete.add(current.id);
+        positions.delete(current.id);
+        stack.pop();
+        continue;
+      }
+      if (complete.has(next.value)) continue;
+      const position = positions.get(next.value);
+      if (position !== undefined) {
+        const cycle = [...stack.slice(position).map(({ id }) => id), next.value]
+          .map((id) => `${runOwners.get(id)!.test}/${id}`).join(" -> ");
+        return issue(runOwners.get(next.value)!.test, `TEST run prerequisites contain a cycle: ${cycle}.`,
+          "requiredRuns.execution.after", "DEPENDENCY_CYCLE");
+      }
+      positions.set(next.value, stack.length);
+      stack.push({ id: next.value, remaining: prerequisitesByRun.get(next.value)!.values() });
+    }
+  }
+  return undefined;
+}
+
 function validateTestCoverage(
   snapshot: ValidationGraph,
   indexes: SpecIndexes,
@@ -2612,8 +2704,10 @@ function validateTestCoverage(
   contentChunks: ReadonlyMap<Protocol.ChunkId, Specs.Chunk>,
 ): void {
   const direct = edgeFacts.direct;
+  const configuredPolicy = validation.policy.configuredPolicy;
+  const graphTestExecution = direct && "graphTestExecution" in configuredPolicy && configuredPolicy.graphTestExecution === true;
   const coverageByTest = new Map<Protocol.ChunkId, Specs.TestCoverage[]>();
-  const globalRunIds = new Map<string, Protocol.ChunkId>();
+  const legacyRunOwners = new Map<string, Protocol.ChunkId>();
 
   for (const [file, chunks] of indexes.chunksByFile) {
     const root = indexes.rootsByFile.get(file);
@@ -2650,7 +2744,7 @@ function validateTestCoverage(
       ["testTdds", duplicateValues(coverage.testTdds)],
       ["childTests", duplicateValues(coverage.childTests)],
       ["unitTargets", duplicateValues(coverage.unitTargets)],
-      ["requiredRuns", duplicateValues(coverage.requiredRuns.map((run) => run.id))],
+      ["requiredRuns", direct ? [] : duplicateValues(coverage.requiredRuns.map((run) => run.id))],
     ] as const;
     for (const [field, duplicates] of duplicateFields) {
       if (duplicates.length > 0) {
@@ -2710,7 +2804,7 @@ function validateTestCoverage(
     if (direct && coverage.requiredRuns.length === 0) {
       addPending(issues, validation, requiredScope, strictNewProfile, {
         owner: test.id,
-        closeAt: "tdd",
+        closeAt: graphTestExecution ? test.layer : "tdd",
         message: `TEST ${test.id} has no graph-owned required run yet.`,
         file: test.file,
         field: "requiredRuns",
@@ -2726,18 +2820,37 @@ function validateTestCoverage(
       }));
     }
     for (const run of coverage.requiredRuns) {
-      const prior = globalRunIds.get(run.id);
-      if (prior !== undefined && prior !== coverage.test) {
-        issues.push(makeIssue({
-          code: "TEST_COVERAGE_INVALID",
-          message: `Required run id ${run.id} is reused by ${prior} and ${coverage.test}.`,
-          severity: newRuleSeverity,
+      if (!direct) {
+        const prior = legacyRunOwners.get(run.id);
+        if (prior !== undefined && prior !== coverage.test) {
+          issues.push(makeIssue({
+            code: "TEST_COVERAGE_INVALID",
+            message: `Required run id ${run.id} is reused by ${prior} and ${coverage.test}.`,
+            severity: newRuleSeverity,
+            file: test.file,
+            chunk: coverage.test,
+            field: "requiredRuns",
+          }));
+        } else {
+          legacyRunOwners.set(run.id, coverage.test);
+        }
+        if (run.execution !== undefined) {
+          issues.push(makeIssue({
+            code: "TEST_COVERAGE_INVALID",
+            message: `TEST ${test.id} run ${run.id} can define execution only in ait-specgraph/2.`,
+            file: test.file,
+            chunk: test.id,
+            field: "requiredRuns.execution",
+          }));
+        }
+      } else if (graphTestExecution && run.execution === undefined && STAGE_RANK[validation.stage] >= STAGE_RANK[test.layer]) {
+        addPending(issues, validation, requiredScope, strictNewProfile, {
+          owner: test.id,
+          closeAt: test.layer,
+          message: `TEST ${test.id} run ${run.id} has no graph execution entry.`,
           file: test.file,
-          chunk: coverage.test,
-          field: "requiredRuns",
-        }));
-      } else {
-        globalRunIds.set(run.id, coverage.test);
+          field: "requiredRuns.execution",
+        });
       }
       const scenario = run.scenario === null ? undefined : indexes.chunks.get(run.scenario);
       const runInvalid = direct
@@ -2847,7 +2960,7 @@ function validateTestCoverage(
     if (direct && !artifactFacts.byOwner.has(chunk.id)) {
       addPending(issues, validation, requiredScope, strictNewProfile, {
         owner: chunk.id,
-        closeAt: "tdd",
+        closeAt: graphTestExecution ? chunk.layer : "tdd",
         message: `TEST ${chunk.id} has no unique test artifact binding yet.`,
         file: chunk.file,
       });
@@ -2856,7 +2969,7 @@ function validateTestCoverage(
     if (records.length === 0) {
       addPending(issues, validation, requiredScope, strictNewProfile, {
         owner: chunk.id,
-        closeAt: "tdd",
+        closeAt: graphTestExecution ? chunk.layer : "tdd",
         message: `TEST chunk ${chunk.id} has no graph TestCoverage record.`,
         file: chunk.file,
       });
@@ -2870,6 +2983,8 @@ function validateTestCoverage(
       }));
     }
   }
+  const runGraphIssue = validateTestRunPrerequisites(snapshot);
+  if (runGraphIssue !== undefined) issues.push(runGraphIssue);
 }
 
 function validateCompleteness(

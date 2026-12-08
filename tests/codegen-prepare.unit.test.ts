@@ -2837,8 +2837,22 @@ function expectModelArtifact(content: GenerationModelInput, index: number, kind:
 
 describe("unit_codegen_prepare | model generation carrier", () => {
   it("reconstructs the selected sources and file observations for the ordinary root and both TEST owners", () => {
-    const fixture = directContextFixture();
+    const providerCriterionBody = "Verify provider-only behavior under a distinct input.";
+    const fixture = directContextFixture({ providerTestBody: providerCriterionBody });
     const { current, prdChanges } = fixture;
+    const unitGroup = { group: "Consumer behavior 返回值 Ω" };
+    const firstRun = { id: "consumer-result", scenario: null, prepare: ["build"] };
+    const secondRun = { id: "consumer-retry", scenario: null, timeoutMs: 30_000,
+      after: [{ test: DIRECT_UNIT_TEST, run: firstRun.id }] };
+    const unitRuns = [firstRun, secondRun];
+    const executionSnapshot = rehashSnapshot({ ...current, testCoverage: current.testCoverage.map((coverage) => ({
+      ...coverage,
+      requiredRuns: coverage.test === DIRECT_UNIT_TEST
+        ? unitRuns.map(({ id, scenario, ...execution }) => ({ id, scenario, execution: { select: unitGroup, ...execution } }))
+        : coverage.requiredRuns.map(({ id }) => ({ id, scenario: null, execution: { select: "file" as const } })),
+    })) });
+    const providerCriterion = fixture.provider.chunks[1]!;
+    const providerTarget = current.artifacts.find(({ owner }) => owner === providerCriterion.id)!.target;
     const implementation = "export const value = '现行实现 Ω💡';\r\n// 保留末尾空格  ";
     const moduleTest = "// 模块验收 Ω\r\nexpect(processLeaf()).toBeDefined();";
     const unitTest = "// 文件单测 💡\r\nexpect(value).toBe('现行实现 Ω💡');";
@@ -2851,7 +2865,7 @@ describe("unit_codegen_prepare | model generation carrier", () => {
         artifact: loaded(fixture.modulePath, moduleTest), testedArtifact: undefined },
       { owner: DIRECT_UNIT_TEST, ownerFile: CONSUMER_TDD_FILE, artifact: loaded(fixture.unitPath, unitTest), testedArtifact: tested },
     ]) {
-      const selection = selectDirectGeneration(current, ownerFile, owner, prdChanges);
+      const selection = selectDirectGeneration(executionSnapshot, ownerFile, owner, prdChanges);
       const request = { ...selection, artifact, ...(testedArtifact === undefined ? {} : { testedArtifact }) };
       const inline = expectOk(buildGenerationContext(request), `inline generation for ${owner}`);
       const references = expectOk(buildGenerationContentReferences(request), `references generation for ${owner}`);
@@ -2869,8 +2883,33 @@ describe("unit_codegen_prepare | model generation carrier", () => {
       expect(model.tdd).toBe(owner === CONSUMER_TDD ? ownerFile : undefined);
       expect(content.sources[0]).toMatchObject({ id: "Generation context", view: "current", roles: ["context"] });
 
+      const executionTitle = "Current TEST execution";
+      const executionHeading = "\n\n## " + executionTitle + "\n\n";
+      let firstArtifact = selectedSources.items.length + 1;
+      if (owner === CONSUMER_TDD) {
+        expect(inline.content).not.toContain(executionHeading);
+      } else {
+        expect(inline.content.split(executionHeading)).toHaveLength(2);
+        expect(content.sources[firstArtifact]).toMatchObject({ id: executionTitle, view: "current", roles: ["test"] });
+        const execution = modelSourceBytes(content, firstArtifact).toString("utf8");
+        expect(inline.content).toContain(executionHeading + execution + "\n\n## Current ");
+        const unitTestOwner = owner === DIRECT_UNIT_TEST;
+        expect(JSON.parse(execution)).toEqual({
+          owner, target_file: artifact.target, childTests: [],
+          unitTargets: unitTestOwner ? [] : [DIRECT_UNIT_TEST, providerCriterion.id],
+          selections: unitTestOwner
+            ? [{ select: unitGroup, requiredRuns: unitRuns }]
+            : [{ select: "file", requiredRuns: [{ id: DIRECT_MODULE_TEST + "_run", scenario: null }] }],
+        });
+        firstArtifact += 1;
+      }
+      for (const text of [inline.content, content.text]) {
+        expect(text).not.toContain(providerTarget);
+        expect(text).not.toContain(providerCriterionBody);
+        expect(text).not.toContain(providerCriterion.id + "_run");
+      }
+
       const artifacts = [];
-      const firstArtifact = selectedSources.items.length + 1;
       if (testedArtifact !== undefined) {
         artifacts.push(expectModelArtifact(content, firstArtifact, "tested", testedArtifact));
       }
@@ -2925,6 +2964,8 @@ describe("unit_codegen_prepare | model generation carrier", () => {
       expectDirectReferenceCarrier(inline, expectOk(buildGenerationContentReferences(request), "references with the same file observations"));
       expectModelEncoding(model);
       const { content } = model;
+      expect(inline.content).not.toContain("## Current TEST execution");
+      expect(content.sources.some(({ id }) => id === "Current TEST execution")).toBe(false);
       const firstArtifact = selection.selectedSources.items.length + 1;
       const tested = expectModelArtifact(content, firstArtifact, "tested", observations.testedArtifact);
       const target = expectModelArtifact(content, firstArtifact + 1, "target", observations.artifact);

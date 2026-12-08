@@ -1,7 +1,7 @@
 import { SpecsSnapshotSchema, hashSnapshot } from "../doc-model/schemas.js";
 import type { IndexedView, Specs } from "../doc-model/schemas.js";
 import { normalizePath } from "../foundation/paths.js";
-import { normalizeTargetFile } from "../new-model/validator.js";
+import { normalizeTargetFile, validateTestRunPrerequisites } from "../new-model/validator.js";
 import type * as Protocol from "../protocol/types.js";
 
 type AnyRecord = Record<string, unknown>;
@@ -725,8 +725,9 @@ export function readTestScope(input: {
   const direct = snapshot.data.graphSchema === "ait-specgraph/2";
   const coverage = indexTestCoverage(chunkById(snapshot.data), snapshot.data.testCoverage, direct);
   if (!coverage.ok) return coverage;
-  const scoped = readFileTestScope(ownerFile, tests[0], coverage.data, {
+  const scoped = readFileTestScope(ownerFile, tests[0], coverage.data.byTest, {
     activeFiles: new Set(snapshot.data.chunks.map((chunk) => chunk.file)),
+    requiresExecution: coverage.data.requiresExecution,
     ...(direct ? { resolveBinding: (test: Specs.NodeFact) => {
       const facts = directArtifactFacts(snapshot.data, test);
       return facts.ok ? success(facts.data.binding) : facts;
@@ -739,10 +740,15 @@ function indexTestCoverage(
   chunks: ReadonlyMap<Protocol.ChunkId, Specs.NodeFact>,
   rows: readonly Specs.TestCoverage[],
   direct: boolean,
-): Protocol.Result<Map<Protocol.ChunkId, Specs.TestCoverage>> {
-  const coverageByTest = new Map<string, Specs.TestCoverage>();
+): Protocol.Result<{
+  byTest: Map<Protocol.ChunkId, Specs.TestCoverage>;
+  requiresExecution: boolean;
+}> {
+  const byTest = new Map<Protocol.ChunkId, Specs.TestCoverage>();
+  // Historical direct graphs can omit every execution entry.
+  let requiresExecution = false;
   for (const coverage of rows) {
-    if (coverageByTest.has(coverage.test)) {
+    if (byTest.has(coverage.test)) {
       return failure("SPEC_INVALID", `TEST coverage ${coverage.test} is duplicated.`, {
         chunk: coverage.test,
         field: "snapshot.testCoverage",
@@ -765,9 +771,21 @@ function indexTestCoverage(
         });
       }
     }
-    coverageByTest.set(coverage.test, coverage);
+    byTest.set(coverage.test, coverage);
+    requiresExecution ||= direct && coverage.requiredRuns.some(({ execution }) => execution !== undefined);
   }
-  return success(coverageByTest);
+  if (requiresExecution) {
+    const issue = validateTestRunPrerequisites({
+      graphSchema: "ait-specgraph/2",
+      chunks: [...chunks.values()],
+      testCoverage: rows,
+    });
+    if (issue !== undefined) {
+      return { ok: false, code: "SPEC_INVALID", error: issue.message,
+        details: { issues: [issue], retryable: false, effect: "none" } };
+    }
+  }
+  return success({ byTest, requiresExecution });
 }
 
 function readFileTestScope(
@@ -776,6 +794,7 @@ function readFileTestScope(
   coverageByTest: ReadonlyMap<Protocol.ChunkId, Specs.TestCoverage>,
   options: {
     activeFiles: ReadonlySet<Protocol.SpecFile>;
+    requiresExecution: boolean;
     resolveBinding?: (test: Specs.NodeFact) => Protocol.Result<Specs.ArtifactBinding>;
   },
 ): Protocol.Result<Omit<Specs.TestScope, "revision">> {
@@ -794,7 +813,7 @@ function readFileTestScope(
   }
 
   const pending: Protocol.Issue[] = [];
-  const { activeFiles, resolveBinding } = options;
+  const { activeFiles, requiresExecution, resolveBinding } = options;
   let targetFile: Protocol.ProjectPath | undefined;
   if (resolveBinding !== undefined) {
     const kind = artifactOwnerKind(test);
@@ -835,6 +854,16 @@ function readFileTestScope(
       });
     }
   }
+  const requiredRuns = [...coverage.requiredRuns].sort((left, right) => compareText(left.id, right.id));
+  if (requiresExecution) {
+    for (const run of requiredRuns) {
+      if (run.execution !== undefined) continue;
+      pending.push({
+        ...pendingIssue(`Required run ${run.id} has no graph execution entry.`, ownerFile, test.id),
+        field: "snapshot.testCoverage.requiredRuns.execution",
+      });
+    }
+  }
   return success({
     targets: [{
       id: test.id,
@@ -845,7 +874,9 @@ function readFileTestScope(
       testTdds: sortedUnique(coverage.testTdds),
       childTests: sortedUnique(coverage.childTests),
       unitTargets: sortedUnique(coverage.unitTargets),
-      requiredRuns: [...coverage.requiredRuns].sort((left, right) => compareText(left.id, right.id)),
+      requiredRuns: requiredRuns.map((run) => run.execution === undefined
+        ? { ...run }
+        : { ...run, execution: structuredClone(run.execution) }),
     }],
     pending,
   });
@@ -873,6 +904,7 @@ export function readIndexedTestScope(view: IndexedView): Protocol.Result<Specs.T
   const activeFiles = new Set(view.index.chunks.map((chunk) => chunk.file));
   const options = {
     activeFiles,
+    requiresExecution: coverage.data.requiresExecution,
     resolveBinding(test: Specs.NodeFact): Protocol.Result<Specs.ArtifactBinding> {
       const fields = { file: test.file, chunk: test.id };
       const binding = bindings.get(test.id);
@@ -891,7 +923,7 @@ export function readIndexedTestScope(view: IndexedView): Protocol.Result<Specs.T
   for (const file of [...activeFiles].sort(compareText)) {
     const root = roots.get(file);
     if (root === undefined || root.layer === "prd") continue;
-    const scoped = readFileTestScope(file, tests.get(file), coverage.data, options);
+    const scoped = readFileTestScope(file, tests.get(file), coverage.data.byTest, options);
     if (!scoped.ok) return scoped;
     targets.push(...scoped.data.targets);
     pending.push(...scoped.data.pending);

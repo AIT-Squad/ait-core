@@ -10,12 +10,15 @@ import {
   hashIndexedRevisions, hashMutation, hashSnapshot, materializeSpecStorage, readMigrationSourceReferences,
   type IndexedView, type Specs, type VersionMeta,
 } from "../doc-model/schemas.js";
-import { proposeLocalConfiguration, readConfiguration } from "../foundation/config.js";
+import { DEFAULT_ACCEPTANCE_RUNNER_TIMEOUT_MS, expandAcceptanceRunnerArgv, portableAcceptanceToolName,
+  proposeLocalConfiguration, readConfiguration, type AcceptanceRunnerBindings } from "../foundation/config.js";
+import { proposeSharedConfiguration } from "../foundation/config-change.js";
 import type * as Config from "../foundation/config-types.js";
 import { commitWriteSet, readBytes } from "../foundation/io.js";
 import type * as Foundation from "../foundation/types.js";
 import { decodeRecord, dumpModel } from "../foundation/yaml.js";
 import * as Generation from "../orchestration/generation-receipts.js";
+import { validateTestRunPrerequisites } from "../new-model/validator.js";
 import type * as Protocol from "../protocol/types.js";
 import { readTestScope } from "../specgraph/model.js";
 import { readIndexedTestScope } from "../specgraph/model-queries.js";
@@ -68,7 +71,15 @@ const POLICY = "ait-acceptance/1";
 const HASH = /^[0-9a-f]{64}$/;
 const ID = /^[A-Za-z0-9_-]{8,128}$/;
 const VERSION = /^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
-const DEFAULT_TIMEOUT = 600000;
+const DEFAULT_TIMEOUT = DEFAULT_ACCEPTANCE_RUNNER_TIMEOUT_MS;
+export const GRAPH_RUNNER_SOURCE = "acceptance-graph-runner";
+type GraphRunner = NonNullable<Config.Snapshot["testRunner"]>;
+
+export interface PlannedPreparation {
+  name: string;
+  command: Command;
+  runIds: string[];
+}
 
 const REUSE_REASON = "Reused from merged baseline ";
 const ENV_KEYS = new Set(["PATH", "Path", "PATHEXT", "SystemRoot", "SYSTEMROOT", "windir", "WINDIR",
@@ -205,7 +216,7 @@ function matchesRequiredRun(run: TestRun, target: Specs.TestTarget, required: Sp
   return run.id === required.id && run.target === target.id && run.scenario === required.scenario &&
     run.testTdd === required.testTdd && run.targetFile === target.targetFile;
 }
-type AcceptanceNode = Specs.NodeFact & { title: string; source: Protocol.Source; content?: string };
+type AcceptanceNode = Specs.NodeFact & { title: string; summary: string | null; source: Protocol.Source; content?: string };
 type AcceptanceGraph = Pick<Specs.Snapshot, "profile" | "project" | "version" | "revision" | "graphSchema" |
   "artifacts" | "edges" | "testCoverage" | "interfaceExports" | "dependencyUses" | "migration"> & {
   chunks: readonly AcceptanceNode[];
@@ -244,7 +255,7 @@ function graphFromIndexedView(view: IndexedView): Protocol.Result<AcceptanceGrap
       return fail("SOURCE_INVALID", `Indexed acceptance node ${node.id} has no matching source`,
         [{ ...issue("SOURCE_INVALID", "Graph node and source index differ"), file: node.file, chunk: node.id }]);
     }
-    chunks.push({ ...node, title: row.title, source: { file: node.file, chunk: node.id, version, sha256: row.range.sha256 } });
+    chunks.push({ ...node, title: row.title, summary: row.summary, source: { file: node.file, chunk: node.id, version, sha256: row.range.sha256 } });
   }
   const migration = view.business.migration;
   return success(indexGraph({ ...relations, chunks, project, version, revision,
@@ -313,19 +324,26 @@ function runMaterial(snapshot: Specs.Snapshot, run: TestRun, target: Specs.TestT
 }
 
 function computeRunMaterial(snapshot: AcceptanceGraph, run: TestRun, target: Specs.TestTarget, prerequisites: string[],
-  sources: ExecutionSources, fingerprints: ReadonlyMap<string, string>, closure: RunGraphSources): string {
-    const ids = new Set(closure.chunks.map(chunk => chunk.id));
-    const paths = new Set(closure.artifacts.map(binding => binding.target));
-    const { after: _explicit, ...identity } = run;
-    const chunks = closure.chunks.map(chunk => ({ ...chunk, source: {
-      file: chunk.source.file, chunk: chunk.source.chunk, sha256: chunk.source.sha256,
-    }, title: snapshot.byId.get(chunk.id)!.title, containingChunk: snapshot.byId.get(chunk.id)!.containingChunk }));
-    return sha(canonical({ policy: POLICY, profile: snapshot.profile, run: identity, target,
-      graph: { ...closure, chunks, coverage: snapshot.testCoverage.filter(coverage => ids.has(coverage.test) ||
-        coverage.subjects.some(subject => ids.has(subject))).sort((a, b) => a.test.localeCompare(b.test)) },
-      artifacts: sources.artifacts.filter(entry => paths.has(entry.path)).sort((a, b) => a.path.localeCompare(b.path)),
-      configurationFingerprint: sources.runConfigurationFingerprint ?? sources.configurationFingerprint,
-      prerequisites: prerequisites.map(id => ({ id, fingerprint: fingerprints.get(id) })) }));
+  sources: ExecutionSources, fingerprints: ReadonlyMap<string, string>, closure: RunGraphSources,
+  preparations?: readonly PlannedPreparation[]): string {
+  const ids = new Set(closure.chunks.map(chunk => chunk.id));
+  const paths = new Set(closure.artifacts.map(binding => binding.target));
+  const { after: _explicit, ...identity } = run;
+  const chunks = closure.chunks.map(chunk => ({ ...chunk, source: {
+    file: chunk.source.file, chunk: chunk.source.chunk, sha256: chunk.source.sha256,
+  }, title: snapshot.byId.get(chunk.id)!.title, containingChunk: snapshot.byId.get(chunk.id)!.containingChunk,
+  ...(preparations === undefined ? {} : { summary: snapshot.byId.get(chunk.id)!.summary }) }));
+  const coverage = preparations === undefined
+    ? snapshot.testCoverage.filter(entry => ids.has(entry.test) || entry.subjects.some(subject => ids.has(subject)))
+    : snapshot.testCoverage.filter(entry => entry.test === target.id)
+      .map(entry => ({ ...entry, requiredRuns: entry.requiredRuns.filter(required => required.id === run.id) }));
+  return sha(canonical({ policy: POLICY, profile: snapshot.profile, run: identity,
+    target: preparations === undefined ? target : graphRunTarget(target, run.id),
+    ...(preparations === undefined ? {} : { preparations: preparations.map(({ name, command }) => ({ name, command })) }),
+    graph: { ...closure, chunks, coverage: coverage.sort((a, b) => a.test.localeCompare(b.test)) },
+    artifacts: sources.artifacts.filter(entry => paths.has(entry.path)).sort((a, b) => a.path.localeCompare(b.path)),
+    configurationFingerprint: sources.runConfigurationFingerprint ?? sources.configurationFingerprint,
+    prerequisites: prerequisites.map(id => ({ id, fingerprint: fingerprints.get(id) })) }));
 }
 function automaticPrerequisites(snapshot: Specs.Snapshot, targets: Specs.TestTarget[], target: Specs.TestTarget): string[] {
   return graphPrerequisites(graphFromSnapshot(snapshot), targets, target);
@@ -348,6 +366,18 @@ function graphPrerequisites(snapshot: AcceptanceGraph, targets: Specs.TestTarget
     target.kind === "module" && candidate.kind === "module" && childModuleFiles.has(candidate.ownerFile)))
     .flatMap(candidate => candidate.requiredRuns.map(item => item.id)));
 }
+function graphRunTarget(target: Specs.TestTarget, runId: string): Specs.TestTarget {
+  return { ...target, requiredRuns: target.requiredRuns.filter(run => run.id === runId) };
+}
+
+/** Reconstruct the graph source for its recorded planning mode. */
+export function acceptanceRunGraphFingerprint(target: Specs.TestTarget, closure: RunGraphSources,
+  prerequisites: string[], graphRunId?: string): Protocol.Sha256 {
+  return sha(canonical({ target: graphRunId === undefined ? target : graphRunTarget(target, graphRunId),
+    chunks: closure.chunks.map(({ id, file, role, layer }) => ({ id, file, role, layer })),
+    edges: closure.edges, artifacts: closure.artifacts, exports: closure.exports, uses: closure.uses, prerequisites }));
+}
+
 function sourceIdentity(source: Registry.SourceEntry): string {
   return canonical([source.kind, source.id, source.view, source.projection, source.version]);
 }
@@ -360,7 +390,7 @@ function buildRunManifests(snapshot: Specs.Snapshot, plan: Plan, materials: Read
 
 function runManifests(plan: Plan, materials: ReadonlyMap<string, string>,
   resolveClosure: (target: Specs.TestTarget, run: TestRun) => RunGraphSources,
-  format: "historical" | "direct"): Protocol.Result<RunManifest[]> {
+  format: "historical" | "direct", graphRunner = false): Protocol.Result<RunManifest[]> {
   const manifests = new Map<string, Registry.Manifest>();
   const targets = new Map(plan.targets.map(target => [target.id, target]));
   const prerequisites = new Map(plan.after.map(({ run, prerequisites }) => [run, prerequisites]));
@@ -402,14 +432,13 @@ function runManifests(plan: Plan, materials: ReadonlyMap<string, string>,
       }
     }
     const fingerprint = fingerprints.get(run.id)!;
-    const graph = { target, chunks: closure.chunks.map((chunk) => ({ id: chunk.id, file: chunk.file, role: chunk.role, layer: chunk.layer })),
-      edges: closure.edges, artifacts: closure.artifacts, exports: closure.exports, uses: closure.uses,
-      prerequisites: after };
+    const graphHash = acceptanceRunGraphFingerprint(target, closure, after, graphRunner ? run.id : undefined);
     // The material hash binds the run's sources, configuration and direct prerequisites.
     const identities = [scoped("command", `acceptance-run:${run.id}`, fingerprint),
       scoped("command", `acceptance-command:${run.id}`, sha(canonical(run.command))),
-      scoped("graph", `acceptance-closure:${run.id}`, sha(canonical(graph))),
+      scoped("graph", `acceptance-closure:${run.id}`, graphHash),
       scoped("command", `acceptance-material:${run.id}`, materials.get(run.id)!)];
+    if (graphRunner) identities.push(scoped("policy", GRAPH_RUNNER_SOURCE, sha("ait-test-runner/1")));
     if (format === "historical") identities.push(
       scoped("configuration", "acceptance-configuration", plan.sources.configurationFingerprint),
       scoped("policy", "acceptance-policy", sha(POLICY)));
@@ -431,30 +460,40 @@ interface PlanRunInputs {
   fingerprints: Plan["runFingerprints"];
   materials: Map<string, string>;
   closures: ReadonlyMap<string, RunGraphSources>;
+  graphRunner: boolean;
 }
 
 function buildPlanRunInputs(snapshot: AcceptanceGraph, runs: TestRun[], targets: Specs.TestTarget[],
   after: Plan["after"], sources: ExecutionSources, previousClosures?: ReadonlyMap<string, RunGraphSources>,
-  version = snapshot.version.kind === "version" ? snapshot.version.id : ""): PlanRunInputs {
+  version = snapshot.version.kind === "version" ? snapshot.version.id : "",
+  preparations?: readonly PlannedPreparation[]): PlanRunInputs {
   const targetById = new Map(targets.map(target => [target.id, target]));
   const afterByRun = new Map(after.map(entry => [entry.run, entry.prerequisites]));
   const fingerprints = new Map<string, string>();
   const materials = new Map<string, string>();
   const closures = new Map<string, RunGraphSources>();
+  const preparationsByRun = new Map<string, PlannedPreparation[]>();
+  for (const entry of preparations ?? []) for (const runId of entry.runIds) {
+    const values = preparationsByRun.get(runId);
+    if (values === undefined) preparationsByRun.set(runId, [entry]);
+    else values.push(entry);
+  }
   for (const run of runs) {
     const target = targetById.get(run.target)!;
     const prerequisites = afterByRun.get(run.id)!;
     const graph = previousClosures?.get(run.id) ?? runGraphSources(snapshot, target, run);
     closures.set(run.id, graph);
     const artifactPaths = new Set(graph.artifacts.map(entry => entry.target));
-    const material = computeRunMaterial(snapshot, run, target, prerequisites, sources, materials, graph);
+    const material = computeRunMaterial(snapshot, run, target, prerequisites, sources, materials, graph,
+      preparations === undefined ? undefined : preparationsByRun.get(run.id) ?? []);
     materials.set(run.id, material);
-    fingerprints.set(run.id, sha(canonical({ policy: POLICY, version, run, target, graph,
+    fingerprints.set(run.id, sha(canonical({ policy: POLICY, version, run, graph,
+      target: preparations === undefined ? target : graphRunTarget(target, run.id),
       prerequisites: prerequisites.map(id => ({ id, fingerprint: fingerprints.get(id) })),
       artifacts: sources.artifacts.filter(entry => artifactPaths.has(entry.path)),
       configurationFingerprint: sources.runConfigurationFingerprint ?? sources.configurationFingerprint, materialFingerprint: material })));
   }
-  return { fingerprints: runs.map(run => ({ runId: run.id, fingerprint: fingerprints.get(run.id)! })), materials, closures };
+  return { fingerprints: runs.map(run => ({ runId: run.id, fingerprint: fingerprints.get(run.id)! })), materials, closures, graphRunner: preparations !== undefined };
 }
 function bindPlanConfiguration(plan: Plan, snapshot: Specs.Snapshot, sources: ExecutionSources): Plan {
   if (same(sources, plan.sources)) return plan;
@@ -648,7 +687,8 @@ function buildAcceptancePlan(input: Parameters<typeof planAcceptance>[0], observ
 }
 
 function planFromGraph(input: Pick<Parameters<typeof planAcceptance>[0], "version" | "generation" | "existing" | "configuredRuns" | "sources">,
-  snapshot: AcceptanceGraph, scope: Specs.TestScope, observedGeneration: boolean): Protocol.Result<{ plan: Plan; inputs: PlanRunInputs }> {
+  snapshot: AcceptanceGraph, scope: Specs.TestScope, observedGeneration: boolean,
+  preparations?: readonly PlannedPreparation[]): Protocol.Result<{ plan: Plan; inputs: PlanRunInputs }> {
   try {
     const sourceResult = parse<ExecutionSources>(sourcesSchema, input.sources, "sources"); if (!sourceResult.ok) return sourceResult;
     const sources = sourceResult.data;
@@ -748,7 +788,9 @@ function planFromGraph(input: Pick<Parameters<typeof planAcceptance>[0], "versio
       const hasTestArtifact = snapshot.graphSchema === "ait-specgraph/2"
         ? verifiedBindings.some(binding => binding.owner === run.target && binding.target === run.targetFile)
         : verifiedBindings.some(binding => binding.tdd === run.testTdd);
-      if (!hasTestArtifact) issues.push(issue("ACCEPTANCE_TEST_ARTIFACT_MISSING", `run ${run.id} requires its actual test artifact`, run.id));
+      if (!hasTestArtifact) issues.push(preparations === undefined
+        ? issue("ACCEPTANCE_TEST_ARTIFACT_MISSING", `run ${run.id} requires its actual test artifact`, run.id)
+        : graphRunIssue(target, run.id, "ACCEPTANCE_TEST_ARTIFACT_MISSING", "requires its actual test artifact"));
     }
     const ordered: TestRun[] = []; const remaining = new Set(runs.keys());
     while (remaining.size > 0) {
@@ -757,7 +799,7 @@ function planFromGraph(input: Pick<Parameters<typeof planAcceptance>[0], "versio
       for (const id of ready) { remaining.delete(id); ordered.push(runs.get(id)!); }
     }
     const after = ordered.map(run => ({ run: run.id, prerequisites: prerequisites.get(run.id)! }));
-    const inputs = buildPlanRunInputs(snapshot, ordered, scope.targets, after, sources, undefined, input.version);
+    const inputs = buildPlanRunInputs(snapshot, ordered, scope.targets, after, sources, undefined, input.version, preparations);
     const runFingerprints = inputs.fingerprints;
     const fingerprints = new Map(runFingerprints.map(run => [run.runId, run.fingerprint]));
     const reusableEvidenceIds = ordered.flatMap((run) => {
@@ -794,7 +836,8 @@ function parsePublicPlan(value: unknown, version: string, historical = false): P
   for (const { argv, command, ...identity } of parsed.data.runs) {
     if (argv !== undefined) {
       if (command !== undefined) return fail(invalid, "Run " + identity.id + " cannot specify both command and argv");
-      if (!portableToolName(argv[0])) return fail(invalid, "Run " + identity.id + " argv must start with a tool name without a path or option");
+      if (argv[0] === undefined || !(historical ? portableToolName(argv[0]) : portableAcceptanceToolName(argv[0])))
+        return fail(invalid, "Run " + identity.id + " argv must start with a tool name without a path or option");
       runs.push({ ...identity, argv });
     } else {
       if (command === undefined || command.trim() === "") return fail(invalid, "Run " + identity.id + " requires a nonempty command or argv");
@@ -857,13 +900,15 @@ function historicalCommandPaths(command: Command): boolean {
   return paths.isAbsolute(command.executable) && paths.isAbsolute(command.cwd);
 }
 
-function configurationProjection(configuration: Config.Snapshot): unknown {
-  const effective = Object.fromEntries(Object.entries(configuration.effective).filter(([key]) => !["acceptance_command", "acceptanceCommand"].includes(key)));
+function configurationProjection(configuration: Config.Snapshot, graphMode: boolean): unknown {
+  const ignored = ["acceptance_command", "acceptanceCommand"];
+  if (graphMode) ignored.push("acceptance_runner");
+  const effective = Object.fromEntries(Object.entries(configuration.effective).filter(([key]) => !ignored.includes(key)));
   return { profile: configuration.profile, effective, strictCore: configuration.strictCore, policy: configuration.configuredPolicy };
 }
-function configurationSources(configuration: Config.Snapshot) {
+function configurationSources(configuration: Config.Snapshot, graphMode = false) {
   return { configurationFingerprint: configuration.fingerprint, defaultCommand: configuration.acceptanceCommand,
-    runConfigurationFingerprint: sha(canonical(configurationProjection(configuration))) };
+    runConfigurationFingerprint: sha(canonical(configurationProjection(configuration, graphMode))) };
 }
 async function collectSources(project: Protocol.ProjectContext, snapshot: Specs.Snapshot, configuration: Config.Snapshot,
   generation?: Generation.Records): Protocol.AsyncResult<ExecutionSources> {
@@ -913,48 +958,219 @@ export interface IndexedRunSource extends RunManifest {
   materialFingerprint: Protocol.Sha256;
 }
 
+export interface IndexedAcceptancePlanning {
+  currentPlan: Plan | null;
+  runSources: IndexedRunSource[];
+  publicPlan: NormalizedPublicAcceptancePlan | null;
+  issues: Protocol.Issue[];
+  preparations: PlannedPreparation[];
+}
+
+function graphRunIssue(target: Specs.TestTarget, runId: string, code: string, reason: string): Protocol.Issue {
+  const file = target.targetFile === undefined ? "with no bound test file" : `(${target.targetFile})`;
+  return { ...issue(code, `TEST ${target.id}, run ${runId} ${file}: ${reason}`, runId), chunk: target.id, file: target.ownerFile };
+}
+
+function graphPlanningFailure(found: Protocol.Issue): Protocol.Failure {
+  return fail("ACCEPTANCE_PLAN_INVALID", found.message, [found]);
+}
+
+interface GraphRunCommands {
+  configuredRuns: TestRun[];
+  publicRuns: NormalizedPublicAcceptancePlan["runs"];
+  preparations: PlannedPreparation[];
+  issues: Protocol.Issue[];
+  configurationIssues: Protocol.Issue[];
+}
+
+async function graphRunCommands(scope: Specs.TestScope, configuration: Config.Snapshot, runner: GraphRunner,
+  registering = false):
+  Protocol.AsyncResult<GraphRunCommands> {
+  const { cwd } = configuration.project;
+  const timeoutMs = runner.timeoutMs ?? DEFAULT_TIMEOUT;
+  const required = new Map<string, { target: Specs.TestTarget; spec: Specs.TestTarget["requiredRuns"][number] }>();
+  for (const target of scope.targets) for (const spec of target.requiredRuns) {
+    if (required.has(spec.id)) return graphPlanningFailure(graphRunIssue(target, spec.id, "ACCEPTANCE_PLAN_INVALID", "duplicates a required run identity"));
+    required.set(spec.id, { target, spec });
+  }
+  const result: GraphRunCommands = { configuredRuns: [], publicRuns: [], preparations: [], issues: [], configurationIssues: [] };
+  const preparations = new Map<string, PlannedPreparation>();
+  const tools = new Map<string, Promise<string | undefined>>();
+  const tool = (name: string): Promise<string | undefined> => {
+    let resolution = tools.get(name);
+    if (resolution === undefined) {
+      resolution = resolvePortableTool(name, cwd);
+      tools.set(name, resolution);
+    }
+    return resolution;
+  };
+  const emitCommand = async (template: readonly string[], bindings: AcceptanceRunnerBindings,
+    field: string, timeout: number, report: (message: string) => void): Promise<{ argv: string[]; command: Command } | null> => {
+    const expanded = expandAcceptanceRunnerArgv(template, bindings, { file: configuration.shared.file, field });
+    if (!expanded.ok) { report(expanded.error); return null; }
+    const [name, ...args] = expanded.data;
+    const executable = await tool(name!);
+    if (executable === undefined) { report(`cannot find a local executable for ${name} in ${field}`); return null; }
+    return { argv: expanded.data, command: { executable, args, cwd, timeoutMs: timeout } };
+  };
+  for (const { target, spec } of required.values()) {
+    const { id, execution } = spec;
+    const report = (reason: string, code = "ACCEPTANCE_RUN_NOT_CONFIGURED") => {
+      result.issues.push(graphRunIssue(target, id, code, reason));
+    };
+    const reportConfiguration = (reason: string) => {
+      result.configurationIssues.push(graphRunIssue(target, id, "ACCEPTANCE_RUN_NOT_CONFIGURED", reason));
+    };
+    if (target.targetFile === undefined) {
+      report("has no bound test file", "ACCEPTANCE_TEST_ARTIFACT_MISSING");
+      continue;
+    }
+    if (execution === undefined) { report("is missing its graph execution definition"); continue; }
+    const after = new Set<string>();
+    for (const prerequisite of execution.after ?? []) {
+      if (prerequisite.run === id || after.has(prerequisite.run) || required.get(prerequisite.run)?.target.id !== prerequisite.test) {
+        return graphPlanningFailure(graphRunIssue(target, id, "ACCEPTANCE_PLAN_INVALID",
+          `has a self, duplicate, or missing prerequisite ${prerequisite.test}/${prerequisite.run}`));
+      }
+      after.add(prerequisite.run);
+    }
+    const group = execution.select === "file" ? undefined : execution.select.group;
+    const mode = group === undefined ? "file" : "group";
+    const template = runner[mode];
+    if (template === undefined || group !== undefined && runner.list === undefined) {
+      report(`requires acceptance_runner.group and acceptance_runner.list for group ${group}`);
+      continue;
+    }
+    if (!template.includes("{file}") || group !== undefined && !template.includes("{group}") && !template.includes("{groupPattern}")) {
+      reportConfiguration(`acceptance_runner.${mode} must pass the selected ${group === undefined ? "{file}" : "{file} and {group} or {groupPattern}"}`);
+      continue;
+    }
+    const bindings = { file: target.targetFile, runId: id, ...(group === undefined ? {} : { group }) };
+    const command = await emitCommand(template, bindings, `acceptance_runner.${mode}`, execution.timeoutMs ?? timeoutMs, reportConfiguration);
+    if (command === null) continue;
+    for (const name of sorted(execution.prepare ?? [])) {
+      const preparation = runner.prepare !== undefined && Object.hasOwn(runner.prepare, name) ? runner.prepare[name] : undefined;
+      if (preparation === undefined) { report(`requires undefined preparation ${name}`); continue; }
+      const resolved = await emitCommand(preparation, bindings, `acceptance_runner.prepare.${name}`, timeoutMs, reportConfiguration);
+      if (resolved === null) continue;
+      const existing = preparations.get(name);
+      if (existing === undefined) preparations.set(name, { name, command: resolved.command, runIds: [id] });
+      else if (!same(existing.command, resolved.command)) reportConfiguration(`preparation ${name} has different arguments for its consumers`);
+      else existing.runIds.push(id);
+    }
+    const dependencies = sorted(after);
+    result.configuredRuns.push({ id, target: target.id, targetFile: target.targetFile, scenario: spec.scenario,
+      after: dependencies, command: command.command });
+    result.publicRuns.push({ id, testChunkId: target.id, argv: command.argv, after: dependencies,
+      timeoutMs: command.command.timeoutMs! });
+  }
+  if (registering) {
+    const declarations = new Map<string, string[]>([["file", runner.file]]);
+    if (runner.group !== undefined) declarations.set("group", runner.group);
+    if (runner.list !== undefined) declarations.set("list", runner.list);
+    for (const [name, argv] of Object.entries(runner.prepare ?? {})) declarations.set(`prepare.${name}`, argv);
+    for (const [name, argv] of declarations) {
+      const field = `acceptance_runner.${name}`;
+      const report = (reason: string) => result.configurationIssues.push({ ...issue("ACCEPTANCE_PLAN_INVALID", reason),
+        file: configuration.shared.file, field });
+      const selectsFile = name === "file" || name === "group" || name === "list";
+      const selectsGroup = argv.includes("{group}") || argv.includes("{groupPattern}");
+      if (selectsFile && !argv.includes("{file}")) report(`${field} must pass the selected {file}`);
+      if (name === "group" && !selectsGroup) report(`${field} must pass {group} or {groupPattern}`);
+      if ((name === "file" || name === "list") && selectsGroup || name === "list" && argv.includes("{runId}"))
+        report(`${field} uses a placeholder that is unavailable for this command`);
+      const executable = await tool(argv[0]!);
+      if (executable === undefined) report(`Cannot find a local executable for ${argv[0]} in ${field}`);
+    }
+    if (result.configurationIssues.length > 0) return fail("ACCEPTANCE_PLAN_INVALID",
+      "The acceptance runner is invalid on this project or host", result.configurationIssues);
+  }
+  result.preparations = [...preparations.values()].sort((a, b) => a.name.localeCompare(b.name));
+  return success(result);
+}
+
 /** Build current planning and execution inputs from the single admitted TEST observation. */
 export async function planFromIndexedObservation(input: { view: IndexedView; generation: Generation.Records;
   existing: Evidence[]; saved: Plan | null; configuration: Config.Snapshot; scope: Specs.TestScope;
-  artifacts?: ExecutionSources["artifacts"] }): Protocol.AsyncResult<{ currentPlan: Plan | null; runSources: IndexedRunSource[] }> {
+  artifacts?: ExecutionSources["artifacts"] }, registering = false): Protocol.AsyncResult<IndexedAcceptancePlanning> {
   const { view, generation, existing, saved, configuration, scope } = input;
-  if (saved === null) return success({ currentPlan: null, runSources: [] });
-  if (view.version.kind !== "version" || view.version.id !== saved.version || view.graph.graphSchema !== "ait-specgraph/2" ||
-      scope.revision !== view.revision || !same(view.project, configuration.project) || view.policy.fingerprint !== configuration.fingerprint)
+  const empty = { currentPlan: null, runSources: [], publicPlan: null, issues: [], preparations: [] };
+  if (configuration.testRunner === undefined && saved === null) return success(empty);
+  if (view.version.kind !== "version" || saved !== null && view.version.id !== saved.version ||
+      view.graph.graphSchema !== "ait-specgraph/2" || scope.revision !== view.revision ||
+      !same(view.project, configuration.project) || view.policy.fingerprint !== configuration.fingerprint)
     return fail("SOURCE_INVALID", "Acceptance plan, configuration and TEST scope do not belong to the same observation");
   const graph = graphFromIndexedView(view); if (!graph.ok) return graph;
+  if (configuration.testRunner !== undefined) {
+    const graphIssue = validateTestRunPrerequisites(graph.data);
+    if (graphIssue !== undefined) return graphPlanningFailure(graphIssue);
+    const commands = await graphRunCommands(scope, configuration, configuration.testRunner, registering);
+    if (!commands.ok) return commands;
+    const { configuredRuns, preparations, issues, configurationIssues, publicRuns } = commands.data;
+    const pending = [...issues, ...configurationIssues];
+    if (pending.length > 0 || scope.pending.some(entry => entry.severity === "block")) return success({ ...empty, issues: pending });
+    if (configuredRuns.length === 0) return success({ ...empty,
+      issues: [issue("ACCEPTANCE_PLAN_REQUIRED", "The graph has no complete required run set")] });
+    const sources = await indexedExecutionSources(view, configuration, input.artifacts, { graph: graph.data, generation });
+    if (!sources.ok) return sources;
+    const built = planFromGraph({ version: view.version.id, generation, existing, configuredRuns, sources: sources.data },
+      graph.data, scope, true, preparations);
+    if (!built.ok) return built;
+    const { plan, inputs } = built.data;
+    const byRun = new Map(publicRuns.map(run => [run.id, run]));
+    const publicPlan: NormalizedPublicAcceptancePlan = { protocol: "spec-evolution/1", version: plan.version,
+      runs: plan.after.map(({ run, prerequisites }) => ({ ...byRun.get(run)!, after: prerequisites })) };
+    if (plan.issues.some(entry => entry.severity === "block")) return success({ ...empty, currentPlan: plan, publicPlan });
+    const runSources = runSourcesForPlan(plan, inputs);
+    return runSources.ok ? success({ ...empty, currentPlan: plan, publicPlan, runSources: runSources.data, preparations }) : runSources;
+  }
   const observedSources = await indexedExecutionSources(view, configuration, input.artifacts);
   if (!observedSources.ok) return observedSources;
   const { runConfigurationFingerprint: _effective, ...legacySources } = observedSources.data;
-  const built = planFromGraph({ version: saved.version, generation, existing, configuredRuns: saved.runs,
-    sources: saved.sources.runConfigurationFingerprint === undefined ? legacySources : observedSources.data }, graph.data, scope, true);
+  const built = planFromGraph({ version: saved!.version, generation, existing, configuredRuns: saved!.runs,
+    sources: saved!.sources.runConfigurationFingerprint === undefined ? legacySources : observedSources.data }, graph.data, scope, true);
   if (!built.ok) return built;
   const { plan, inputs } = built.data;
-  if (plan.issues.some(entry => entry.severity === "block")) return success({ currentPlan: plan, runSources: [] });
+  if (plan.issues.some(entry => entry.severity === "block")) return success({ ...empty, currentPlan: plan });
   const runSources = runSourcesForPlan(plan, inputs);
-  return runSources.ok ? success({ currentPlan: plan, runSources: runSources.data }) : runSources;
+  return runSources.ok ? success({ ...empty, currentPlan: plan, runSources: runSources.data }) : runSources;
 }
 
 function runSourcesForPlan(plan: Plan, inputs: PlanRunInputs): Protocol.Result<IndexedRunSource[]> {
-  const manifests = runManifests(plan, inputs.materials, (_target, run) => inputs.closures.get(run.id)!, "direct");
+  const manifests = runManifests(plan, inputs.materials, (_target, run) => inputs.closures.get(run.id)!, "direct", inputs.graphRunner);
   return manifests.ok ? success(manifests.data.map(entry => ({ ...entry, materialFingerprint: inputs.materials.get(entry.runId)! }))) : manifests;
 }
 
 async function indexedExecutionSources(view: IndexedView, configuration: Config.Snapshot,
-  observed?: ExecutionSources["artifacts"]): Protocol.AsyncResult<ExecutionSources> {
-  if (observed !== undefined) return success({ ...configurationSources(configuration),
+  observed?: ExecutionSources["artifacts"], graphRun?: { graph: AcceptanceGraph; generation: Generation.Records }): Protocol.AsyncResult<ExecutionSources> {
+  if (observed !== undefined) return success({ ...configurationSources(configuration, graphRun !== undefined),
     artifacts: [...observed].sort((a, b) => a.path.localeCompare(b.path)) });
   const artifacts: ExecutionSources["artifacts"] = [];
-  for (const { target } of [...view.graph.artifacts].sort((a, b) => a.target.localeCompare(b.target))) {
+  for (const binding of [...view.graph.artifacts].sort((a, b) => a.target.localeCompare(b.target))) {
+    const { target } = binding;
+    if (graphRun?.generation.check.passed) {
+      const hashes = verifiedArtifactHashes(graphRun.graph, binding, graphRun.generation);
+      if (hashes.size === 1) { artifacts.push({ path: target, sha256: [...hashes][0]! }); continue; }
+    }
     const artifact = await Generation.inspectArtifact({ project: view.project, target }); if (!artifact.ok) return artifact;
     if (artifact.data.state === "unreadable") return fail("READ_FAILED", artifact.data.issue.message, [artifact.data.issue]);
-    if (artifact.data.state === "absent") return fail("SOURCE_MISSING", `Acceptance artifact is absent: ${target}`);
+    if (artifact.data.state === "absent") {
+      if (graphRun !== undefined) continue;
+      return fail("SOURCE_MISSING", `Acceptance artifact is absent: ${target}`);
+    }
     artifacts.push({ path: target, sha256: artifact.data.sha256 });
   }
-  return success({ ...configurationSources(configuration), artifacts });
+  return success({ ...configurationSources(configuration, graphRun !== undefined), artifacts });
 }
 
-function configurationFromObservation(configuration: Config.Snapshot, scope: Specs.TestScope, stored: StoredPlan | null, current: Plan | null): Configuration {
+function configurationFromObservation(configuration: Config.Snapshot, scope: Specs.TestScope, stored: StoredPlan | null,
+  current: Plan | null, graphIssues?: readonly Protocol.Issue[]): Configuration {
+  if (graphIssues !== undefined) {
+    const issues = current === null ? [...scope.pending, ...graphIssues] : current.issues;
+    return { command: configuration.acceptanceCommand, plan: current, scope,
+      check: { passed: current !== null && issues.every(entry => entry.severity !== "block"), issues,
+        fingerprint: current?.fingerprint ?? sha(canonical({ configuration: configuration.fingerprint, scope, issues })) } };
+  }
   const plan = stored?.plan ?? null; const issues = [...scope.pending];
   if (configuration.acceptanceCommand === null) issues.push(issue("ACCEPTANCE_PLAN_REQUIRED", "Acceptance command is not configured"));
   if (plan === null) issues.push(issue("ACCEPTANCE_PLAN_REQUIRED", "Required run commands have not been configured"));
@@ -1113,14 +1329,17 @@ export async function readAcceptanceConfiguration(input: { project: Protocol.Pro
     const scope = planningScope(observation.data); if (!scope.ok) return scope;
     if (!active.ok) return success({ command: configuration.data.acceptanceCommand, plan: null, scope: scope.data,
       check: { passed: false, issues: [issue("NO_ACTIVE_VERSION", "No active version has an acceptance plan")], fingerprint: scope.data.revision } });
-    const stored = await readStoredPlan(project.data, active.data.version); if (!stored.ok) return stored;
-    const plan = stored.data.value?.plan ?? null;
-    if (!("view" in observation.data) || plan === null)
-      return success(configurationFromObservation(configuration.data, scope.data, stored.data.value, plan));
+    const graphMode = "view" in observation.data && configuration.data.testRunner !== undefined;
+    const stored = graphMode ? success(null) : await readStoredPlan(project.data, active.data.version); if (!stored.ok) return stored;
+    const saved = stored.data?.value ?? null;
+    const plan = saved?.plan ?? null;
+    if (!("view" in observation.data) || !graphMode && plan === null)
+      return success(configurationFromObservation(configuration.data, scope.data, saved, plan));
     const generation = await Generation.readIndexedAcceptanceGeneration(observation.data.view); if (!generation.ok) return generation;
     const rebuilt = await planFromIndexedObservation({ view: observation.data.view, generation: generation.data,
       existing: [], saved: plan, configuration: configuration.data, scope: scope.data }); if (!rebuilt.ok) return rebuilt;
-    return success(configurationFromObservation(configuration.data, scope.data, stored.data.value, rebuilt.data.currentPlan));
+    return success(configurationFromObservation(configuration.data, scope.data, saved, rebuilt.data.currentPlan,
+      graphMode ? rebuilt.data.issues : undefined));
   } catch (error) { return caught(error, "readAcceptanceConfiguration"); }
 }
 function portableToolName(value: string | undefined): value is string {
@@ -1205,12 +1424,10 @@ function normalizedPublicRuns(project: Protocol.ProjectContext, graph: Acceptanc
   }
   return success(configuredRuns);
 }
-interface ConfigureAcceptanceInput {
-  project: Protocol.ProjectContext;
-  command: string;
-  plan?: Plan;
-  publicPlan?: NormalizedPublicAcceptancePlan;
-}
+type ConfigureAcceptanceInput = { project: Protocol.ProjectContext } & (
+  | { command: string; plan?: Plan; publicPlan?: NormalizedPublicAcceptancePlan; runner?: never }
+  | { runner: GraphRunner; command?: never; plan?: never; publicPlan?: never }
+);
 
 interface RegisteredAcceptance {
   configuration: Configuration;
@@ -1227,10 +1444,57 @@ export function configureAcceptanceWithObservation(input: ConfigureAcceptanceInp
   return registerAcceptance(input, true);
 }
 
+async function registerGraphAcceptance(view: IndexedView, metadata: AcceptanceMetadata, configuration: Config.Snapshot,
+  scope: Specs.TestScope, runner: GraphRunner, includeSavedView: boolean): Protocol.AsyncResult<RegisteredAcceptance> {
+  if (view.version.kind !== "version") return fail("SOURCE_INVALID", "Cannot register a runner outside a working version");
+  const version = view.version.id;
+  const proposal = proposeSharedConfiguration({ snapshot: configuration, testRunner: runner, expectedFingerprint: configuration.fingerprint });
+  if (!proposal.ok) return proposal;
+  const generation = await Generation.readIndexedAcceptanceGeneration(view); if (!generation.ok) return generation;
+  const tracked = await configurationStateWrites(view.project, version, proposal.data.after, metadata, view);
+  if (!tracked.ok) return tracked;
+  const observation = tracked.data.observation;
+  if (!("view" in observation)) return fail("SOURCE_INVALID", "The acceptance runner proposal has no indexed observation");
+  const nextScope = { ...scope, revision: observation.view.revision };
+  const planned = await planFromIndexedObservation({ view: observation.view, generation: generation.data, existing: [],
+    saved: null, configuration: proposal.data.after, scope: nextScope }, true);
+  if (!planned.ok) return planned;
+  const { currentPlan, publicPlan, issues, runSources } = planned.data;
+  const committed = await commitWriteSet({ writeSet: { scope: { root: view.project.cwd },
+    changes: [...proposal.data.writes.changes, ...tracked.data.writes.changes] } });
+  if (!committed.ok) return committed;
+  const registered = { observation,
+    configuration: configurationFromObservation(proposal.data.after, nextScope, null, currentPlan, issues) };
+  if (!includeSavedView) return success(registered);
+  try {
+    const { readRegisteredAcceptanceView } = await import("./acceptance-results.js");
+    const saved: StoredPlan = { schema: "ait-acceptance-plan/1", version, command: proposal.data.after.acceptanceCommand, plan: currentPlan,
+      ...(publicPlan === null ? {} : { publicPlan }) };
+    const savedView = await readRegisteredAcceptanceView({ view: observation.view, generation: generation.data,
+      configuration: proposal.data.after, saved, runSources, scope: nextScope });
+    if (savedView.ok) {
+      const checked = savedView.data.check;
+      const check = currentPlan === null
+        ? { ...checked, passed: false, issues: [...registered.configuration.check.issues, ...checked.issues] }
+        : checked;
+      return success({ ...registered, savedView: { ...savedView.data, check } });
+    }
+    if (committed.data.changed.length === 0) return savedView;
+    const details = savedView.details ?? fail(savedView.code, savedView.error).details!;
+    return { ...savedView, details: { ...details, effect: "partial" } };
+  } catch (error) {
+    return fail("READ_FAILED", `configureAcceptance: ${error instanceof Error ? error.message : String(error)}`, undefined,
+      committed.data.changed.length === 0 ? "none" : "partial");
+  }
+}
+
 async function registerAcceptance(input: ConfigureAcceptanceInput, includeSavedView: boolean): Protocol.AsyncResult<RegisteredAcceptance> {
   let persisted = false;
   try {
-    if (!inputObject(input, ["project", "command", "plan", "publicPlan"], ["project", "command"]) || typeof input.command !== "string" || input.command.trim() === "" || input.command.includes("\0"))
+    if (!inputObject(input, ["project", "command", "plan", "publicPlan", "runner"], ["project"]) ||
+        (Object.hasOwn(input, "runner")
+          ? Object.hasOwn(input, "command") || Object.hasOwn(input, "plan") || Object.hasOwn(input, "publicPlan")
+          : typeof input.command !== "string" || input.command.trim() === "" || input.command.includes("\0")))
       return fail("USAGE_ERROR", "configureAcceptance input is invalid");
     const project = projectCheck(input.project); if (!project.ok) return project;
     const active = await readVersionHeader({ project: project.data }); if (!active.ok) return active;
@@ -1244,14 +1508,20 @@ async function registerAcceptance(input: ConfigureAcceptanceInput, includeSavedV
     if (!observation.ok) return observation;
     const direct = "view" in observation.data ? observation.data.view : undefined;
     const snapshot = "snapshot" in observation.data ? observation.data.snapshot : undefined;
+    const configuration = await readPlanningConfiguration(observation.data); if (!configuration.ok) return configuration;
+    const scope = planningScope(observation.data); if (!scope.ok) return scope;
+    if (Object.hasOwn(input, "runner")) {
+      if (direct === undefined) return fail("ACCEPTANCE_PLAN_INVALID", "Shared acceptance runners require a current direct TEST graph");
+      return registerGraphAcceptance(direct, metadata.data, configuration.data, scope.data, input.runner!, includeSavedView);
+    }
+    if (input.command === undefined) return fail("USAGE_ERROR", "configureAcceptance command is required");
+    if (direct !== undefined && configuration.data.testRunner !== undefined)
+      return fail("ACCEPTANCE_PLAN_INVALID", "This TEST graph uses its shared acceptance runner");
     const graph = direct === undefined ? success(graphFromSnapshot(snapshot!)) : graphFromIndexedView(direct);
     if (!graph.ok) return graph;
     if (graph.data.graphSchema === "ait-specgraph/2" && input.plan === undefined && input.publicPlan === undefined)
       return fail("ACCEPTANCE_PLAN_REQUIRED", "Required run commands must be configured for the current TEST graph");
-    const configuration = await readPlanningConfiguration(observation.data); if (!configuration.ok) return configuration;
     const proposal = proposeLocalConfiguration({ snapshot: configuration.data, patch: { acceptance_command: input.command }, expectedFingerprint: configuration.data.fingerprint }); if (!proposal.ok) return proposal;
-    const scope = planningScope(observation.data);
-    if (!scope.ok) return scope;
     let proposedPlan = supplied?.ok ? supplied.data : null;
     const requested = input.publicPlan === undefined ? success(null) : parsePublicPlan(input.publicPlan, version);
     if (!requested.ok) return requested;

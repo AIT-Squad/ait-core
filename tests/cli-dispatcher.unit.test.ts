@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { parse as parseYaml } from "yaml";
 import { dispatch, runCli } from "../src/cli/dispatcher.js";
 import { createCoreApi } from "../src/index.js";
-import type { ApiResult, CoreApi, CoreResult, Decision, DeliveryPointer, GraphChanges, ModelInput, RollbackScope, TextRef } from "../src/index.js";
+import type { AcceptancePlan, ApiResult, CoreApi, CoreResult, Decision, DeliveryPointer, GraphChanges, ModelInput, RollbackScope, TextRef } from "../src/index.js";
 
 const fixtureRoot = fs.realpathSync(os.tmpdir());
 const tmpDirs: string[] = [];
@@ -409,6 +409,51 @@ describe("unit_cli_dispatcher", () => {
 		expect(digestTree(root)).toEqual(before);
 	});
 
+	it("rejects unusable runner files and conflicting argv before saving acceptance configuration", async () => {
+		const project = makeSkeleton(), carriers = mkTmp();
+		const runnerFile = path.join(carriers, "运行 配置.json");
+		const malformed = path.join(carriers, "JSON 损坏.json");
+		const notObject = path.join(carriers, "JSON 数组.json");
+		const unreadable = path.join(carriers, "缺失 文件.json");
+		const command = ["acceptance", "set"];
+		const runner = { protocol: "ait-test-runner/1", file: ["node", "{file}"] };
+		fs.writeFileSync(runnerFile, JSON.stringify(runner), "utf8");
+		fs.writeFileSync(malformed, '{"protocol":', "utf8");
+		fs.writeFileSync(notObject, "[]", "utf8");
+		const invalidUtf8 = path.join(carriers, "编码 损坏.json");
+		fs.writeFileSync(invalidUtf8, Buffer.concat([
+			Buffer.from('{"protocol":"ait-test-runner/1","file":["node","'),
+			Buffer.from([0xff]), Buffer.from('","{file}"]}'),
+		]));
+		const before = digestTree(project);
+		for (const file of [unreadable, invalidUtf8, malformed, notObject]) {
+			expect(await runCliJson(project, [...command, "--runner-file", file], 1)).toEqual({
+				ok: false, code: "USAGE_ERROR", error: expect.stringContaining(file),
+			});
+		}
+		const invalidOptions = [
+			{ flags: [], error: "缺参数：command" },
+			{ flags: ["--runner-file"], error: "--runner-file 缺参数值" },
+			{ flags: ["--runner-file", runnerFile, "--runner-file=" + runnerFile], error: "重复 flag --runner-file" },
+			{ flags: ["node --version", "--runner-file", runnerFile], error: "互斥" },
+			{ flags: ["--runner-file", runnerFile, "--plan-file", unreadable], error: "互斥" },
+		];
+		for (const { flags, error } of invalidOptions) {
+			expect(await runCliJson(project, [...command, ...flags], 1)).toEqual({
+				ok: false, code: "USAGE_ERROR", error: expect.stringContaining(error),
+			});
+		}
+		expect(digestTree(project)).toEqual(before);
+	});
+
+	it("keeps the original positional acceptance command on legacy projects", async () => {
+		const project = makeBaselineSkeleton();
+		const command = "node --version";
+		const saved = await runCliJson(project, ["acceptance", "set", command], 0);
+		expect(saved).toEqual({ ok: true, data: { command } });
+		expect(await runCliJson(project, ["acceptance", "show"], 0)).toEqual(saved);
+	});
+
 	it("passes Unicode content-file and explicit empty content through the same public API contract", async () => {
 		const content = ["<!-- @id:[PRD]-cli_body -->", "## 中文正文", "", "第一行：含空格 🧪", "第二行：保留中文 Ω", ""].join("\n");
 		const carriers = mkTmp();
@@ -739,6 +784,75 @@ describe("unit_cli_dispatcher", () => {
 			expect(digestTree(project)).toEqual(beforeReadOnlyCalls);
 			expect(digestTree(bundleRoot)).toEqual(bundlesBeforeReadOnlyCalls);
 			expect(fs.readdirSync(bundleRoot)).toEqual(bundleEntries);
+
+			fs.writeFileSync(path.join(project, DIRECT_MODULE_FILE), "// module fixture\n", "utf8");
+			const command = "node --version";
+			const plan: AcceptancePlan = {
+				protocol: "spec-evolution/1", version,
+				runs: [
+					{ id: "direct_unit", testChunkId: DIRECT_UNIT },
+					{ id: "direct_module", testChunkId: DIRECT_MODULE, after: ["direct_unit"] },
+				],
+			};
+			const planFile = saveScope("验收 计划", plan);
+			const savedPlan = await runCliJson(project, ["acceptance", "set", command, "--plan-file", planFile], 0);
+			expect(savedPlan).toMatchObject({
+				ok: true, data: { command, layered: {
+					version, complete: false, evidence: [], plan: {
+						protocol: plan.protocol, version, runs: [
+							{ id: "direct_unit", testChunkId: DIRECT_UNIT, command, after: [] },
+							{ id: "direct_module", testChunkId: DIRECT_MODULE, command, after: ["direct_unit"] },
+						],
+					},
+				} },
+			});
+			expect(await runCliJson(project, ["acceptance", "show"], 0)).toEqual(await core.acceptance.show());
+
+			const confirmArgs = ["version", "confirm", version];
+			const beforeMissingReceipt = digestTree(project);
+			const missingReceipt = await core.version.confirm({ version });
+			expect(missingReceipt).toMatchObject({ ok: false, code: "GENERATION_INVALID", details: {
+				effect: "none", issues: expect.arrayContaining([expect.objectContaining({
+					code: "GENERATION_INVALID", chunk_id: DIRECT_MODULE, file: DIRECT_MODULE_FILE,
+				})]),
+			} });
+			expect(await runCliJson(project, confirmArgs, 1)).toEqual(missingReceipt);
+			expect(digestTree(project)).toEqual(beforeMissingReceipt);
+
+			const runner = { protocol: "ait-test-runner/1", file: ["node", "验收 脚本 🧪.mjs", "{file}"], timeoutMs: 30_000 };
+			const runnerFile = saveScope("项目 运行配置 🧪", runner);
+			const savedRunner = await runCliJson(project, ["acceptance", "set", "--runner-file=" + runnerFile], 0);
+			expect(savedRunner).toMatchObject({ ok: true, data: { layered: {
+				version, complete: false, plan: null, evidence: [], required_runs: expect.arrayContaining([
+					expect.objectContaining({ id: "direct_unit", test_chunk: DIRECT_UNIT, file: DIRECT_TEST_FILE }),
+					expect.objectContaining({ id: "direct_module", test_chunk: DIRECT_MODULE, file: DIRECT_MODULE_FILE }),
+				]),
+			} } });
+			const shared = path.join(project, "project-docs", ".meta", "config.yaml");
+			expect(parseYaml(fs.readFileSync(shared, "utf8"))).toMatchObject({ acceptance_runner: runner });
+			const beforeShowAndConfirm = digestTree(project);
+			expect(await runCliJson(project, ["acceptance", "show"], 0)).toEqual(await core.acceptance.show());
+
+			const missingExecution = await core.version.confirm({ version });
+			expect(missingExecution).toMatchObject({ ok: false, code: "SPEC_INVALID", details: {
+				effect: "none", issues: [
+					{ code: "SPEC_PENDING", chunk_id: DIRECT_MODULE, file: DIRECT_FSD_FILE,
+						message: expect.stringContaining("run direct_module has no graph execution entry") },
+					{ code: "SPEC_PENDING", chunk_id: DIRECT_UNIT, file: DIRECT_TDD_FILE,
+						message: expect.stringContaining("run direct_unit has no graph execution entry") },
+				],
+			} });
+			const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+			try {
+				expect(await runCliJson(project, confirmArgs, 1)).toEqual(missingExecution);
+				const progress = stderr.mock.calls.map(([line]) => JSON.parse(String(line)));
+				expect(progress).toContainEqual(expect.objectContaining({
+					operationId: expect.any(String), operation: "version.confirm", stage: "validate", status: "started",
+				}));
+			} finally {
+				stderr.mockRestore();
+			}
+			expect(digestTree(project)).toEqual(beforeShowAndConfirm);
 		} finally {
 			for (const key of keys) {
 				const value = previousEnvironment[key];
