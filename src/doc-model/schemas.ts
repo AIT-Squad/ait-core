@@ -1105,6 +1105,7 @@ export namespace Specs {
       definition: Protocol.ChunkId;
       implementation: Protocol.ChunkId;
       contractSha256: Protocol.Sha256;
+      projectPublic?: true;
     }[];
     dependencyUses: {
       consumer: Protocol.ChunkId;
@@ -1903,24 +1904,31 @@ const specsDecisionRaw = z.discriminatedUnion("action", [
     .strict(),
 ]);
 
-const specsInterfaceExportRaw = z
-  .object({
-    boundary: specsNonEmptyString,
-    symbol: specsNonEmptyString,
-    definition: specsNonEmptyString,
-    implementation: specsNonEmptyString,
-    contractSha256: specsSha256,
-  })
-  .strict();
+const specsInterfaceExportFields = strictObj({
+  boundary: specsNonEmptyString,
+  symbol: specsNonEmptyString,
+  definition: specsNonEmptyString,
+  implementation: specsNonEmptyString,
+  projectPublic: z.literal(true).optional(),
+});
 
-const specsInterfaceExportSetRaw = z
-  .object({
-    boundary: specsNonEmptyString,
-    symbol: specsNonEmptyString,
-    definition: specsNonEmptyString,
-    implementation: specsNonEmptyString,
-  })
-  .strict();
+function hasValidProjectPublic<T extends { projectPublic?: true | undefined }>(
+  record: T,
+): record is T & { projectPublic?: true } {
+  return !Object.hasOwn(record, "projectPublic") || record.projectPublic === true;
+}
+
+const projectPublicIssue = {
+  path: ["projectPublic"],
+  message: "projectPublic must be omitted or true",
+};
+
+const specsInterfaceExportRaw = specsInterfaceExportFields
+  .extend({ contractSha256: specsSha256 })
+  .refine(hasValidProjectPublic, projectPublicIssue);
+
+const specsInterfaceExportSetRaw = specsInterfaceExportFields
+  .refine(hasValidProjectPublic, projectPublicIssue);
 
 const specsDependencyUseRaw = z
   .object({

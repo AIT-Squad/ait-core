@@ -986,6 +986,39 @@ describe("unit_cli_docs", () => {
     expect(schedule).toMatch(/失败或超时[^。]*阻断[^。]*not_run[^。]*其他就绪分支继续/u);
     expect(documentedMethodRow(file, "version confirm", "逐项结果")).toMatch(/run_id[^。]*layered\.evidence[^。]*计划顺序/u);
   });
+  it("documents top-level FSD correction and the root TEST public contract", () => {
+    const correction = documentedMethodRow(CLI_DOC, "fsd create", "顶层既有职责纠错");
+    expect(correction).toMatch(/PRD 空差异确认有效[^。]*没有其他上游变更或待处置依据/u);
+    expect(correction).toMatch(/唯一 derives[^。]*required_decisions[^。]*同文件[^。]*modify/u);
+    expect(correction).toMatch(/陈旧令牌[^。]*CONTEXT_TOKEN_STALE[^。]*SPEC_INVALID/u);
+    const registration = documentedMethodRow(CLI_DOC, "fsd create", "项目公开接口");
+    expect(registration).toMatch(/graph\.interfaces\.set[^。]*可选 project_public: true/u);
+    expect(registration).toMatch(/唯一顶层 FSD 的普通具体功能 chunk[^。]*符号/u);
+    expect(registration).toMatch(/evolution\.interfaces[^。]*evolution\.before_interfaces[^。]*实际登记/u);
+    expect(registration).toMatch(/false[^。]*null[^。]*字符串[^。]*USAGE_ERROR/u);
+    expect(documentedMethodRow(CLI_DOC, "specgraph export", "specs[].metadata.interface_exports"))
+      .toMatch(/projectPublic\?:true[^。]*。[^。]*只在[^。]*真实登记/u);
+
+    const correctionExample = fences(documentedMethodSection(CLI_DOC, "fsd create")).find(({ language, text }) =>
+      language === "powershell" && text.includes("$prdConfirmed.confirmed_batches"));
+    expect(correctionExample?.text).toMatch(/decisions=@\(\); graph=\(New-EmptyGraphChanges\)[\s\S]*\$prdConfirmed\.confirmed_batches\.Count -ne 0/u);
+    expect(correctionExample?.text).toMatch(/\$discussion\.evolution\.required_decisions\.id[\s\S]*id=\$id; action='modify'[\s\S]*'--context-token', \$discussion\.context_token/u);
+    expect(correctionExample?.text).toMatch(/\$delta\.interfaces\.set = @\([\s\S]*symbol=\$publicName; definition_chunk=\$public\[0\]\.definition_chunk\s+implementation_chunk=\$public\[0\]\.implementation_chunk; project_public=\$true\}/u);
+    expect(correctionExample?.text).toMatch(/symbol=\$moduleName; definition_chunk=\$module\[0\]\.definition_chunk\s+implementation_chunk=\$module\[0\]\.implementation_chunk\}/u);
+    expect(correctionExample?.text).toContain("$_.PSObject.Properties['projectPublic']");
+
+    const rootTest = documentedMethodRow(CLI_DOC, "codegen prepare", "根模块 TEST");
+    expect(rootTest).toMatch(/实际顶层 FSD 的 TEST ID[^。]*。根接口区段可以为空/u);
+    expect(rootTest).toMatch(/project_public: true[^。]*实际提供方[^。]*完整声明、参数、返回、错误及签名所需的公开类型/u);
+    const prepare = documentedMethodSection(CLI_DOC, "codegen prepare");
+    const rootExample = fences(prepare).find(({ language, text }) => language === "powershell" && text.includes("$rootTests ="));
+    expect(rootExample?.text).toContain("$Version = $tddConfirmed.version");
+    expect(rootExample?.text).toContain("$_.metadata.artifact_binding.owner -ceq $_.chunk_id");
+    expect(rootExample?.text).toMatch(/'codegen', 'prepare', \$rootTest\.chunk_id, '--version', \$Version/u);
+    expect(rootExample?.text).toContain("$delivery.target_file -cne $rootTest.metadata.artifact_binding.target");
+    expect(rootExample?.text).toContain("'codegen', 'receipt', '--generation-token', $delivery.generation_token");
+    expect(prepare).toMatch(/readOrderRow[^\n]*供模块协作[^\n]*不因位于同一职责就进入根验收输入/u);
+  });
   it("describes actual CLI-only JSON carriers, review, delete, effect and summary boundaries", () => {
     const text = document(CLI_DOC);
     for (const term of ["--evolution-file", "--migration-file", "--review-file", "--review-context", "--plan-file", "--rollback-file", "--include-review-context", "--artifact-action delete", "expected-fingerprint", "stdout", "stderr", "baseline-summary"]) expect(text).toContain(term);

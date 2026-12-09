@@ -1333,7 +1333,10 @@ function applyDependencyUses(
   return success(sortUses([...existing.data.values()]));
 }
 
-type ContractOwner = Pick<Specs.Snapshot["interfaceExports"][number], "symbol" | "boundary" | "definition"> & {
+type InterfaceExportEntry = Specs.Snapshot["interfaceExports"][number];
+type ExportRequest = Specs.GraphDelta["interfaceExports"]["set"][number];
+
+type ContractOwner = Pick<InterfaceExportEntry, "symbol" | "boundary" | "definition" | "projectPublic"> & {
   aliases?: readonly string[];
 };
 type ContractOwnershipGraph = Pick<Graph, "nodes" | "edges" | "dependencyUses"> & {
@@ -1364,7 +1367,7 @@ type LocatedContract = ContractDeclaration & {
 };
 
 const CONTRACT_DECLARATION_LABEL = /^(?:完整声明|接口声明|包内声明|调用签名|完整签名|函数签名|声明|签名|调用|Declaration|Signature)$/iu;
-const CONTRACT_EXAMPLE_LABEL = /^(?:(?:Node|CLI) 用法|[^|]*(?:示例|样例)|Example|Usage)$/iu;
+const CONTRACT_EXAMPLE_LABEL = /^(?:(?:(?:Node|CLI) 用法|[^|]*(?:示例|样例|例子))|(?:(?:Node|CLI)[ \t]+)?(?:Examples?|Samples?|Usage))(?=$|[ \t:：])/iu;
 const CONTRACT_REFERENCE_LABEL = /^(?:引用|(?:提供方|来源|相关)契约|Reference)$/iu;
 const CONTRACT_DECLARATION_HEADING = /^(?:对外接口|(?:完整)?(?:数据与函数|值与函数|函数|数据|共用类型|类型|接口)声明|规格语义与存储值类型)$/u;
 const CONTRACT_IDENTIFIER = String.raw`[$_\p{ID_Start}][$\p{ID_Continue}]*`;
@@ -1546,6 +1549,7 @@ function legacyDeclaredContracts(content: string): Protocol.Result<LocatedContra
   let rowSymbol: string | undefined;
   let tableStart = 0;
   let tableEnd = 0;
+  let inComment = false;
   const flushTable = (): void => {
     if (rowTable.length > 0) declarations.push(...declarationTable(rowTable, rowSymbol).map((contract) => ({
       ...contract, startByte: tableStart, endByte: tableEnd,
@@ -1568,6 +1572,11 @@ function legacyDeclaredContracts(content: string): Protocol.Result<LocatedContra
         }
         fence = undefined;
       } else if (fence.declarations) fence.lines.push(line);
+      continue;
+    }
+    if (inComment || /^ {0,3}<!--/.test(line)) {
+      inComment = !line.includes("-->");
+      flushTable();
       continue;
     }
     while (sections.at(-1) !== undefined && sections.at(-1)!.endByte <= start) sections.pop();
@@ -1678,7 +1687,7 @@ interface ContractProviders {
   definitions: ReadonlyMap<Protocol.ChunkId, Specs.NodeFact>;
 }
 
-function contractOwnership(graph: ContractOwnershipGraph): (id: Protocol.ChunkId) => ContractProviders {
+function contractStructure(graph: Pick<ContractOwnershipGraph, "nodes" | "edges">) {
   const parents = new Map<Protocol.ChunkId, Set<Protocol.ChunkId>>();
   const structuralSources = new Map<Protocol.ChunkId, Set<Protocol.ChunkId>>();
   const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
@@ -1705,6 +1714,28 @@ function contractOwnership(graph: ContractOwnershipGraph): (id: Protocol.ChunkId
       addParent(structuralSources, root, edge.src);
     }
   }
+  return { nodes, parents, structuralSources };
+}
+
+function contractLineage(
+  id: Protocol.ChunkId,
+  parents: ReturnType<typeof contractStructure>["parents"],
+  include?: (parent: Protocol.ChunkId) => boolean,
+): Set<Protocol.ChunkId> {
+  const lineage = new Set<Protocol.ChunkId>([id]);
+  const queue = [id];
+  for (let cursor = 0; cursor < queue.length; cursor += 1) {
+    for (const parent of parents.get(queue[cursor]!) ?? []) {
+      if (lineage.has(parent) || include?.(parent) === false) continue;
+      lineage.add(parent);
+      queue.push(parent);
+    }
+  }
+  return lineage;
+}
+
+function contractOwnership(graph: ContractOwnershipGraph): (id: Protocol.ChunkId) => ContractProviders {
+  const { nodes, parents, structuralSources } = contractStructure(graph);
   const exportsByBoundary = new Map<Protocol.ChunkId, ContractOwner[]>();
   for (const item of graph.interfaceExports) {
     const owners = exportsByBoundary.get(item.boundary) ?? [];
@@ -1719,17 +1750,9 @@ function contractOwnership(graph: ContractOwnershipGraph): (id: Protocol.ChunkId
       const node = nodes.get(provider);
       if (provider !== id && node?.layer === "fsd" && node.role !== "test") publicSections.set(provider, node);
     };
-    const lineage = new Set<Protocol.ChunkId>([id]);
-    const queue = [id];
-    for (let cursor = 0; cursor < queue.length; cursor += 1) {
-      const child = queue[cursor]!;
+    const lineage = contractLineage(id, parents);
+    for (const child of lineage) {
       for (const provider of structuralSources.get(child) ?? []) addPublicSource(provider);
-      for (const parent of parents.get(child) ?? []) {
-        if (!lineage.has(parent)) {
-          lineage.add(parent);
-          queue.push(parent);
-        }
-      }
     }
     const registered = graph.interfaceExports.filter((item) => lineage.has(item.definition) || lineage.has(item.boundary));
     for (const use of graph.dependencyUses) {
@@ -1758,10 +1781,120 @@ function contractOwnership(graph: ContractOwnershipGraph): (id: Protocol.ChunkId
   };
 }
 
+function registeredCommandPath(symbol: string): string {
+  return symbol.trim().replace(/^(?:\$[ \t]+)?ait(?:\.cmd|\.exe)?[ \t]+/iu, "").replace(/[ \t]+/g, " ");
+}
+
+function samePublicProvider(previous: InterfaceExportEntry | undefined, current: ExportRequest): boolean {
+  return previous?.projectPublic === true && previous.definition === current.definition &&
+    previous.implementation === current.implementation;
+}
+
+function hasExportDeclaration(symbol: string, declarations: readonly LocatedContract[]): boolean {
+  const name = contractName(symbol);
+  const command = registeredCommandPath(symbol);
+  const matchingShortNames = new Set<string>();
+  for (const declaration of declarations) {
+    if (declaration.kind === "command") {
+      // A named heading alone does not define a CLI contract.
+      const body = declaration.body.replace(/^ {0,3}#{1,6}[ \t]+[^\n]*(?:\n|$)/u, "");
+      if (command === declaration.symbol && body.trim() !== "") return true;
+      continue;
+    }
+    const identities = contractIdentities(declaration);
+    if (identities.includes(name)) return true;
+    if (!name.includes(".") && identities.some((identity) => contractNameMatches(identity, name))) {
+      matchingShortNames.add(contractName(declaration.symbol));
+    }
+  }
+  return matchingShortNames.size === 1;
+}
+
+function checkProjectPublicExports(input: {
+  before: readonly InterfaceExportEntry[];
+  after: Pick<Graph, "nodes" | "edges" | "interfaceExports">;
+  changes: Specs.ChangeSet;
+  stage: Specs.ValidationInput["stage"];
+  candidate: (id: Protocol.ChunkId) => ContractSource | undefined;
+}): Protocol.Result<null> {
+  const { before, after, changes, stage, candidate } = input;
+  const published = after.interfaceExports.filter((entry) => entry.projectPublic === true);
+  const requested = changes.graph.interfaceExports.set;
+  if (published.length === 0 && !requested.some((entry) => entry.projectPublic === true) &&
+      !before.some((entry) => entry.projectPublic === true)) return success(null);
+
+  const previous = new Map(before.map((entry) => [exportKey(entry), entry]));
+  const { nodes, parents } = contractStructure(after);
+  const location = (entry: ExportRequest) => {
+    const file = nodes.get(entry.boundary)?.file;
+    return { chunk: entry.boundary, field: "changes.graph.interfaceExports.set", ...(file === undefined ? {} : { file }) };
+  };
+  if (stage !== "fsd") {
+    for (const entry of requested) {
+      const old = previous.get(exportKey(entry));
+      if (entry.projectPublic !== old?.projectPublic ||
+          (entry.projectPublic === true && !samePublicProvider(old, entry))) {
+        return failure("MUTATION_CONFLICT", `Project visibility for ${entry.symbol} at ${entry.boundary} requires an FSD proposal.`, location(entry));
+      }
+    }
+  }
+  if (published.length === 0) return success(null);
+
+  const topEdges = after.edges.filter((edge) => {
+    if (edge.rel !== "derives") return false;
+    const source = nodes.get(edge.src), root = nodes.get(edge.dst);
+    return source?.layer === "prd" && source.role === "root" && source.containingChunk === null &&
+      root?.layer === "fsd" && root.role === "root" && root.containingChunk === null;
+  });
+  const top = topEdges.length === 1 ? nodes.get(topEdges[0]!.dst) : undefined;
+  const edited = new Set(changes.decisions.map(({ id }) => id));
+  const bySymbol = new Map<string, InterfaceExportEntry>();
+  const definitions = new Map<Protocol.ChunkId, LocatedContract[]>();
+  const ordinary = (id: Protocol.ChunkId): boolean => nodes.get(id)?.role !== "test";
+  for (const entry of published) {
+    const boundary = nodes.get(entry.boundary);
+    if (top === undefined || boundary?.layer !== "fsd" || boundary.role !== "responsibility" ||
+        boundary.file !== top.file || boundary.containingChunk !== top.id) {
+      return failure("MUTATION_CONFLICT", `Project export ${entry.symbol} requires an ordinary responsibility in the unique top-level FSD; ${entry.boundary} does not own it.`, location(entry));
+    }
+    for (const [role, endpoint] of [["definition", entry.definition], ["implementation", entry.implementation]] as const) {
+      const node = nodes.get(endpoint);
+      if (node === undefined || node.role === "test" || !contractLineage(endpoint, parents, ordinary).has(boundary.id)) {
+        return failure("MUTATION_CONFLICT", `Project export ${entry.symbol} at ${boundary.id} has an invalid ${role} ${endpoint}.`, location(entry));
+      }
+    }
+    const name = /[ \t]/.test(entry.symbol) ? registeredCommandPath(entry.symbol) : contractName(entry.symbol);
+    const other = bySymbol.get(name);
+    if (other !== undefined && !samePublicProvider(other, entry)) {
+      return failure("MUTATION_CONFLICT", `Project export ${entry.symbol} at ${boundary.id} conflicts with provider ${other.definition} at ${other.boundary}.`, location(entry));
+    }
+    bySymbol.set(name, entry);
+
+    if (samePublicProvider(previous.get(exportKey(entry)), entry) && !edited.has(entry.definition)) continue;
+    let declared = definitions.get(entry.definition);
+    if (declared === undefined) {
+      const source = candidate(entry.definition);
+      if (source === undefined) {
+        return failure("SOURCE_MISSING", `The definition source ${entry.definition} for project export ${entry.symbol} at ${boundary.id} was not supplied.`, {
+          file: nodes.get(entry.definition)!.file, chunk: entry.definition, field: "changes.graph.interfaceExports.set",
+        });
+      }
+      const parsed = declaredContracts(source.content);
+      if (!parsed.ok) return parsed;
+      declared = parsed.data;
+      definitions.set(entry.definition, declared);
+    }
+    if (!hasExportDeclaration(entry.symbol, declared)) {
+      return failure("INTERFACE_MISSING", `Project export ${entry.symbol} at ${boundary.id} has no matching declaration in provider ${entry.definition}.`, location(entry));
+    }
+  }
+  return success(null);
+}
+
 function matchingContractOwners(declaration: LocatedContract, owners: readonly ContractOwner[]): ContractOwner[] {
   const names = new Set(contractIdentities(declaration));
   const identity = contractName(declaration.symbol);
-  if (declaration.kind === "command") return owners.filter((owner) => names.has(owner.symbol));
+  if (declaration.kind === "command") return owners.filter((owner) => names.has(registeredCommandPath(owner.symbol)));
   const ownerNames = ({ symbol, aliases = [] }: ContractOwner): string[] => [symbol, ...aliases].map(contractName);
   const explicit = owners.filter((owner) => ownerNames(owner).some((name) => names.has(name)));
   if (identity.includes(".") || explicit.length > 0 && declaration.aliases?.length) return explicit;
@@ -1828,8 +1961,19 @@ export function contractOwnershipSources(input: {
   changes: Specs.ChangeSet;
 }): Protocol.Result<Protocol.ChunkId[]> {
   const { before, changes } = input;
-  if (changes.decisions.length === 0) return success([]);
+  const selected = new Set<Protocol.ChunkId>();
+  const requestedPublic = changes.graph.interfaceExports.set.filter((entry) => entry.projectPublic === true);
+  if (changes.decisions.length === 0 && requestedPublic.length === 0) return success([]);
   const facts = indexView(before);
+  if (requestedPublic.length !== 0) {
+    const previous = new Map(before.graph.interfaceExports.map((entry) => [exportKey(entry), entry]));
+    for (const entry of requestedPublic) {
+      if (!samePublicProvider(previous.get(exportKey(entry)), entry) && facts.nodes.has(entry.definition)) {
+        selected.add(entry.definition);
+      }
+    }
+  }
+  if (changes.decisions.length === 0) return success([...selected].sort(compareText));
   const nodes = new Map(facts.nodes);
   for (const node of changes.graph.nodes.set) nodes.set(node.id, node);
   const edges = applyEdges(before.graph.edges, changes.graph, new Set());
@@ -1842,7 +1986,6 @@ export function contractOwnershipSources(input: {
   const graph = { nodes: [...nodes.values()], edges: edges.data, dependencyUses: uses.data, interfaceExports: [...exports.values()] };
   const previous = contractOwnership(before.graph);
   const current = contractOwnership(graph);
-  const selected = new Set<Protocol.ChunkId>();
   for (const { decision, node } of editedContractNodes(graph, changes)) {
     const former = previous(node.id), candidate = current(node.id);
     if (former.publicSections.size === 0 && candidate.publicSections.size === 0 &&
@@ -1985,7 +2128,11 @@ function checkContractOwnership(input: {
           }
         }
       }
-      const owners = matched.length === 0 ? prior : matched;
+      // A new project registration cannot make an existing consumer the original provider.
+      const claimsOwnDefinition = matched.some((owner) => owner.projectPublic === true && owner.definition === node.id &&
+        !former.registered.some((old) => exportKey(old) === exportKey(owner) && old.definition === node.id));
+      const replacesForeignProvider = claimsOwnDefinition && prior.length !== 0 && prior.every((owner) => owner.definition !== node.id);
+      const owners = matched.length === 0 || replacesForeignProvider ? prior : matched;
       const definitions = new Set(owners.map((owner) => owner.definition));
       const shortName = declaration.kind !== "command" && !contractName(declaration.symbol).includes(".");
       if (definitions.has(node.id) || definitions.size === 0 || (shortName && definitions.size !== 1)) continue;
@@ -4009,9 +4156,13 @@ function applySemanticChanges(
   if (currentProposal) {
     const oldChunks = chunkById(before.semantic);
     const newChunks = new Map(chunks.data.map((chunk) => [chunk.id, chunk]));
+    const candidate = { ...graph.data, nodes: chunks.data };
+    const visibility = checkProjectPublicExports({ before: before.semantic.interfaceExports, after: candidate,
+      changes, stage: validation.stage, candidate: (id) => newChunks.get(id) });
+    if (!visibility.ok) return visibility;
     const ownership = checkContractOwnership({
       before: { ...before.semantic, nodes: before.semantic.chunks },
-      after: { ...graph.data, nodes: chunks.data },
+      after: candidate,
       changes,
       previous: (id) => oldChunks.get(id),
       candidate: (id) => newChunks.get(id),
@@ -5145,6 +5296,9 @@ function buildIndexedCandidate(input: {
   }, touched);
   if (!exports.ok) return exports;
   after = { ...after, graph: { ...after.graph, interfaceExports: exports.data } };
+  const visibility = checkProjectPublicExports({ before: before.graph.interfaceExports, after: after.graph,
+    changes: edits.data.changes, stage: validation.stage, candidate: (id) => sourceForContract(indexed, id) });
+  if (!visibility.ok) return visibility;
   const business = applyIndexedBusiness(before, after, edits.data.changes, validation, touched);
   if (!business.ok) return business;
   const ownership = checkContractOwnership({ before: before.graph, after: after.graph,

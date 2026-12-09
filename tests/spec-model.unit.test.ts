@@ -3717,6 +3717,145 @@ ${legacyCopy}`, reason: "copy the complete provider contract into a new consumer
     expect(chunkContent(after, providerDefinition)).toBe(chunkContent(working, providerDefinition));
   });
 
+  it("persists project visibility as a graph-only change and replays the original module registration", () => {
+    const seed = inheritedFixture();
+    const fixture = workingFixture(rehashSnapshot({ ...seed.parent, interfaceExports: [] }));
+    const { working } = fixture;
+    const initial = {
+      indexed: captureInheritedDelta(fixture.parent, [boundaryFile, providerFile]),
+      full: makeMaterializedMutation(working),
+    };
+    const contractSha256 = contractDigest(working, providerBoundary);
+    const validation = validationFor(working, "fsd", false, []);
+    const layout = layoutFor(INDEXED_WORK);
+    const requests = [owner, { ...owner, projectPublic: true } as const, owner];
+    const parentGraph = initial.indexed.graph;
+    const originalDocuments = new Map(initial.indexed.documents.map((document) => [document.file, document]));
+    let before = initial;
+    for (const request of requests) {
+      const changes: Specs.ChangeSet = { decisions: [], graph: emptyGraphDelta() };
+      changes.graph.interfaceExports.set.push(request);
+      const captured = cloneFixture({ before, changes, validation });
+      const indexed = expectOk(proposeSpecChange({ before: before.indexed, changes, validation }), "apply indexed visibility");
+      const full = expectOk(proposeSpecChange({ before: before.full, changes, validation }), "apply full visibility");
+      const expected = [{ ...request, contractSha256 }];
+      for (const proposal of [indexed, full]) {
+        expect(proposal.report.passed, JSON.stringify(proposal.report.issues)).toBe(true);
+        const paths = proposal.writes.changes.map(({ path }) => path);
+        expect(paths).toContain(layout.graphPath);
+        expect(paths).toContain(layout.historyPath);
+        expect(paths.filter((path) => path.endsWith(".md"))).toEqual([]);
+      }
+      expect(indexed.batch?.changes).toEqual(changes);
+      expect(full.history.batches.at(-1)?.changes).toEqual(changes);
+      expect(indexed.after.graph).toEqual({ ...initial.indexed.graph, interfaceExports: expected });
+      expect(indexed.after.index).toEqual(initial.indexed.index);
+      expect(new Map(indexed.after.documents.map((document) => [document.file, document]))).toEqual(originalDocuments);
+      expect(expectOk(docModelSchemas.projectIndexedDeltaBase(full.after.semantic), "project full graph and index"))
+        .toEqual({ graph: indexed.after.graph, index: indexed.after.index });
+      const graphWrite = indexed.writes.changes.find(({ path }) => path === layout.graphPath);
+      if (graphWrite?.action !== "write") throw new Error("Missing persisted visibility delta");
+      const graphRecord: unknown = JSON.parse(Buffer.from(graphWrite.bytes).toString("utf8"));
+      expect(expectOk(docModelSchemas.decodeIndexedGraphDelta(graphRecord, parentGraph), "decode visibility delta"))
+        .toEqual(indexed.after.graph);
+      expect({ before, changes, validation }).toEqual(captured);
+      before = { indexed: indexed.after, full: full.after };
+    }
+
+    const stored = before.full.storage.entries.find(({ key }) => key.role === "history");
+    if (stored?.state !== "loaded") throw new Error("Missing persisted visibility history");
+    const { history } = JSON.parse(Buffer.from(stored.bytes).toString("utf8")) as { history: unknown };
+    const decoded = docModelSchemas.SpecsChangeHistorySchema.parse(history);
+    expect(decoded.batches.map(({ changes }) => changes.graph.interfaceExports.set)).toEqual(requests.map((request) => [request]));
+    expect(decoded.batches[0]?.changes.graph.interfaceExports.set[0]).not.toHaveProperty("projectPublic");
+    expect(before.full.semantic.interfaceExports[0]).not.toHaveProperty("projectPublic");
+    const original = at(decoded.batches, 0, "the ordinary registration batch");
+    const replayed = expectOk(projectHistoricalSpecChange({ before: initial.full, history: decoded,
+      batchIndex: 0, changes: original.changes }), "replay the historical module registration");
+    expect(replayed.report.passed).toBe(true);
+    expect(replayed.after.semantic.revision).toBe(original.candidateSemanticRevision);
+    expect(replayed.after.semantic.interfaceExports).toEqual([{ ...owner, contractSha256 }]);
+    expect(new Map(replayed.after.semantic.documents.map(({ file, content }) => [file, content])))
+      .toEqual(new Map(working.documents.map(({ file, content }) => [file, content])));
+  });
+
+  it("accepts a project registration with the real provider declaration written in the same batch", () => {
+    const seed = inheritedFixture();
+    const definition = chunkContent(seed.parent, providerDefinition);
+    const fixture = workingFixture(replaceChunkRaw(seed.parent, providerDefinition, definition.replace(legacyCopy, "")));
+    const changes = modifyChunkChange(fixture.working, providerDefinition, definition);
+    const published = { ...owner, projectPublic: true } as const;
+    changes.graph.interfaceExports.set.push(published);
+    const after = expectAccepted(proposeBoth(fixture, changes, "fsd", [boundaryFile, providerFile]),
+      { [providerDefinition]: definition }, "publish the candidate declaration at its actual definition");
+    expect(after.interfaceExports).toEqual([{ ...published, contractSha256: contractDigest(after, providerBoundary) }]);
+    expect(after.dependencyUses).toEqual(fixture.working.dependencyUses);
+  });
+
+  function expectRegistrationRejected(results: ReturnType<typeof proposeBoth>, location: { file: string; boundary: string },
+    code: Protocol.ErrorCode, ...diagnostic: string[]) {
+    for (const result of [results.indexedResult, results.fullResult]) {
+      const failure = expectFailure<docModelSchemas.IndexedProposal | Specs.Proposal>(result, "reject the project registration");
+      expect(failure).toMatchObject({ code, details: { effect: "none", issues: [expect.objectContaining({
+        file: location.file, chunk: location.boundary, field: "changes.graph.interfaceExports.set", severity: "block",
+      })] } });
+      for (const fragment of diagnostic) expect(failure.error).toContain(fragment);
+      expect(result).not.toHaveProperty("data");
+    }
+  }
+
+  it.each([
+    { label: "no matching declaration", replacement: "" },
+    { label: "only an internal example", replacement: "### Example\n" + legacyCopy },
+  ])("rejects a public exposure whose registered definition has $label", ({ replacement }) => {
+    const seed = inheritedFixture();
+    const definition = chunkContent(seed.parent, providerDefinition);
+    const fixture = workingFixture(replaceChunkRaw(seed.parent, providerDefinition, definition.replace(legacyCopy, replacement)));
+    const changes: Specs.ChangeSet = { decisions: [], graph: emptyGraphDelta() };
+    changes.graph.interfaceExports.set.push({ ...owner, projectPublic: true });
+    expectRegistrationRejected(proposeBoth(fixture, changes, "fsd", [boundaryFile, providerFile]),
+      { file: boundaryFile, boundary: providerBoundary }, "INTERFACE_MISSING", symbol, providerDefinition);
+  });
+
+  it.each([
+    [{ ...owner, boundary: providerDefinition }, providerFile, "top-level FSD"],
+    [{ ...owner, implementation: "[TDD]-storage:TEST" }, boundaryFile, "[TDD]-storage:TEST"],
+    [{ ...owner, implementation: MODEL_ROOT }, boundaryFile, MODEL_ROOT],
+  ] as const)("rejects project registration with invalid graph ownership %j", (request, file, problem) => {
+    const fixture = inheritedFixture();
+    const changes: Specs.ChangeSet = { decisions: [], graph: emptyGraphDelta() };
+    changes.graph.interfaceExports.set.push({ ...request, projectPublic: true });
+    expectRegistrationRejected(proposeBoth(fixture, changes, "fsd", [boundaryFile, providerFile]),
+      { file, boundary: request.boundary }, "MUTATION_CONFLICT", symbol, problem);
+  });
+
+  it("rejects a same-batch attempt to publish a consumer copy as its own project contract", () => {
+    const fixture = inheritedFixture();
+    const { working } = fixture;
+    const forged = { boundary: consumerBoundary, symbol, definition: consumerBoundary, implementation: MODEL_ROOT,
+      projectPublic: true } as const;
+    const changes = modifyChunkChange(working, consumerBoundary, chunkContent(working, consumerBoundary) + legacyCopy);
+    const unrelated = "[FSD]-product-model:worker";
+    changes.decisions.push(...modifyChunkChange(working, unrelated,
+      chunkContent(working, unrelated).replace("文件级模型实现。", "文件级模型执行。"), "revise the worker summary").decisions);
+    changes.graph.interfaceExports.set.push(forged);
+    expectRejected(proposeBoth(fixture, changes, "fsd", [boundaryFile, providerFile, "fsd/[FSD]-product-model.md"]),
+      boundaryFile, consumerBoundary, "reject the forged provider and the rest of its batch");
+  });
+
+  it("rejects two project registrations of the same name with distinct providers in the same batch", () => {
+    const fixture = inheritedFixture();
+    const { working } = fixture;
+    const independent = { boundary: consumerBoundary, symbol, definition: consumerBoundary, implementation: MODEL_ROOT,
+      projectPublic: true } as const;
+    const declaration = namedContract("export interface StorageApi { size(): number }");
+    const changes = modifyChunkChange(working, consumerBoundary, chunkContent(working, consumerBoundary) + declaration);
+    changes.graph.interfaceExports.set.push(independent, { ...owner, projectPublic: true });
+    expectRegistrationRejected(proposeBoth(fixture, changes, "fsd", [boundaryFile, providerFile]),
+      { file: boundaryFile, boundary: providerBoundary }, "MUTATION_CONFLICT", symbol, providerBoundary,
+      `conflicts with provider ${consumerBoundary}`);
+  });
+
   it("uses the FSD contract boundary for a legacy dependency and honors an explicit definition when present", () => {
     const implementation = owner.implementation;
     const fixture = inheritedFixture(callContract, callSymbol, { provider: implementation, legacy: true });

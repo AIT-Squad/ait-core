@@ -1925,6 +1925,15 @@ function validateArtifactBindings(
   return { byTdd, byOwner, normalizedTargetByTdd, normalizedTargetByOwner: new Map() };
 }
 
+type InterfaceExport = Specs.Snapshot["interfaceExports"][number];
+
+function projectExportSymbol(symbol: string): string {
+  if (/[ \t]/.test(symbol)) {
+    return symbol.trim().replace(/^(?:\$[ \t]+)?ait(?:\.cmd|\.exe)?[ \t]+/iu, "").replace(/[ \t]+/g, " ");
+  }
+  return symbol.replace(/<[^>]+>$/, "");
+}
+
 function validateInterfaces(
   snapshot: ValidationGraph,
   indexes: SpecIndexes,
@@ -1934,7 +1943,14 @@ function validateInterfaces(
   readInterface: (id: Protocol.ChunkId) => Protocol.Result<Specs.InterfaceText> | undefined,
 ): void {
   const byChunk = new Map<Protocol.ChunkId, Specs.InterfaceText>();
-  const exportsByBoundary = new Map<Protocol.ChunkId, Map<string, Specs.Snapshot["interfaceExports"][number]>>();
+  const exportsByBoundary = new Map<Protocol.ChunkId, Map<string, InterfaceExport>>();
+  const projectExportsBySymbol = new Map<string, InterfaceExport[]>();
+  const prdRoot = facts.prdRoots.length === 1 ? facts.prdRoots[0] : undefined;
+  const fsdRoot = facts.rootFsdFile === null ? undefined : indexes.rootsByFile.get(facts.rootFsdFile);
+  const topFsd = fsdRoot?.layer === "fsd" && fsdRoot.role === "root" && prdRoot?.role === "root" &&
+    indexes.structuralIncoming.get(fsdRoot.id)?.has(prdRoot.id) &&
+    outgoingEdges(indexes, prdRoot.id, "derives").some((edge) => edge.dst === fsdRoot.id)
+    ? fsdRoot : undefined;
 
   for (const chunk of indexes.chunks.values()) {
     if (chunk.layer !== "fsd") continue;
@@ -1978,12 +1994,13 @@ function validateInterfaces(
 
   const seen = new Set<string>();
   for (const exported of snapshot.interfaceExports) {
+    const exportSeverity = exported.projectPublic === true ? "block" : severity;
     const key = `${exported.boundary}\u0000${exported.symbol}`;
     if (seen.has(key)) {
       issues.push(makeIssue({
         code: "INTERFACE_INVALID",
         message: `Duplicate interface export ${exported.boundary}:${exported.symbol}.`,
-        severity,
+        severity: exportSeverity,
         chunk: exported.boundary,
       }));
       continue;
@@ -2000,18 +2017,44 @@ function validateInterfaces(
       issues.push(makeIssue({
         code: "INTERFACE_INVALID",
         message: `Interface export ${exported.boundary}:${exported.symbol} has invalid ownership, endpoints, or contract hash.`,
-        severity,
+        severity: exportSeverity,
         file: boundary?.file,
         chunk: exported.boundary,
       }));
       continue;
+    }
+    if (exported.projectPublic === true) {
+      if (topFsd === undefined || boundary.role !== "responsibility" ||
+        boundary.file !== topFsd.file || boundary.containingChunk !== topFsd.id) {
+        issues.push(makeIssue({
+          code: "INTERFACE_INVALID",
+          message: `Project export ${exported.symbol} at ${boundary.id} requires an ordinary responsibility in the unique top-level FSD.`,
+          file: boundary.file,
+          chunk: boundary.id,
+          field: "projectPublic",
+        }));
+        continue;
+      }
+      const testEndpoint = [definition, implementation].find((node) =>
+        node.role === "test" || facts.testArtifactFiles.has(node.file));
+      if (testEndpoint !== undefined) {
+        issues.push(makeIssue({
+          code: "INTERFACE_INVALID",
+          message: `Project export ${exported.symbol} at ${boundary.id} cannot use TEST endpoint ${testEndpoint.id}.`,
+          file: boundary.file,
+          chunk: boundary.id,
+          field: "projectPublic",
+        }));
+        continue;
+      }
+      addMapValue(projectExportsBySymbol, projectExportSymbol(exported.symbol), exported);
     }
     const text = byChunk.get(exported.boundary);
     if (text !== undefined && (text.state !== "present" || !containsSymbol(text.content, exported.symbol))) {
       issues.push(makeIssue({
         code: "INTERFACE_INVALID",
         message: `Exported symbol ${exported.symbol} is not present in ${exported.boundary}'s real public interface.`,
-        severity,
+        severity: exportSeverity,
         file: boundary.file,
         chunk: boundary.id,
       }));
@@ -2021,7 +2064,7 @@ function validateInterfaces(
         issues.push(makeIssue({
           code: "INTERFACE_INVALID",
           message: `Interface export ${exported.boundary}:${exported.symbol} contract hash does not match the real interface projection.`,
-          severity,
+          severity: exportSeverity,
           file: boundary.file,
           chunk: boundary.id,
           field: "contractSha256",
@@ -2034,6 +2077,26 @@ function validateInterfaces(
       exportsByBoundary.set(exported.boundary, symbols);
     }
     symbols.set(exported.symbol, exported);
+  }
+
+  for (const exports of projectExportsBySymbol.values()) {
+    if (exports.length < 2) continue;
+    exports.sort((left, right) => compareText(left.boundary, right.boundary) || compareText(left.symbol, right.symbol));
+    const first = exports[0]!;
+    const hasSameProvider = (item: InterfaceExport): boolean =>
+      item.definition === first.definition && item.implementation === first.implementation;
+    const other = exports.find((item) => !hasSameProvider(item));
+    if (other === undefined) continue;
+    for (const exported of exports) {
+      const conflict = hasSameProvider(exported) ? other : first;
+      issues.push(makeIssue({
+        code: "INTERFACE_INVALID",
+        message: `Project export ${exported.symbol} at ${exported.boundary} conflicts with provider ${conflict.definition} at ${conflict.boundary} (implementation ${conflict.implementation}).`,
+        file: indexes.chunks.get(exported.boundary)?.file,
+        chunk: exported.boundary,
+        field: "symbol",
+      }));
+    }
   }
 
   const seenUses = new Set<string>();

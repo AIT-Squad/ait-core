@@ -11,7 +11,7 @@ import type { Specs } from "../doc-model/schemas.js";
 import type * as Protocol from "../protocol/types.js";
 import type { Impact as TracedImpact, ImpactInput } from "../context/sources.js";
 import type { CombinedView, Edge, EdgeRel } from "./graph-model.js";
-import { parseSpecDocument, readNamedContractSections } from "../doc-model/chunk-parser.js";
+import { parseSpecDocument, readContractOccurrences, readNamedContractSections } from "../doc-model/chunk-parser.js";
 
 const TREE_RELS: ReadonlySet<string> = new Set(["derives", "decomposes", "details"]);
 const DEPENDS_ON = "depends_on";
@@ -84,7 +84,7 @@ interface OriginDomain {
   index: SnapshotIndex;
 }
 type TraceReason = TracedImpact["reasons"][number];
-type SupportKind = "test-coverage" | "test-owner" | "dependency-use";
+type SupportKind = "test-coverage" | "test-owner" | "dependency-use" | "project-public";
 type SupportReason = Omit<TraceReason, "relation"> & { kind: SupportKind };
 type InternalImpact = TracedImpact & { supportReasons: SupportReason[] };
 type InterfaceExport = Specs.Snapshot["interfaceExports"][number];
@@ -140,6 +140,8 @@ interface ScopedSeed {
   origin?: Protocol.ChunkId;
   automatic?: true;
   local?: true;
+  contractOnly?: true;
+  publish?: false;
   reason?: PropagationStep | Omit<SupportReason, "view" | "origin">;
 }
 
@@ -1014,6 +1016,17 @@ function traceImpactInDomains(
     }
   };
 
+  const publishContracts = (scope: ScopeName, source: Protocol.ChunkId, origin: Protocol.ChunkId): void => {
+    const changes = contracts?.get(scope);
+    for (const [boundary, symbols] of changes?.consumers.get(source) ?? []) {
+      propagateConsumers(scope, boundary, origin, symbols ?? undefined);
+    }
+    for (const test of changes?.projectTests.get(source) ?? []) {
+      enqueue(scope, test, origin, 0,
+        { view: scopeView(scope), origin, from: source, to: test, kind: "project-public" }, true);
+    }
+  };
+
   const seedPlan: readonly ScopedSeed[] = explicitSeeds ?? input.changed.map((id): ScopedSeed => {
     const owned = originalSources.filter((domain) => domain.owned.has(id));
     const ordinary = [...indexes.entries()].filter(([scope, index]) => !scope.startsWith("before-origin:") && index.chunks.has(id)).map(([scope]) => scope);
@@ -1021,6 +1034,11 @@ function traceImpactInDomains(
     // Context-only PRD/peer chunks in a slice never compete with a real active
     // source; only the origin's exact complete file is eligible as an entry.
     if (owned.length > 1 || (owned.length > 0 && ordinary.length > 0)) return { id, scopes: [] };
+    const projectContractChanged = [...(contracts?.values() ?? [])].some(({ projectTests }) => projectTests.has(id));
+    if (projectContractChanged && ordinary.length === 2
+      && !impactChunkChanged(beforeIndex.chunks.get(id), currentIndex.chunks.get(id))) {
+      return { id, scopes: ordinary, contractOnly: true };
+    }
     return { id, scopes: owned.length === 1 ? [owned[0]!.scope] : ordinary };
   });
   if (explicitSeeds === undefined) for (const seed of seedPlan) {
@@ -1028,6 +1046,7 @@ function traceImpactInDomains(
       return issueFailure("SOURCE_INVALID", `Changed chunk ${seed.id} has ambiguous owned original source scopes.`, { field: "input.changed", chunk: seed.id });
     }
   }
+  const contractSeeds: { scope: ScopeName; source: Protocol.ChunkId; origin: Protocol.ChunkId }[] = [];
   const plannedIds = new Set(seedPlan.map((seed) => seed.id));
   for (const id of input.changed) {
     if (!plannedIds.has(id)) {
@@ -1043,12 +1062,16 @@ function traceImpactInDomains(
       const index = indexes.get(scope);
       if (index === undefined || !index.chunks.has(seed.id)) continue;
       found = true;
-      if (!confirmedImpact) changedSeeds.add(scopeNodeKey(scope, seed.id));
+      if (!confirmedImpact && seed.contractOnly !== true) changedSeeds.add(scopeNodeKey(scope, seed.id));
       for (const origin of seed.origin === undefined ? findOrigins(index, seed.id) : [seed.origin]) {
+        if (seed.contractOnly === true) {
+          if (usesPreciseContracts(scope)) contractSeeds.push({ scope, source: seed.id, origin });
+          continue;
+        }
         if (confirmedImpact) changedSeeds.add(stateKey(scope, seed.id, origin));
         const capability = seed.local === true
           ? LOCAL_DOWNWARD_CAPABILITY
-          : DOWNWARD_CAPABILITY | (usesPreciseContracts(scope) ? EXTERNAL_CAPABILITY : 0);
+          : DOWNWARD_CAPABILITY | (usesPreciseContracts(scope) && seed.publish !== false ? EXTERNAL_CAPABILITY : 0);
         enqueue(scope, seed.id, origin, capability,
           seed.reason === undefined ? null : "relation" in seed.reason
             ? reasonFor(scopeView(scope), origin, seed.reason)
@@ -1063,6 +1086,8 @@ function traceImpactInDomains(
       });
     }
   }
+
+  for (const { scope, source, origin } of contractSeeds) publishContracts(scope, source, origin);
 
   const migrationIndex = indexes.get("before-migration");
   if (migrationIndex !== undefined) {
@@ -1221,11 +1246,7 @@ function traceImpactInDomains(
     // Only the independently selected source can publish its contract changes.
     // Structural, coverage and consumption steps keep their own reasons and
     // cannot grant access to other sources' changes in the same batch.
-    if (external) {
-      for (const [boundary, symbols] of contracts?.get(state.scope)?.get(state.node) ?? []) {
-        propagateConsumers(state.scope, boundary, state.origin, symbols ?? undefined);
-      }
-    }
+    if (external) publishContracts(state.scope, state.node, state.origin);
   }
 
   const affectedResult = [...affected.entries()]
@@ -1309,27 +1330,110 @@ function confirmedGraph(current: ConfirmedImpactGraph, captured: ConfirmedImpact
 
 // A null symbol set represents a change to the boundary's common clauses.
 type SourceContractChanges = Map<Protocol.ChunkId, Map<Protocol.ChunkId, Set<string> | null>>;
-type ContractChanges = Map<ScopeName, SourceContractChanges>;
+interface ViewContractChanges {
+  consumers: SourceContractChanges;
+  projectTests: Map<Protocol.ChunkId, Set<Protocol.ChunkId>>;
+}
+type ContractChanges = Map<ScopeName, ViewContractChanges>;
 
 function chunkHash(chunk: ImpactChunk | undefined): string | undefined {
   return chunk?.source?.sha256 ?? chunk?.content;
 }
 
+function impactChunkChanged(before: ImpactChunk | undefined, after: ImpactChunk | undefined): boolean {
+  return chunkHash(before) !== chunkHash(after)
+    || before?.file !== after?.file || before?.layer !== after?.layer || before?.role !== after?.role
+    || before?.containingChunk !== after?.containingChunk;
+}
+
+function normalizedContractText(value: string): string {
+  return value.replace(/\r\n?/g, "\n").trim();
+}
+
+function contractSymbol(symbol: string): string {
+  return symbol.replace(/^ait(?:\.cmd|\.exe)?[ \t]+/iu, "").replace(/<[^<>]*>$/u, "");
+}
+
+function namedContractRanges(content: string) {
+  const sections = readNamedContractSections(content);
+  const occurrences = readContractOccurrences(content);
+  return [
+    ...(sections.ok ? sections.data.map((section) => ({ ...section, aliases: [] as string[] })) : []),
+    ...(occurrences.ok ? occurrences.data : []),
+  ];
+}
+
+type ContractRange = ReturnType<typeof namedContractRanges>[number];
+
+function symbolRanges(ranges: readonly ContractRange[], symbol: string): ContractRange[] {
+  const identity = contractSymbol(symbol);
+  const matches = ranges.filter((range) => [range.symbol, ...range.aliases].some((name) => contractSymbol(name) === identity));
+  if (matches.length > 0 || !identity.includes(".")) return matches;
+  const short = identity.slice(identity.lastIndexOf(".") + 1);
+  return ranges.filter((range) => contractSymbol(range.symbol) === short);
+}
+
+function contractRangeText(content: Buffer, ranges: readonly ContractRange[]): string {
+  const fragments: string[] = [];
+  let end = -1;
+  for (const range of [...ranges].sort((a, b) => a.startByte - b.startByte || b.endByte - a.endByte)) {
+    if (range.endByte <= end) continue;
+    fragments.push(normalizedContractText(content.subarray(range.startByte, range.endByte).toString("utf8")));
+    end = range.endByte;
+  }
+  return JSON.stringify(fragments);
+}
+
 function contractDefinitionChanged(before: ImpactChunk | undefined, after: ImpactChunk | undefined, symbol: string): boolean {
   if (chunkHash(before) === chunkHash(after)) return false;
-  function namedDefinition(chunk: ImpactChunk | undefined): string | undefined {
-    if (chunk?.content === undefined) return undefined;
-    const sections = readNamedContractSections(chunk.content);
-    if (!sections.ok) return undefined;
-    const matches = sections.data.filter((section) => section.symbol === symbol);
-    if (matches.length === 0) return undefined;
-    const bytes = Buffer.from(chunk.content, "utf8");
-    return JSON.stringify(matches.map(({ startByte, endByte }) => bytes.subarray(startByte, endByte).toString("utf8")));
-  }
-  const previous = namedDefinition(before);
-  const current = namedDefinition(after);
+  const namedDefinition = (content: string | undefined): string | undefined => {
+    if (content === undefined) return undefined;
+    const spans = symbolRanges(namedContractRanges(content), symbol);
+    return spans.length === 0 ? undefined : contractRangeText(Buffer.from(content, "utf8"), spans);
+  };
+  const previous = namedDefinition(before?.content);
+  const current = namedDefinition(after?.content);
   // Graph-only confirmations carry the hash of a separately registered definition.
   return previous === undefined || current === undefined || previous !== current;
+}
+
+function boundaryContract(content: string | undefined, symbols: readonly string[]) {
+  if (content === undefined) return undefined;
+  const sections = readContractOccurrences(content, { includeSections: true });
+  if (!sections.ok) return undefined;
+  const section = sections.data.find((part) => part.kind === "section" && part.level === 3 && part.title === "对外接口");
+  if (section === undefined) return undefined;
+  const bytes = Buffer.from(content, "utf8").subarray(section.startByte, section.endByte);
+  const ranges = namedContractRanges(bytes.toString("utf8"));
+  const definitions = new Map<string, string>();
+  const named: ContractRange[] = [];
+  for (const symbol of symbols) {
+    const spans = symbolRanges(ranges, symbol);
+    if (spans.length === 0) continue;
+    definitions.set(symbol, contractRangeText(bytes, spans));
+    named.push(...spans);
+  }
+  const clauses: string[] = [];
+  let end = 0;
+  for (const { startByte, endByte } of named.sort((left, right) => left.startByte - right.startByte)) {
+    if (startByte > end) clauses.push(normalizedContractText(bytes.subarray(end, startByte).toString("utf8")));
+    end = Math.max(end, endByte);
+  }
+  clauses.push(normalizedContractText(bytes.subarray(end).toString("utf8")));
+  return { definitions, common: clauses.filter(Boolean).join("\n") };
+}
+
+function projectTestsForBoundary(index: SnapshotIndex<ImpactChunk>, boundary: Protocol.ChunkId): readonly Protocol.ChunkId[] {
+  if (!index.direct) return [];
+  const member = index.chunks.get(boundary);
+  if (member?.layer !== "fsd" || member.role !== "responsibility" || member.containingChunk === null) return [];
+  const root = index.chunks.get(member.containingChunk);
+  if (root?.layer !== "fsd" || root.role !== "root" || root.containingChunk !== null) return [];
+  const projectRoot = (index.structuralIn.get(root.id) ?? []).some(({ relation, to }) => {
+    const requirement = index.chunks.get(to);
+    return relation === "derives" && requirement?.layer === "prd" && requirement.role === "root";
+  });
+  return projectRoot ? index.testsByOwner.get(root.id) ?? [] : [];
 }
 
 function changedContracts(
@@ -1338,12 +1442,14 @@ function changedContracts(
   commonContracts: readonly Protocol.ChunkId[] = [],
 ): ContractChanges {
   const changes: ContractChanges = new Map();
+  const confirmedCommon = new Set(commonContracts);
   for (const [scope, side, other] of [["before-active", before, after], ["current-active", after, before]] as const) {
-    const bySource: SourceContractChanges = new Map();
-    changes.set(scope, bySource);
-    const add = (source: Protocol.ChunkId, boundary: Protocol.ChunkId, symbol?: string): void => {
-      const boundaries = bySource.get(source) ?? new Map<Protocol.ChunkId, Set<string> | null>();
-      bySource.set(source, boundaries);
+    const consumers: SourceContractChanges = new Map();
+    const projectTests: ViewContractChanges["projectTests"] = new Map();
+    changes.set(scope, { consumers, projectTests });
+    const addConsumer = (source: Protocol.ChunkId, boundary: Protocol.ChunkId, symbol?: string): void => {
+      const boundaries = consumers.get(source) ?? new Map<Protocol.ChunkId, Set<string> | null>();
+      consumers.set(source, boundaries);
       if (symbol === undefined) {
         boundaries.set(boundary, null);
         return;
@@ -1354,30 +1460,48 @@ function changedContracts(
       symbols.add(symbol);
       boundaries.set(boundary, symbols);
     };
-    for (const boundary of commonContracts) {
-      if (side.chunks.has(boundary)) add(boundary, boundary);
+    for (const boundary of confirmedCommon) {
+      if (side.chunks.has(boundary)) addConsumer(boundary, boundary);
     }
     for (const [boundary, records] of side.exportsByBoundary) {
       const otherRecords = other.exportsByBoundary.get(boundary) ?? [];
       const counterpart = new Map(otherRecords.map((item) => [item.symbol, item]));
-      // Stored boundary digests cover the whole public section. Keep their
-      // change separate from any edited definitions in other chunks.
+      const tests = records.some((record) => record.projectPublic === true) ? projectTestsForBoundary(side, boundary) : [];
+      const addProjectTest = (source: Protocol.ChunkId): void => {
+        if (tests.length === 0) return;
+        const targets = projectTests.get(source) ?? new Set<Protocol.ChunkId>();
+        for (const test of tests) targets.add(test);
+        projectTests.set(source, targets);
+      };
       const sharedDigest = records.every(({ contractSha256 }) => contractSha256 === records[0]!.contractSha256)
         && otherRecords.every(({ contractSha256 }) => contractSha256 === otherRecords[0]!.contractSha256)
         && records.some((record) => {
           const previous = counterpart.get(record.symbol);
           return previous !== undefined && previous.contractSha256 !== record.contractSha256;
         });
-      if (sharedDigest) add(boundary, boundary);
+      const symbols = [...new Set([...records, ...otherRecords].map(({ symbol }) => symbol))];
+      // The stored digest may describe the entire boundary. Where original text
+      // is available, compare its named contracts separately from common clauses.
+      const compareNamedSections = sharedDigest && side.direct && other.direct;
+      const thisText = compareNamedSections ? boundaryContract(side.chunks.get(boundary)?.content, symbols) : undefined;
+      const otherText = compareNamedSections ? boundaryContract(other.chunks.get(boundary)?.content, symbols) : undefined;
+      const commonChanged = confirmedCommon.has(boundary) || (sharedDigest
+        && (thisText === undefined || otherText === undefined || thisText.common !== otherText.common));
+      if (commonChanged) addConsumer(boundary, boundary);
       for (const record of records) {
         const { definition, symbol, contractSha256 } = record;
         const prior = counterpart.get(symbol);
-        if (prior === undefined || prior.definition !== definition || prior.contractSha256 !== contractSha256) {
-          add(boundary, boundary, symbol);
-        }
-        if (definition !== boundary && contractDefinitionChanged(other.chunks.get(definition), side.chunks.get(definition), symbol)) {
-          add(definition, boundary, symbol);
-        }
+        const ownSection = thisText?.definitions.get(symbol);
+        const previousSection = otherText?.definitions.get(symbol);
+        const namedChanged = prior === undefined || prior.definition !== definition
+          || (prior.contractSha256 !== contractSha256 && (!sharedDigest || ownSection !== previousSection));
+        if (namedChanged) addConsumer(boundary, boundary, symbol);
+        const definitionChanged = definition !== boundary
+          && contractDefinitionChanged(other.chunks.get(definition), side.chunks.get(definition), symbol);
+        if (definitionChanged) addConsumer(definition, boundary, symbol);
+        if (record.projectPublic !== true) continue;
+        if (prior?.projectPublic !== true || namedChanged || commonChanged) addProjectTest(boundary);
+        if (prior?.projectPublic === true && definitionChanged) addProjectTest(definition);
       }
     }
   }
@@ -1457,17 +1581,18 @@ export function queryConfirmedImpact(input: {
       const origins = originsByAnchor.get(id) ?? new Set<string>();
       origins.add(origin);
       originsByAnchor.set(id, origins);
-      const changed = chunkHash(previous) !== chunkHash(next)
-        || previous?.file !== next?.file || previous?.layer !== next?.layer || previous?.role !== next?.role
-        || previous?.containingChunk !== next?.containingChunk;
-      const contractChanged = [...contracts.values()].some((changes) => changes.has(id));
+      const changed = impactChunkChanged(previous, next);
+      const contractChanged = [...contracts.values()].some(({ consumers, projectTests }) =>
+        consumers.has(id) || projectTests.has(id));
       if (source.parent !== undefined || changed || contractChanged) {
         const scopes: ScopeName[] = [];
         if (previous !== undefined) scopes.push("before-active");
         if (next !== undefined) scopes.push("current-active");
-        const seed: ScopedSeed = { id, scopes, origin };
-        if (id !== source.source_id && contractChanged) seed.automatic = true;
-        seeds.push(seed);
+        const direct = beforeIndex.data.direct || afterIndex.data.direct;
+        if (id !== source.source_id && direct) seeds.push({ id, scopes, origin, publish: false });
+        else if (!direct || changed) seeds.push({ id, scopes, origin,
+          ...(id !== source.source_id && contractChanged ? { automatic: true } : {}) });
+        else if (contractChanged) seeds.push({ id, scopes, origin, contractOnly: true });
       }
     }
     const changedEdges: GraphTraceInput["changedEdges"][number][] = [];
@@ -1799,6 +1924,7 @@ function querySeeds(
 ): Protocol.Result<ScopedSeed[]> {
   const seeds = new Map<Protocol.ChunkId, Set<ScopeName>>();
   const directTestChanges: ScopedSeed[] = [];
+  const contractSources = new Map<Protocol.ChunkId, Set<ScopeName>>();
   const add = (id: Protocol.ChunkId, scope: ScopeName): void => {
     const scopes = seeds.get(id);
     if (scopes === undefined) seeds.set(id, new Set([scope]));
@@ -1919,13 +2045,24 @@ function querySeeds(
       }
     }
   }
+  const beforeIds = new Set(before.chunks.map(({ id }) => id));
+  const addContractSource = (boundary: Protocol.ChunkId): void => {
+    const scopes = contractSources.get(boundary) ?? new Set<ScopeName>();
+    if (before.graphSchema === "ait-specgraph/2" && beforeIds.has(boundary)) scopes.add("before-active");
+    if (after.graphSchema === "ait-specgraph/2" && afterIds.has(boundary)) scopes.add("current-active");
+    if (scopes.size > 0) contractSources.set(boundary, scopes);
+  };
   for (const exported of changes.graph.interfaceExports.set) {
-    add(exported.boundary, "current-active");
-    add(exported.definition, "current-active");
-    add(exported.implementation, "current-active");
+    addContractSource(exported.boundary);
+    if (after.graphSchema !== "ait-specgraph/2") {
+      add(exported.boundary, "current-active");
+      add(exported.definition, "current-active");
+      add(exported.implementation, "current-active");
+    }
   }
   for (const exported of changes.graph.interfaceExports.remove) {
-    add(exported.boundary, "before-active");
+    addContractSource(exported.boundary);
+    if (before.graphSchema !== "ait-specgraph/2") add(exported.boundary, "before-active");
   }
   for (const use of changes.graph.dependencyUses.set) {
     add(use.consumer, "current-active");
@@ -1937,6 +2074,7 @@ function querySeeds(
   return success([
     ...[...seeds.entries()].map(([id, scopes]) => ({ id, scopes: [...scopes].sort(compareText) })),
     ...directTestChanges,
+    ...[...contractSources].map(([id, scopes]) => ({ id, scopes: [...scopes].sort(compareText), contractOnly: true as const })),
   ].sort((left, right) => compareText(left.id, right.id)));
 }
 
@@ -2041,8 +2179,10 @@ function automaticOriginSeeds(before: Specs.Snapshot, after: Specs.Snapshot, dom
       }
     }
   }
-  diff(before.interfaceExports, after.interfaceExports, (item) => `${item.boundary}\0${item.symbol}`, strictCanonical,
-    (item) => [item.boundary, item.definition, item.implementation]);
+  if (before.graphSchema !== "ait-specgraph/2" || after.graphSchema !== "ait-specgraph/2") {
+    diff(before.interfaceExports, after.interfaceExports, (item) => `${item.boundary}\0${item.symbol}`, strictCanonical,
+      (item) => [item.boundary, item.definition, item.implementation]);
+  }
   diff(before.dependencyUses, after.dependencyUses, (item) => `${item.consumer}\0${item.provider}`, strictCanonical,
     (item) => [item.consumer, item.boundaryConsumer]);
   for (const domain of domains) {
@@ -2060,11 +2200,17 @@ function automaticOriginSeeds(before: Specs.Snapshot, after: Specs.Snapshot, dom
 function mergeSeeds(...groups: readonly ScopedSeed[][]): ScopedSeed[] {
   const result = new Map<string, Set<ScopeName>>();
   const automatic = new Set<string>();
+  const contracts: ScopedSeed[] = [];
   for (const group of groups) for (const seed of group) {
+    if (seed.contractOnly === true) {
+      contracts.push(seed);
+      continue;
+    }
     const scopes = result.get(seed.id) ?? new Set<ScopeName>(); for (const scope of seed.scopes) scopes.add(scope); result.set(seed.id, scopes);
     if (seed.automatic === true) automatic.add(seed.id);
   }
-  return [...result].map(([id, scopes]) => ({ id, scopes: [...scopes].sort(compareText), ...(automatic.has(id) ? { automatic: true as const } : {}) })).sort((a, b) => compareText(a.id, b.id));
+  return [...[...result].map(([id, scopes]) => ({ id, scopes: [...scopes].sort(compareText), ...(automatic.has(id) ? { automatic: true as const } : {}) })),
+    ...contracts].sort((a, b) => compareText(a.id, b.id));
 }
 
 function reasonText(reason: TraceReason): string {

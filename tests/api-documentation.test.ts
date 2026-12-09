@@ -660,6 +660,43 @@ describe("unit_api_docs", () => {
     expect(result).toMatch(/layered\.evidence[^。]*计划顺序[^。]*run_id/u);
     expect(result).toMatch(/同轮补验[^。]*evidence_id[^。]*started_at[^。]*finished_at[^。]*新证据/u);
   });
+  it("documents project-public interface registration and correction of an inherited top-level responsibility", () => {
+    const file = NODE_REFERENCE;
+    const create = "core.fsd.create";
+    const registration = documentedMethodRow(file, create, "evolution.graph.interfaces.set / remove");
+    expect(registration).toMatch(/普通顶层 FSD 的职责[^。]*project_public:true[^。]*模块专用符号省略/u);
+    expect(registration).toMatch(/定义和实现[^。]*实际结构承接范围[^。]*有效声明/u);
+    for (const code of ["USAGE_ERROR", "MUTATION_CONFLICT", "INTERFACE_MISSING", "SOURCE_MISSING"]) {
+      expect(registration).toContain(code);
+    }
+    const exports = documentedMethodRow(file, "core.graph.export", "data.specs[].metadata.interface_exports");
+    expect(exports).toContain("projectPublic?:true");
+    expect(exports).toMatch(/只有显式项目公开登记带 projectPublic:true[^。]*。历史导出保留当版原值/u);
+    const rootTest = documentedMethodRow(file, "core.delivery.prepare", "根模块 TEST 的公开调用来源");
+    expect(rootTest).toMatch(/FSD 根自己的接口区段可为空[^。]*。[^。]*有效图[^。]*project_public:true/u);
+    expect(rootTest).toMatch(/真实定义[^。]*签名、参数、返回、错误[^。]*递归[^。]*类型/u);
+    expect(rootTest).toMatch(/模块专用符号仅按原模块边界[^。]*子模块 TEST 正文、测试代码与执行结果均不进入/u);
+
+    const register = exampleContaining("export async function registerOrderInterfaces(");
+    expect(register).toMatch(/Pick<OrderApi\.InterfaceBinding,\s*"boundary_chunk"\s*\|\s*"definition_chunk"\s*\|\s*"implementation_chunk">/u);
+    expect(register).toMatch(/new Set\(\[locations\.definition_chunk, locations\.implementation_chunk\]\)/u);
+    expect(register).toMatch(/kind:\s*"analyze",\s*includeChunkIds/u);
+    expect(register).toMatch(/graph\.interfaces\.set\.push\(\s*\{\s*\.\.\.locations,\s*symbol:\s*"readOrder",\s*project_public:\s*true\s*\},\s*\{\s*\.\.\.locations,\s*symbol:\s*"readOrderCache"\s*\},?\s*\)/u);
+    expect(register).toMatch(/contextToken:\s*discussed\.context_token,\s*evolution:\s*\{[^}]*kind:\s*"apply",\s*includeChunkIds,\s*decisions:\s*\[\],\s*graph/u);
+
+    expect(documentedMethodRow(file, create, "顶层与下层来源"))
+      .toMatch(/完整已确认 PRD 和现有顶层 FSD 全文[^。]*PRD 空差异/u);
+    const correction = documentedMethodRow(file, create, "顶层已有职责纠错");
+    expect(correction).toMatch(/PRD 空差异提交并确认后[^。]*没有其他上游变更或 FSD 待办[^。]*唯一 derives/u);
+    expect(correction).toMatch(/evolution\.upstream_changes 可为 \[\][^。]*evolution\.required_decisions/u);
+    expect(correction).toMatch(/原职责 ID[^。]*context_token[^。]*modify[^。]*完整新正文、修正理由/u);
+    const correct = exampleContaining("export async function correctTopLevelFsd(");
+    expect(correct).toMatch(/core\.graph\.export\(\{ version \}\)[\s\S]*edge\.rel === "derives"[\s\S]*derivesEdges\.length !== 1/u);
+    expect(correct).toMatch(/await applyPrdRevision\([\s\S]*?await checkRequirement\(discussion\);\s*return null;[\s\S]*?await core\.prd\.confirm\(\)[\s\S]*?kind:\s*"analyze"/u);
+    expect(correct).toMatch(/analyzed\.evolution\.required_decisions[\s\S]*?node\.metadata\.role === "responsibility"[\s\S]*?proposeCorrection\(\{ \.\.\.analyzed, evolution: analyzed\.evolution \}, targets\)/u);
+    expect(correct).toMatch(/targets\.includes\(change\.id\)[\s\S]*?\.\.\.intent, contextToken:\s*analyzed\.context_token,[\s\S]*?kind:\s*"apply",\s*decisions:\s*\[change\],\s*graph:\s*emptyGraphChanges\(\)/u);
+  });
+
   it("describes exact public unions, capability checks and complete requirement sources", () => {
     const text = document(NODE_REFERENCE);
     checkNamedMethods(text);
@@ -756,7 +793,7 @@ describe("unit_api_docs", () => {
 
     const documentedTypes = ts.createSourceFile(NODE_REFERENCE, referenceTypes(NODE_REFERENCE), ts.ScriptTarget.Latest, true);
     const publicTypes = ast("src/api/types.ts");
-    for (const name of ["AcceptanceRun", "AcceptancePlan", "TestRunExecution"]) {
+    for (const name of ["AcceptanceRun", "AcceptancePlan", "InterfaceBinding", "TestRunExecution"]) {
       const declaration = (tree: ts.SourceFile) => tree.statements
         .find((node) => ts.isInterfaceDeclaration(node) && node.name.text === name)?.getText(tree).replace(/\s+/gu, " ");
       const expected = declaration(publicTypes);

@@ -2111,7 +2111,10 @@ function isInternalModuleDefinition(index: SnapshotIndex, definition: Protocol.C
 }
 
 type InterfaceExport = Specs.Snapshot["interfaceExports"][number];
-type ContractRequest = Parameters<typeof collectLegacyInterface>[0] & { followSignatureTypes?: boolean };
+type ContractRequest = Parameters<typeof collectLegacyInterface>[0] & {
+  followSignatureTypes?: boolean;
+  projectPublic?: true;
+};
 
 function selectedContractExports(records: readonly InterfaceExport[], boundary: Protocol.ChunkId,
   symbols?: ReadonlySet<string>): Protocol.Result<InterfaceExport[]> {
@@ -2507,7 +2510,7 @@ function collectSignatureTypes(input: ContractRequest, declarations: readonly Co
       const clause = namedContractText(projected.data, symbol);
       if (!clause.ok) return clause;
       const declared = contractReferenceText(projected.data, symbol, clause.data);
-      if (declared.length === 0 || (directProvider && clause.data === undefined)) {
+      if (declared.length === 0 || ((directProvider || input.projectPublic) && clause.data === undefined)) {
         return failure("SOURCE_INVALID", `Public type ${symbol} is absent from its owning declaration.`, {
           file: definition.file, chunk: definition.id, field: `${index.view}.interfaceExports.symbol`,
         });
@@ -2551,6 +2554,7 @@ function interfaceWithTypes(input: ContractRequest): Protocol.Result<boolean> {
   const { index, collector, boundary, symbols, origins, roles } = input;
   if (!isDirectGraph(index.snapshot) || index.originalModuleEvidence) return collectLegacyInterface(input);
   const historical = collector.historicalContractLayout;
+  const followSignatures = collector.signatureClosure || input.projectPublic === true;
   const selected = selectedContractExports(index.snapshot.interfaceExports, boundary, symbols);
   if (!selected.ok) return selected;
   const section = captureContractInterface(index, collector, boundary);
@@ -2580,10 +2584,12 @@ function interfaceWithTypes(input: ContractRequest): Protocol.Result<boolean> {
     const definition = actual.data;
     const atBoundary = definition.id === boundary;
     const onTestedModule = input.publicModule !== undefined && isInternalModuleDefinition(index, definition.id, input.publicModule);
-    const testedBoundary = onTestedModule ? testedBoundaryDeclaresSymbol(projected, record, contractHash, historical) : success(false);
+    const testedBoundary = !input.projectPublic && onTestedModule
+      ? testedBoundaryDeclaresSymbol(projected, record, contractHash, historical) : success(false);
     if (!testedBoundary.ok) return testedBoundary;
     const boundaryIsDefinition = atBoundary || testedBoundary.data;
-    const boundaryClause = projected?.state === "present" && (boundaryIsDefinition || (!historical && input.publicModule !== undefined))
+    const includeBoundaryClause = boundaryIsDefinition || (!input.projectPublic && !historical && input.publicModule !== undefined);
+    const boundaryClause = projected?.state === "present" && includeBoundaryClause
       ? namedContractText(projected, record.symbol) : success(undefined);
     if (!boundaryClause.ok) return boundaryClause;
     if (boundaryClause.data !== undefined) boundaryClauses.add(boundaryClause.data);
@@ -2597,15 +2603,18 @@ function interfaceWithTypes(input: ContractRequest): Protocol.Result<boolean> {
         }
       }
     }
-    if (boundaryIsDefinition) {
+    if (input.projectPublic || boundaryIsDefinition) {
       if (projected?.state === "present" && !contractSymbolPresent(projected.content, record.symbol)) {
         return failure("SOURCE_INVALID", `Exported symbol ${record.symbol} is absent from ${boundary}'s public contract.`, {
           chunk: boundary, file: projected.source.file,
         });
       }
-      if (collector.signatureClosure && projected?.state === "present") {
+    }
+    if (boundaryIsDefinition) {
+      if (followSignatures && projected?.state === "present") {
         const text = contractReferenceText(projected, record.symbol, boundaryClause.data);
-        if (input.publicModule !== undefined && boundaryClause.data !== undefined && text.length === 0) {
+        const requiresDeclaration = input.projectPublic || (input.publicModule !== undefined && boundaryClause.data !== undefined);
+        if ((input.projectPublic && boundaryClause.data === undefined) || (requiresDeclaration && text.length === 0)) {
           return failure("SOURCE_INVALID", `Public contract ${record.symbol} has no declaration at its boundary.`, {
             file: projected.source.file, chunk: boundary, field: `${index.view}.interfaceExports.symbol`,
           });
@@ -2634,9 +2643,10 @@ function interfaceWithTypes(input: ContractRequest): Protocol.Result<boolean> {
     }
     const clause = namedContractText(source.data, record.symbol);
     if (!clause.ok) return clause;
+    const requiresDeclaration = input.projectPublic || onTestedModule;
     const hasDeclaration = clause.data === undefined
-      ? !onTestedModule && contractSymbolPresent(source.data.content, record.symbol)
-      : !onTestedModule || namedClauseDeclaresSymbol(clause.data, record.symbol, historical);
+      ? !requiresDeclaration && contractSymbolPresent(source.data.content, record.symbol)
+      : !requiresDeclaration || namedClauseDeclaresSymbol(clause.data, record.symbol, historical);
     if (!hasDeclaration) {
       if (input.publicModule === undefined && compatibleBoundaryDeclaration(projected, record, contractHash, historical)) continue;
       return failure("SOURCE_INVALID", `Exported symbol ${record.symbol} is absent from its owning chunk's public interface.`, {
@@ -2653,7 +2663,7 @@ function interfaceWithTypes(input: ContractRequest): Protocol.Result<boolean> {
     if (clause.data === undefined) picked.whole = true;
     else picked.clauses.add(clause.data);
     definitions.set(definition.id, picked);
-    if (collector.signatureClosure) {
+    if (followSignatures) {
       declarations.push({ owner: definition.id, publication: record, text: contractReferenceText(source.data, record.symbol, clause.data) });
     }
   }
@@ -2669,17 +2679,17 @@ function interfaceWithTypes(input: ContractRequest): Protocol.Result<boolean> {
     const boundaryRoles: SourceRole[] = boundaryDefinesType ? [...roles, "type"] : roles;
     if (!historical && projected.state === "present" && input.publicModule !== undefined && boundaryClauses.size > 0) {
       for (const content of boundaryClauses) collector.addInterface(index, { ...projected, content }, origins, boundaryRoles);
-    } else {
+    } else if (!input.projectPublic) {
       collector.addInterface(index, projected, origins, boundaryRoles);
     }
   }
   for (const { projection, whole, clauses, testedDefinition } of definitions.values()) {
-    const definitionRoles: SourceRole[] = testedDefinition ? ["dependency", "test"] : typeRoles;
+    const definitionRoles: SourceRole[] = input.projectPublic || testedDefinition ? ["dependency", "test"] : typeRoles;
     if (historical && testedDefinition) collector.addInterface(index, { ...projection, content: [...clauses].join("") }, origins, definitionRoles);
     else if (whole) collector.addInterface(index, projection, origins, definitionRoles);
     else for (const clause of clauses) collector.addInterface(index, { ...projection, content: clause }, origins, definitionRoles);
   }
-  if (collector.signatureClosure && (input.followSignatureTypes || input.publicModule !== undefined)) {
+  if (followSignatures && (input.followSignatureTypes || input.publicModule !== undefined)) {
     const nested = collectSignatureTypes(input, declarations);
     if (!nested.ok) return nested;
   }
@@ -3177,6 +3187,22 @@ function moduleAcceptanceSources(index: SnapshotIndex, owner: Specs.Chunk, root:
   const contract = interfaceWithTypes({ index, collector, state, boundary, origins,
     roles: ["test"], requireNonEmpty: false, publicModule: root.id, boundaryInFull: boundary === root.id });
   if (!contract.ok) return contract;
+  if (boundary === root.id && !collector.historicalContractLayout) {
+    const boundaries = new Map<Protocol.ChunkId, Set<string>>();
+    const members = new Set((index.chunksByFile.get(root.file) ?? []).filter((node) =>
+      node.layer === "fsd" && node.role === "responsibility" && node.containingChunk === root.id).map(({ id }) => id));
+    for (const record of index.snapshot.interfaceExports) {
+      if (record.projectPublic !== true || !members.has(record.boundary)) continue;
+      const symbols = boundaries.get(record.boundary) ?? new Set<string>();
+      symbols.add(record.symbol);
+      boundaries.set(record.boundary, symbols);
+    }
+    for (const [boundary, symbols] of boundaries) {
+      const projected = interfaceWithTypes({ index, collector, state, boundary, symbols, origins,
+        roles: ["test"], requireNonEmpty: true, publicModule: root.id, projectPublic: true });
+      if (!projected.ok) return projected;
+    }
+  }
   return ancestry;
 }
 
@@ -4746,7 +4772,8 @@ function resolveGenerationReadSelection(input: GenerationReadInput, material?: S
   const prdChanges = parsePrdChangeInputs(input.prdChanges, current.data.snapshot.version, parsePrdChunkIdentity);
   if (!prdChanges.ok) return prdChanges;
   const selection = { files: new Set<Protocol.SpecFile>(), chunks: new Map<Protocol.ChunkId, Protocol.SpecFile>() };
-  const collector = new SourceCollector(selection, correctionBefore === undefined ? "current" : "before", progressive);
+  const collector = new SourceCollector(selection, correctionBefore === undefined ? "current" : "before",
+    progressive, input.artifactAction === "delete");
   const resolved = resolveSourcesWithIndexes({ profile: "generation", current: current.data.snapshot,
     target: input.target, owner: input.owner, prdChanges: [],
     ...(input.artifactAction === undefined ? {} : { artifactAction: input.artifactAction }) },

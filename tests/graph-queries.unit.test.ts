@@ -2013,6 +2013,8 @@ const DIRECT_LEAF = "[FSD]-product-processing-leaf";
 
 const DIRECT_TOP_PARENT = `${FSD_ROOT}:processing`;
 
+const DIRECT_TOP_OBSERVER = `${FSD_ROOT}:observer`;
+
 const DIRECT_MIDDLE_PARENT = `${DIRECT_MIDDLE}:boundary`;
 
 const DIRECT_PARENT_TEST = `${DIRECT_MIDDLE}:TEST`;
@@ -2035,7 +2037,10 @@ const DIRECT_UNCHANGED = `${PRD_ROOT}:unchanged`;
 
 const DIRECT_ADDED = `${PRD_ROOT}:added`;
 
-function directContextFixture(change?: { chunk: Protocol.ChunkId; body: string }) {
+function directContextFixture(
+  change?: { chunk: Protocol.ChunkId; body: string },
+  processing: { projectPublic?: boolean; statusType?: "string" | "boolean" } = {},
+) {
   const version = DIRECT_CONTEXT_VERSION;
   const project = defaultProject();
   const suppliedChunk = (id: string, layer: Protocol.Layer, containingChunk: string | null,
@@ -2054,8 +2059,11 @@ function directContextFixture(change?: { chunk: Protocol.ChunkId; body: string }
       ...responsibilities.map(([id, body]) => suppliedChunk(id, "fsd", root, "responsibility", body)),
       suppliedChunk(`${root}:TEST`, "fsd", root, "test", `Exercise independent acceptance of ${root}.\n`),
     ]);
+  const processingContract = "export function processValue(): string;\n"
+    + `export function readProcessingStatus(): ${processing.statusType ?? "string"};\n`;
   const top = moduleFile(FSD_ROOT, "Top FSD navigation root body.\n", [
-    [DIRECT_TOP_PARENT, "Top concrete processing responsibility.\n### 对外接口\n"],
+    [DIRECT_TOP_PARENT, `Top concrete processing responsibility.\n### 对外接口\n${processingContract}`],
+    [DIRECT_TOP_OBSERVER, "Observe the processing result and its status.\n### 对外接口\n"],
   ]);
   const middle = moduleFile(DIRECT_MIDDLE, "Middle FSD navigation root body.\n", [
     [DIRECT_MIDDLE_PARENT, "Middle concrete boundary responsibility.\n### 对外接口\n"],
@@ -2083,6 +2091,7 @@ function directContextFixture(change?: { chunk: Protocol.ChunkId; body: string }
   const edges: Specs.Edge[] = [
     { src: PRD_ROOT, dst: FSD_ROOT, rel: "derives" },
     { src: DIRECT_TOP_PARENT, dst: DIRECT_MIDDLE, rel: "decomposes" },
+    { src: DIRECT_TOP_OBSERVER, dst: DIRECT_TOP_PARENT, rel: "depends_on" },
     { src: DIRECT_MIDDLE_PARENT, dst: DIRECT_LEAF, rel: "decomposes" },
     details,
     { src: DIRECT_PROVIDER, dst: providerRoot, rel: "details" },
@@ -2105,16 +2114,27 @@ function directContextFixture(change?: { chunk: Protocol.ChunkId; body: string }
       { owner: providerTest, target: "tests/direct-provider.test.ts" },
     ],
     testCoverage: [
-      moduleCoverage(ROOT_TEST, [DIRECT_TOP_PARENT], [DIRECT_PARENT_TEST]),
+      moduleCoverage(ROOT_TEST, [DIRECT_TOP_PARENT, DIRECT_TOP_OBSERVER], [DIRECT_PARENT_TEST]),
       moduleCoverage(DIRECT_PARENT_TEST, [DIRECT_MIDDLE_PARENT], [DIRECT_MODULE_TEST]),
       moduleCoverage(DIRECT_MODULE_TEST, [DIRECT_WORK, DIRECT_PROVIDER], [], [DIRECT_UNIT_TEST, providerTest]),
       unitCoverage(DIRECT_UNIT_TEST, CONSUMER_TDD),
       unitCoverage(providerTest, providerRoot),
     ],
-    interfaceExports: [{ boundary: DIRECT_PROVIDER, definition: DIRECT_PROVIDER, implementation: DIRECT_PROVIDER,
-      symbol: "provideValue", contractSha256: sha256(DIRECT_PROVIDER_DECLARATION) }],
-    dependencyUses: [{ consumer: DIRECT_WORK, provider: DIRECT_PROVIDER, boundaryConsumer: DIRECT_WORK,
-      boundaryProvider: DIRECT_PROVIDER, symbols: ["provideValue"] }],
+    interfaceExports: [
+      { boundary: DIRECT_PROVIDER, definition: DIRECT_PROVIDER, implementation: DIRECT_PROVIDER,
+        symbol: "provideValue", contractSha256: sha256(DIRECT_PROVIDER_DECLARATION) },
+      ...["processValue", "readProcessingStatus"].map((symbol) => ({
+        boundary: DIRECT_TOP_PARENT, definition: DIRECT_TOP_PARENT, implementation: DIRECT_TOP_PARENT,
+        symbol, contractSha256: sha256(processingContract),
+        ...(symbol === "processValue" && processing.projectPublic ? { projectPublic: true as const } : {}),
+      })),
+    ],
+    dependencyUses: [
+      { consumer: DIRECT_WORK, provider: DIRECT_PROVIDER, boundaryConsumer: DIRECT_WORK,
+        boundaryProvider: DIRECT_PROVIDER, symbols: ["provideValue"] },
+      { consumer: DIRECT_TOP_OBSERVER, provider: DIRECT_TOP_PARENT, boundaryConsumer: DIRECT_TOP_OBSERVER,
+        boundaryProvider: DIRECT_TOP_PARENT, symbols: ["processValue", "readProcessingStatus"] },
+    ],
   });
   const previousPrd = prd(false);
   const currentPrd = prd(true);
@@ -2148,6 +2168,19 @@ function expectNoDirectNavigationBody(items: ContextItem[], navigation: readonly
 }
 
 describe("unit_graph_queries | direct TEST graph edges", () => {
+  function queryBodyChange(before: Specs.Snapshot, after: Specs.Snapshot, chunk: Protocol.ChunkId, reason: string) {
+    expect(after.revision).not.toBe(before.revision);
+    const content = after.chunks.find(({ id }) => id === chunk)!.content;
+    return expectOk(queryImpact({
+      before,
+      after,
+      changes: {
+        decisions: [{ id: chunk, action: "modify", before: chunkSourceRef(before, chunk), content, reason }],
+        graph: emptyGraphDelta(),
+      },
+    }), `query design impact of ${chunk}`);
+  }
+
   it("keeps TEST propagation and reverse dependency effects separate from navigation ownership", () => {
     const { current: snapshot, details, uses } = directContextFixture();
     const trace = (changed: string) => expectOk(traceImpact({
@@ -2174,16 +2207,7 @@ describe("unit_graph_queries | direct TEST graph edges", () => {
     const { current: before } = directContextFixture();
     const impactOf = (chunk: Protocol.ChunkId, body: string) => {
       const { current: after } = directContextFixture({ chunk, body });
-      expect(after.revision).not.toBe(before.revision);
-      const content = after.chunks.find(({ id }) => id === chunk)!.content;
-      return expectOk(queryImpact({
-        before,
-        after,
-        changes: {
-          decisions: [{ id: chunk, action: "modify", before: chunkSourceRef(before, chunk), content, reason: body.trim() }],
-          graph: emptyGraphDelta(),
-        },
-      }), `query design impact of ${chunk}`).affected;
+      return queryBodyChange(before, after, chunk, body.trim()).affected;
     };
 
     expect(impactOf(DIRECT_MODULE_TEST, "Assert an additional internal step in the leaf acceptance.\n")).toEqual([]);
@@ -2200,6 +2224,71 @@ describe("unit_graph_queries | direct TEST graph edges", () => {
       { origin: PRD_ROOT, from: DIRECT_MIDDLE_PARENT, to: DIRECT_PARENT_TEST, view: "current", kind: "test-coverage" },
     ]);
     expect(parentImpact.map(({ chunk }) => chunk)).not.toContain(ROOT_TEST);
+  });
+
+  it.each([
+    { action: "publish", projectPublic: true, view: "current" },
+    { action: "withdraw", projectPublic: false, view: "before" },
+  ] as const)("selects only the root TEST when asked to $action an existing project symbol", ({ projectPublic, view }) => {
+    const { current: before } = directContextFixture(undefined, { projectPublic: !projectPublic });
+    const { current: after } = directContextFixture(undefined, { projectPublic });
+    expect(after.documents).toEqual(before.documents);
+    expect(after.edges).toEqual(before.edges);
+    expect(after.testCoverage).toEqual(before.testCoverage);
+    const { contractSha256: digestBefore, projectPublic: markerBefore, ...previous } = before.interfaceExports
+      .find(({ boundary, symbol }) => boundary === DIRECT_TOP_PARENT && symbol === "processValue")!;
+    const { contractSha256: digestAfter, ...exported } = after.interfaceExports
+      .find(({ boundary, symbol }) => boundary === DIRECT_TOP_PARENT && symbol === "processValue")!;
+    expect(digestAfter).toBe(digestBefore);
+    expect(markerBefore).toBe(projectPublic ? undefined : true);
+    expect(exported).toEqual(projectPublic ? { ...previous, projectPublic: true } : previous);
+
+    const graph = emptyGraphDelta();
+    graph.interfaceExports.set = [exported];
+    const impact = expectOk(queryImpact({ before, after, changes: { decisions: [], graph } }),
+      "query project visibility delta");
+    expect(impact.beforeEdges).toEqual(impact.afterEdges);
+    expect(impact.affected).toHaveLength(1);
+    const [root] = impact.affected;
+    expect(root).toMatchObject({ chunk: ROOT_TEST, origins: [PRD_ROOT] });
+    expect(root?.reasons.map((reason) => JSON.parse(reason))).toEqual([
+      { view, origin: PRD_ROOT, from: DIRECT_TOP_PARENT, to: ROOT_TEST, kind: "project-public" },
+    ]);
+  });
+
+  it("keeps an adjacent unpublished signature edit within its actual consumers and test coverage", () => {
+    const { current: before } = directContextFixture(undefined, { projectPublic: true });
+    const { current: after } = directContextFixture(undefined, { projectPublic: true, statusType: "boolean" });
+    const impact = queryBodyChange(before, after, DIRECT_TOP_PARENT, "Change the internal processing status result.");
+    const observer = impact.affected.find(({ chunk }) => chunk === DIRECT_TOP_OBSERVER);
+    expect(observer?.origins).toEqual([PRD_ROOT]);
+    expect(observer?.reasons.map((reason) => JSON.parse(reason))).toEqual(["before", "current"].map((view) => ({
+      view, origin: PRD_ROOT, from: DIRECT_TOP_PARENT, to: DIRECT_TOP_OBSERVER, relation: "depends_on",
+    })));
+    const root = impact.affected.find(({ chunk }) => chunk === ROOT_TEST);
+    const rootReasons = root?.reasons.map((reason) => JSON.parse(reason) as { kind?: string });
+    expect(rootReasons).toContainEqual({ view: "current", origin: PRD_ROOT,
+      from: DIRECT_TOP_PARENT, to: ROOT_TEST, kind: "test-coverage" });
+    expect(rootReasons?.map(({ kind }) => kind)).not.toContain("project-public");
+  });
+
+  it("keeps the root child TEST run prerequisite after an internal criteria edit", () => {
+    const { current: before } = directContextFixture(undefined, { projectPublic: true });
+    const { current: after } = directContextFixture({
+      chunk: DIRECT_PARENT_TEST,
+      body: "Assert an additional internal step in processing module acceptance.\n",
+    }, { projectPublic: true });
+    expect(queryBodyChange(before, after, DIRECT_PARENT_TEST, "Change an internal child assertion.").affected).toEqual([]);
+
+    const beforeScope = expectOk(readTestScope({ snapshot: before, target: ROOT_TEST }), "read original root TEST scope");
+    const afterScope = expectOk(readTestScope({ snapshot: after, target: ROOT_TEST }), "read root TEST scope after child edit");
+    expect(afterScope.targets).toEqual(beforeScope.targets);
+    expect(afterScope.targets).toMatchObject([{
+      id: ROOT_TEST,
+      childTests: [DIRECT_PARENT_TEST],
+      requiredRuns: [{ id: `${ROOT_TEST}_run`, scenario: ROOT_TEST }],
+    }]);
+    expect(afterScope.pending).toEqual([]);
   });
 
   it("returns the original child and unit execution prerequisites through the TEST scope query", () => {

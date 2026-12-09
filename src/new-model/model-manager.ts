@@ -5362,6 +5362,11 @@ interface ConfirmedDiscussionBatch {
   parent?: { batchId: string; file: Protocol.SpecFile; afterIndex: number };
 }
 
+interface ConfirmedDiscussionSources {
+  batches: ConfirmedDiscussionBatch[];
+  emptyPrdConfirmation?: Protocol.Sha256;
+}
+
 interface DownstreamSelection {
   targets: DiscussionTarget[];
   targetStates: ConfirmedImpactTarget[];
@@ -5376,11 +5381,13 @@ interface DownstreamSelection {
 async function readConfirmedDiscussionBatches(input: {
   project: Protocol.ProjectContext; state: LayerWorkingState; layer: "fsd" | "tdd";
   observed: DiscussionObservation; graph: DiscussionGraph;
-}): Protocol.AsyncResult<ConfirmedDiscussionBatch[]> {
+}): Protocol.AsyncResult<ConfirmedDiscussionSources> {
   const { project, state, layer, observed, graph } = input;
   const history = observed.history;
   const incoming = layer === "fsd" ? "prd" : "fsd";
-  if (!(state.confirmations ?? []).some((entry) => entry.layer === incoming && !entry.invalidated)) return lifecycleSuccess([]);
+  if (!(state.confirmations ?? []).some((entry) => entry.layer === incoming && !entry.invalidated)) {
+    return lifecycleSuccess({ batches: [] });
+  }
   const recoverTddSources = layer === "tdd" && graph.graphSchema === "ait-specgraph/2" &&
     state.pending.some(issue => issue.code === "IMPACT_PENDING" && issue.file?.startsWith("tdd/"));
   const confirmations = await readLayerConfirmations({ project, version: state.version, layer: incoming, projection: "graph" }, observed, recoverTddSources);
@@ -5401,7 +5408,9 @@ async function readConfirmedDiscussionBatches(input: {
     if (sources.length > 0) values.push({ record, impact: { before, after, capturedIds, sources },
       ...(record.reconfirmedBySource === undefined ? {} : { reconfirmedBySource: record.reconfirmedBySource }) });
   }
-  return lifecycleSuccess(values);
+  const latest = confirmations.data.at(-1);
+  return lifecycleSuccess({ batches: values,
+    ...(latest?.layer === "prd" && latest.changedChunks.length === 0 ? { emptyPrdConfirmation: latest.id } : {}) });
 }
 
 function withDecompositionAttachment(batch: ConfirmedDiscussionBatch, edge: Specs.Edge | undefined): ConfirmedDiscussionBatch {
@@ -5579,10 +5588,12 @@ async function collectDiscussionSelections(input: {
   confirmed: readonly ConfirmedDiscussionBatch[]; batches: readonly ConfirmedDiscussionBatch[]; selected: DownstreamSelection | null;
   pending: DiscussionSourceBinding["pending"];
   targetStates: ConfirmedImpactTarget[];
+  emptyPrdConfirmation?: Protocol.Sha256;
 }> {
   const { graph, state } = input;
   const confirmed = await readConfirmedDiscussionBatches(input);
   if (!confirmed.ok) return confirmed;
+  const { batches: confirmedBatches, emptyPrdConfirmation } = confirmed.data;
   const existing = existingDownstreamScopes(graph, input.layer);
   const scopes = input.scope === undefined ? existing : [input.scope, ...existing.filter(({ file }) => file !== input.scope?.file)];
   const entries: { scope: DownstreamScope; batches: ConfirmedDiscussionBatch[]; preflight: DownstreamSelection }[] = [];
@@ -5596,7 +5607,7 @@ async function collectDiscussionSelections(input: {
     testSources.set(issue.file, sources);
   }
   for (const scope of scopes) {
-    const batches = await readDecompositionBatches({ ...input, scope, batches: confirmed.data });
+    const batches = await readDecompositionBatches({ ...input, scope, batches: confirmedBatches });
     if (!batches.ok) return batches;
     const coveredSources = testSources.get(scope.file) ?? [];
     if (batches.data.length === 0 && coveredSources.length === 0 && scope !== input.scope) continue;
@@ -5619,7 +5630,8 @@ async function collectDiscussionSelections(input: {
       ...selection.data.blocked.map(({ target, providers }) => ({ file, chunk: target, providers })));
     if (entry.scope === input.scope) { selected = selection.data; batches = entry.batches; }
   }
-  return lifecycleSuccess({ confirmed: confirmed.data, batches, selected,
+  return lifecycleSuccess({ confirmed: confirmedBatches, batches, selected,
+    ...(emptyPrdConfirmation === undefined ? {} : { emptyPrdConfirmation }),
     pending: pending.sort((left, right) => compareLifecycleText(left.file, right.file) || compareLifecycleText(left.chunk, right.chunk)),
     targetStates: targetStates.sort((left, right) => compareLifecycleText(left.file, right.file) || compareLifecycleText(left.id, right.id)) });
 }
@@ -5683,12 +5695,12 @@ export async function readDiscussionPrdChanges(input: {
 }): Protocol.AsyncResult<{ changes: ConfirmedPrdChanges; material: LayerConfirmedSource[] }> {
   const { project, state, observed } = input;
   const confirmed = input.confirmed === undefined ? await readConfirmedDiscussionBatches({ ...input, layer: "fsd" })
-    : lifecycleSuccess(input.confirmed);
+    : lifecycleSuccess({ batches: input.confirmed });
   if (!confirmed.ok) return confirmed;
   const byBatch = new Map(observed.history?.batches.map((batch) => [batch.id, batch] as const));
   const candidates = new Map<Protocol.Sha256, Map<Protocol.ChunkId, string>>();
   const selected: { confirmationId: Protocol.Sha256; sourceIds: Protocol.ChunkId[] }[] = [];
-  for (const { record, impact } of confirmed.data) {
+  for (const { record, impact } of confirmed.data.batches) {
     const ids = new Set(impact.sources.map(({ source_id }) => source_id));
     const confirmationId = impact.sources[0]?.confirmation_id;
     if (confirmationId == null) continue;
@@ -5882,7 +5894,8 @@ function testDiscussionChunks(graph: DiscussionGraph, scope: DownstreamScope, se
     if (scope.kind !== "tdd" && tests.size > 0) {
       const root = graph.chunks.find(chunk => chunk.file === scope.file && chunk.role === "root");
       const boundary = scope.kind === "decompose" ? scope.parent : root?.id;
-      const definitions = graph.interfaceExports.filter(entry => entry.boundary === boundary).map(entry => entry.definition);
+      const definitions = graph.interfaceExports.filter((entry) =>
+        entry.boundary === boundary || scope.kind === "fsd" && entry.projectPublic === true).map(({ definition }) => definition);
       return sortedUniqueStrings([...(boundary === undefined ? [] : [boundary]), ...definitions,
         ...selected.testSources.map(({ source }) => source)]);
     }
@@ -5984,6 +5997,58 @@ function selectModuleTestDecision(scope: DownstreamScope, current: DiscussionGra
   return responsibilities.size === 0 ? undefined : { id: tests[0]!.id, responsibilities };
 }
 
+function topLevelCorrectionTargets(input: {
+  graph: DiscussionGraph; scope: Extract<DownstreamScope, { kind: "fsd" }>; observed: DiscussionObservation;
+  state: LayerWorkingState; selected: DownstreamSelection; pending: DiscussionSourceBinding["pending"];
+  emptyPrdConfirmation: Protocol.Sha256 | undefined;
+}) {
+  const { graph, scope, observed, state, selected, pending, emptyPrdConfirmation } = input;
+  if (graph.graphSchema !== "ait-specgraph/2" || emptyPrdConfirmation === undefined ||
+      selected.targetStates.length > 0 || selected.planning.length > 0) return undefined;
+
+  const prd = graph.chunks.filter(({ layer }) => layer === "prd");
+  const prdRoots = prd.filter(({ role, containingChunk }) => role === "root" && containingChunk === null);
+  const targetRoots = graph.chunks.filter(({ file, layer, role, containingChunk }) =>
+    file === scope.file && layer === "fsd" && role === "root" && containingChunk === null);
+  if (prdRoots.length !== 1 || targetRoots.length !== 1) return undefined;
+  const parent = prdRoots[0]!, root = targetRoots[0]!;
+  if (prd.some(({ file }) => file !== parent.file) ||
+      (scope.parent !== undefined && !prd.some(({ id }) => id === scope.parent))) return undefined;
+  const derives = graph.edges.filter(({ rel }) => rel === "derives");
+  const structural = derives[0];
+  if (derives.length !== 1 || structural === undefined || structural.src !== parent.id || structural.dst !== root.id ||
+      graph.edges.some(({ rel, dst }) => rel !== "derives" && rel !== "depends_on" && dst === root.id)) return undefined;
+
+  const documents = "index" in observed ? observed.index.documents : observed.semantic.documents;
+  const source = documents.find(({ file }) => file === parent.file);
+  if (source === undefined || !documents.some(({ file }) => file === scope.file)) return undefined;
+  const prdIds = new Set(prd.map(({ id }) => id));
+  const unresolved = state.pending.filter(({ code, severity }) => code === "IMPACT_PENDING" || severity === "block");
+  if (unresolved.some(({ file, chunk }) => file === parent.file ||
+      (chunk === undefined ? file === undefined : prdIds.has(chunk)))) return undefined;
+
+  const waiting = new Set([...pending.map(({ chunk }) => chunk),
+    ...unresolved.flatMap(({ chunk }) => chunk === undefined ? [] : [chunk])]);
+  if (waiting.has(root.id) || unresolved.some(({ file, chunk }) => file === scope.file && chunk === undefined)) return undefined;
+  // Follow actual contract connections from the pending providers before granting a correction.
+  const consumers = groupImpactFacts(graph.edges.filter(({ rel }) => rel === "depends_on"), ({ dst }) => dst);
+  const uses = groupImpactFacts(graph.dependencyUses, ({ boundaryProvider }) => boundaryProvider);
+  for (const provider of waiting) {
+    for (const { src } of consumers.get(provider) ?? []) waiting.add(src);
+    for (const { consumer, boundaryConsumer } of uses.get(provider) ?? []) {
+      waiting.add(consumer);
+      waiting.add(boundaryConsumer);
+    }
+  }
+  if (waiting.has(root.id)) return undefined;
+  const targets = sortedUniqueStrings(graph.chunks.filter(({ id, file, layer, role, containingChunk }) =>
+    file === scope.file && layer === "fsd" && role === "responsibility" &&
+    containingChunk === root.id && !waiting.has(id)).map(({ id }) => id));
+  if (targets.length === 0) return undefined;
+  return { confirmation: emptyPrdConfirmation, parent: { ...parent.source }, documentSha256: source.sha256,
+    structural: { ...structural }, targets };
+}
+
 function directCorrectionTargets(input: {
   graph: DiscussionGraph; scope: DownstreamScope; state: LayerWorkingState; selected: DownstreamSelection;
   pending: DiscussionSourceBinding["pending"];
@@ -6056,12 +6121,14 @@ export async function prepareDownstreamDiscussion(input: {
   const { project, scope, current, state, observed } = input;
   const collected = await collectDiscussionSelections({ ...input, graph: current, layer: scope.kind === "tdd" ? "tdd" : "fsd" });
   if (!collected.ok) return collected;
-  const { selected, batches, pending, confirmed } = collected.data;
+  const { selected, batches, pending, confirmed, emptyPrdConfirmation } = collected.data;
   if (selected === null) return lifecycleFailure("SOURCE_INVALID", "Discussion did not resolve its current target", { file: scope.file });
   const testChunks = testDiscussionChunks(current, scope, selected);
   const artifact = await readDiscussionTestArtifact(project, selected.testArtifact);
   if (!artifact.ok) return artifact;
-  const correction = directCorrectionTargets({ graph: current, scope, state, selected, pending });
+  const correction = scope.kind === "fsd"
+    ? topLevelCorrectionTargets({ graph: current, scope, observed, state, selected, pending, emptyPrdConfirmation })
+    : directCorrectionTargets({ graph: current, scope, state, selected, pending });
   const ready = correction === undefined ? selected.ready : sortedUniqueStrings([...selected.ready, ...correction.targets]);
   const available = downstreamContractFingerprint(current, state, scope, { ...selected, ready }, testChunks);
   const binding = { available: correction === undefined ? available : domainFingerprint("layer-discussion-correction/1", {
@@ -6741,7 +6808,10 @@ function mutationScope(changes: Specs.ChangeSet): MutationScope {
   // Artifact bindings may only change owners from the discussed file. Validate
   // those owners as graph facts against the complete discussion target.
   for (const edge of changes.graph.add) if (edge.rel === "depends_on") select(edge.dst);
-  for (const entry of changes.graph.interfaceExports.set) select(entry.boundary);
+  for (const entry of changes.graph.interfaceExports.set) {
+    select(entry.boundary);
+    if (entry.projectPublic === true) select(entry.definition);
+  }
   for (const use of changes.graph.dependencyUses.set) select(use.boundaryProvider);
   for (const item of changes.migration?.chunks ?? []) {
     if (item.action === "retain") for (const id of item.target_ids) select(id);

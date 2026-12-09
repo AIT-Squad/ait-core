@@ -1,6 +1,6 @@
 # Node API 参考
 
-`ait-core` 为 Node.js 22 及以上环境提供 ESM API。集成代码从包根导入 `createCoreApi`，通过 `CoreApi` 的 47 个分组方法读写项目；类型也从包根导入。本文描述 v0.69 规格对应的公开 Node 接口，包括按所选版本读取有效图、使用直接 TEST 制品、纠正误登记的测试输入、配置项目运行器及按图执行 TEST，以及在讨论、审阅和生成中使用单份模型阅读正文。ait-pi 和 ait-skill 可从包根使用这些接口。调用 `core.governance.getPolicy()` 读取已安装包报告的 `package_version` 与 `capabilities`，再决定能否采用 `spec-evolution/1`。0.4.1 保留旧调用形态。
+`ait-core` 为 Node.js 22 及以上环境提供 ESM API。集成代码从包根导入 `createCoreApi`，通过 `CoreApi` 的 47 个分组方法读写项目；类型也从包根导入。本文描述 v0.72 规格对应的公开 Node 接口，包括按所选版本读取有效图、登记项目公开接口、纠正顶层 FSD 的既有设计偏差、使用直接 TEST 制品、纠正误登记的测试输入、配置项目运行器及按图执行 TEST，以及在讨论、审阅和生成中使用单份模型阅读正文。ait-pi 和 ait-skill 可从包根使用这些接口。调用 `core.governance.getPolicy()` 读取已安装包报告的 `package_version` 与 `capabilities`，再决定能否采用 `spec-evolution/1`。0.4.1 保留旧调用形态。
 
 ```ts
 import { createCoreApi } from "ait-core";
@@ -835,7 +835,8 @@ export async function applyPrdRevision(
 | 调用与缺省语义 | `evolution.kind="analyze"` 的 `contentMode` 默认 `"inline"`。传模式变量时按成功结果的 `data.mode` 缩窄。既有 apply 和旧调用继续使用原参数。 |
 | model 成功分支 | `ModelDiscussion` 的 `mode:"discussion-context-model"`、`version`、`layer`、`id`、`parent`、`context_token`、`model_input:ModelInput` 与 `evolution:ModelContext`。`parent` 为实际父锚点，PRD 为 null。没有 `background` 或 `texts` 字符串副本。`evolution.sources[].content_ref`、可空 `upstream_changes[].before_ref`/`after_ref`、迁移来源和已绑定测试文件的引用均以本次 `model_input.sources` 的零起始索引定位，参见模型阅读示例。原讨论令牌及 apply 规则保持。 |
 | 返回语义 | `analyze` 只读。省略模式或显式 `"inline"` 返回 `discussion-context`，`"references"` 返回 `discussion-context-references`，`"model"` 返回 `discussion-context-model`。提供当前根模块及实际确认的上游来源。`apply` 返回 `written`，包含实际触及的 `chunks` 和与根相关的 `edges`。旧调用按是否提供 `content` 区分讨论与写入。 |
-| 顶层与下层来源 | /2 顶层 FSD 的讨论始终包含完整已确认 PRD；只有内部需求块变化时也完整交付。子模块讨论按当前轮有效的 PRD 增量和实际父职责选取来源。 |
+| 顶层与下层来源 | /2 顶层 FSD 的讨论始终包含完整已确认 PRD 和现有顶层 FSD 全文；需求只有局部增改或本轮 PRD 空差异时仍交付全文。子模块讨论按当前轮有效的 PRD 增量和实际父职责选取来源。 |
+| 顶层已有职责纠错 | 普通 `ait-specgraph/2` 版本完成 PRD 空差异提交并确认后，即使没有其他上游变更或 FSD 待办，也可从唯一 `derives` 定位的既有顶层 FSD 取得纠错讨论。`evolution.upstream_changes` 可为 `[]`，可提交的当前普通职责见 `evolution.required_decisions`。沿用原职责 ID、同一讨论范围和 `context_token`，提交实际 `modify` 及完整新正文、修正理由和真实图差异。若 PRD 缺少该条款或实际需求发生改变，先修改并确认 PRD。 |
 | 错误、前置条件与副作用 | 讨论只读，写入有持久化；需 PRD 已确认，常见 `PRD_NOT_CONFIRMED`、FSD 声明及关系错误。非法正文模式或 apply 携带 `contentMode` 返回 `USAGE_ERROR`。普通 apply 提交仍等待提供方的目标时，写入前返回 `SPEC_INVALID`，`details.effect` 为 `none`。 |
 | Node 用法 | `await core.fsd.create({id:"[FSD]-product",parent:"[PRD]-product",evolution:{protocol:"spec-evolution/1",kind:"analyze"}})`；实际 ID/版本/令牌取本轮公开来源，先判断结果信封。 |
 | CLI 调用 | `ait fsd create <id> [共用正文选项] [--parent <prdRootId>]` |
@@ -855,6 +856,7 @@ export async function applyPrdRevision(
 | 该 API 的 v1 新增输入 | 类型 | 必填/默认 | 精确含义 |
 | --- | --- | --- | --- |
 | evolution | EvolutionInput | 扩展可选字段 | kind=analyze 不传 userRequest，继承本轮 PRD 已确认的原始诉求；kind=apply 使用原 contextToken，提交该文件的实际增改或空差异，未改身份继承当前工作态。 |
+| evolution.graph.interfaces.set / remove | `InterfaceBinding[]` / `{boundary_chunk:string;symbol:string}[]` | apply 的 `GraphChanges` 中均必填，无差异用 `[]` | 以边界职责与符号为键；`set` 新增或替换登记，`remove` 明确移除既有登记，未列项沿用。普通顶层 FSD 的职责可为实际对项目调用方承诺的符号填 `project_public:true`，模块专用符号省略该字段。定义和实现须位于该职责或它的实际结构承接范围，并提供可核对的有效声明。参数形状错误为 `USAGE_ERROR`，边界、归属或唯一性冲突为 `MUTATION_CONFLICT`，缺接口声明为 `INTERFACE_MISSING`，缺定义来源为 `SOURCE_MISSING`。 |
 | /2 顶层结构边 | `EdgeInput`，放在 `evolution.graph.add` | 新建顶层 FSD 时必填 | 例如 `{src:"[PRD]-product",dst:"[FSD]-product",rel:"derives"}`。`src` 是已确认 PRD 的根 chunk ID，`dst` 是本次新增的唯一顶层 FSD 根 chunk ID。已有该边时沿用，PRD 具体功能 chunk 不建 `derives`。在 `graph.nodes.set` 同批提交新增节点，根的 `containing_chunk` 为 `null`。 |
 | /2 职责与下游 | 同版有效图及实际 `GraphChanges` | 本层规划与分解，TDD 层细化 | 同份 FSD 的不同普通具体功能 chunk 可以分别 `decomposes` 到子 FSD 根、`details` 到普通 TDD 根。子模块用本层 `fsd.decompose` 承接，本层直接实现职责的文件设计由后续 `tdd.create` 承接。每个源 chunk 自己的向下去向互斥，未到下层的设计可保持明确待办。错误组合在写入前整体拒绝；已有 `depends_on` 仍须为合法同父责任之间的契约依赖。每个模块 TEST 直接绑定自己的文件。 |
 | evolution.contentMode | `"inline" \| "references" \| "model"` | 仅 analyze 可选，默认 `"inline"` | 省略和显式 `"inline"` 返回原讨论正文。`"references"` 需要 `capabilities.context_references === 1`，`"model"` 需要 `capabilities.model_input === 1`。模型直接读取成功结果的 `model_input.text`，来源由有序 UTF-8 区间核对。apply 中出现该字段或传非法值、`null`，返回 `USAGE_ERROR`。 |
@@ -884,6 +886,160 @@ export async function applyPrdRevision(
 | migration | `MigrationDispositions` 可省略，仅显式迁移版本按当前层来源提供，普通版本禁止。 |
 | 返回分支与副作用 | analyze 完整只读讨论；apply 保存本文件正文、图、决定及语义 revision。普通规格操作不调用 Git。 |
 | 本方法失败补充 | `USAGE_ERROR`、`EVOLUTION_REQUIRED`、`EVOLUTION_INVALID`、`CONTEXT_TOKEN_STALE`、`SPEC_INVALID`、`IMPACT_UNRESOLVED`、`GRAPH_CHANGE_INVALID`、`SOURCE_MISSING`/`SOURCE_INVALID`；实际领域错误以 code 与完整 issues 为准。 |
+
+#### 在 PRD 空差异确认后纠正顶层职责
+
+本例从普通 `ait-specgraph/2` 活动版本开始。宿主先阅读完整 PRD，确认已存在足以判定偏差的验收条款。`checkRequirement` 完成这项判断，`proposeCorrection` 基于完整已确认需求与既有顶层设计，返回一个已有普通职责的完整新正文和引用实际条款的理由。示例内的 `applyPrdRevision` 用原始请求取得完整讨论，并用本次令牌提交空的正文决定和图差异。
+
+~~~ts
+import type * as CorrectionApi from "ait-core";
+
+function readResult<T extends object>(result: CorrectionApi.ApiResult<T>): T {
+  if (!result.ok) throw Object.assign(new Error(result.error), { code: result.code, details: result.details });
+  return result.data;
+}
+
+function emptyGraphChanges(): CorrectionApi.GraphChanges {
+  return {
+    nodes: { set: [], remove: [] },
+    add: [],
+    remove: [],
+    artifacts: { set: [], remove: [] },
+    tests: { set: [], remove: [] },
+    interfaces: { set: [], remove: [] },
+    uses: { set: [], remove: [] },
+  };
+}
+
+async function applyPrdRevision(
+  core: CorrectionApi.CoreApi,
+  id: string,
+  userRequest: string,
+  review: (discussion: CorrectionApi.EvolutionDiscussionResult) => Promise<null>,
+): Promise<void> {
+  const discussed = readResult(await core.prd.create({
+    id,
+    evolution: { protocol: "spec-evolution/1", kind: "analyze", userRequest },
+  }));
+  if (discussed.mode !== "discussion-context" || discussed.evolution === undefined) {
+    throw new Error("缺少完整 PRD 讨论");
+  }
+  await review({ ...discussed, evolution: discussed.evolution });
+  const written = readResult(await core.prd.create({
+    id,
+    contextToken: discussed.context_token,
+    evolution: {
+      protocol: "spec-evolution/1", kind: "apply", userRequest, decisions: [], graph: emptyGraphChanges(),
+    },
+  }));
+  if (written.mode !== "written" || written.evolution === undefined) {
+    throw new Error("缺少 PRD 空差异写入结果");
+  }
+}
+
+type TopLevelFsdCorrection = Extract<CorrectionApi.Decision, { action: "modify" }>;
+
+export async function correctTopLevelFsd(
+  core: CorrectionApi.CoreApi,
+  version: string,
+  userRequest: string,
+  checkRequirement: (discussion: CorrectionApi.EvolutionDiscussionResult) => Promise<void>,
+  proposeCorrection: (discussion: CorrectionApi.EvolutionDiscussionResult, targets: readonly string[]) => Promise<TopLevelFsdCorrection>,
+): Promise<CorrectionApi.EvolutionWrittenResult> {
+  const status = readResult(await core.version.status({ version }));
+  const session = readResult(await core.session.get());
+  if (status.graph_schema !== "ait-specgraph/2" || session.active_version !== version) {
+    throw new Error("需要当前活动的 /2 版本");
+  }
+  const current = readResult(await core.graph.export({ version }));
+  const derivesEdges = current.edges.filter(edge => edge.rel === "derives");
+  const [derives] = derivesEdges;
+  const prd = current.specs.find(node => node.uri === derives?.src && node.type === "prd" && node.metadata.role === "root");
+  const fsd = current.specs.find(node => node.uri === derives?.dst && node.type === "fsd" && node.metadata.role === "root");
+  if (derivesEdges.length !== 1 || prd === undefined || fsd === undefined) {
+    throw new Error("缺少唯一的 PRD 根到顶层 FSD 根关系");
+  }
+  await applyPrdRevision(core, prd.chunk_id, userRequest, async discussion => {
+    await checkRequirement(discussion);
+    return null;
+  });
+  const confirmation = readResult(await core.prd.confirm());
+  if (confirmation.version !== version || confirmation.phase !== "prd-confirm") {
+    throw new Error("未取得本轮 PRD 确认");
+  }
+  const intent = { id: fsd.chunk_id, file: fsd.file, parent: prd.chunk_id };
+  const analyzed = readResult(await core.fsd.create({
+    ...intent, evolution: { protocol: "spec-evolution/1", kind: "analyze" },
+  }));
+  if (analyzed.mode !== "discussion-context" || analyzed.evolution === undefined) {
+    throw new Error("缺少当前顶层 FSD 的完整讨论");
+  }
+  const allowed = new Set(analyzed.evolution.required_decisions.map(chunk => chunk.id));
+  const targets = current.specs.filter(node => node.type === "fsd" && node.file === fsd.file &&
+    node.metadata.role === "responsibility" && node.metadata.containingChunk === fsd.chunk_id && allowed.has(node.chunk_id))
+    .map(node => node.chunk_id);
+  if (targets.length === 0) throw new Error("本次讨论没有可修改的已有顶层职责");
+  const change = await proposeCorrection({ ...analyzed, evolution: analyzed.evolution }, targets);
+  if (!targets.includes(change.id)) throw new Error("纠错须使用本次讨论允许的原职责 ID");
+  const written = readResult(await core.fsd.create({
+    ...intent, contextToken: analyzed.context_token,
+    evolution: { protocol: "spec-evolution/1", kind: "apply", decisions: [change], graph: emptyGraphChanges() },
+  }));
+  if (written.mode !== "written" || written.evolution === undefined) throw new Error("缺少 FSD 纠错结果");
+  return { ...written, evolution: written.evolution };
+}
+~~~
+
+这里的修正只改正文，已存在的根、`derives` 和其他图关系沿用。实际涉及关系或接口登记时，在同一 `apply` 提交这些差异。受理后用 `version.inspect({version})` 查看真实下层待办。讨论范围之外的职责、仍在等待提供方的目标及失效令牌按本方法错误规则处理。
+
+#### 为同一普通职责登记项目公开及模块专用符号
+
+以已有的订单模块为例。顶层订单职责的对外接口区段列出 `readOrder` 和 `readOrderCache`。项目调用方使用 `readOrder`，相邻模块可沿已登记的依赖使用模块专用的 `readOrderCache`。下例中同一实际提供方的对外接口区段分别声明 `readOrder(input: OrderQuery): OrderResult` 和 `readOrderCache(id: string): CachedOrder | null`。`OrderQuery`、`OrderResult` 及其必要嵌套类型的定义按真实提供方登记。传入本轮实际图中的顶层 FSD 根及三个职责 ID。示例允许定义或实现由该职责本身承接，也允许使用沿其结构关系定位的独立职责。若需要新建声明，须随相应 FSD 的正常正文决定受理。以下示例使用原有声明，只提交图差异。
+
+~~~ts
+import type * as OrderApi from "ait-core";
+
+function readResult<T extends object>(result: OrderApi.ApiResult<T>): T {
+  if (!result.ok) throw Object.assign(new Error(result.error), { code: result.code, details: result.details });
+  return result.data;
+}
+
+export async function registerOrderInterfaces(
+  core: OrderApi.CoreApi,
+  id: string,
+  locations: Pick<OrderApi.InterfaceBinding, "boundary_chunk" | "definition_chunk" | "implementation_chunk">,
+): Promise<OrderApi.EvolutionWrittenResult> {
+  const includeChunkIds = [...new Set([locations.definition_chunk, locations.implementation_chunk])];
+  const discussed = readResult(await core.fsd.create({ id,
+    evolution: { protocol: "spec-evolution/1", kind: "analyze", includeChunkIds },
+  }));
+  if (discussed.mode !== "discussion-context" || discussed.evolution === undefined) {
+    throw new Error("缺少接口登记的完整讨论与来源");
+  }
+  const graph: OrderApi.GraphChanges = {
+    nodes: { set: [], remove: [] },
+    add: [],
+    remove: [],
+    artifacts: { set: [], remove: [] },
+    tests: { set: [], remove: [] },
+    interfaces: { set: [], remove: [] },
+    uses: { set: [], remove: [] },
+  };
+  graph.interfaces.set.push(
+    { ...locations, symbol: "readOrder", project_public: true },
+    { ...locations, symbol: "readOrderCache" },
+  );
+  const result = readResult(await core.fsd.create({ id, contextToken: discussed.context_token,
+    evolution: { protocol: "spec-evolution/1", kind: "apply", includeChunkIds, decisions: [], graph },
+  }));
+  if (result.mode !== "written" || result.evolution === undefined) throw new Error("缺少接口登记结果");
+  return { ...result, evolution: result.evolution };
+}
+~~~
+
+可用同一版本的 `graph.export({version})` 在边界职责的 `metadata.interface_exports` 核对两条登记。当前 FSD 讨论的 `evolution.interfaces` 使用 `InterfaceBinding` 字段形状。变更公开范围时以同一 `boundary_chunk` 和 `symbol` 提交完整的 `set` 项。旧记录中省略该标记的符号仍按原模块边界解释。
+
+若订单职责直接承接实现，FSD 确认后用该职责的实际 ID 作 `core.tdd.create` 的 `parent`，按普通文件流程提交 `details` 及目标文件绑定。根模块验收的交付仍用根 FSD 的 TEST ID。从同一有效图以 `type:"fsd"`、`metadata.role:"test"`、`metadata.containingChunk` 等于顶层 FSD 根 ID 定位节点，将其 `chunk_id` 传给 `core.delivery.prepare({version,ownerChunkId,contentMode:"model"})`。该交付包含 `readOrder` 的定义和调用所需类型。`readOrderCache` 保留模块专用的可见范围。
 
 #### 只新增一条合法规格关系
 
@@ -1473,6 +1629,7 @@ TDD 重开会使旧 reuse/交付/回执及相关测试证据失效；重新 anal
 | mode/载体 | `output:"memory"` 的 inline/references 有 `content` 与 `target_state`，model 有 `model_input` 与 `target_state`。`"file"` 有 `bundle_path`，正文编码依 `contentMode`。references 在字符串或文件中交付判别值 `generation-content-references` 的 JSON，按范围还原原文后从 `## Current target artifact` 下的 JSON 读取目标与状态。model 交付 `{mode:"model-input",text,sources}`，从其 `Generation context` 来源核对同次目标与状态。文件/内存对同一模式采用完全相同的字节编码；`bytes` 与 `sha256` 绑定当次实际载体（model 的完整 JSON），不绑定单独的 `text`。 |
 | 基线/工作版本 | 已有效确认的继承设计可作为本版生成依据，交付和令牌仍绑定当前活动版本。基线图用 `graph.export({version:"baseline"})` 查询，已合入版本的设计及回执用下方只读方法查阅。 |
 | 读取失败 | loaded可生成，absent按新建，unreadable停止并处理读取问题；不能把已登记交付等同允许覆盖不可读文件。 |
+| 根模块 TEST 的公开调用来源 | FSD 根自己的接口区段可为空。首次生成或重新生成根 TEST 时，AIT 仍按有效图取得顶层普通职责通过 `project_public:true` 登记的项目公开调用。来源包括真实定义处的签名、参数、返回、错误和签名所需的公开类型，并递归包含公开字段与联合分支所实际引用的类型。未标记的模块专用符号仅按原模块边界消费，内部实现、仅出现在示例中的类型、子模块 TEST 正文、测试代码与执行结果均不进入该公开调用来源。缺失、不可读或失效的必需定义按来源错误处理。已保存的旧记录按原图、来源及契约读取。 |
 | 测试输入与写入范围 | TEST 从所选图的 `containingChunk` 定位并读取所属根，重合的根正文只交付一次。模块 TEST 取得所属 FSD 根、自身 TEST 判据、本模块的公开能力与调用契约、必要类型和测试文件现状。若公开契约在上一级 FSD 代表本模块的具体功能 chunk 中，只取对应契约。黑盒场景通过模块公开入口施加输入，验证返回值、错误和对外可观察的状态。仅用于执行前置的子模块 TEST 正文、测试代码、执行结果及内部实现均不作为父模块 TEST 的生成依据。单测取得完整所属 TDD、必要接口和 TEST 文件现状，并通过该 TDD 根绑定读取普通文件。inline/references 还原后的正文 `## Current tested artifact` 提供 `tested_file`、`state`、`sha256` 与 `bytes`，`loaded` 时随附完整当前代码，真实 `absent` 时保留路径，读取错误失败。`## Current target artifact` 及内存的 `target_state` 描述这次实际生成的文件。model 模式将同样的完整被测文件、目标文件及设计来源纳入 `model_input.text`，在 `Generation context` 来源内保存其身份、真实状态、摘要及字节数；按有序区间核对相应来源。仅用于反查父职责的祖先根只取 ID。测试交付同时提供该绑定文件的必需运行 ID 及整文件或分组选择。宿主只写本次 `target_file`。 |
 
 | 已批准制品退役 | 输入与返回规则 |
@@ -2136,6 +2293,7 @@ export async function regenerateCandidate(
 | data.updated | `string \| null` | 所有成功结果 | 索引/图最后记录更新时间，可能为 null；不是版本确认依据。 |
 | data.specs | `{ type: string; file: string; version: string; uri: string; title: string; chunk_id: string; metadata: Record<string, unknown>; }[]` | 所有成功结果 | 所选版本的有效节点，包含从绑定基线继承的成员。 |
 | data.specs[].metadata.role / containingChunk | `string` / `string \| null` | spec-evolution/1 节点 | 同一节点的 type 和 role 区分普通 TDD 根与 FSD 或 TDD 的 TEST。根的 containingChunk 为 null，其余为所属根 ID。节点所属规格由 `file` 取得。`specs[].version` 表示节点来源，显式导出时的查询版本仍取 `version.create` 或 `version.status` 的 `data.version`。 |
+| data.specs[].metadata.interface_exports | `{boundary:string;symbol:string;definition:string;implementation:string;contractSha256:string;projectPublic?:true}[]` | 节点是接口登记边界时 | 用本次导出节点的 `chunk_id` 对照 `boundary`，按 `definition` 查真实声明，按 `implementation` 查实现职责。只有显式项目公开登记带 `projectPublic:true`。历史导出保留当版原值。 |
 | data.specs[].metadata.artifact_binding | `{owner:string;target:string;tdd?:string}` | 该节点是文件属主时 | owner 等于这个节点的 chunk_id，target 是相对项目根的真实文件路径。原图含 `tdd` 规格路径。新图直接 TEST 由节点的 `file` 定位所属规格。`artifact_binding.target` 是由图确定的唯一制品路径，可传交付 API 的是该节点的 `chunk_id`。CLI 用同一 `specgraph export --version` 读取，再将实际 `chunk_id` 传给 `codegen prepare`。 |
 | data.specs[].metadata.test_coverage | `{test:string;kind:"module"\|"unit";subjects:string[];testTdds:string[];childTests:string[];unitTargets:string[];requiredRuns:{id:string;testTdd?:string;scenario:string\|null;execution?:TestRunExecution}[]}` | 有覆盖登记的 TEST | 新图 `testTdds` 为 `[]`，run 省略 `testTdd`，声明过的 `execution` 保留选择、额外前置、准备与超时。以 test 指明 TEST，subjects、childTests、unitTargets 与 requiredRuns 分别表示被测对象、子模块前置、文件单测前置及运行场景。覆盖信息留在节点的 `metadata` 中，文件属主使用同节点的 `artifact_binding` 查询。`childTests` 与 `unitTargets` 分别登记直接子模块和直属普通制品的单测前置，模块的运行等待两者所指向的全部必需 run。父模块的生成依据取本模块的公开契约和自身判据。 |
 | data.edges | `{ metadata: Record<string, unknown>; src: string; dst: string; rel: string; weight: number; }[]` | 所有成功结果 | 有效图关系，包含本版增删结果与仍有效的继承边。端点为 `specs[].uri`。 |
@@ -3453,6 +3611,7 @@ export interface InterfaceBinding {
   symbol: string;
   definition_chunk: string;
   implementation_chunk: string;
+  project_public?: true;
 }
 
 export interface DependencyUse {
@@ -4280,7 +4439,8 @@ export interface CoreApi {
 | Decision / EvolutionApplied | 输入 `Decision` 只提交实际 `add` 和 `modify`，每项有真实 ID 和非空 `reason`。`add` 给完整正文及 `placement`，`modify` 沿用原 ID、给更新后的完整正文，可选 `placement`。`before_hash` 可省略，提供时须等于本次 `required_decisions` 中对应的摘要。输出 `EvolutionApplied.decisions` 只返回实际正文增改的 `id` 和 `action`，纯图提交时为 `[]`。 |
 | Placement / NodeInput | file 为含层前缀及 .md 的规范规格文件；after_chunk=null 表示头部后首位，否则同文件保留/新增锚点。节点明确 layer/containing_chunk/role，不从名称猜；不能越当前文件写正文。 |
 | GraphChanges | nodes、artifacts、tests、interfaces、uses 各 `set`、`remove` 及边 `add`、`remove` 均给数组。空数组表示该类无差异。普通写入 `nodes.remove` 为空，旧节点保有合法归属。/2 的 `artifacts.set` 以 `owner_chunk` 为普通 TDD 根、FSD TEST 或 TDD TEST 各绑定唯一 `target_file`，兼容 `tdd_root` 仅用于普通根。路径由图投影，正文不声明绑定。 |
-| InterfaceBinding / DependencyUse | 明确公共 symbol 定义/实现与依赖的消费者/提供者边界；正文依赖不能代替图。只允许同父模块间 depends_on，跨子模块提升到共同父的边界。 |
+| InterfaceBinding | `boundary_chunk` 为承诺符号的边界职责，`symbol` 为实际声明的符号，`definition_chunk` 与 `implementation_chunk` 分别指向定义及实现职责。`project_public` 只能省略或取字面量 `true`，包括显式 `undefined`、`false`、`null` 在内的其他写法返回 `USAGE_ERROR`。当前项目公开登记需属于唯一顶层 FSD 的普通职责，定义与实现须沿其实际结构归属，符号须有真实声明和唯一提供方。无该字段的历史登记及现有模块专用登记按原边界解释。`evolution.interfaces` 与 `before_interfaces` 分别保留所读当前及前态登记，显式标记为真时才返回 `project_public:true`。 |
+| DependencyUse | 按实际使用的符号登记消费者和提供者。`depends_on` 连接同父的职责，跨子模块依赖在共同父的职责边界登记。项目可见性不授予额外依赖关系。 |
 | TestBinding | `test_chunk` 使用真实 TEST ID。/2 中 `test_tdd_roots` 为 `[]`，每个 run 给 `id`、`scenario_chunk`。图运行模式还给 `execution`，包含 `select`、可选 `after`、`prepare` 与 `timeoutMs`。继续使用显式计划的直接 TEST 可省略 `execution`。`subjects` 列真实被测对象，`child_tests` 列直接子模块 TEST，`unit_targets` 列本模块直属普通 TDD 的单测前置。同一模块可由不同兄弟职责分别提供这两类前置，均须纳入模块自身运行的先决条件。/1 保留测试 TDD 根 ID、每个 run 的 `test_tdd_root` 及原覆盖。两者均以图和当前阶段校验，不能用文件路径作 ID。 |
 | SourceItem | before 为目标上次已承接来源，current 为最新有效来源；content 按 projection 给完整文档/chunk/接口，hash 不混用。covered_chunks 列整文覆盖，roles/origins 合并保留不同用途与需求因果；共享来源去重，不枚举全部路径。 |
 | EvolutionContext.upstream_changes / LayerConfirmResult.confirmed_batches | 普通下层讨论按实际来源提供 `upstream_changes`，本文件无相关变化时为 `[]`。PRD、历史兼容及迁移或旧来源讨论可省略。已确认来源的 `batch_id` 取该来源在对应上层确认中最后生效的变更批次 ID，可与该次确认的 `confirmed_batches` 对照。递归分解另可提供父模块尚未冻结的变化，其 `batch_id` 取父文件对该来源最后受理的真实变更批次 ID。一次确认前多次提交同一块时，`before` 和 `after` 仍是首次变更前和最终生效后的正文，来源项的 `source_revision` 和 `revision` 分别标识前、后修订。 |
@@ -4532,7 +4692,7 @@ export async function twoGraphRounds(host:Host,runner:NonNullable<T.AcceptanceSe
 
 `reviewCurrentPending` 每提交一次就重新读取本层待办，优先处理就绪目标。父职责受理后新出现的子 FSD，或同一文件中剩余的就绪目标，由宿主根据新讨论的实际来源再次提案。子 FSD 的 `parentSplit` 从当前图的传入 `decomposes` 边取得，同一组 `parentSplit`、`childRootId` 和 `file` 用于 `fsd.decompose` 的分析与提交，提交沿用该次讨论令牌。普通根 FSD 和 TDD 分别用各自的 `create`。原有正文、关系或测试判据仍适用时，宿主可交付空差异以受理本次就绪目标。只剩阻塞目标、发现未处置的旧来源或提交未消除任何本次选中的目标及其来源待办时，流程停下等待审阅。
 
-示例检查当前版本的全部生成候选及退役义务。目标字节已加载且 findings 为空时，匹配当前字节的写入回执或已核验的复用都可以满足生成要求。普通复用没有写入回执，仍保持原字节。缺少有效证据的可写制品继续交付和生成。显式迁移中尚未完成的 regenerate 仍须实际改动目标字节并登记写入回执。随后核验整版制品与本轮全部必需 TEST 的真实通过。生成模块 TEST 时根据该模块自己的公开契约编写黑盒场景。执行时模块等待其全部直属普通 TDD 的必需单测与所有直接子模块的必需验收实际通过，再取得本模块自己的运行证据。
+示例检查当前版本的全部生成候选及退役义务。目标字节已加载且 findings 为空时，匹配当前字节的写入回执或已核验的复用都可以满足生成要求。普通复用没有写入回执，仍保持原字节。缺少有效证据的可写制品继续交付和生成。显式迁移中尚未完成的 regenerate 仍须实际改动目标字节并登记写入回执。随后核验整版制品与本轮全部必需 TEST 的真实通过。生成模块 TEST 时根据该模块自己的公开契约编写黑盒场景。生成根模块 TEST 时，使用该版所选顶层职责的项目公开调用与所需公开类型。根 FSD 的空接口区段仍允许从显式登记取得这些契约。执行时模块等待其全部直属普通 TDD 的必需单测与所有直接子模块的必需验收实际通过，再取得本模块自己的运行证据。
 
 ## 从旧命名导出迁移
 

@@ -744,6 +744,66 @@ describe("unit_api_operations", () => {
     expect(bytes(root)).toEqual(afterRunner);
   }), 60_000);
 
+  it("writes project-public FSD exports and preserves the omitted flag in both discussion views", async () => {
+    const root = await active(), client = publicClient(root);
+    await firstPrd(root);
+    publicData(await client.prd.confirm(), "confirm the export fixture requirements");
+    expect(publicData(await client.version.status({ version }), "read the export fixture format"))
+      .toMatchObject({ graph_schema: "ait-specgraph/2" });
+
+    const fsd = "[FSD]-consumer", responsibility = fsd + ":value", moduleTest = fsd + ":TEST";
+    const fsdFile = "fsd/" + fsd + ".md", intent = { id: fsd, parent: prd, file: fsdFile };
+    const discuss = async () => publicDiscussion(publicData(await client.fsd.create({ ...intent,
+      evolution: { protocol: "spec-evolution/1", kind: "analyze" },
+    }), "read the top-level FSD export discussion"));
+    const first = await discuss();
+    expect(first.evolution.interfaces).toEqual([]);
+    expect(first.evolution.before_interfaces).toEqual([]);
+
+    const localExport: T.InterfaceBinding = { boundary_chunk: responsibility, definition_chunk: responsibility,
+      implementation_chunk: responsibility, symbol: "formatValue" };
+    const projectExport: T.InterfaceBinding = { ...localExport, symbol: "readValue", project_public: true };
+    const chunks = [
+      { id: fsd, role: "root", text: "## Value module\n\nOwn the value lookup and formatting contracts.\n\n### 对外接口\n" },
+      { id: responsibility, role: "responsibility", text: "## Value lookup\n\n### 对外接口\n\n" +
+        "#### \x60readValue\x60\n\nexport declare function readValue(key: string): string;\n\nReturn the configured value for the key.\n\n" +
+        "#### \x60formatValue\x60\n\nexport declare function formatValue(value: string): string;\n\nReturn the value with surrounding whitespace removed.\n" },
+      { id: moduleTest, role: "test", text: "## TEST value lookup\n\nGiven that the key \"known\" is configured with the value \"sample\", when readValue(\"known\") is called, then it returns \"sample\".\n\n### 对外接口\n" },
+    ] as const;
+    const graph = emptyGraph();
+    graph.add.push({ src: prd, dst: fsd, rel: "derives" });
+    graph.nodes.set = chunks.map(({ id, role }) => ({ id, role, file: fsdFile, layer: "fsd",
+      containing_chunk: role === "root" ? null : fsd }));
+    graph.artifacts.set.push({ owner_chunk: moduleTest, target_file: "tests/consumer_value.module.mjs" });
+    graph.tests.set.push({ test_chunk: moduleTest, kind: "module", subjects: [responsibility], test_tdd_roots: [],
+      child_tests: [], unit_targets: [], runs: [{ id: "value_module", scenario_chunk: null }] });
+    graph.interfaces.set.push(localExport, projectExport);
+    const decisions = chunks.map(({ id, text }, index): T.Decision => ({ id, action: "add",
+      reason: "Implement the value lookup responsibility and its module TEST", content: "<!-- @id:" + id + " -->\n" + text,
+      placement: { file: fsdFile, after_chunk: chunks[index - 1]?.id ?? null } }));
+    const apply = { ...intent, contextToken: first.context_token,
+      evolution: { protocol: "spec-evolution/1", kind: "apply", decisions, graph } } satisfies T.DocumentInput;
+    const before = bytes(root);
+    for (const project_public of [false, "true", null]) {
+      const invalidGraph = { ...graph, interfaces: { ...graph.interfaces, set: [localExport, { ...projectExport, project_public }] } };
+      expect(await client.fsd.create({ ...apply, evolution: { ...apply.evolution, graph: invalidGraph } } as unknown as T.DocumentInput))
+        .toMatchObject({ ok: false, code: "USAGE_ERROR", error: expect.stringContaining("project_public"), details: { effect: "none" } });
+      expect(bytes(root)).toEqual(before);
+    }
+
+    const written = publicWritten(publicData(await client.fsd.create(apply), "register the real value exports through FSD apply"));
+    expect(written.phase).toBe("fsd-creating");
+    const persisted = bytes(root);
+    const { evolution } = await discuss();
+    for (const bindings of [evolution.interfaces, evolution.before_interfaces]) {
+      expect(bindings.filter(({ boundary_chunk }) => boundary_chunk === responsibility))
+        .toHaveLength(2);
+      expect(bindings.find(({ symbol }) => symbol === projectExport.symbol)).toStrictEqual(projectExport);
+      expect(bindings.find(({ symbol }) => symbol === localExport.symbol)).toStrictEqual(localExport);
+    }
+    expect(bytes(root)).toEqual(persisted);
+  }, 120_000);
+
   it("delivers model discussion, interface review and generation through the public Node client", async () => {
     const root = await active(), client = publicClient(root);
     const userRequest = "核对雪🌨️的原始字节和完整接口材料。";

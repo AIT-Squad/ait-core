@@ -3360,37 +3360,44 @@ const SIGNATURE_MODULE_FILE = "fsd/" + SIGNATURE_MODULE + ".md";
 const SIGNATURE_DETAIL_FILE = "fsd/[FSD]-product-report-detail.md";
 const SIGNATURE_TDD_FILE = "tdd/" + SIGNATURE_TDD + ".md";
 
-function signatureTypeClosureFixture(damage?: "missing nested export" | "stale nested declaration" | "scalar payload", options: {
+function signatureTypeClosureFixture(damage?: "missing nested export" | "stale nested declaration" | "scalar payload" | "missing project declaration", options: {
   overload?: "Node 返回重载" | "示例" | "foreign result";
   localPublication?: "registered" | "different provider" | "unnamed declaration";
   adjacentBoundaryClause?: boolean;
+  topLevel?: "project public" | "unmarked";
 } = {}) {
   const version = DIRECT_CONTEXT_VERSION;
+  const projectPublic = options.topLevel === "project public";
   const responsibility = (id: string, layer: Protocol.Layer, containingChunk: string | null, role: Specs.Chunk["role"], body: string): FixtureChunkDefinition =>
     ({ id, layer, containingChunk, role, raw: chunkRaw(id, id, body) });
-  const module = (root: string, members: Array<[string, string]>) => fixtureDocument("fsd/" + root + ".md", version, "# Public design\n", [
-    responsibility(root, "fsd", null, "root", "Navigation root " + root + "\n### 对外接口\n"),
-    ...members.map(([id, body]) => responsibility(id, "fsd", root, "responsibility", body)),
-    responsibility(root + ":TEST", "fsd", root, "test", "Black-box criteria for " + root + "\n### 对外接口\n"),
-  ]);
-  const clause = (symbol: string, declaration: string, semantics: string) => [
+  const module = (root: string, members: Array<[string, string]>, rootInterface = "") =>
+    fixtureDocument("fsd/" + root + ".md", version, "# Public design\n", [
+      responsibility(root, "fsd", null, "root", "Navigation root " + root + "\n### 对外接口\n" + rootInterface),
+      ...members.map(([id, body]) => responsibility(id, "fsd", root, "responsibility", body)),
+      responsibility(root + ":TEST", "fsd", root, "test", "Black-box criteria for " + root + "\n### 对外接口\n"),
+    ]);
+  const clause = (symbol: string, declaration: string, semantics: string, errors?: string) => [
     "#### `" + symbol + "`", "| 项目 | 规约 |", "| --- | --- |",
-    "| 完整声明 | `" + declaration + "` |", "| 行为 | " + semantics + " |", "",
+    "| 完整声明 | `" + declaration + "` |", "| 行为 | " + semantics + " |",
+    ...(errors === undefined ? [] : ["| 错误 | " + errors + " |"]), "",
   ].join("\n");
   const expose = (symbol: string) => "#### `" + symbol + "`\n短声明，仅公开真实提供方的契约。\n";
   const methodSymbol = (name: string) => (options.overload === undefined ? "Public." : "core.reports.") + name;
-  const method = (name: string, parameter: string, semantics: string) => {
+  const method = (name: string, parameter: string, semantics: string, errors?: string) => {
     const symbol = methodSymbol(name);
-    if (options.overload === undefined) return clause(symbol, "export function " + name + "(" + parameter + "): Report.Result;", semantics);
+    if (options.overload === undefined) return clause(symbol, "export function " + name + "(" + parameter + "): Report.Result;", semantics, errors);
     const result = options.overload === "foreign result" ? "Shadow.Result" : "Result";
     const row = options.overload === "示例" ? "示例" : "Node 返回重载";
     return clause(symbol, "core.reports." + name + "(" + parameter + "): R<unknown>", semantics) +
       "| " + row + ' | `WithReportMode<ReportInput,"references"> → R<' + result + '>`；' +
         '模式变量返回 `ReportInput → R<' + result + '>`。 |\n';
   };
-  const alpha = method("readReport", "input: string", "已发布的结果包含数据、空值和失败分支。") +
-    "| 示例 | `exampleReport(): Shadow.ExamplePayload` |\n";
-  const beta = method("inspectReport", "id: string", "返回与 readReport 相同的公开结果格式。");
+  const readReport = method("readReport", "input: string", "已发布的结果包含数据、空值和失败分支。",
+    projectPublic ? "`REPORT_MISSING` when the report does not exist." : undefined);
+  const alpha = damage === "missing project declaration" ? readReport.replace("| 完整声明 |", "| 示例 |")
+    : projectPublic ? readReport : readReport + "| 示例 | `exampleReport(): Shadow.ExamplePayload` |\n";
+  const beta = method("inspectReport", "id: string", "返回与 readReport 相同的公开结果格式。",
+    projectPublic ? "`REPORT_ID_INVALID` when the ID is empty." : undefined);
   const payloadType = damage === "scalar payload" ? "string" : "Detail.Payload";
   const reportType = clause("Report.Result", "export interface Result { readonly payload: " + payloadType + "; }",
     "公开结果包含完整的数据字段。");
@@ -3407,7 +3414,11 @@ function signatureTypeClosureFixture(damage?: "missing nested export" | "stale n
   const shadowInternal = clause("Shadow.InternalPayload", "export interface InternalPayload { internalToken: string; }", "内部调用返回类型。");
   const shadowExample = clause("Shadow.ExamplePayload", "export interface ExamplePayload { exampleToken: string; }", "示例的类型。");
   const adjacentBoundary = options.adjacentBoundaryClause ? expose("Public.readStatus") : "";
-  const apiExposure = expose(methodSymbol("readReport")) + expose(methodSymbol("inspectReport")) + adjacentBoundary;
+  const apiExposure = expose(methodSymbol("readReport")) + expose(methodSymbol("inspectReport")) +
+    (projectPublic ? expose("Public.readInternal") : "") + adjacentBoundary;
+  const rootInterface = options.topLevel === "unmarked"
+    ? clause("Legacy.readProduct", "export function readProduct(): string;", "Returns the original root contract.")
+    : "";
   const reportExposure = expose("Report.Result");
   const detailExposure = expose("Detail.Payload");
   const upperReportExposure = options.localPublication === undefined ? reportExposure : reportExposure + detailExposure;
@@ -3420,7 +3431,7 @@ function signatureTypeClosureFixture(damage?: "missing nested export" | "stale n
     [SIGNATURE_REPORT, "### 对外接口\n" + upperReportExposure],
     [SIGNATURE_SHADOW, "### 对外接口\n" + shadowInterface],
     [SIGNATURE_CONSUMER, "Consumes the published report.\n### 对外接口\n"],
-  ]);
+  ], rootInterface);
   const api = module(SIGNATURE_MODULE, [[SIGNATURE_METHODS,
     privateWork + "\n### 对外接口\n" + alpha + beta + other + "### Internal\nexport function callCache(): Shadow.InternalPayload;\n"]]);
   const report = module("[FSD]-product-report", [
@@ -3455,18 +3466,26 @@ function signatureTypeClosureFixture(damage?: "missing nested export" | "stale n
       dependency(SIGNATURE_CONSUMER, SIGNATURE_REPORT), reportEdge, detailEdge, shadowEdge,
     ],
     artifacts: [
+      ...(options.topLevel === undefined ? [] : [{ owner: ROOT_TEST, target: "tests/signature-product.test.ts" }]),
       { owner: SIGNATURE_MODULE_TEST, target: "tests/signature-module.test.ts" },
       { owner: SIGNATURE_TDD, target: "src/signature-consumer.ts" },
       { owner: SIGNATURE_TDD_TEST, target: "tests/signature-consumer.test.ts" },
     ],
     testCoverage: [
+      ...(options.topLevel === undefined ? [] : [{ test: ROOT_TEST, kind: "module" as const,
+        subjects: [SIGNATURE_API, SIGNATURE_REPORT, SIGNATURE_SHADOW, SIGNATURE_CONSUMER],
+        childTests: [SIGNATURE_MODULE_TEST], unitTargets: [SIGNATURE_TDD_TEST], testTdds: [],
+        requiredRuns: [{ id: "signature_product", scenario: ROOT_TEST }] }]),
       { test: SIGNATURE_MODULE_TEST, kind: "module", subjects: [SIGNATURE_METHODS], testTdds: [], childTests: [], unitTargets: [],
         requiredRuns: [{ id: "signature_module", scenario: SIGNATURE_MODULE_TEST }] },
       { test: SIGNATURE_TDD_TEST, kind: "unit", subjects: [SIGNATURE_TDD], testTdds: [], childTests: [], unitTargets: [],
         requiredRuns: [{ id: "signature_unit", scenario: null }] },
     ],
     interfaceExports: [
-      ...publicBindings(SIGNATURE_API, SIGNATURE_METHODS, apiExposure, [methodSymbol("readReport"), methodSymbol("inspectReport")]),
+      ...publicBindings(SIGNATURE_API, SIGNATURE_METHODS, apiExposure, [methodSymbol("readReport"), methodSymbol("inspectReport")])
+        .map((entry) => projectPublic ? { ...entry, projectPublic: true as const } : entry),
+      ...(projectPublic ? publicBindings(SIGNATURE_API, SIGNATURE_METHODS, apiExposure, ["Public.readInternal"]) : []),
+      ...(rootInterface === "" ? [] : publicBindings(FSD_ROOT, FSD_ROOT, rootInterface, ["Legacy.readProduct"])),
       ...publicBindings(SIGNATURE_REPORT, SIGNATURE_REPORT_TYPE, upperReportExposure, ["Report.Result"]),
       ...(damage === "missing nested export" ? [] : publicBindings(options.localPublication === undefined ? SIGNATURE_DETAIL : SIGNATURE_REPORT,
         options.localPublication === "different provider" ? SIGNATURE_SHADOW : localDetail, originalDetail, ["Detail.Payload"])),
@@ -3483,7 +3502,7 @@ function signatureTypeClosureFixture(damage?: "missing nested export" | "stale n
         boundaryProvider: SIGNATURE_SHADOW, symbols: ["Shadow.Payload", "Shadow.InternalPayload", "Shadow.ExamplePayload"] },
     ],
   });
-  return { snapshot, alpha, beta, apiExposure, adjacentBoundary, reportType, detailType, reportEdge, detailEdge, shadowEdge,
+  return { snapshot, alpha, beta, apiExposure, adjacentBoundary, rootInterface, reportType, detailType, reportEdge, detailEdge, shadowEdge,
     reportFile: report.document.file,
     privateText: [privateWork, privateReport, privateDetail, other, shadowPayload, shadowInternal, shadowExample],
   };
@@ -3507,6 +3526,102 @@ const SIGNATURE_TARGETS = [
 ];
 
 describe("unit_source_resolver | direct TEST owner sources", () => {
+  it("selects the top-level project's public contracts before and after a visibility change", async () => {
+    const { snapshot, alpha, beta, reportType, detailType, reportEdge, detailEdge, shadowEdge, privateText } =
+      signatureTypeClosureFixture(undefined, { topLevel: "project public" });
+    const request = { profile: "generation" as const, target: ROOT_FSD_FILE, owner: ROOT_TEST, prdChanges: [] };
+    const requiredChunks = [FSD_ROOT, ROOT_TEST, SIGNATURE_API, SIGNATURE_METHODS,
+      SIGNATURE_REPORT, SIGNATURE_REPORT_TYPE, SIGNATURE_DETAIL_TYPE].sort();
+    const read = async (current: Specs.Snapshot) => {
+      const { result, reads } = await readSignatureTypeSources(current, request.target, request.owner);
+      const { selected, selection } = expectOk(result, "read the top-level public contracts by index");
+      expect(selection).toEqual({ files: [], chunks: requiredChunks });
+      expect(reads.flatMap(({ files }) => files)).toEqual([]);
+      expect(reads.flatMap(({ chunks }) => chunks).sort()).toEqual(requiredChunks);
+      return selected;
+    };
+    const expectView = (bundle: SelectedSourceBundle, current: Specs.Snapshot, view: discussionSources.SourceView, methods: string[]) => {
+      const items = bundle.items.filter((item) => item.view === view);
+      const sourceFor = (id: string) => current.chunks.find(({ id: candidate }) => candidate === id)!;
+      expect(items).toHaveLength(4 + methods.length);
+      for (const id of [FSD_ROOT, ROOT_TEST]) {
+        const chunk = sourceFor(id);
+        expect(items).toContainEqual(expect.objectContaining({ projection: "content", source: chunk.source, text: chunk.content }));
+      }
+      const methodItems = items.filter(({ source }) => source.chunk === SIGNATURE_METHODS);
+      expect(methodItems).toHaveLength(methods.length);
+      expect(methodItems).toEqual(expect.arrayContaining(methods.map((text) => expect.objectContaining({
+        projection: "public-interface", source: sourceFor(SIGNATURE_METHODS).source, text, roles: ["dependency", "test"],
+      }))));
+      for (const [id, text] of [[SIGNATURE_REPORT_TYPE, reportType], [SIGNATURE_DETAIL_TYPE, detailType]] as const) {
+        expect(items.filter(({ source }) => source.chunk === id)).toEqual([expect.objectContaining({
+          projection: "public-interface", source: sourceFor(id).source, text, roles: ["type", "test"],
+        })]);
+      }
+      for (const edge of [reportEdge, detailEdge]) expect(bundle.edges).toContainEqual({ view, edge });
+      expect(bundle.edges).not.toContainEqual({ view, edge: shadowEdge });
+      const content = items.map(({ text }) => text).join("\n");
+      for (const excluded of [...privateText, "Public.readInternal", "export function callCache",
+        "Black-box criteria for " + SIGNATURE_MODULE]) expect(content).not.toContain(excluded);
+    };
+
+    const first = await read(snapshot);
+    const initial = expectOk(expectOk(createSourceResolver({ selected: first, signatureClosure: true }),
+      "bind the first indexed sources").resolve(request), "resolve the first top-level generation");
+    const initialFull = expectOk(resolveSources({ ...request, current: snapshot }), "resolve the first generation from a full snapshot");
+    expect(initial.items).toEqual(initialFull.items);
+    expect(initial.edges).toEqual(initialFull.edges);
+    expectView(initial, snapshot, "current", [alpha, beta]);
+
+    const revised = clone(snapshot);
+    delete revised.interfaceExports.find(({ boundary, symbol }) => boundary === SIGNATURE_API && symbol === "Public.inspectReport")!.projectPublic;
+    const current = rehashSnapshot(revised);
+    const selected = await read(current);
+    const next = expectOk(expectOk(createSourceResolver({ selected, beforeSelected: first, signatureClosure: true }),
+      "bind current and previous indexed sources").resolve(request), "resolve the next top-level generation");
+    const nextFull = expectOk(resolveSources({ ...request, current, before: snapshot }), "resolve the next generation from full snapshots");
+    expect(next.items).toEqual(nextFull.items);
+    expect(next.edges).toEqual(nextFull.edges);
+    expectView(next, snapshot, "before", [alpha, beta]);
+    expectView(next, current, "current", [alpha]);
+    expect(next.items.filter(({ view, text }) => view === "current" && text.includes("inspectReport"))).toEqual([]);
+  });
+
+  it("locates a missing project-public declaration at the actual defining responsibility", async () => {
+    const { snapshot } = signatureTypeClosureFixture("missing project declaration", { topLevel: "project public" });
+    const request = { profile: "generation" as const, target: ROOT_FSD_FILE, owner: ROOT_TEST, prdChanges: [] };
+    const full = expectFailure(resolveSources({ ...request, current: snapshot }), "reject a project method with an example in place of its declaration");
+    expect(full).toMatchObject({ code: "SOURCE_INVALID", details: { issues: [expect.objectContaining({
+      file: SIGNATURE_MODULE_FILE, chunk: SIGNATURE_METHODS,
+    })] } });
+    expect(full.error).toContain("Public.readReport");
+    const { result } = await readSignatureTypeSources(snapshot, request.target, request.owner);
+    expect(expectFailure(result, "reject the missing declaration during indexed source selection")).toEqual(full);
+  });
+
+  it("keeps the original root interface when the graph has no project-public registrations", async () => {
+    const { snapshot, rootInterface } = signatureTypeClosureFixture(undefined, { topLevel: "unmarked" });
+    const request = { profile: "generation" as const, target: ROOT_FSD_FILE, owner: ROOT_TEST, prdChanges: [] };
+    const { result, reads } = await readSignatureTypeSources(snapshot, request.target, request.owner);
+    const { selected, selection } = expectOk(result, "read the original top-level interface by index");
+    expect(selection).toEqual({ files: [], chunks: [FSD_ROOT, ROOT_TEST] });
+    expect(reads).toEqual([selection]);
+    const indexed = expectOk(expectOk(createSourceResolver({ selected, signatureClosure: true }),
+      "bind the original top-level sources").resolve(request), "resolve the original top-level source");
+    const full = expectOk(resolveSources({ ...request, current: snapshot }), "resolve the original interface from a full snapshot");
+    const historical = expectOk(createSourceResolver({ current: snapshot, signatureClosure: false }), "open the historical boundary layout");
+    const original = expectOk(historical.resolve(request), "resolve the historical root interface");
+    expect(indexed.items).toEqual(full.items);
+    expect(indexed.edges).toEqual(full.edges);
+    expect(indexed.items).toEqual(original.items);
+    expect(indexed.edges).toEqual(original.edges);
+    expect(indexed.items).toHaveLength(2);
+    const root = snapshot.chunks.find(({ id }) => id === FSD_ROOT)!;
+    const selectedRoot = indexed.items.find(({ source }) => source.chunk === FSD_ROOT);
+    expect(selectedRoot).toMatchObject({ source: root.source, projection: "content", text: root.content });
+    expect(selectedRoot?.text).toContain(rootInterface);
+  });
+
   it.each(SIGNATURE_TARGETS)("reads only the declared signature closure for $label", async ({ target, owner, roles }) => {
     const nested = signatureTypeClosureFixture();
     const scalar = signatureTypeClosureFixture("scalar payload");

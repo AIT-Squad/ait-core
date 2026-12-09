@@ -2335,6 +2335,77 @@ describe("unit_schemas | /1 and /2 graph codec readback", () => {
     }
   });
 
+  it.each(["ait-specgraph/1", "ait-specgraph/2"] as const)("preserves project-public interface export shapes in %s graph codecs", async (schema) => {
+    const cwd = mkdtempSync(join(tmpdir(), "ait-doc-model-public-export-"));
+    try {
+      const project = { cwd, docsRoot: join(cwd, "project-docs", "docs"), metaRoot: join(cwd, "project-docs", ".meta") };
+      const version = { kind: "baseline" } as const;
+      const source = makeCompleteSnapshot(project, version);
+      const interfaceExports = [
+        { boundary: "[FSD]-product:model", symbol: "ModelApi", definition: "[FSD]-product:model", implementation: "[FSD]-product-model:worker" },
+        { boundary: "[FSD]-product:storage", symbol: "StorageApi", definition: "[FSD]-product:storage", implementation: "[FSD]-product-storage:repository" },
+      ].map((entry) => {
+        const contract = expectOk(readChunk({ snapshot: source, chunk: entry.boundary, projection: "public-interface" }), "read the actual contract");
+        if (contract.state !== "present") throw new Error("Expected a nonempty interface contract");
+        return { ...entry, contractSha256: rawSha256(contract.content) };
+      });
+      const snapshot = rehashSnapshot({ ...(schema === "ait-specgraph/1" ? source : makeDirectGraphSnapshot(source)), interfaceExports });
+      const marked = { ...interfaceExports[0]!, projectPublic: true as const };
+      const variants = schema === "ait-specgraph/1" ? [snapshot] : [snapshot, rehashSnapshot({
+        ...snapshot, interfaceExports: [marked, interfaceExports[1]!],
+      })];
+      const graphs: docModelSchemas.Graph[] = [];
+      for (const candidate of variants) {
+        expect(SpecsSnapshotSchema.parse(candidate).interfaceExports).toStrictEqual(candidate.interfaceExports);
+        const { graph } = expectOk(docModelSchemas.projectIndexedDeltaBase(candidate), "project interface exports");
+        graphs.push(graph);
+        const encoded = expectOk(docModelSchemas.encodeIndexedGraph(graph), "encode the full interface graph");
+        expect(JSON.parse(Buffer.from(encoded).toString("utf8")).interfaceExports).toStrictEqual(candidate.interfaceExports);
+        const mutation = makeMaterializedMutation(candidate);
+        seedStorage(cwd, mutation.storage);
+        const readback = expectOk(await readSpecSnapshot({ project, version }), "read the actual interface graph");
+        expect(readback.interfaceExports).toStrictEqual(candidate.interfaceExports);
+        expect(readback.revision).toBe(candidate.revision);
+        expectStorageOnDisk(cwd, mutation.storage);
+      }
+      const [originalGraph] = graphs;
+      if (originalGraph === undefined) throw new Error("Expected the original module-scoped exports");
+      const empty = { ...originalGraph, interfaceExports: [] };
+      const originalDelta = expectOk(docModelSchemas.encodeIndexedGraphDelta(empty, originalGraph), "encode original export rows");
+      const originalPayload: unknown = JSON.parse(Buffer.from(originalDelta).toString("utf8"));
+      expect(originalPayload).toMatchObject({ interfaceExports: { set: interfaceExports, remove: [] } });
+      expect(expectOk(docModelSchemas.decodeIndexedGraphDelta(originalPayload, empty), "retain the original omitted fields"))
+        .toStrictEqual(originalGraph);
+      if (schema === "ait-specgraph/1") return;
+      const publicGraph = graphs[1]!;
+      expect(variants[1]!.revision).not.toBe(snapshot.revision);
+      for (const [before, after, row] of [[originalGraph, publicGraph, marked], [publicGraph, originalGraph, interfaceExports[0]!]] as const) {
+        const bytes = expectOk(docModelSchemas.encodeIndexedGraphDelta(before, after), "encode only the changed interface export");
+        const payload: unknown = JSON.parse(Buffer.from(bytes).toString("utf8"));
+        expect(payload).toMatchObject({ interfaceExports: { set: [row], remove: [] } });
+        expect(expectOk(docModelSchemas.decodeIndexedGraphDelta(payload, before), "decode the changed interface export")).toStrictEqual(after);
+        const { contractSha256: _digest, ...set } = row;
+        const delta = { ...emptyGraphDelta(), interfaceExports: { set: [set], remove: [] } };
+        expect(docModelSchemas.SpecsGraphDeltaSchema.parse(delta)).toStrictEqual(delta);
+      }
+      for (const projectPublic of [false, null, undefined, "true", 1]) {
+        const row = { ...marked, projectPublic };
+        const snapshotResult = SpecsSnapshotSchema.safeParse({ ...snapshot, interfaceExports: [row, interfaceExports[1]!] });
+        if (snapshotResult.success) throw new Error("Invalid projectPublic accepted in an interface export");
+        expect(issuePaths(snapshotResult.error)).toContain("interfaceExports.0.projectPublic");
+        const { contractSha256: _digest, ...set } = row;
+        const changeResult = docModelSchemas.SpecsGraphDeltaSchema.safeParse({ ...emptyGraphDelta(), interfaceExports: { set: [set], remove: [] } });
+        if (changeResult.success) throw new Error("Invalid projectPublic accepted in an interface export setting");
+        expect(issuePaths(changeResult.error)).toContain("interfaceExports.set.0.projectPublic");
+        const invalidDelta = { ...(originalPayload as object), interfaceExports: { set: [row], remove: [] } };
+        expect(expectFailure(docModelSchemas.decodeIndexedGraphDelta(invalidDelta, empty), "reject an invalid stored export"))
+          .toMatchObject({ code: "SOURCE_INVALID", details: { issues: [expect.objectContaining({ field: "interfaceExports.set.0.projectPublic" })] } });
+      }
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   it("round-trips file and group execution on existing direct TEST runs", () => {
     const { graph: parent } = expectOk(docModelSchemas.projectIndexedDeltaBase(makeDirectGraphSnapshot()), "direct graph rows");
     const executionByRun = new Map<string, Specs.TestRunExecution>([

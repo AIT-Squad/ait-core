@@ -146,6 +146,16 @@ const testBinding = z.union([
     runs: z.array(testRun.extend({ test_tdd_root: nonemptyString })) }).strict(),
   z.object({ ...testFields, test_tdd_roots: z.tuple([]), runs: z.array(directTestRun) }).strict(),
 ]);
+const interfaceBindingInput = z.object({
+  boundary_chunk: nonemptyString,
+  symbol: nonemptyString,
+  definition_chunk: nonemptyString,
+  implementation_chunk: nonemptyString,
+  project_public: z.literal(true).optional(),
+}).strict().refine((binding) => !Object.hasOwn(binding, "project_public") || binding.project_public === true, {
+  path: ["project_public"],
+  message: "project_public must be omitted or true",
+});
 const graphChanges = z.object({
   nodes: z.object({
     set: z.array(z.object({ id: nonemptyString, file: nonemptyString, layer: z.enum(["prd", "fsd", "tdd"]), containing_chunk: nonemptyString.nullable(), role: z.enum(["root", "responsibility", "test"]) }).strict()),
@@ -154,7 +164,10 @@ const graphChanges = z.object({
   add: z.array(edge), remove: z.array(edge),
   artifacts: z.object({ set: z.array(artifactInput), remove: z.array(nonemptyString) }).strict(),
   tests: z.object({ set: z.array(testBinding), remove: z.array(nonemptyString) }).strict(),
-  interfaces: z.object({ set: z.array(z.object({ boundary_chunk: nonemptyString, symbol: nonemptyString, definition_chunk: nonemptyString, implementation_chunk: nonemptyString }).strict()), remove: z.array(z.object({ boundary_chunk: nonemptyString, symbol: nonemptyString }).strict()) }).strict(),
+  interfaces: z.object({
+    set: z.array(interfaceBindingInput),
+    remove: z.array(z.object({ boundary_chunk: nonemptyString, symbol: nonemptyString }).strict()),
+  }).strict(),
   uses: z.object({ set: z.array(z.object({ consumer_chunk: nonemptyString, provider_chunk: nonemptyString, symbols: z.array(nonemptyString), boundary_consumer: nonemptyString, boundary_provider: nonemptyString }).strict()), remove: z.array(z.object({ consumer_chunk: nonemptyString, provider_chunk: nonemptyString, symbol: nonemptyString }).strict()) }).strict(),
 }).strict();
 const migrationArtifact = z.object({ source_path: nonemptyString, before_sha256: digest,
@@ -903,7 +916,13 @@ function toChanges(snapshot: Layers.LayerApplyFacts, file: string, input: Parsed
         }),
       };
     }), removeTests: [...graph.tests.remove] },
-    interfaceExports: { set: graph.interfaces.set.map((value) => ({ boundary: value.boundary_chunk, symbol: value.symbol, definition: value.definition_chunk, implementation: value.implementation_chunk })), remove: graph.interfaces.remove.map((value) => ({ boundary: value.boundary_chunk, symbol: value.symbol })) },
+    interfaceExports: {
+      set: graph.interfaces.set.map((value) => ({
+        boundary: value.boundary_chunk, symbol: value.symbol, definition: value.definition_chunk, implementation: value.implementation_chunk,
+        ...(value.project_public === true ? { projectPublic: true as const } : {}),
+      })),
+      remove: graph.interfaces.remove.map((value) => ({ boundary: value.boundary_chunk, symbol: value.symbol })),
+    },
     dependencyUses: { set: graph.uses.set.map((value) => ({ consumer: value.consumer_chunk, provider: value.provider_chunk, symbols: [...value.symbols], boundaryConsumer: value.boundary_consumer, boundaryProvider: value.boundary_provider })), remove: graph.uses.remove.map((value) => ({ consumer: value.consumer_chunk, provider: value.provider_chunk, symbol: value.symbol })) },
   }, ...(input.migration === undefined ? {} : { migration: input.migration }),
     ...(original === null || input.originResolution === undefined ? {} : {
@@ -1278,6 +1297,13 @@ function discussionPendingProjection(snapshot: Layers.LayerApplyFacts, issues: P
   return pending;
 }
 
+function publicInterfaceBinding(value: Specs.Snapshot["interfaceExports"][number]): Public.InterfaceBinding {
+  return {
+    boundary_chunk: value.boundary, symbol: value.symbol, definition_chunk: value.definition, implementation_chunk: value.implementation,
+    ...(value.projectPublic === true ? { project_public: true as const } : {}),
+  };
+}
+
 function discussionProjection(command: Layers.LayerApplyCommandContext, discussion: Layers.Discussion, pending: Protocol.Issue[], expectedRoot: string,
   includeChunkIds: readonly string[], artifactPaths?: readonly string[]): Public.EvolutionContext {
   const snapshot = Layers.layerApplyFacts(command);
@@ -1321,9 +1347,9 @@ function discussionProjection(command: Layers.LayerApplyCommandContext, discussi
     required_decisions: required, sources, relations: context.relations.map((edge) => ({ ...edge })), before_relations: context.beforeRelations.map((edge) => ({ ...edge })),
     pending: discussionPendingProjection(snapshot, pending, context.targetStates),
     bindings: projectedBindings(snapshot, context.bindings), before_bindings: projectedBindings(snapshot, context.beforeBindings, originalRoot),
-    interfaces: context.interfaceExports.map((value) => ({ boundary_chunk: value.boundary, symbol: value.symbol, definition_chunk: value.definition, implementation_chunk: value.implementation })),
+    interfaces: context.interfaceExports.map(publicInterfaceBinding),
     dependency_uses: context.dependencyUses.map((value) => ({ consumer_chunk: value.consumer, provider_chunk: value.provider, symbols: [...value.symbols], boundary_consumer: value.boundaryConsumer, boundary_provider: value.boundaryProvider })),
-    before_interfaces: context.beforeInterfaceExports.map((value) => ({ boundary_chunk: value.boundary, symbol: value.symbol, definition_chunk: value.definition, implementation_chunk: value.implementation })),
+    before_interfaces: context.beforeInterfaceExports.map(publicInterfaceBinding),
     before_dependency_uses: context.beforeDependencyUses.map((value) => ({ consumer_chunk: value.consumer, provider_chunk: value.provider, symbols: [...value.symbols], boundary_consumer: value.boundaryConsumer, boundary_provider: value.boundaryProvider })),
     required_test_targets: context.bindings.tests.map((test) => test.test), allowed_new_root: expectedRoot,
     ...("kind" in command ? indexedPendingOrigins(snapshot) : optionalPendingOrigins(command.current.semantic)),

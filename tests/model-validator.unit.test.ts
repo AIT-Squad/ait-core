@@ -6,6 +6,7 @@ import {
   expect,
   it,
 } from "vitest";
+import { readChunk } from "../src/doc-model/chunk-parser.js";
 import {
   encodeIndexedGraph,
   encodeIndexedIndex,
@@ -537,6 +538,57 @@ describe("/2 structural validation and direct TEST ownership", () => {
     const candidate = rehashSnapshot({ ...snapshot, edges: [...snapshot.edges, edge] });
     expectValidationIssue(candidate, code);
     expect(snapshot).toEqual(original);
+  });
+
+  it("locates invalid project-public exports and preserves unmarked module interfaces", () => {
+    const root = "[FSD]-product";
+    const worker = "[FSD]-product-model:worker";
+    const workerFile = "fsd/[FSD]-product-model.md";
+    const symbol = "ModelApi";
+    let snapshot = makeDirectGraphSnapshot();
+    for (const boundary of [root, STORAGE_RESPONSIBILITY, worker]) {
+      const chunk = snapshot.chunks.find(({ id }) => id === boundary)!;
+      snapshot = replaceChunkRaw(snapshot, boundary, chunk.content + `export interface ${symbol} { read(): string }\n`);
+    }
+
+    type InterfaceExport = Specs.Snapshot["interfaceExports"][number];
+    const exportAt = (boundary: Protocol.ChunkId, implementation: Protocol.ChunkId): InterfaceExport => {
+      const projected = expectOk(readChunk({ snapshot, chunk: boundary, projection: "public-interface" }), boundary);
+      if (projected.state !== "present") throw new Error(`Expected an interface at ${boundary}`);
+      return { boundary, symbol, definition: boundary, implementation, contractSha256: rawSha256(projected.content) };
+    };
+    const model: InterfaceExport = { ...exportAt(MODEL_RESPONSIBILITY, MODEL_ROOT), projectPublic: true };
+    const storage = exportAt(STORAGE_RESPONSIBILITY, STORAGE_ROOT);
+    const local = exportAt(worker, MODEL_ROOT);
+    const reportFor = (interfaceExports: InterfaceExport[]): Protocol.CheckReport => {
+      const candidate = rehashSnapshot({ ...snapshot, interfaceExports });
+      return validateCompleteAndIndexed(candidate, validationFor(candidate));
+    };
+
+    expect(reportFor([model, storage, local])).toMatchObject({ passed: true, issues: [] });
+    for (const { exported, file } of [
+      { exported: exportAt(root, MODEL_ROOT), file: ROOT_FSD_FILE },
+      { exported: local, file: workerFile },
+    ]) {
+      expect(reportFor([model, { ...exported, projectPublic: true }])).toMatchObject({
+        passed: false, issues: [{
+          code: "INTERFACE_INVALID", severity: "block", file, chunk: exported.boundary, field: "projectPublic",
+        }],
+      });
+    }
+    expect(reportFor([model, { ...storage, projectPublic: true }, local])).toMatchObject({
+      passed: false,
+      issues: [
+        {
+          code: "INTERFACE_INVALID", severity: "block", file: ROOT_FSD_FILE, chunk: MODEL_RESPONSIBILITY, field: "symbol",
+          message: expect.stringContaining(`conflicts with provider ${STORAGE_RESPONSIBILITY}`),
+        },
+        {
+          code: "INTERFACE_INVALID", severity: "block", file: ROOT_FSD_FILE, chunk: STORAGE_RESPONSIBILITY, field: "symbol",
+          message: expect.stringContaining(`conflicts with provider ${MODEL_RESPONSIBILITY}`),
+        },
+      ],
+    });
   });
 
   it("detects a colliding direct artifact and an ownerless obligation without reinterpreting historical form", () => {

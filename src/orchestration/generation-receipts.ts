@@ -1339,8 +1339,12 @@ function matchesAcceptedGenerationItem(snapshot: Specs.Snapshot, reader: ChunkRe
         document.content !== item.content || document.chunks.length !== item.coveredChunks.length) return false;
   } else if (item.projection === "public-interface") {
     const read = reader.read(item.source.chunk, "public-interface");
-    if (!read.ok || read.data.state === "missing" || !compareSource(read.data.source, item.source)) return false;
-    if (snapshot.graphSchema === "ait-specgraph/2" ? !matchesInterfaceSelection(reader, item.source.chunk, read.data.content, item.content) : read.data.content !== item.content) return false;
+    if (!read.ok || read.data.state === "missing") return false;
+    if (snapshot.graphSchema === "ait-specgraph/2" && item.view === "current") {
+      // The accepted chunk must own the same complete clauses. Unselected text may change.
+      if (!compareSource(read.data.source, { ...item.source, sha256: read.data.source.sha256 }) ||
+          !matchesInterfaceSelection(reader, item.source.chunk, read.data.content, item.content)) return false;
+    } else if (!compareSource(read.data.source, item.source) || read.data.content !== item.content) return false;
   } else {
     const read = reader.read(item.source.chunk, "full");
     if (!read.ok || !compareSource(read.data.source, item.source) || read.data.content !== item.content) return false;
@@ -1429,6 +1433,38 @@ function testedArtifactTarget(snapshot: GenerationOwnershipFacts, context: Pick<
 
 function isModuleAcceptance(snapshot: Pick<Specs.Snapshot, "graphSchema">, file: Protocol.SpecFile): boolean {
   return snapshot.graphSchema === "ait-specgraph/2" && file.startsWith("fsd/");
+}
+
+const GENERATION_PROJECT_PUBLIC = "generation-project-public";
+
+function generationExportContract({ projectPublic: _visibility, ...contract }: Specs.Snapshot["interfaceExports"][number]) {
+  return contract;
+}
+
+/** Mirror the root TEST source selection using the actual published responsibility boundaries. */
+function rootProjectPublicFingerprint(snapshot: GenerationGraphFacts, owner: Protocol.ChunkId | undefined): Protocol.Sha256 | undefined {
+  if (snapshot.graphSchema !== "ait-specgraph/2" || owner === undefined) return undefined;
+  const test = snapshot.chunks.find(chunk => chunk.id === owner);
+  if (test?.layer !== "fsd" || test.role !== "test" || test.containingChunk === null) return undefined;
+  const root = snapshot.chunks.find(chunk => chunk.id === test.containingChunk);
+  if (root?.layer !== "fsd" || root.role !== "root" || root.containingChunk !== null || root.file !== test.file ||
+      snapshot.edges.some(edge => edge.rel === "decomposes" && edge.dst === root.id)) return undefined;
+  const members = new Set(snapshot.chunks.filter(chunk => chunk.file === root.file && chunk.layer === "fsd" &&
+    chunk.role === "responsibility" && chunk.containingChunk === root.id).map(chunk => chunk.id));
+  const published = snapshot.interfaceExports.filter(entry => entry.projectPublic === true && members.has(entry.boundary));
+  if (published.length === 0) return undefined;
+  const files = new Map(snapshot.chunks.map(({ id, file }) => [id, file]));
+  const contracts = published.map(({ boundary, symbol, definition }) => canonical({ boundary, symbol, definition,
+    file: files.get(definition) })).sort(compare);
+  return digest(canonical({ root: root.id, contracts }));
+}
+
+function rootProjectPublicDesign(manifest: Evidence.Manifest): string | undefined {
+  const scope = storedTestResultSource(manifest, GENERATION_PROJECT_PUBLIC);
+  if (scope === undefined) return undefined;
+  const interfaces = manifest.sources.filter(source => source.kind === "chunk" && source.view === "current" &&
+    source.projection === "public-interface").map(({ id, state, sha256 }) => canonical({ id, state, sha256 })).sort(compare);
+  return canonical({ scope: scope.sha256, interfaces });
 }
 
 function moduleAcceptanceDesignItems(context: GenerationSourceContext): GenerationSourceContext["items"] {
@@ -1552,7 +1588,7 @@ function generationClosureProjection(input: {
       : currentIds.has(entry.boundary) || currentIds.has(entry.definition) || currentIds.has(entry.implementation))
     .map(entry => input.moduleDesignOnly ? {
       boundary: entry.boundary, symbol: entry.symbol, definition: entry.definition, contractSha256: entry.contractSha256,
-    } : entry)
+    } : generationExportContract(entry))
     .sort((left, right) => compare(canonical(left), canonical(right)));
   const beforeInterfaceExports = beforeGraphs.flatMap((slice) =>
     slice.interfaceExports
@@ -1828,6 +1864,12 @@ async function generationManifest(input: {
     const tested = add({ kind: "artifact", id: testedTarget.data, view: "current", projection: "raw",
       version: copyProtocolVersion(input.snapshot.version), state: fact.data.state, sha256 });
     if (!tested.ok) return tested;
+  }
+  const publication = input.originalModuleEvidence || !items.some(item => item.view === "current") ? undefined
+    : rootProjectPublicFingerprint(input.snapshot, input.context.owner);
+  if (publication !== undefined) {
+    const bound = add(testResultSource(GENERATION_PROJECT_PUBLIC, input.snapshot.version, publication));
+    if (!bound.ok) return bound;
   }
   const closureId = input.context.owner ?? input.context.tdd;
   const graph = add({
@@ -2339,7 +2381,7 @@ function indexedDesignSource(snapshot: IndexedResultDesign, record: GenerationOw
     if (edge.rel === "decomposes") return structuralRoots.has(edge.dst);
     return !module && current.has(edge.dst);
   });
-  const definitions = snapshot.interfaceExports.filter(entry => current.has(entry.boundary));
+  const definitions = snapshot.interfaceExports.filter(entry => current.has(entry.boundary)).map(generationExportContract);
   const uses = snapshot.dependencyUses.filter(entry => current.has(entry.consumer) || current.has(entry.boundaryConsumer));
   const bindings = snapshot.artifacts.filter(binding => binding.owner === record.owner || binding.target === record.target);
   const ownChunks = new Set(chunks.filter(chunk => chunk.file === file).map(chunk => chunk.id));
@@ -3168,7 +3210,8 @@ Protocol.Result<ConfirmedImpactBatch[]> {
     const chunks = changed(nodeFacts(record.before.chunks), nodeFacts(record.after.chunks), entry => entry.id);
     const edges = changed(record.before.edges, record.after.edges, edgeKey);
     const tests = changed(record.before.testCoverage, record.after.testCoverage, entry => entry.test);
-    const contracts = changed(record.before.interfaceExports, record.after.interfaceExports, contractKey);
+    const contracts = changed(record.before.interfaceExports.map(generationExportContract),
+      record.after.interfaceExports.map(generationExportContract), contractKey);
     const uses = changed(record.before.dependencyUses, record.after.dependencyUses, useKey);
     const priorRoots = new Map(record.before.chunks.filter(chunk => chunk.layer === "fsd" && chunk.role === "root")
       .map(chunk => [chunk.id, nodeIdentity(chunk)]));
@@ -4040,7 +4083,9 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
       : resultSuccess({ sources: [], selected: undefined });
     if (!confirmed.ok) return confirmed;
     if (directModule && !sameSources) {
-      if (!validOpeningDesign) continue;
+      // A changed project-public design requires a new write, even after its FSD review.
+      if (!validOpeningDesign || rootProjectPublicDesign(inheritedDesign.data) !== undefined ||
+          rootProjectPublicDesign(currentDesign.data) !== undefined) continue;
       const test = snapshot.chunks.find(item => item.id === binding.owner);
       if (test === undefined || test.content !== base.chunks.find(item => item.id === binding.owner)?.content) continue;
       acceptedReads.working ??= await readLayerWorkingState({ project: snapshot.project, version: snapshot.version.id });
@@ -4056,15 +4101,16 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
       if (!analysis.ok) return analysis;
       if (analysis.data === null || !normalBinding(analysis.data, binding) ||
           layerFileDesignFingerprint(analysis.data, specFile) !== selected.designFingerprint) continue;
-      const unmatched = unmatchedModuleAcceptanceItem(analysis.data, specFile, binding.owner, moduleAcceptanceDesignItems(context.data), currentPrecise);
+      const unmatched = unmatchedModuleAcceptanceItem(analysis.data, snapshot, specFile, binding.owner,
+        moduleAcceptanceDesignItems(context.data), currentPrecise);
       if (!unmatched.ok) return unmatched;
       if (unmatched.data !== undefined) continue;
       acceptedAnalysis = selected;
     } else if (!sameSources || confirmed.data.sources.length > 0) {
       if (!specFile.startsWith("tdd/")) continue;
       // An effective upper-layer confirmation requires this file's accepted analysis even if the current source bytes match the baseline.
-      if(!validOpeningDesign ||
-        !sameFileDesign(snapshot,base,specFile) || !sameFileDesign(snapshot,source,specFile))continue;
+      if (!validOpeningDesign || !sameSources && acceptedReads.reconfirmedAt?.has(specFile) ||
+          !sameFileDesign(snapshot, base, specFile) || !sameFileDesign(snapshot, source, specFile)) continue;
       acceptedReads.working??=await readLayerWorkingState({project:snapshot.project,version:snapshot.version.id});
       if(!acceptedReads.working.ok)return acceptedReads.working;
       if(acceptedReads.working.data===null)continue;
@@ -4098,7 +4144,8 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
           generationIds.has(edge.src) && generationIds.has(edge.dst)),
         tests:view.testCoverage.filter(entry=>selectedIds.has(entry.test) ||
           [...entry.subjects,...entry.childTests,...entry.unitTargets].some(id=>selectedIds.has(id))).map(designCoverage),
-        exports:view.interfaceExports.filter(entry=>[entry.boundary,entry.definition,entry.implementation].some(id=>selectedIds.has(id))),
+        exports:view.interfaceExports.filter(entry=>[entry.boundary,entry.definition,entry.implementation].some(id=>selectedIds.has(id)))
+          .map(generationExportContract),
         uses:view.dependencyUses.filter(entry=>[entry.consumer,entry.provider,entry.boundaryConsumer,entry.boundaryProvider].some(id=>selectedIds.has(id)))
           .map(entry=>({...entry,symbols:[...entry.symbols].sort(compare)})),
       });
@@ -4142,7 +4189,7 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
           (relatedIds.has(coverage.test) || coverage.subjects.some(id=>relatedIds.has(id)) ||
             coverage.childTests.some(id=>relatedIds.has(id)) || coverage.unitTargets.some(id=>relatedIds.has(id)))).map(designCoverage),
         exports:view.interfaceExports.filter(entry=>[entry.boundary,entry.definition,entry.implementation].every(id=>acceptedIds.has(id)) &&
-          [entry.boundary,entry.definition,entry.implementation].some(id=>relatedIds.has(id))),
+          [entry.boundary,entry.definition,entry.implementation].some(id=>relatedIds.has(id))).map(generationExportContract),
         uses:view.dependencyUses.filter(entry=>[entry.consumer,entry.provider,entry.boundaryConsumer,entry.boundaryProvider].every(id=>acceptedIds.has(id)) &&
           (relatedIds.has(entry.consumer) || relatedIds.has(entry.boundaryConsumer)))
           .map(entry=>({...entry,symbols:[...entry.symbols].sort(compare)})),
@@ -6087,6 +6134,12 @@ async function checkIndexedGenerationManifest(input: IndexedGenerationSources, s
   const moduleRoot = module && !retiring ? owner?.containingChunk ?? undefined : undefined;
   const boundary = moduleRoot === undefined ? undefined :
     snapshot.edges.find(edge => edge.rel === "decomposes" && edge.dst === moduleRoot)?.src ?? moduleRoot;
+  const currentPublication = retiring ? undefined : rootProjectPublicFingerprint(snapshot, owner?.id);
+  const publication = storedTestResultSource(stored, GENERATION_PROJECT_PUBLIC, version);
+  if (currentPublication !== publication?.sha256 ||
+      publication === undefined && stored.sources.some(source => source.id === GENERATION_PROJECT_PUBLIC)) {
+    return stale(GENERATION_PROJECT_PUBLIC);
+  }
   const indexedDesign = storedTestResultSource(stored, GENERATION_INDEXED_DESIGN, version);
   const indexedResult = indexedDesign !== undefined;
   if (stored.sources.some(isIndexedDesignSource) && (!indexedResult || retiring || snapshot.migration !== undefined))
@@ -6106,7 +6159,8 @@ async function checkIndexedGenerationManifest(input: IndexedGenerationSources, s
   const wholeBoundary = stored.sources.find(source => source.kind === "chunk" && source.view === "current" &&
     source.projection === "public-interface" && source.id === boundary);
   // Exported signatures can require definitions beyond the boundary's own public text.
-  const requiresProjection = boundary !== undefined && snapshot.interfaceExports.some(row => row.boundary === boundary);
+  const requiresProjection = publication !== undefined ||
+    boundary !== undefined && snapshot.interfaceExports.some(row => row.boundary === boundary);
   const moduleProjection = (!indexedResult || incompleteInterfaces) && requiresProjection && owner !== undefined
     ? await readIndexedGenerationItems(input, owner.id, file, precise) : resultSuccess(undefined);
   if (!moduleProjection.ok) return moduleProjection.code === "INTERFACE_MISSING" || moduleProjection.code === "SOURCE_MISSING"
@@ -6169,6 +6223,10 @@ async function checkIndexedGenerationManifest(input: IndexedGenerationSources, s
     }
     if (source.kind === "policy" && source.id === "generation-policy") continue;
     if (source.kind !== "graph") return stale(source.id);
+    if (source === publication) {
+      add(source);
+      continue;
+    }
     if (isArtifactResultSource(source) || [closureId, "generation-instance", GENERATION_ACCEPTED_ANALYSIS, GENERATION_CONFIRMATIONS].includes(source.id) ||
         source.id === 'continuation:' + context.retirementSource?.originId) continue;
     if (source.id.startsWith(GENERATION_PRD_TRANSITIONS)) {
@@ -6333,6 +6391,9 @@ async function readOrdinaryReuseOrigin(decoded: DecodedGenerationLedger, reuse: 
     sameGenerationOwner(generationResult(entry.payload), source) && completedGenerationHash(entry) === source.artifactFingerprint);
   const [original] = matches;
   if (matches.length !== 1 || original === undefined) return resultSuccess(null);
+  if (traceModuleOrigin && rootProjectPublicDesign(original.record.manifest) !== rootProjectPublicDesign(manifest)) {
+    return resultSuccess(null);
+  }
   if (source.checkout === undefined) {
     if (fact.sha256 !== source.artifactFingerprint || !matchesArtifactMode(original.record.manifest, oldVersion, fact.mode) ||
         !matchesArtifactNormalization(original.record.manifest, oldVersion, fact.bytes)) return resultSuccess(null);
@@ -7274,13 +7335,16 @@ GenerationSourceContext["items"] {
     : testedIds.has(item.source.chunk) || item.projection === "public-interface" && childBoundaries.has(item.source.chunk)));
 }
 
-function unmatchedModuleAcceptanceItem(snapshot: Specs.Snapshot, file: Protocol.SpecFile, owner: Protocol.ChunkId,
+function unmatchedModuleAcceptanceItem(snapshot: Specs.Snapshot, currentSnapshot: Specs.Snapshot, file: Protocol.SpecFile, owner: Protocol.ChunkId,
   items: GenerationSourceContext["items"], precise = true): Protocol.Result<GenerationSourceContext["items"][number] | undefined> {
   const reader = createChunkReader({ snapshot });
   if (!reader.ok) return reader;
   const unmatched = items.find(item => item.projection !== "public-interface" &&
     !matchesAcceptedGenerationItem(snapshot, reader.data, item, sameConsumedTestSource));
   if (unmatched !== undefined) return resultSuccess(unmatched);
+  if (rootProjectPublicFingerprint(snapshot, owner) !== rootProjectPublicFingerprint(currentSnapshot, owner)) {
+    return resultSuccess(items.find(item => item.source.chunk === owner) ?? items[0]);
+  }
 
   const current = items.filter(item => item.projection === "public-interface");
   const resolver = createSourceResolver({ current: snapshot, signatureClosure: precise });
@@ -7341,6 +7405,7 @@ async function changedTestGenerationSources(snapshot: Specs.Snapshot, opening: S
   const executionIndependent = ordinaryDirectTddDesign(snapshot, specFile);
   const designCoverage = (rows: Specs.TestCoverage[]) => canonical(executionIndependent ? rows.map(testCoverageDesign) : rows);
   const changed = items.length > 0 || current.length !== previous.length ||
+    rootProjectPublicFingerprint(snapshot, identity.owner) !== rootProjectPublicFingerprint(opening, identity.owner) ||
     (!moduleDesign && designCoverage(coverage) !== designCoverage(openingCoverage));
   return resultSuccess({ changed, items: moduleDesign ? current : items, coverage });
 }
@@ -7671,7 +7736,7 @@ Protocol.AsyncResult<ArtifactConfirmationTarget[]> {
           } else {
             let unmatched: GenerationContext["items"][number] | undefined;
             if (directModule) {
-              const selected = unmatchedModuleAcceptanceItem(acceptedSource, tdd, owner, testChanges.data.items);
+              const selected = unmatchedModuleAcceptanceItem(acceptedSource, snapshot, tdd, owner, testChanges.data.items);
               if (!selected.ok) return selected;
               unmatched = selected.data;
             } else {

@@ -661,6 +661,7 @@ export interface InterfaceBinding {
   symbol: string;
   definition_chunk: string;
   implementation_chunk: string;
+  project_public?: true;
 }
 
 export interface DependencyUse {

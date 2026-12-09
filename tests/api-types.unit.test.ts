@@ -284,6 +284,28 @@ const oldEvolutionContext: T.EvolutionContext = {
   interfaces: [], dependency_uses: [], before_interfaces: [], before_dependency_uses: [],
   required_test_targets: [], allowed_new_root: '[PRD]-consumer',
 };
+const internalInterface = {
+  boundary_chunk: '[FSD]-consumer:implementation', symbol: 'Internal.Consumer',
+  definition_chunk: '[FSD]-consumer:implementation', implementation_chunk: '[FSD]-consumer:implementation',
+} satisfies T.InterfaceBinding;
+const projectInterface = { ...internalInterface, symbol: 'Public.Consumer', project_public: true } satisfies T.InterfaceBinding;
+const interfaceGraph = {
+  ...graph, interfaces: { set: [internalInterface, projectInterface], remove: [] },
+} satisfies T.GraphChanges;
+const appliedInterfaces: T.R<T.DocumentResult> = api.fsd.create({
+  id: '[FSD]-consumer', contextToken: 'opaque',
+  evolution: { protocol: 'spec-evolution/1', kind: 'apply', decisions: [], graph: interfaceGraph },
+});
+void appliedInterfaces;
+
+function readInterfaceRegistrations(context: T.EvolutionContext): void {
+  for (const registration of [...context.interfaces, ...context.before_interfaces]) {
+    const visibility: true | undefined = registration.project_public;
+    void visibility;
+  }
+}
+void readInterfaceRegistrations;
+
 const prdDiscussion: T.EvolutionDiscussionResult = {
   ...legacyDiscussion, layer: 'prd', id: '[PRD]-consumer', parent: null, evolution: oldEvolutionContext,
 };
@@ -763,6 +785,12 @@ describe("unit_api_types", () => {
   });
   it("rejects illegal control branches and unsupported public inputs", () => {
     const result = consumer(`${positive}
+// @ts-expect-error registration only accepts the literal true when visibility is declared
+const falseVisibility = { ...internalInterface, project_public: false } satisfies T.InterfaceBinding;
+// @ts-expect-error registration rejects strings even when they spell true
+const stringVisibility = { ...internalInterface, project_public: 'true' } satisfies T.InterfaceBinding;
+void falseVisibility; void stringVisibility;
+
 const runIdentity = { id: 'invalid', testChunkId: '[TDD]-consumer:TEST' };
 // @ts-expect-error argv is an array of arguments, not a shell command string
 const scalarArgv: T.AcceptanceRun = { ...runIdentity, argv: 'node tests/portable.mjs' };
