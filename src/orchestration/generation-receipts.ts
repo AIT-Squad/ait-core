@@ -1355,20 +1355,54 @@ const GENERATION_CLOSURE = "generation-closure:";
 const GENERATION_EFFECTIVE_CLOSURE = "generation-effective-closure:";
 const GENERATION_PRECISE_CLOSURE = "generation-precise-closure:";
 const GENERATION_PRECISE_EFFECTIVE_CLOSURE = "generation-precise-effective-closure:";
+// Older closure hashes included execution fields. Keep that projection for their verification.
+const GENERATION_DESIGN_PREFIX = "generation-design/2:";
+
+function closureFlavor(id: string): string {
+  return id.startsWith(GENERATION_DESIGN_PREFIX) ? id.slice(GENERATION_DESIGN_PREFIX.length) : id;
+}
+
+function usesIndependentTestDesign(manifest: Evidence.Manifest): boolean {
+  return manifest.sources.some(source => source.kind === "graph" && source.id.startsWith(GENERATION_DESIGN_PREFIX));
+}
+
+function ordinaryDirectTddDesign(snapshot: Pick<Specs.Snapshot, "graphSchema" | "migration">, file: Protocol.SpecFile): boolean {
+  return snapshot.graphSchema === "ait-specgraph/2" && snapshot.migration === undefined && file.startsWith("tdd/");
+}
+
+function testCoverageDesign(row: Specs.TestCoverage) {
+  return { ...row, requiredRuns: row.requiredRuns.map(({ execution: _execution, ...run }) => run) };
+}
+
+function artifactLayerDesignFingerprint(snapshot: Specs.Snapshot, file: Protocol.SpecFile): Protocol.Sha256 {
+  return layerFileDesignFingerprint(ordinaryDirectTddDesign(snapshot, file)
+    ? { ...snapshot, testCoverage: snapshot.testCoverage.map(testCoverageDesign) } : snapshot, file);
+}
+
+function matchesAcceptedLayerDesign(current: Specs.Snapshot, accepted: Specs.Snapshot, selection: LayerAcceptedFile,
+  independent: boolean): boolean {
+  const { file, designFingerprint } = selection;
+  if (layerFileDesignFingerprint(accepted, file) !== designFingerprint) return false;
+  return layerFileDesignFingerprint(current, file) === designFingerprint || independent &&
+    ordinaryDirectTddDesign(current, file) && ordinaryDirectTddDesign(accepted, file) &&
+    artifactLayerDesignFingerprint(current, file) === artifactLayerDesignFingerprint(accepted, file);
+}
 
 function usesEffectiveGenerationManifest(manifest: Evidence.Manifest): boolean {
   return manifest.sources.some(source => source.kind === "graph" &&
-    (source.id.startsWith(GENERATION_EFFECTIVE_CLOSURE) || source.id.startsWith(GENERATION_PRECISE_EFFECTIVE_CLOSURE)));
+    (closureFlavor(source.id).startsWith(GENERATION_EFFECTIVE_CLOSURE) || closureFlavor(source.id).startsWith(GENERATION_PRECISE_EFFECTIVE_CLOSURE)));
 }
 
 function usesPreciseGenerationManifest(manifest: Evidence.Manifest): boolean {
   return manifest.sources.some(source => source.kind === "graph" &&
-    (source.id.startsWith(GENERATION_PRECISE_CLOSURE) || source.id.startsWith(GENERATION_PRECISE_EFFECTIVE_CLOSURE)));
+    (closureFlavor(source.id).startsWith(GENERATION_PRECISE_CLOSURE) || closureFlavor(source.id).startsWith(GENERATION_PRECISE_EFFECTIVE_CLOSURE)));
 }
 
-function generationClosureSourceId(owner: string, effective: boolean, precise: boolean): string {
-  if (precise) return (effective ? GENERATION_PRECISE_EFFECTIVE_CLOSURE : GENERATION_PRECISE_CLOSURE) + owner;
-  return (effective ? GENERATION_EFFECTIVE_CLOSURE : GENERATION_CLOSURE) + owner;
+function generationClosureSourceId(owner: string, effective: boolean, precise: boolean, independentTestDesign: boolean): string {
+  const prefix = independentTestDesign ? GENERATION_DESIGN_PREFIX : "";
+  const flavor = precise ? (effective ? GENERATION_PRECISE_EFFECTIVE_CLOSURE : GENERATION_PRECISE_CLOSURE)
+    : (effective ? GENERATION_EFFECTIVE_CLOSURE : GENERATION_CLOSURE);
+  return prefix + flavor + owner;
 }
 
 function reconstructsPreciseGeneration(snapshot: Pick<Specs.Snapshot, "graphSchema">, stored?: Evidence.Manifest): boolean {
@@ -1430,6 +1464,7 @@ function generationClosureProjection(input: {
   effective?: true;
   originalModuleEvidence?: true;
   moduleDesignOnly?: true;
+  independentTestDesign?: boolean;
   retirementGraphs?: readonly RetirementClosureGraph[];
   correctionBefore?: CorrectedTestBefore;
   indexedRetirement?: IndexedCompactRetirement;
@@ -1555,6 +1590,7 @@ function generationClosureProjection(input: {
         entry.subjects.some(id => targetIds.has(id)) || entry.unitTargets.some(id => targetIds.has(id))
       : currentIds.has(entry.test) || entry.subjects.some(id => currentIds.has(id)) ||
         entry.childTests.some(id => currentIds.has(id)) || entry.unitTargets.some(id => currentIds.has(id)))
+    .map(row => input.independentTestDesign ? testCoverageDesign(row) : row)
     .sort((left, right) => compare(left.test, right.test));
   const beforeTestCoverage = beforeGraphs.flatMap((slice) =>
     slice.testCoverage
@@ -1623,6 +1659,7 @@ async function generationManifest(input: {
   artifactFor?: (target: Protocol.ProjectPath) => Protocol.AsyncResult<RawArtifactFact>;
   analysis?: GenerationAnalysisReads;
   observedReads?: GenerationManifestReads;
+  independentTestDesign?: boolean;
   bindPrdTransitions?: boolean;
   precise?: boolean;
 }): Protocol.AsyncResult<Evidence.Manifest> {
@@ -1638,7 +1675,10 @@ async function generationManifest(input: {
   const context = input.moduleDesignOnly ? { ...input.context, items: moduleAcceptanceDesignItems(input.context) } : input.context;
   const precise = input.precise ?? (reconstructsPreciseGeneration(input.snapshot) && context.retirementSource === undefined &&
     input.correctionBefore === undefined && context.items.some(item => item.view === "current"));
-  const closure = generationClosureProjection({ ...input, context,
+  const independentTestDesign = input.independentTestDesign ?? (ordinaryDirectTddDesign(input.snapshot, context.tdd) &&
+    context.owner !== undefined && context.retirementSource === undefined && input.correctionBefore === undefined &&
+    context.items.some(item => item.view === "current"));
+  const closure = generationClosureProjection({ ...input, context, independentTestDesign,
     ...(input.analysis?.retirementGraphs === undefined ? {} : { retirementGraphs: input.analysis.retirementGraphs }),
     ...(effective ? { effective: true as const } : {}) });
   if (!closure.ok) return closure;
@@ -1792,7 +1832,7 @@ async function generationManifest(input: {
   const closureId = input.context.owner ?? input.context.tdd;
   const graph = add({
     kind: "graph",
-    id: generationClosureSourceId(closureId, effective, precise),
+    id: generationClosureSourceId(closureId, effective, precise, independentTestDesign),
     view: "current",
     projection: "record",
     version: copyProtocolVersion(input.snapshot.version),
@@ -2235,6 +2275,7 @@ const GENERATION_INDEXED_DESIGN = "generation-indexed-design";
 const GENERATION_INDEXED_INTERFACE = "generation-indexed-interface:";
 const GENERATION_TEST_ENTRYPOINTS = "generation-test-entrypoints";
 const GENERATION_TEST_CASES = "generation-test-cases";
+const GENERATION_TEST_PREPARATIONS = "generation-test-preparations";
 const GENERATION_ARTIFACT_MODE = "generation-artifact-mode";
 const GENERATION_TEXT_NORMALIZATION = "generation-text-normalization";
 const GENERATION_ACCEPTED_ANALYSIS = "generation-accepted-analysis";
@@ -2268,6 +2309,7 @@ interface TestEntrypointPlan {
   list?: string[];
   timeoutMs: number;
   selectionSha256: Protocol.Sha256;
+  preparationSha256?: Protocol.Sha256;
 }
 
 function testEntrypointFailure(
@@ -2303,7 +2345,7 @@ function indexedDesignSource(snapshot: IndexedResultDesign, record: GenerationOw
   const ownChunks = new Set(chunks.filter(chunk => chunk.file === file).map(chunk => chunk.id));
   const coverage = snapshot.testCoverage.filter(row => row.test === record.owner || !module && (current.has(row.test) ||
     [...row.subjects, ...row.unitTargets].some(id => ownChunks.has(id)))).map(row =>
-    module ? { test: row.test, kind: row.kind } : { ...row, requiredRuns: row.requiredRuns.map(({ execution: _execution, ...run }) => run) });
+    module ? { test: row.test, kind: row.kind } : testCoverageDesign(row));
   const identities = (values: readonly unknown[]) => values.map(canonical).sort(compare);
   return testResultSource(GENERATION_INDEXED_DESIGN, snapshot.version, digest(canonical({ owner: record.owner, file,
     target: record.target, chunks: identities(chunks), edges: identities(edges), definitions: identities(definitions),
@@ -2347,11 +2389,12 @@ function needsTestEntrypointConfiguration(snapshot: GenerationGraphFacts, owner:
 
 function testEntrypointPlan(
   snapshot: GenerationGraphFacts, record: GenerationOwnerFields & { target: Protocol.ProjectPath },
-  artifactSha256: Protocol.Sha256, configuration: TestRunnerConfiguration,
+  artifactSha256: Protocol.Sha256, configuration: TestRunnerConfiguration, bindPreparation = false,
 ): Protocol.Result<TestEntrypointPlan | null> {
   const { owner, target } = record;
   const runner = configuration.testRunner;
-  if (snapshot.graphSchema !== "ait-specgraph/2" || owner === undefined || runner === undefined) return resultSuccess(null);
+  if (snapshot.graphSchema !== "ait-specgraph/2" || owner === undefined || runner === undefined && !bindPreparation)
+    return resultSuccess(null);
   const coverage = snapshot.testCoverage.find(entry => entry.test === owner);
   if (coverage === undefined) return resultSuccess(null);
   const legacy = coverage.requiredRuns.every(run => run.execution === undefined);
@@ -2363,6 +2406,7 @@ function testEntrypointPlan(
     });
     runs.push({ id, select: execution.select });
   }
+  if (runner === undefined) return testEntrypointFailure(owner, target, runs, "TEST entrypoints require acceptance_runner for the bound file");
   runs.sort((left, right) => compare(left.id, right.id));
   const groups = runs.filter(run => run.select !== "file");
   if (!snapshot.artifacts.some(binding => binding.target === target && binding.owner === owner))
@@ -2380,12 +2424,41 @@ function testEntrypointPlan(
     if (!command.ok) return testEntrypointFailure(owner, target, groups, command.error);
     list = command.data;
   }
+  const preparation = bindPreparation ? testPreparationFingerprint(configuration.shared.file, runner, owner, target, coverage)
+    : resultSuccess(undefined);
+  if (!preparation.ok) return preparation;
   return resultSuccess({ owner, target, runs, ...(list === undefined ? {} : { list }),
     timeoutMs: runner.timeoutMs ?? DEFAULT_ACCEPTANCE_RUNNER_TIMEOUT_MS,
+    ...(preparation.data === undefined ? {} : { preparationSha256: preparation.data }),
     selectionSha256: digest(canonical({ owner, target, artifact: artifactSha256, runs, protocol: runner.protocol,
       ...(fileRuns.length === 0 ? {} : { file: runner.file }),
       ...(groups.length === 0 ? {} : { group: runner.group, list }) })),
   });
+}
+
+/** Bind only the preparations consumed by this TEST. Case selection has its own evidence. */
+function testPreparationFingerprint(configurationFile: string, runner: NonNullable<TestRunnerConfiguration["testRunner"]>,
+  owner: Protocol.ChunkId, target: Protocol.ProjectPath, coverage: Specs.TestCoverage): Protocol.Result<Protocol.Sha256> {
+  const preparations: { id: string; name: string; argv: string[] }[] = [];
+  for (const { id, execution } of coverage.requiredRuns) {
+    if (execution === undefined) continue;
+    const { select } = execution;
+    const mode = select === "file" ? "file" : "group";
+    const bindings = { file: target, runId: id, ...(select === "file" ? {} : { group: select.group }) };
+    const check = (argv: readonly string[] | undefined, field: string) => {
+      const expanded = expandAcceptanceRunnerArgv(argv, bindings, { file: configurationFile, field });
+      return expanded.ok ? expanded : testEntrypointFailure(owner, target, [{ id, select }], "TEST entrypoint: " + expanded.error);
+    };
+    const command = check(runner[mode], "acceptance_runner." + mode);
+    if (!command.ok) return command;
+    for (const name of execution.prepare ?? []) {
+      const preparation = runner.prepare !== undefined && Object.hasOwn(runner.prepare, name) ? runner.prepare[name] : undefined;
+      const checked = check(preparation, "acceptance_runner.prepare." + name);
+      if (!checked.ok) return checked;
+      preparations.push({ id, name, argv: checked.data });
+    }
+  }
+  return resultSuccess(digest(canonical(preparations.sort((left, right) => compare(left.id, right.id) || compare(left.name, right.name)))));
 }
 
 function testResultSource(id: string, version: Protocol.VersionRef, sha256: Protocol.Sha256): Evidence.SourceEntry {
@@ -2491,18 +2564,20 @@ async function listTestCases(project: Protocol.ProjectContext, plan: TestEntrypo
   }));
 }
 
-function testResultEntries(plan: TestEntrypointPlan, version: Protocol.VersionRef, cases?: Protocol.Sha256): Evidence.SourceEntry[] {
+function testResultEntries(plan: TestEntrypointPlan, version: Protocol.VersionRef, cases: Protocol.Sha256 | undefined): Evidence.SourceEntry[] {
   return [testResultSource(GENERATION_TEST_ENTRYPOINTS, version, plan.selectionSha256),
-    ...(cases === undefined ? [] : [testResultSource(GENERATION_TEST_CASES, version, cases)])];
+    ...(cases === undefined ? [] : [testResultSource(GENERATION_TEST_CASES, version, cases)]),
+    ...(plan.preparationSha256 === undefined ? [] :
+      [testResultSource(GENERATION_TEST_PREPARATIONS, version, plan.preparationSha256)])];
 }
 
 async function bindTestEntrypoints(input: {
   snapshot: Specs.Snapshot; record: GenerationOwnerFields & { target: Protocol.ProjectPath }; fact: LoadedGenerationArtifact;
-  manifest: Evidence.Manifest; configuration: TestRunnerConfiguration; original?: Evidence.Manifest;
+  manifest: Evidence.Manifest; configuration: TestRunnerConfiguration; original?: Evidence.Manifest; bindPreparation?: boolean;
 }): Protocol.AsyncResult<Evidence.Manifest> {
-  const { snapshot, record, fact, manifest, configuration, original } = input;
+  const { snapshot, record, fact, manifest, configuration, original, bindPreparation } = input;
   if (fact.target !== record.target) return resultFailure("GENERATION_INVALID", "TEST entrypoints require the actual bound artifact", { file: record.target });
-  const plan = testEntrypointPlan(snapshot, record, fact.sha256, configuration);
+  const plan = testEntrypointPlan(snapshot, record, fact.sha256, configuration, bindPreparation);
   if (!plan.ok || plan.data === null) return plan.ok ? resultSuccess(manifest) : plan;
   let cases: Protocol.Sha256 | undefined;
   if (plan.data.list !== undefined) {
@@ -2523,9 +2598,12 @@ function checkedTestEntrypoints(input: {
   manifest: Evidence.Manifest; configuration: TestRunnerConfiguration;
 }): Protocol.Result<Evidence.SourceEntry[]> {
   const { snapshot, record, artifactSha256, manifest, configuration } = input;
-  const plan = testEntrypointPlan(snapshot, record, artifactSha256, configuration);
-  if (!plan.ok) return plan;
   const stored = manifest.sources.filter(isTestEntrypointSource);
+  // Older receipts without this source can be used with the explicit version plan. A newly
+  // configured runner still requires its own entrypoint proof for these artifacts.
+  const bindPreparation = stored.some(source => source.id === GENERATION_TEST_PREPARATIONS);
+  const plan = testEntrypointPlan(snapshot, record, artifactSha256, configuration, bindPreparation);
+  if (!plan.ok) return plan;
   if (plan.data === null && stored.length === 0) return resultSuccess([]);
   if (plan.data !== null) {
     const cases = plan.data.list === undefined ? undefined : reusableTestCases(plan.data, manifest);
@@ -2547,7 +2625,7 @@ function hasArtifactMode(manifest: Evidence.Manifest): boolean {
 }
 
 function isTestEntrypointSource(source: Evidence.SourceEntry): boolean {
-  return source.id === GENERATION_TEST_ENTRYPOINTS || source.id === GENERATION_TEST_CASES;
+  return source.id === GENERATION_TEST_ENTRYPOINTS || source.id === GENERATION_TEST_CASES || source.id === GENERATION_TEST_PREPARATIONS;
 }
 
 function isIndexedDesignSource(source: Evidence.SourceEntry): boolean {
@@ -2675,27 +2753,29 @@ async function currentRoundReuseCandidates(
     const precise = reconstructsPreciseGeneration(snapshot, retainedManifest);
     const effective = retainedManifest === undefined || usesEffectiveGenerationManifest(retainedManifest);
     const designs = new Map<string, Protocol.Result<Evidence.Manifest>>();
-    const readDesign = async (precise: boolean, effective: boolean): Protocol.AsyncResult<Evidence.Manifest> => {
-      const key = canonical([precise, effective]);
+    const readDesign = async (precise: boolean, effective: boolean, independentTestDesign: boolean): Protocol.AsyncResult<Evidence.Manifest> => {
+      const key = canonical([precise, effective, independentTestDesign]);
       const known = designs.get(key);
       if (known !== undefined) return known;
       const context = await generationSourceContext(snapshot, specFile, binding.target, generationResolverForProjection(snapshot, reads?.resolver, precise),
         ownerFields.owner, analysis, undefined, precise);
       if (!context.ok) return context;
-      const design = await generationManifest({ snapshot, context: context.data, legacyDesign: !effective, precise, round: confirmedRound,
+      const design = await generationManifest({ snapshot, context: context.data, legacyDesign: !effective, precise, independentTestDesign, round: confirmedRound,
         ...(reads?.configuration === undefined ? {} : { configuration: reads.configuration }),
         ...(reads?.validatedSnapshot === undefined ? {} : { validatedSnapshot: reads.validatedSnapshot }) });
       designs.set(key, design);
       return design;
     };
     if (retainedEntry !== undefined && !retainedEntry.active && reconstructsPreciseGeneration(snapshot) !== precise) continue;
-    const design = await readDesign(precise, effective);
+    const independentTestDesign = retainedManifest === undefined ? ordinaryDirectTddDesign(snapshot, specFile)
+      : usesIndependentTestDesign(retainedManifest);
+    const design = await readDesign(precise, effective, independentTestDesign);
     if (!design.ok) return design;
     const approved = specFile.startsWith("tdd/") ? await ordinaryGenerationAnalysis(snapshot, specFile, analysis)
       : resultSuccess({ sources: [], selected: undefined });
     if (!approved.ok) return approved;
     if (approved.data.sources.length > 0 && (approved.data.selected === undefined ||
-      approved.data.selected.designFingerprint !== layerFileDesignFingerprint(snapshot, specFile))) continue;
+      !independentTestDesign && approved.data.selected.designFingerprint !== layerFileDesignFingerprint(snapshot, specFile))) continue;
     const manifest = specFile.startsWith("tdd/")
       ? await bindCurrentGenerationAnalysis(snapshot, specFile, design.data, analysis, retainedEntry?.record.manifest) : design;
     if (!manifest.ok) return manifest;
@@ -2708,7 +2788,7 @@ async function currentRoundReuseCandidates(
     for (const entry of sources) {
       const original = entry.record.manifest;
       const originalPrecise = reconstructsPreciseGeneration(snapshot, original);
-      const check = await readDesign(originalPrecise, usesEffectiveGenerationManifest(original));
+      const check = await readDesign(originalPrecise, usesEffectiveGenerationManifest(original), usesIndependentTestDesign(original));
       if (!check.ok) return check;
       if (designProjection(original) !== designProjection(check.data)) continue;
       // A new same-round reuse needs proof of its complete current design. The older
@@ -2746,7 +2826,15 @@ async function currentRoundReuseCandidates(
       return resultFailure("SOURCE_INVALID","Current-round reuse has no ordinary reuse source",{file:specFile});
     const source:ArtifactReuseSource={version,...generationOwnerProjection(generationResult(original.payload)),target:binding.target,
       designFingerprint:original.record.manifest.fingerprint,artifactFingerprint:artifactHash};
-    let reuseManifest = withArtifactResultSources(manifest.data, snapshot.version, artifact, retainedEntry?.record.manifest);
+    // A same-round source must still prove its complete design in the projection it signed.
+    const priorFormat = usesIndependentTestDesign(original.record.manifest);
+    const reuseDesign = retainedEntry === undefined && priorFormat !== independentTestDesign
+      ? await readDesign(precise, effective, priorFormat) : design;
+    if (!reuseDesign.ok) return reuseDesign;
+    const reuseSources = reuseDesign === design ? manifest : specFile.startsWith("tdd/")
+      ? await bindCurrentGenerationAnalysis(snapshot, specFile, reuseDesign.data, analysis) : reuseDesign;
+    if (!reuseSources.ok) return reuseSources;
+    let reuseManifest = withArtifactResultSources(reuseSources.data, snapshot.version, artifact, retainedEntry?.record.manifest);
     if (reuseManifest.ok && reads?.verificationConfiguration !== undefined && retainedEntry !== undefined)
       reuseManifest = await currentTestResultManifest(snapshot, { ...ownerFields, target: binding.target }, artifact.sha256, reuseManifest.data,
         retainedEntry.record.manifest, reads.verificationConfiguration);
@@ -3241,7 +3329,8 @@ async function bindCurrentGenerationAnalysis(snapshot: Specs.Snapshot, tdd: Prot
   const selected = current.data.selected;
   if (selected === undefined)
     return resultFailure("TDD_NOT_CONFIRMED", "The TDD has not accepted every current confirmed FSD source", { file: tdd });
-  if (layerFileDesignFingerprint(snapshot, tdd) !== selected.designFingerprint)
+  const independent = usesIndependentTestDesign(stored ?? manifest);
+  if (!independent && layerFileDesignFingerprint(snapshot, tdd) !== selected.designFingerprint)
     return resultFailure("STALE_INPUT", "The accepted TDD analysis differs from the current design", { file: tdd });
   const working = reads.working?.ok === true ? reads.working.data?.state : undefined;
   if (working === undefined) return resultFailure("SOURCE_MISSING", "Accepted TDD analysis has no working state", { file: tdd });
@@ -3249,7 +3338,7 @@ async function bindCurrentGenerationAnalysis(snapshot: Specs.Snapshot, tdd: Prot
   if (!read.ok) return read;
   if (read.data === null)
     return resultFailure("TDD_NOT_CONFIRMED", "The retained TDD analysis belongs to a prior epoch", { file: tdd });
-  if (layerFileDesignFingerprint(read.data, tdd) !== selected.designFingerprint)
+  if (!matchesAcceptedLayerDesign(snapshot, read.data, selected, independent))
     return resultFailure("STALE_INPUT", "The recorded discussion source differs from the accepted TDD design", { file: tdd });
   if (stored !== undefined && !usesEffectiveGenerationManifest(stored)) {
     const legacy = [...new Map(current.data.sources.map(({ confirmationId, source }) =>
@@ -3285,10 +3374,12 @@ async function retainedGenerationDesignMatches(snapshot: Specs.Snapshot, selecte
   const { file } = selected;
   const binding = snapshot.artifacts.find(entry => bindingOwnerFields(snapshot, entry).tdd === file);
   if (binding === undefined || !normalBinding(snapshot, binding) || !normalBinding(source, binding) ||
-      layerFileDesignFingerprint(snapshot, file) !== selected.designFingerprint ||
-      layerFileDesignFingerprint(source, file) !== selected.designFingerprint) return resultSuccess(false);
+      !matchesAcceptedLayerDesign(snapshot, source, selected, ordinaryDirectTddDesign(snapshot, file))) return resultSuccess(false);
   const coverage = testGenerationCoverage(snapshot, file);
-  if (canonical(coverage) !== canonical(testGenerationCoverage(source, file))) return resultSuccess(false);
+  const acceptedCoverage = testGenerationCoverage(source, file);
+  if (ordinaryDirectTddDesign(snapshot, file)
+    ? canonical(coverage.map(testCoverageDesign)) !== canonical(acceptedCoverage.map(testCoverageDesign))
+    : canonical(coverage) !== canonical(acceptedCoverage)) return resultSuccess(false);
   if (reads.currentResolver === undefined) {
     const resolver = createSourceResolver({ current: snapshot });
     if (!resolver.ok) return resolver;
@@ -3798,12 +3889,14 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
   const result:ArtifactReuseCandidate[]=[...retained.data];
   const round={instanceId:lifecycle.data.state.instanceId,tddEpoch:lifecycle.data.state.epochs.tdd};
 
+  const independentCoverage = snapshot.graphSchema === "ait-specgraph/2";
+  const designCoverage = (coverage: Specs.TestCoverage) => independentCoverage ? testCoverageDesign(coverage) : coverage;
   const fileDesign=(view:Specs.Snapshot,file:Protocol.SpecFile)=>{
     const chunks=view.chunks.filter(chunk=>chunk.file===file),ids=new Set(chunks.map(chunk=>chunk.id));
     return {chunks,documents:view.documents.filter(document=>document.file===file),
       artifacts:view.artifacts.filter(entry=>recordSpecFile(bindingOwnerFields(view,entry))===file),
       details:view.edges.filter(edge=>edge.rel==="details" && ids.has(edge.dst)),
-      tests:view.testCoverage.filter(coverage=>ids.has(coverage.test))};
+      tests:view.testCoverage.filter(coverage=>ids.has(coverage.test)).map(designCoverage)};
   };
   const sameFileDesign=(left:Specs.Snapshot,right:Specs.Snapshot,file:Protocol.SpecFile)=>{
     const projection=(view:Specs.Snapshot)=>{
@@ -3827,7 +3920,10 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
     const activeReceipt = retained === undefined ? currentRecords.data.entries.find(entry => entry.active &&
       entry.payload.type === "receipt" && entry.payload.receipt.artifactAction === "write" &&
       recordMatchesBinding(snapshot, entry.payload.receipt, binding)) : undefined;
-    const currentPrecise = reconstructsPreciseGeneration(snapshot, (retained ?? activeReceipt)?.record.manifest);
+    const existingManifest = (retained ?? activeReceipt)?.record.manifest;
+    const currentPrecise = reconstructsPreciseGeneration(snapshot, existingManifest);
+    const independentTestDesign = existingManifest === undefined ? ordinaryDirectTddDesign(snapshot, specFile)
+      : usesIndependentTestDesign(existingManifest);
     if (retained !== undefined && !retained.active && reconstructsPreciseGeneration(snapshot) !== currentPrecise) continue;
     const context = await generationSourceContext(snapshot, specFile, binding.target, generationResolverForProjection(snapshot, currentResolver.data, currentPrecise),
       ownerFields.owner, acceptedReads, undefined, currentPrecise);
@@ -3837,7 +3933,7 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
       ownerFields.owner, baseAnalysis, undefined, currentPrecise);
     if (!baseContext.ok) return baseContext;
     const manifest = currentManifest ?? await generationManifest({ snapshot, context: context.data, round,
-      configuration: configuration.data, validatedSnapshot: true, legacyDesign: legacy, precise: currentPrecise, artifactFor });
+      configuration: configuration.data, validatedSnapshot: true, legacyDesign: legacy, precise: currentPrecise, independentTestDesign, artifactFor });
     if(!manifest.ok)return manifest;
     const matches=(parentEntries.get(binding.target) ?? []).filter(entry=>entry.active && (entry.payload.type==="reuse"
       ? recordMatchesBinding(source,entry.payload.reuse,binding)
@@ -3855,7 +3951,10 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
     }
     const artifactHash = completedGenerationHash(original);
     if(artifactHash===null)continue;
+    if (snapshot.graphSchema === "ait-specgraph/2" && !writeLinksMatch(recordsFor(binding.target), original))
+      return resultFailure("SOURCE_INVALID", "The parent's original generation record does not match its exact delivery or reuse", { file: specFile });
     const historicalPrecise = reconstructsPreciseGeneration(source, original.record.manifest);
+    const historicalIndependent = usesIndependentTestDesign(original.record.manifest);
     const historicalContext = await generationSourceContext(source, specFile, binding.target,
       generationResolverForProjection(source, sourceResolver.data, historicalPrecise), generationResult(payload).owner, historicalAnalysis, undefined, historicalPrecise);
     if (!historicalContext.ok) return historicalContext;
@@ -3863,7 +3962,7 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
     if (originalPolicy === undefined) return resultFailure("SOURCE_INVALID", "Parent result lacks its generation policy", { file: specFile });
     const historicalEvidence = await generationManifest({ snapshot: source, context: historicalContext.data, round,
       policy: originalPolicy, validatedSnapshot: true, legacyDesign: !usesEffectiveGenerationManifest(original.record.manifest),
-      effectiveDesign: true, precise: historicalPrecise, artifactFor });
+      effectiveDesign: true, precise: historicalPrecise, independentTestDesign: historicalIndependent, artifactFor });
     if (!historicalEvidence.ok) return historicalEvidence;
     const directModule = isModuleAcceptance(snapshot, specFile);
     const tested = testedArtifactTarget(source, historicalContext.data);
@@ -3920,20 +4019,20 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
       : historicalContext;
     if (!inheritedContext.ok) return inheritedContext;
     const moduleDesign = directModule ? { moduleDesignOnly: true as const } : {};
-    const inheritedDesign = inheritedContext === historicalContext && !directModule && usesEffectiveGenerationManifest(historicalEvidence.data)
-      ? historicalEvidence : await generationManifest({ snapshot: source, context: inheritedContext.data, round,
-        policy: originalPolicy, validatedSnapshot: true, effectiveDesign: true, precise: inheritedPrecise, artifactFor, ...moduleDesign });
+    const comparison = { round, validatedSnapshot: true as const, effectiveDesign: true as const,
+      precise: inheritedPrecise, independentTestDesign, artifactFor, ...moduleDesign };
+    const inheritedDesign = inheritedContext === historicalContext && !directModule && historicalIndependent === independentTestDesign &&
+      usesEffectiveGenerationManifest(historicalEvidence.data)
+      ? historicalEvidence : await generationManifest({ ...comparison, snapshot: source, context: inheritedContext.data, policy: originalPolicy });
     if (!inheritedDesign.ok) return inheritedDesign;
-    const baseDesign = await generationManifest({ snapshot: base, context: baseContext.data, round,
-      configuration: configuration.data, validatedSnapshot: true, effectiveDesign: true, precise: inheritedPrecise, artifactFor, ...moduleDesign });
+    const baseDesign = await generationManifest({ ...comparison, snapshot: base, context: baseContext.data, configuration: configuration.data });
     if (!baseDesign.ok) return baseDesign;
-    const currentDesign = legacy || directModule ? await generationManifest({ snapshot, context: context.data, round,
-      configuration: configuration.data, validatedSnapshot: true, effectiveDesign: true, precise: inheritedPrecise, artifactFor, ...moduleDesign }) : manifest;
+    const currentDesign = legacy || directModule ? await generationManifest({ ...comparison, snapshot,
+      context: context.data, configuration: configuration.data }) : manifest;
     if (!currentDesign.ok) return currentDesign;
     const validOpeningDesign = designProjection(baseDesign.data) === designProjection(inheritedDesign.data);
     const comparisonDesign = directModule || comparisonBase.data === base ? baseDesign
-      : await generationManifest({ snapshot: comparisonBase.data, context: baseContext.data, round,
-        configuration: configuration.data, validatedSnapshot: true, effectiveDesign: true, precise: inheritedPrecise, artifactFor });
+      : await generationManifest({ ...comparison, snapshot: comparisonBase.data, context: baseContext.data, configuration: configuration.data });
     if (!comparisonDesign.ok) return comparisonDesign;
     const sameSources = validOpeningDesign && designProjection(currentDesign.data) === designProjection(comparisonDesign.data);
     let acceptedAnalysis: LayerAcceptedFile | undefined;
@@ -3981,12 +4080,12 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
       if(accepted.length!==1)continue;
       const selected=accepted[0]!;
       if((confirmed.data.sources.length > 0 && confirmed.data.selected !== selected) ||
-        selected.designFingerprint!==layerFileDesignFingerprint(snapshot,specFile))continue;
+        !independentTestDesign && selected.designFingerprint!==layerFileDesignFingerprint(snapshot,specFile))continue;
       const analysis = await readAcceptedReuseSource({ snapshot, selected, tddEpoch: round.tddEpoch, reads: acceptedReads });
       if (!analysis.ok) return analysis;
       if (analysis.data === null) continue;
       const acceptedSource = analysis.data;
-      if(!normalBinding(acceptedSource,binding) || layerFileDesignFingerprint(acceptedSource,specFile)!==selected.designFingerprint ||
+      if(!normalBinding(acceptedSource,binding) || !matchesAcceptedLayerDesign(snapshot,acceptedSource,selected,independentTestDesign) ||
         !sameFileDesign(snapshot,acceptedSource,specFile))continue;
       const acceptedSnapshot=acceptedSource;
       const reader=createChunkReader({snapshot:acceptedSnapshot});if(!reader.ok)return reader;
@@ -3998,7 +4097,7 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
         edges:view.edges.filter(edge=>(selectedIds.has(edge.src) || selectedIds.has(edge.dst)) &&
           generationIds.has(edge.src) && generationIds.has(edge.dst)),
         tests:view.testCoverage.filter(entry=>selectedIds.has(entry.test) ||
-          [...entry.subjects,...entry.childTests,...entry.unitTargets].some(id=>selectedIds.has(id))),
+          [...entry.subjects,...entry.childTests,...entry.unitTargets].some(id=>selectedIds.has(id))).map(designCoverage),
         exports:view.interfaceExports.filter(entry=>[entry.boundary,entry.definition,entry.implementation].some(id=>selectedIds.has(id))),
         uses:view.dependencyUses.filter(entry=>[entry.consumer,entry.provider,entry.boundaryConsumer,entry.boundaryProvider].some(id=>selectedIds.has(id)))
           .map(entry=>({...entry,symbols:[...entry.symbols].sort(compare)})),
@@ -4007,7 +4106,7 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
         if(!snapshot.edges.some(edge=>edge.rel==="details" && edge.src===coverage.test && ids.has(edge.dst)) ||
           !snapshot.chunks.some(chunk=>chunk.id===coverage.test && chunk.layer==="fsd" && chunk.role==="test"))continue;
         const originalCoverage=comparisonBase.data.testCoverage.filter(entry=>entry.test===coverage.test);
-        if(originalCoverage.length!==1 || canonical(originalCoverage[0])!==canonical(coverage))continue;
+        if(originalCoverage.length!==1 || canonical(designCoverage(originalCoverage[0]!))!==canonical(designCoverage(coverage)))continue;
         const seeds=[...coverage.subjects,...coverage.unitTargets,...coverage.childTests];
         for(const childId of coverage.childTests){
           const child=snapshot.chunks.find(chunk=>chunk.id===childId && chunk.layer==="fsd" && chunk.role==="test");
@@ -4041,7 +4140,7 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
           (relatedIds.has(edge.src) || relatedIds.has(edge.dst))),
         tests:view.testCoverage.filter(coverage=>(coverageIds.has(coverage.test) || ids.has(coverage.test)) &&
           (relatedIds.has(coverage.test) || coverage.subjects.some(id=>relatedIds.has(id)) ||
-            coverage.childTests.some(id=>relatedIds.has(id)) || coverage.unitTargets.some(id=>relatedIds.has(id)))),
+            coverage.childTests.some(id=>relatedIds.has(id)) || coverage.unitTargets.some(id=>relatedIds.has(id)))).map(designCoverage),
         exports:view.interfaceExports.filter(entry=>[entry.boundary,entry.definition,entry.implementation].every(id=>acceptedIds.has(id)) &&
           [entry.boundary,entry.definition,entry.implementation].some(id=>relatedIds.has(id))),
         uses:view.dependencyUses.filter(entry=>[entry.consumer,entry.provider,entry.boundaryConsumer,entry.boundaryProvider].every(id=>acceptedIds.has(id)) &&
@@ -6040,7 +6139,9 @@ async function checkIndexedGenerationManifest(input: IndexedGenerationSources, s
   const tested = compact === undefined ? testedArtifactTarget(snapshot, context) : resultSuccess(undefined);
   if (!tested.ok) return tested;
   const effective = usesEffectiveGenerationManifest(stored);
-  const closureId = generationClosureSourceId(record.owner ?? file, effective, precise);
+  const independentTestDesign = usesIndependentTestDesign(stored);
+  if (independentTestDesign && (retiring || !ordinaryDirectTddDesign(snapshot, file))) return stale(file);
+  const closureId = generationClosureSourceId(record.owner ?? file, effective, precise, independentTestDesign);
   const ids = { current: new Set<Protocol.ChunkId>(), before: new Set<Protocol.ChunkId>() };
   const sources = new Map<string, Evidence.SourceEntry>();
   const key = (source: Evidence.SourceEntry) => canonical([source.kind, source.id, source.view, source.projection, source.version]);
@@ -6132,7 +6233,7 @@ async function checkIndexedGenerationManifest(input: IndexedGenerationSources, s
   const expanded = indexedResult ? null : generationClosureProjection({
     snapshot, context: items === undefined ? context : { ...context, items },
     ...(items === undefined ? { sourceIds: chosen.data.sourceIds } : {}),
-    validatedSnapshot: true, retirementGraphs: input.retirementGraphs,
+    validatedSnapshot: true, retirementGraphs: input.retirementGraphs, independentTestDesign,
     ...(compact === undefined ? {} : { indexedRetirement: compact }),
     ...(effective ? { effective: true as const } : {}),
   });
@@ -6684,6 +6785,7 @@ async function readSelectedGenerationRecords(
           const context = await generationSourceContext(snapshot.data, tdd, target, generationResolverForProjection(snapshot.data, reads.resolver, precise),
             reuse.owner, analysis, undefined, precise);
           current=context.ok?await generationManifest({snapshot:snapshot.data,context:context.data,precise,
+            independentTestDesign: usesIndependentTestDesign(entry.record.manifest),
             legacyDesign: !usesEffectiveGenerationManifest(entry.record.manifest), configuration:reads.configuration,validatedSnapshot:reads.validatedSnapshot,artifactFor:factFor,...(round?.ok?{round:round.data}:{})}):context;
           if (current.ok && tdd.startsWith("tdd/")) current = await bindCurrentGenerationAnalysis(snapshot.data, tdd, current.data, analysis, entry.record.manifest);
           manifests.set(entry.record.id, current);
@@ -7236,8 +7338,10 @@ async function changedTestGenerationSources(snapshot: Specs.Snapshot, opening: S
   const previous = consumedTestGenerationItems(opening, original.data, openingCoverage);
   const previousDesign = new Set(previous.map(design));
   const items = current.filter(item => !previousDesign.has(design(item)));
+  const executionIndependent = ordinaryDirectTddDesign(snapshot, specFile);
+  const designCoverage = (rows: Specs.TestCoverage[]) => canonical(executionIndependent ? rows.map(testCoverageDesign) : rows);
   const changed = items.length > 0 || current.length !== previous.length ||
-    (!moduleDesign && canonical(coverage) !== canonical(openingCoverage));
+    (!moduleDesign && designCoverage(coverage) !== designCoverage(openingCoverage));
   return resultSuccess({ changed, items: moduleDesign ? current : items, coverage });
 }
 
@@ -7525,11 +7629,12 @@ Protocol.AsyncResult<ArtifactConfirmationTarget[]> {
     }
     const old = opening.artifacts.find(item => item.target === target || item.owner === owner);
     const currentDesign = layerFileDesignFingerprint(snapshot, tdd);
+    const independent = ordinaryDirectTddDesign(snapshot, tdd);
     const testChanges = await changedTestGenerationSources(snapshot, opening, binding, reads);
     if (!testChanges.ok) return testChanges;
     const directModule = isModuleAcceptance(snapshot, tdd);
     const designChanged = old === undefined || canonical(old) !== canonical(binding) || testChanges.data.changed ||
-      !directModule && layerFileDesignFingerprint(opening, tdd) !== currentDesign || approval.data.sources.length > 0;
+      !directModule && artifactLayerDesignFingerprint(opening, tdd) !== artifactLayerDesignFingerprint(snapshot, tdd) || approval.data.sources.length > 0;
     const accepted = working?.acceptedFiles.filter(item => item.layer === layer && item.file === tdd) ?? [];
     if (accepted.length > 1) return resultFailure("SOURCE_INVALID", "Artifact has multiple accepted analyses: " + target, { file: tdd });
     const selection = accepted[0];
@@ -7538,13 +7643,14 @@ Protocol.AsyncResult<ArtifactConfirmationTarget[]> {
       issue.chunk !== undefined && currentIds.has(issue.chunk)) === true;
     let missingTestSource: { chunk: Protocol.ChunkId; field: string } | undefined;
     if (designChanged && !pending && selection !== undefined &&
-        (selection.designFingerprint === currentDesign || directModule) &&
+        (selection.designFingerprint === currentDesign || directModule || independent) &&
         (approval.data.sources.length === 0 || approval.data.selected === selection) && working !== undefined) {
       const read = await readOrdinaryAcceptedGenerationSource(snapshot, selection, working.epochs[layer], reads.analysis);
       if (!read.ok) return read;
       const acceptedSource = read.data;
-      if (acceptedSource !== null && normalBinding(acceptedSource, binding) &&
-          layerFileDesignFingerprint(acceptedSource, tdd) === selection.designFingerprint) {
+      if (acceptedSource !== null && normalBinding(acceptedSource, binding) && (directModule
+        ? layerFileDesignFingerprint(acceptedSource, tdd) === selection.designFingerprint
+        : matchesAcceptedLayerDesign(snapshot, acceptedSource, selection, independent))) {
         const confirmModule = directModule && (selection.designFingerprint !== currentDesign ||
           selection.batchId === null && selection.retainedEpoch !== working.epochs.fsd);
         const invalidatedModuleAnalysis = directModule && selection.confirmationIds?.some(id =>
@@ -7557,8 +7663,9 @@ Protocol.AsyncResult<ArtifactConfirmationTarget[]> {
           missingTestSource = { chunk: owner, field: "testCoverage" };
         } else if (testChanges.data.changed) {
           const acceptedCoverage = confirmedCoverage.data === null ? testGenerationCoverage(acceptedSource, tdd, owner) : [confirmedCoverage.data];
-          const coverageByTest = new Map(acceptedCoverage.map(row => [row.test, canonical(row)]));
-          const unmatched = testChanges.data.coverage.find(row => coverageByTest.get(row.test) !== canonical(row));
+          const designCoverage = (row: Specs.TestCoverage) => canonical(ordinaryDirectTddDesign(snapshot, tdd) ? testCoverageDesign(row) : row);
+          const coverageByTest = new Map(acceptedCoverage.map(row => [row.test, designCoverage(row)]));
+          const unmatched = testChanges.data.coverage.find(row => coverageByTest.get(row.test) !== designCoverage(row));
           if (unmatched !== undefined || acceptedCoverage.length !== testChanges.data.coverage.length) {
             missingTestSource = { chunk: unmatched?.test ?? acceptedCoverage[0]?.test ?? owner, field: "testCoverage" };
           } else {
@@ -7692,8 +7799,13 @@ export async function planArtifactReuses(input: {
     if (candidate.artifact !== undefined && needsTestEntrypointConfiguration(snapshot, candidate.values.owner, original)) {
       const testConfiguration = await readRunnerConfiguration();
       if (!testConfiguration.ok) return testConfiguration;
+      // A newly inherited TEST must bind its preparations, including an empty set. Repeated
+      // confirmation and TDD reopen preserve the format of an already recorded reuse.
+      const bindPreparation = kind === "normal-baseline" && candidate.values.source !== undefined &&
+        candidate.values.source.version !== version && (previous === undefined ||
+          previous.record.manifest.sources.some(source => source.id === GENERATION_TEST_PREPARATIONS));
       const proof = await bindTestEntrypoints({ snapshot, record: candidate.values, fact: candidate.artifact,
-        manifest: candidate.manifest, configuration: testConfiguration.data, ...(original === undefined ? {} : { original }) });
+        manifest: candidate.manifest, configuration: testConfiguration.data, bindPreparation, ...(original === undefined ? {} : { original }) });
       if (!proof.ok) return proof;
       candidate.manifest = proof.data;
       candidate.values.designFingerprint = proof.data.fingerprint;
@@ -8483,6 +8595,7 @@ export async function revalidateDeliveryRegistration(input: Omit<DeliveryRegistr
   const design = correction.data !== undefined ? await testCorrectionManifest(snapshot, correction.data) : await generationManifest({
     snapshot, context: source, ...(analysis === undefined ? {} : { analysis, validatedSnapshot: true }),
     precise: action === "write" && reconstructsPreciseGeneration(snapshot),
+    independentTestDesign: usesIndependentTestDesign(prepared.evidenceRecord.manifest),
     bindPrdTransitions: prepared.evidenceRecord.manifest.sources.some(entry => entry.id.startsWith(GENERATION_PRD_TRANSITIONS)) });
   if (!design.ok) return design;
   const specFile = recordSpecFile(context);
@@ -8612,6 +8725,7 @@ async function currentManifestForDelivery(input: {
     context: context.data,
     legacyDesign: !usesEffectiveGenerationManifest(input.stored),
     precise,
+    independentTestDesign: usesIndependentTestDesign(input.stored),
     bindPrdTransitions: input.stored.sources.some(entry => entry.id.startsWith(GENERATION_PRD_TRANSITIONS)),
     ...(input.policy === undefined ? {} : { policy: input.policy }),
     ...(input.round === undefined ? {} : { round: input.round }),
