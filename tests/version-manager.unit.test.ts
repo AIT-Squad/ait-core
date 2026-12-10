@@ -54,6 +54,7 @@ import {
   commitVersion,
   openVersion,
   readMigrationPreflight,
+  readPublicationRefs,
   readVersionChangeSource,
   readVersionHistory,
   readVersionSnapshot,
@@ -2430,6 +2431,35 @@ describe("unit_version_manager | current lifecycle and ordinary state", () => {
     expect(e4Data(await readVersionSnapshot({ project, version }), "ordinary named historical state")).toEqual(history.versions[0]);
     expect(e4Data(await readVersionSnapshot({ project, projection: "session" }), "current session after merge"))
       .toMatchObject({ version: null, phase: null, baselineEmpty: false, pendingOrigins: [] });
+  });
+  it("reads publication tags only from final confirmation filenames committed to docs HEAD", async () => {
+    await withVersionWorkspace(async (base) => {
+      const version = "v0.1";
+      const docs = path.join(base, "project-docs");
+      const project = { cwd: base, docsRoot: path.join(docs, "docs"), metaRoot: path.join(docs, ".meta") };
+      const registration = ".meta/spec-confirmations/" + version + ".json";
+      copyOrdinaryProjectFiles(base, ["project-docs/.meta/versions/" + version + ".yaml"]);
+      expect(e2ReadMeta(project, version)).toMatchObject({ phase: "merged", code_result: null });
+      initRepo(docs);
+      const legacyHead = gitCommitAll(docs, "Legacy merged metadata without a code binding");
+      git(docs, ["tag", "ait/" + version, legacyHead]);
+      git(docs, ["tag", "v0.2", legacyHead]);
+
+      const unregistered = e4Data(await readPublicationRefs({ project }), "legacy metadata with no registration");
+      expect(unregistered).toEqual({ docsTags: [], revision: expect.stringMatching(/^[0-9a-f]{64}$/) });
+      // The blob deliberately has no confirmation payload. This query uses its filename.
+      writeFile(docs, registration, "{}\n");
+      git(docs, ["add", "--", registration]);
+      expect(e4Data(await readPublicationRefs({ project }), "registration staged outside HEAD")).toEqual(unregistered);
+
+      const registeredHead = gitCommitAll(docs, "Register the version for publication");
+      expect(await readPublicationRefs({ project })).toMatchObject({ ok: false, code: "SOURCE_MISSING",
+        error: expect.stringContaining("refs/tags/" + version), details: { effect: "none" } });
+      git(docs, ["tag", version, registeredHead]);
+      const registered = e4Data(await readPublicationRefs({ project }), "committed registration and short tag");
+      expect(registered).toEqual({ docsTags: [version], revision: expect.stringMatching(/^[0-9a-f]{64}$/) });
+      expect(registered.revision).not.toBe(unregistered.revision);
+    });
   });
   it("reads historical version state and its review context from the shared ordinary project", async () => {
     await withVersionWorkspace(async (base) => {

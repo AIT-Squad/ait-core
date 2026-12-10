@@ -1515,9 +1515,8 @@ describe("publish", () => {
     }
     const expectPushFailure = async (code: string) => {
       const report = await push(root);
-      for (const repository of [report.host, report.docs]) {
-        expect(repository).toMatchObject({ status: "failed", detail: expect.stringContaining(code) });
-      }
+      expect(report.host).toMatchObject({ status: "failed", detail: expect.stringContaining(code) });
+      expect(report.docs).toMatchObject({ status: "failed", detail: expect.stringContaining("PUSH_PREREQUISITE_FAILED") });
     };
     await expectPushFailure("PUSH_NO_REMOTE");
     const holder = mkTmp();
@@ -1530,22 +1529,21 @@ describe("publish", () => {
   });
 
   it(
-    "单仓失败标明失败仓，不回滚成功侧",
+    "宿主仓推送失败时跳过文档仓，文档远端分支保持原提交",
     { timeout: T },
     async () => {
       const { root } = makeEnv();
-      // docs 仓可推；宿主仓无远端（失败侧）
       const bareDocs = setupRemote(root.root, "docs-remote");
+      const docsBefore = git(bareDocs, ["rev-parse", "refs/heads/main"]);
       fs.writeFileSync(path.join(root.root, "notes.txt"), "docs 待推\n");
       gitCommitAll(root.root, "docs notes");
-      const docsHead = git(root.root, ["rev-parse", "HEAD"]);
 
       const report = await push(root);
       expect(report.host.status).toBe("failed");
       expect(report.host.detail).toContain("PUSH_NO_REMOTE");
-      expect(report.docs.status).toBe("pushed");
-      // 成功侧不回滚：docs 远端已收敛
-      expect(gitBare(bareDocs, ["rev-parse", "main"])).toBe(docsHead);
+      expect(report.docs.status).toBe("failed");
+      expect(report.docs.detail).toContain("PUSH_PREREQUISITE_FAILED");
+      expect(gitBare(bareDocs, ["rev-parse", "refs/heads/main"])).toBe(docsBefore);
     },
   );
 

@@ -1,6 +1,6 @@
 # Node API 参考
 
-`ait-core` 为 Node.js 22 及以上环境提供 ESM API。集成代码从包根导入 `createCoreApi`，通过 `CoreApi` 的 47 个分组方法读写项目；类型也从包根导入。本文描述 v0.72 规格对应的公开 Node 接口，包括按所选版本读取有效图、登记项目公开接口、纠正顶层 FSD 的既有设计偏差、使用直接 TEST 制品、纠正误登记的测试输入、配置项目运行器及按图执行 TEST，以及在讨论、审阅和生成中使用单份模型阅读正文。ait-pi 和 ait-skill 可从包根使用这些接口。调用 `core.governance.getPolicy()` 读取已安装包报告的 `package_version` 与 `capabilities`，再决定能否采用 `spec-evolution/1`。0.4.1 保留旧调用形态。
+`ait-core` 为 Node.js 22 及以上环境提供 ESM API。集成代码从包根导入 `createCoreApi`，通过 `CoreApi` 的 47 个分组方法读写项目；类型也从包根导入。本文描述 v0.73 规格对应的公开 Node 接口，包括按所选版本读取有效图、登记项目公开接口、纠正顶层 FSD 的既有设计偏差、使用直接 TEST 制品、纠正误登记的测试输入、配置项目运行器及按图执行 TEST，以及在讨论、审阅和生成中使用单份模型阅读正文。ait-pi 和 ait-skill 可从包根使用这些接口。调用 `core.governance.getPolicy()` 读取已安装包报告的 `package_version` 与 `capabilities`，再决定能否采用 `spec-evolution/1`。0.4.1 保留旧调用形态。
 
 ```ts
 import { createCoreApi } from "ait-core";
@@ -340,8 +340,8 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 | --- | --- |
 | 调用签名 | `core.publish.push(input?: PushInput): R<PushReport>` |
 | 调用与缺省语义 | `dryRun?: boolean = false` |
-| 返回语义 | `dryRun` 默认 `false`；先宿主、后文档，分别返回状态；`true` 只检查 |
-| 错误、前置条件与副作用 | 推送当前分支，文档仓附带 AIT 标签；不创建远端/上游，不强推，不回滚已成功侧。推送问题在各仓 `status/detail` 中报告 |
+| 返回语义 | 实际发布先推宿主代码分支，成功或已同步后再推文档分支和已登记的版本标签。分别返回两仓状态。`dryRun:true` 只读取本地计划。 |
+| 错误、前置条件与副作用 | 各仓的当前分支使用已配置的上游。缺远端或上游时报告实际仓库及原因。未提交改动只作提示。推送问题在各仓 `status/detail` 中报告。不创建远端或上游，不强推，不回滚已成功的远端更新。 |
 | Node 用法 | `await core.publish.push({dryRun:true})`；实际 ID/版本/令牌取本轮公开来源，先判断结果信封。 |
 | CLI 调用 | `ait push [--dry-run] [--git-username <account>]` |
 | CLI 与 Node 的既有差异 | CLI --git-username 进入认证选项，PushInput 只有 dryRun；--dry-run 不实际推送或触发认证。 |
@@ -352,7 +352,7 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 
 | 成功结果字段 | 类型 | 出现条件 | 语义 |
 | --- | --- | --- | --- |
-| data.host | `PushResult` | 所有成功结果 | 宿主仓结果；读取 status/detail 或 path/url/branch/commit，取决于本方法定义。 |
+| data.host | `PushResult` | 所有成功结果 | 宿主仓的 `status` 与 `detail`。宿主确实没有适用的 Git 仓时为 `not_applicable`，仍可发布文档。应存在但缺失或损坏的宿主仓按错误报告。 |
 | data.docs | `PushResult` | 所有成功结果 | 文档仓结果，必须与 host 分别判断，不用一个外层 ok 代替两仓结果。 |
 
 | 前置状态 | 成功状态 | 重试及失败处理 |
@@ -362,8 +362,10 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 | spec-evolution/1调用补充 | 完整规约 |
 | --- | --- |
 | v1 能力 | 方法名和PushInput(dryRun默认false)保持；governance.getPolicy.capabilities.publication_details===1时data必有publication:PublicationResult。旧host/docs字段保留：内部not-run/partial/unknown映射旧status=failed，完整机器含义读取publication，不解析detail。 |
-| v1执行 | dryRun=true只返回本地计划投影，publication.dryRun=true/complete=false/前置unverified。实际push先host，再核对所有文档绑定代码已在真实目标上游可达，再docs分支和明确标签。host失败docs不执行。 |
-| v1失败 | 执行阶段各仓失败仍用成功信封返回逐仓事实，publication.complete=false；预检/输入失败用失败信封。逐ref分支列not-run/partial/unknown原因code，不新增公开force/ref参数。重复调用先核对远端，已成功结果不撤销。CLI ait push输出同一扩展数据。 |
+| v1执行 | `dryRun:true` 只读取本地引用，不访问远端或触发认证。此时 `publication.dryRun=true`、`complete=false`、`codePrerequisite.state="unverified"`。实际发布先将代码当前分支推至已配置的上游。Git 返回推送成功或已同步后，依次推送文档当前分支及已登记的版本标签。代码分支推送失败或结果无法确认时，文档分支与标签均不执行。 |
+| 代码绑定 | `version.confirm` 建立本版代码提交绑定，`version.merge` 核对绑定并生成文档提交和版本标签。预览和发布只使用各仓当前分支及已登记的版本标签，不重读本版或历版的 `code_result`，也不复查代码提交的可达性。 |
+| 代码分支结果 | `publication.codePrerequisite` 表示实际代码分支推送的结果。`verified` 表示推送成功或上游已同步，`observedCommit` 给出 Git 报告推送成功或已同步的代码分支提交。`failed` 阻止发布文档。`not-applicable` 只用于确实不适用的宿主 Git 仓。兼容字段 `requiredCommits` 始终为 `[]`。 |
+| v1失败 | 执行阶段用成功信封返回真实的逐仓及逐引用结果，发布不完整时 `publication.complete=false`。预检或输入错误用失败信封。宿主推送被拒绝时，文档仓标为 `not-run`，实际拒绝原因见宿主结果。文档分支或标签失败时，已推送与已同步的引用仍有效，尚未尝试的后续引用保持 `not-run`。修正原因后可再次调用同一方法，已同步的引用报告 `nothing`，已完成的远端更新不会撤销。CLI `ait push` 输出同一扩展数据。 |
 
 | 扩展签名 | 接口状态 |
 | --- | --- |

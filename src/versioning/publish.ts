@@ -6,6 +6,7 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { lstat } from "node:fs/promises";
 import * as path from "node:path";
 import type { ProjectRoot } from "../foundation/root.js";
 import { reportProgress } from "../foundation/progress.js";
@@ -13,9 +14,9 @@ import { executeGit, runGit, runGitSync } from "../git/runner.js";
 import type * as Protocol from "../protocol/types.js";
 import type * as Git from "../git/types.js";
 import { resolveProjectRoot } from "../foundation/root.js";
-import { validateBranchName, validateRepositoryUrl } from "../init/repository-config.js";
+import { readRepositories, validateBranchName, validateRepositoryUrl } from "../init/repository-config.js";
 import { readPublicationRefs } from "./version-manager.js";
-import { readSpecSnapshot } from "../specgraph/snapshot.js";
+import { readSpecRoutingFact } from "../specgraph/snapshot.js";
 import {
   loadAcceptanceCommand,
   loadLocalConfig,
@@ -231,6 +232,7 @@ function failureDetail(result: GitOutcome): string {
 
 async function legacyPush(
   root: ProjectRoot,
+  project: Protocol.ProjectContext,
   opts?: { dryRun?: boolean },
 ): Promise<PushReport> {
   const dryRun = opts?.dryRun === true;
@@ -242,15 +244,19 @@ async function legacyPush(
     withAitTags: boolean,
   ): Promise<PushResult> => {
     try {
-      // 非 git 仓 → not_applicable 并标明。
-      const repository = gitIn(dir, ["rev-parse", "--is-inside-work-tree"]);
+      const repository = gitIn(dir, ["rev-parse", "--show-toplevel"]);
       if (!repository.ok) {
         if (withAitTags || repository.exitCode !== 128 || !/not a git repository/i.test(repository.stderr))
           return { status: "failed", detail: `${label}：${failureDetail(repository)}` };
+        const absent = await verifyAbsentPublicationHost(project);
+        if (!absent.ok) return { status: "failed", detail: `${label}：${absent.code} ${absent.error}` };
         return {
           status: "not_applicable",
           detail: `${label}：非 git 仓（${dir}），不发布`,
         };
+      }
+      if (path.relative(dir, repository.stdout) !== "") {
+        return { status: "failed", detail: `${label}：INVALID_PATH Git 仓根目录与项目目录不一致` };
       }
       // 无远端 → failed + 稳定错误码，不自动创建。
       const remotes = gitIn(dir, ["remote"]);
@@ -272,8 +278,8 @@ async function legacyPush(
           : "";
       const commits = unpushedCommits(dir);
       const tags = withAitTags ? aitTags(dir) : [];
-      // 没有提交或版本标签需要发布时正常结束。
-      if (commits.length === 0 && tags.length === 0) {
+      // 宿主实推必须取得 Git 响应，即使本地跟踪分支显示已同步。
+      if ((withAitTags || dryRun) && commits.length === 0 && tags.length === 0) {
         return {
           status: "nothing",
           detail: `${label}：无待推提交${pendingNote}`,
@@ -346,17 +352,16 @@ async function legacyPush(
     }
   };
 
-  // 先宿主后文档；两侧独立判定，任一侧失败不影响另一侧结果，不回滚已成功侧。
   const host = await pushRepo(root.cwd, "宿主仓", false);
-  const docs = await pushRepo(root.root, "文档仓", true);
+  const docs: PushResult = !dryRun && host.status === "failed"
+    ? { status: "failed", detail: `文档仓：PUSH_PREREQUISITE_FAILED 未运行。${host.detail}` }
+    : await pushRepo(root.root, "文档仓", true);
   return { host, docs };
 }
 
 export interface PublicationRefs {
   revision: Protocol.Sha256;
   docsTags: string[];
-  bindings: { version: Protocol.VersionId; docsCommit: string; docsTag: string | null;
-    codeCommit: string | null; metadataPath: Protocol.ProjectPath; metadataSha256: Protocol.Sha256 }[];
 }
 export interface PublicationReferenceResult {
   kind: "branch" | "tag"; source: string; destination: string;
@@ -425,18 +430,37 @@ async function publicationConfigValues(directory: string, key: string): Protocol
     return publicationFailure("GIT_FAILED", "Publication configuration could not be read safely");
   return { ok: true, data: result.data.stdout.slice(0, -1).split("\0") };
 }
+async function verifyAbsentPublicationHost(project: Protocol.ProjectContext): Protocol.AsyncResult<null> {
+  try {
+    await lstat(path.join(project.cwd, ".git"));
+    return publicationFailure("GIT_FAILED", "Publication host Git metadata is present but invalid");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      return publicationFailure("READ_FAILED", "Publication host Git metadata could not be read");
+    }
+  }
+  const shared = await readRepositories({ project });
+  if (shared.ok) return publicationFailure("PROJECT_NOT_READY", "The configured publication host repository is missing");
+  if (shared.code !== "REPOSITORIES_NOT_FOUND") return shared;
+  return { ok: true, data: null };
+}
 async function planPublicationRepository(project: Protocol.ProjectContext, name: "host" | "docs",
-  tags: readonly string[], bound: boolean): Protocol.AsyncResult<PublicationRepositoryPlan> {
+  tags: readonly string[]): Protocol.AsyncResult<PublicationRepositoryPlan> {
   const directory = name === "host" ? project.cwd : path.dirname(project.docsRoot);
   const root = await publicationGit(directory, ["rev-parse", "--show-toplevel"]); if (!root.ok) return root;
-  if (root.data.exitCode !== 0) {
-    if (name === "host" && !bound && root.data.exitCode === 128 &&
-      /not a git repository/i.test(root.data.stderr)) return { ok: true, data: { name, directory, applicable: false,
-        head: null, localRef: null, remoteName: null, remoteRef: null, remoteUrl: null, originalRemoteUrl: null, upstream: null, dirty: false, commits: [], refs: [] } };
-    return publicationFailure("PROJECT_NOT_READY", "Publication requires its actual bound repository");
+  if (root.data.exitCode !== 0 || root.data.signal !== null || root.data.failureKind !== "none") {
+    if (name !== "host" || root.data.exitCode !== 128 || root.data.signal !== null ||
+        !/not a git repository/i.test(root.data.stderr)) {
+      return publicationFailure("PROJECT_NOT_READY", `Publication requires its ${name} repository`);
+    }
+    const absent = await verifyAbsentPublicationHost(project);
+    if (!absent.ok) return absent;
+    return { ok: true, data: { name, directory, applicable: false, head: null, localRef: null,
+      remoteName: null, remoteRef: null, remoteUrl: null, originalRemoteUrl: null, upstream: null,
+      dirty: false, commits: [], refs: [] } };
   }
-  const identity = (value: string) => process.platform === "win32" ? path.resolve(value).toLowerCase() : path.resolve(value);
-  if (identity(root.data.stdout.trim()) !== identity(directory)) return publicationFailure("INVALID_PATH", "Publication repository root is not its exact project root");
+  if (path.relative(directory, root.data.stdout.trim()) !== "")
+    return publicationFailure("INVALID_PATH", "Publication repository root is not its exact project root");
   const head = await localPublicationGit(directory, ["rev-parse", "--verify", "HEAD"]); if (!head.ok) return head;
   if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(head.data)) return publicationFailure("SOURCE_INVALID", "Publication HEAD is not a full commit");
   const branch = await localPublicationGit(directory, ["symbolic-ref", "--quiet", "HEAD"]); if (!branch.ok) return publicationFailure("PUSH_NO_UPSTREAM", "Publication repository is not on a local branch");
@@ -483,8 +507,7 @@ async function planPublicationRepository(project: Protocol.ProjectContext, name:
     if (!/^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/.test(tag)) return publicationFailure("SOURCE_INVALID", "Publication tag is not an explicit metadata short version");
     const full = "refs/tags/" + tag; const commit = await localPublicationGit(directory, ["rev-parse", "--verify", full + "^{commit}"]); if (!commit.ok) return commit;
     const direct = await localPublicationGit(directory, ["rev-parse", "--verify", full]); if (!direct.ok) return direct;
-    // AIT meta tags point to D itself; an annotated or redirected ref would not
-    // publish the same exact bound object.
+    // Registered short tags directly identify the committed document object.
     if (direct.data !== commit.data) return publicationFailure("SOURCE_INVALID", "AIT publication tag must identify its exact committed document object");
     refs.push({ kind: "tag", source: full, destination: full, commit: commit.data });
   }
@@ -492,21 +515,8 @@ async function planPublicationRepository(project: Protocol.ProjectContext, name:
     remoteName, remoteRef, remoteUrl, originalRemoteUrl, upstream: upstreamRef, dirty: status.data.length > 0, commits, refs } };
 }
 async function preparePublication(project: Protocol.ProjectContext, refs: PublicationRefs): Protocol.AsyncResult<PublicationPlan> {
-  const required = [...new Set(refs.bindings.flatMap((binding) => binding.codeCommit === null ? [] : [binding.codeCommit]))];
-  const host = await planPublicationRepository(project, "host", [], required.length > 0); if (!host.ok) return host;
-  // A successful non-force push of this HEAD must carry every code binding in
-  // the docs refs. An unrelated local object cannot establish that prerequisite.
-  for (const commit of required) {
-    const reachable = await publicationGit(host.data.directory, ["merge-base", "--is-ancestor", commit, host.data.head!]);
-    if (!reachable.ok) return reachable;
-    if (reachable.data.exitCode !== 0 || reachable.data.failureKind !== "none")
-      return publicationFailure(reachable.data.exitCode === 1 ? "PUSH_CODE_BINDING_UNAVAILABLE" : "GIT_FAILED",
-        reachable.data.exitCode === 1 ? "Required code binding is not included in the host branch to publish"
-          : "Required code binding could not be checked against the host branch");
-  }
-  const docs = await planPublicationRepository(project, "docs", refs.docsTags, true); if (!docs.ok) return docs;
-  if (refs.bindings.some((binding) => binding.docsTag === null && binding.docsCommit !== docs.data.head))
-    return publicationFailure("STALE_INPUT", "Publication branch HEAD differs from the approved owner refs");
+  const host = await planPublicationRepository(project, "host", []); if (!host.ok) return host;
+  const docs = await planPublicationRepository(project, "docs", refs.docsTags); if (!docs.ok) return docs;
   const body = { project, refs, remoteVerification: "required-at-execution" as const, repositories: [host.data, docs.data] };
   const fingerprint = publicationHash(body);
   return { ok: true, data: { id: "publication-" + fingerprint, ...body, fingerprint } };
@@ -514,7 +524,16 @@ async function preparePublication(project: Protocol.ProjectContext, refs: Public
 
 export async function planPublication(input: { project: Protocol.ProjectContext; refs: PublicationRefs }): Protocol.AsyncResult<PublicationPlan> {
   try {
-    if (!publicationInput(input, ["project", "refs"])) return publicationFailure("USAGE_ERROR", "Publication planning requires project and owner refs");
+    if (!publicationInput(input, ["project", "refs"]) ||
+        !publicationInput(input.project, ["cwd", "docsRoot", "metaRoot"]) ||
+        !publicationInput(input.refs, ["revision", "docsTags"]) ||
+        typeof input.refs.revision !== "string" || !Array.isArray(input.refs.docsTags) ||
+        Array.from(input.refs.docsTags).some((tag) => typeof tag !== "string")) {
+      return publicationFailure("USAGE_ERROR", "Publication planning requires project and registered document refs");
+    }
+    if (Object.values(input.project).some((value) => typeof value !== "string" || !path.isAbsolute(value) || value.includes("\0"))) {
+      return publicationFailure("INVALID_PATH", "Publication project context requires absolute paths");
+    }
     const root = resolveProjectRoot(input.project.cwd);
     if (path.resolve(input.project.docsRoot) !== root.docs || path.resolve(input.project.metaRoot) !== root.meta)
       return publicationFailure("INVALID_PATH", "Publication project context does not match its actual layout");
@@ -528,7 +547,7 @@ export async function planPublication(input: { project: Protocol.ProjectContext;
     const code = error !== null && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : null;
     const stable = new Set<Protocol.ErrorCode>(["GIT_FAILED", "GIT_AUTH_REQUIRED", "GIT_AUTH_REJECTED", "GIT_AUTH_CANCELLED",
       "GIT_REMOTE_ACCESS_DENIED", "GIT_CREDENTIAL_HELPER_REQUIRED", "REMOTE_NOT_CONFIGURED", "PUSH_NO_UPSTREAM",
-      "SOURCE_MISSING", "SOURCE_INVALID", "READ_FAILED", "INVALID_PATH", "REPOSITORIES_INVALID", "PUSH_CODE_BINDING_UNAVAILABLE"]);
+      "SOURCE_MISSING", "SOURCE_INVALID", "READ_FAILED", "INVALID_PATH", "REPOSITORIES_INVALID"]);
     return publicationFailure(stable.has(code as Protocol.ErrorCode) ? code as Protocol.ErrorCode : "SOURCE_INVALID",
       "Publication plan input or repository state could not be safely verified");
   }
@@ -536,8 +555,7 @@ export async function planPublication(input: { project: Protocol.ProjectContext;
 function initialPublicationResult(plan: PublicationPlan, dryRun: boolean): PublicationResult {
   return { planId: plan.id, complete: false, dryRun,
     codePrerequisite: { state: "unverified", code: null, remoteRef: plan.repositories[0]?.remoteRef ?? null,
-      observedCommit: null, requiredCommits: [...new Set(plan.refs.bindings.flatMap((binding) => binding.codeCommit === null ? [] : [binding.codeCommit]))].sort(),
-      verifiedAt: null },
+      observedCommit: null, requiredCommits: [], verifiedAt: null },
     repositories: plan.repositories.map((repository) => ({ name: repository.name, status: repository.applicable ? "not-run" : "not-applicable",
       commit: repository.head, code: null, error: null, dirty: repository.dirty, refs: repository.refs.map((ref) => ({
         kind: ref.kind, source: ref.source, destination: ref.destination, expectedCommit: ref.commit,
@@ -606,14 +624,14 @@ async function executePublicationPlan(plan: PublicationPlan, onCredential?: Git.
   const hostResult = result.repositories[0]!; const docsResult = result.repositories[1]!;
   try {
     if (host.applicable) {
-      await publishReference(host, hostResult.refs[0]!, onCredential); finalizePublicationRepository(hostResult);
-      if (!["pushed", "nothing"].includes(hostResult.status)) {
+      const branch = hostResult.refs[0]!;
+      await publishReference(host, branch, onCredential);
+      finalizePublicationRepository(hostResult);
+      if (branch.observedCommit === null) {
         result.codePrerequisite.state = "failed"; result.codePrerequisite.code = "PUSH_PREREQUISITE_FAILED";
       } else {
-        // Git's successful exact push (including its up-to-date response)
-        // establishes the remote prerequisite for the checked code bindings.
         result.codePrerequisite.state = "verified";
-        result.codePrerequisite.observedCommit = hostResult.refs[0]!.observedCommit;
+        result.codePrerequisite.observedCommit = branch.observedCommit;
         result.codePrerequisite.verifiedAt = new Date().toISOString();
       }
     } else {
@@ -630,7 +648,10 @@ async function executePublicationPlan(plan: PublicationPlan, onCredential?: Git.
         }
       }
     } else {
-      for (const ref of docsResult.refs) { ref.status = "not-run"; ref.code = result.codePrerequisite.code ?? "PUSH_PREREQUISITE_FAILED"; ref.error = "Required host publication or actual remote code binding was not verified"; }
+      for (const ref of docsResult.refs) {
+        ref.code = "PUSH_PREREQUISITE_FAILED";
+        ref.error = "Git did not confirm publication of the host branch";
+      }
     }
     finalizePublicationRepository(docsResult);
     result.complete = result.repositories.every((repository) => ["pushed", "nothing", "not-applicable"].includes(repository.status)) &&
@@ -653,9 +674,9 @@ async function executePublicationPlan(plan: PublicationPlan, onCredential?: Git.
 
 export async function push(root: ProjectRoot, opts?: { dryRun?: boolean }): Promise<PushReport & { publication?: PublicationResult }> {
   const project = { cwd: root.cwd, docsRoot: root.docs, metaRoot: root.meta };
-  const snapshot = await readSpecSnapshot({ project, version: { kind: "baseline" } });
-  if (!snapshot.ok) throw Object.assign(new Error(snapshot.error), { code: snapshot.code, details: snapshot.details });
-  if (snapshot.data.profile !== "spec-evolution/1") return legacyPush(root, opts);
+  const routing = await readSpecRoutingFact({ project, version: { kind: "baseline" } });
+  if (!routing.ok) throw Object.assign(new Error(routing.error), { code: routing.code, details: routing.details });
+  if (routing.data.persistedProfile !== "spec-evolution/1") return legacyPush(root, project, opts);
   const refs = await readPublicationRefs({ project });
   if (!refs.ok) throw Object.assign(new Error(refs.error), { code: refs.code, details: refs.details });
   const plan = await preparePublication(project, refs.data);

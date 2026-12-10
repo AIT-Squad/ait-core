@@ -700,6 +700,30 @@ describe("unit_api_docs", () => {
   it("describes exact public unions, capability checks and complete requirement sources", () => {
     const text = document(NODE_REFERENCE);
     checkNamedMethods(text);
+    expect(text.split("\n\n")[1]).toMatch(/\bv0\.73\b[^。]*公开 Node 接口/u);
+
+    const publish = "core.publish.push";
+    expect(documentedMethodRow(NODE_REFERENCE, publish, "input.dryRun")).toMatch(/缺省\s*false/u);
+    expect(documentedMethodRow(NODE_REFERENCE, publish, "data.host")).toMatch(/status[^。]*detail。[^。]*not_applicable[^。]*仍可发布文档。[^。]*缺失或损坏[^。]*错误/u);
+    expect(documentedMethodRow(NODE_REFERENCE, publish, "data.docs")).toMatch(/PushResult.*host 分别判断/u);
+    expect(documentedMethodRow(NODE_REFERENCE, publish, "v1 能力"))
+      .toMatch(/publication_details\s*===\s*1.*publication:\s*PublicationResult.*status\s*=\s*failed/u);
+    const execution = documentedMethodRow(NODE_REFERENCE, publish, "v1执行");
+    expect(execution).toMatch(/dryRun:true[^。]*只读取本地引用[^。]*不访问远端或触发认证/u);
+    expect(execution).toMatch(/publication\.dryRun=true.*complete=false.*codePrerequisite\.state="unverified"/u);
+    expect(execution).toMatch(/先[^。]*代码当前分支[^。]*已配置的上游。[^。]*成功或已同步后[^。]*文档当前分支[^。]*已登记的版本标签/u);
+    expect(execution).toMatch(/代码分支推送失败或结果无法确认时[^。]*文档分支与标签均不执行/u);
+    expect(documentedMethodRow(NODE_REFERENCE, publish, "代码绑定"))
+      .toMatch(/version\.confirm[^。]*建立[^。]*代码提交绑定[^。]*version\.merge[^。]*核对绑定[^。]*文档提交和版本标签。[^。]*不重读[^。]*code_result[^。]*不复查[^。]*可达性/u);
+    const codeBranch = documentedMethodRow(NODE_REFERENCE, publish, "代码分支结果");
+    expect(codeBranch).toMatch(/codePrerequisite[^。]*实际代码分支推送[^。]*。[^。]*observedCommit[^。]*成功或已同步[^。]*代码分支提交/u);
+    expect(codeBranch).toMatch(/requiredCommits\s*始终为\s*\[\]/u);
+    const failure = documentedMethodRow(NODE_REFERENCE, publish, "v1失败");
+    expect(failure).toMatch(/成功信封[^。]*逐仓及逐引用[^。]*publication\.complete=false。预检或输入错误[^。]*失败信封/u);
+    expect(failure).toMatch(/宿主推送被拒绝时[^。]*文档仓标为\s*not-run/u);
+    expect(failure).toMatch(/文档分支或标签失败时[^。]*已推送与已同步的引用仍有效[^。]*not-run。[^。]*再次调用[^。]*nothing[^。]*不会撤销/u);
+    expect(documentedMethodRow(NODE_REFERENCE, "core.version.merge", "前置与副作用"))
+      .toMatch(/标签短名直接取\s*D\s*内\s*\.meta\.docs_ref[^。]*vx\.x/u);
     for (const term of ["required_decisions", "before_hash", "required_runs", "original_request", "TRANSPORT_RESULT_UNKNOWN", "before_interfaces", "before_dependency_uses", "publication_details", "spec-evolution/1", "InterfaceReviewSubmission", "GitCredentialRequest.attempt"]) expect(text).toContain(term);
     for (const method of ["core.delivery.prepare", "core.generation.registerReceipt"]) {
       const version = documentedMethodRow(NODE_REFERENCE, method, "data.version");

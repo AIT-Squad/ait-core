@@ -157,7 +157,7 @@ describe("unit_publish", () => {
       else publicationGit(fixture.root, ["update-ref", "-d", "refs/remotes/origin/main"]);
       const before = publicationGit(fixture.docsRemote, ["rev-parse", "refs/heads/main"]);
       const refs = data(await readPublicationRefs({ project: fixture.project }), "actual registered empty publication refs");
-      expect(refs.bindings).toEqual([]); expect(refs.docsTags).toEqual([]);
+      expect(refs).toEqual({ revision: expect.stringMatching(/^[0-9a-f]{64}$/), docsTags: [] });
       const rejected = await planPublication({ project: fixture.project, refs });
       expect(rejected).toMatchObject({ ok: false, code: expectedCode, details: { effect: "none" } });
       expect(await publicationClient(fixture.root).publish.push()).toMatchObject({ ok: false, code: expectedCode });
@@ -169,18 +169,71 @@ describe("unit_publish", () => {
 
   it("keeps dry-run remote evidence unverified and does not authenticate, push or publish arbitrary tags", { timeout: 180_000 }, async () => {
     await withNewPublication(async (fixture) => {
-      const docs = path.dirname(fixture.project.docsRoot), hostHead = publicationGit(fixture.hostRemote, ["rev-parse", "refs/heads/main"]), docsHead = publicationGit(fixture.docsRemote, ["rev-parse", "refs/heads/main"]);
-      writeFile(fixture.root, HOST_PATH, "new actual host bytes\n"); commitAll(fixture.root, "actual local-only host change");
-      writeFile(docs, "release-note.txt", "actual local-only docs change\n"); commitAll(docs, "actual local-only docs change"); publicationGit(docs, ["tag", "v99.0"]);
+      const docs = path.dirname(fixture.project.docsRoot);
+      const hostBefore = publicationGit(fixture.hostRemote, ["rev-parse", "refs/heads/main"]);
+      const registeredTag = "v0.1";
+      const tagRef = "refs/tags/" + registeredTag;
+      // The published docs history retains the early registration with an unbound host.
+      writeFile(docs, ".meta/spec-confirmations/" + registeredTag + ".json", JSON.stringify({
+        schema: "ait-final-confirmation/1",
+        state: "confirmed",
+        request: { version: registeredTag },
+        result: { binding: { docsAnchor: registeredTag, hostCommit: null } },
+      }) + "\n");
+      const earlyDocsCommit = commitAll(docs, "historical docs release without a host binding");
+      publicationGit(docs, ["push", "--no-follow-tags", "origin", "main"]);
+      publicationGit(docs, ["tag", registeredTag]);
+
+      writeFile(fixture.root, HOST_PATH, "new actual host bytes\n");
+      const hostCommit = commitAll(fixture.root, "actual local-only host change");
+      writeFile(docs, "release-note.txt", "actual local-only docs change\n");
+      const docsCommit = commitAll(docs, "actual local-only docs change");
+      publicationGit(docs, ["tag", "v99.0"]);
       publicationGit(fixture.root, ["remote", "set-url", "--push", "origin", "https://offline.invalid/never-contact-host.git"]);
       publicationGit(docs, ["remote", "set-url", "--push", "origin", "https://offline.invalid/never-contact-docs.git"]);
       let callbacks = 0;
       const client = publicationClient(fixture.root, { onCredential: async () => { callbacks++; return null; } });
       const result = publicData(await client.publish.push({ dryRun: true }), "public dry-run publication");
-      expect(callbacks).toBe(0); expect(result.publication).toMatchObject({ dryRun: true, complete: false, codePrerequisite: { state: "unverified" } });
-      expect(result.publication?.repositories.flatMap((repository) => repository.refs).every((ref) => ref.status === "not-run")).toBe(true);
-      expect(result.publication?.repositories.flatMap((repository) => repository.refs).some((ref) => ref.kind === "tag")).toBe(false);
-      expect(publicationGit(fixture.hostRemote, ["rev-parse", "refs/heads/main"])).toBe(hostHead); expect(publicationGit(fixture.docsRemote, ["rev-parse", "refs/heads/main"])).toBe(docsHead);
+      expect(callbacks).toBe(0);
+      expect(result.publication).toMatchObject({
+        dryRun: true, complete: false,
+        codePrerequisite: { state: "unverified", observedCommit: null, requiredCommits: [] },
+        repositories: [
+          { name: "host", refs: [{ kind: "branch", status: "not-run", expectedCommit: hostCommit }] },
+          { name: "docs", refs: [
+            { kind: "branch", status: "not-run", expectedCommit: docsCommit },
+            { kind: "tag", source: tagRef, destination: tagRef, status: "not-run", expectedCommit: earlyDocsCommit },
+          ] },
+        ],
+      });
+      expect(publicationGit(fixture.hostRemote, ["rev-parse", "refs/heads/main"])).toBe(hostBefore);
+      expect(publicationGit(fixture.docsRemote, ["rev-parse", "refs/heads/main"])).toBe(earlyDocsCommit);
+      expect(publicationGit(fixture.docsRemote, ["tag", "--list"])).toBe("");
+
+      publicationGit(fixture.root, ["config", "--unset", "remote.origin.pushurl"]);
+      publicationGit(docs, ["config", "--unset", "remote.origin.pushurl"]);
+      const competingCommit = publicationGit(fixture.hostRemote, [
+        "-c", "user.name=competing publisher", "-c", "user.email=competing@example.invalid",
+        "commit-tree", hostBefore + "^{tree}", "-p", hostBefore, "-m", "independent remote commit",
+      ]);
+      publicationGit(fixture.hostRemote, ["update-ref", "refs/heads/main", competingCommit, hostBefore]);
+      const rejected = publicData(await client.publish.push(), "real host publication rejection");
+      expect(rejected.publication).toMatchObject({
+        complete: false, dryRun: false,
+        codePrerequisite: { state: "failed", code: "PUSH_PREREQUISITE_FAILED", observedCommit: null, requiredCommits: [] },
+        repositories: [
+          { name: "host", status: "failed", refs: [
+            { status: "failed", code: "GIT_FAILED", expectedCommit: hostCommit, observedCommit: null },
+          ] },
+          { name: "docs", status: "not-run", refs: [
+            { kind: "branch", status: "not-run", code: "PUSH_PREREQUISITE_FAILED", observedCommit: null },
+            { kind: "tag", destination: tagRef, status: "not-run", code: "PUSH_PREREQUISITE_FAILED", observedCommit: null },
+          ] },
+        ],
+      });
+      expect(rejected.publication?.repositories[0]?.refs[0]?.error).toMatch(/reject|fetch first|non.fast.forward/i);
+      expect(publicationGit(fixture.hostRemote, ["rev-parse", "refs/heads/main"])).toBe(competingCommit);
+      expect(publicationGit(fixture.docsRemote, ["rev-parse", "refs/heads/main"])).toBe(earlyDocsCommit);
       expect(publicationGit(fixture.docsRemote, ["tag", "--list"])).toBe("");
     });
   });
@@ -201,7 +254,8 @@ describe("unit_publish", () => {
       writeFile(docs, ".meta/config.local.yaml", "acceptance_command: " + JSON.stringify(command) + "\n");
 
       const pushed = publicData(await publicationClient(fixture.root).publish.push(), "host-only publication");
-      expect(pushed.publication).toMatchObject({ complete: true, repositories: [
+      expect(pushed.publication).toMatchObject({ complete: true,
+        codePrerequisite: { state: "verified", observedCommit: hostCommit, requiredCommits: [] }, repositories: [
         { name: "host", status: "pushed", dirty: true, refs: [{ expectedCommit: hostCommit, observedCommit: hostCommit }] },
         { name: "docs", status: "nothing", refs: [{ expectedCommit: docsBefore, observedCommit: docsBefore }] },
       ] });

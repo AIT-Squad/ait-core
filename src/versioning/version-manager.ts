@@ -50,6 +50,9 @@ import type { PendingOriginView } from "../api/types.js";
 import { readRepositories } from "../init/repository-config.js";
 import { runGitSync } from "../git/runner.js";
 import type { GitResult } from "../git/types.js";
+import type { PublicationRefs } from "./publish.js";
+
+export type { PublicationRefs } from "./publish.js";
 
 /** 版本索引统计（{total_chunks, by_action, by_state, tasks_summary}）的兼容别名。 */
 export type ChunkStateSummary = VersionIndexStats;
@@ -5902,9 +5905,6 @@ function gitObservation(cwd:string): Protocol.Result<{head:string;branchRef:stri
   const state=repositoryObservation(cwd);if(!state.ok)return state;
   return state.data.available&&state.data.head!==null?success({head:state.data.head,branchRef:state.data.branchRef}):failure("PROJECT_NOT_READY","version repository has no current commit",{file:cwd});
 }
-function hostRepositoryAvailable(project:Protocol.ProjectContext):Protocol.Result<boolean>{
-  const state=repositoryObservation(project.cwd);return state.ok?success(state.data.available):state;
-}
 async function migrationCandidates(project:Protocol.ProjectContext,hostCommit:string):Protocol.AsyncResult<MigrationArtifactCandidates>{
   const tracked=runGitSync(project.cwd,["ls-files","--stage","-z"]);
   if(tracked.error!==undefined||tracked.status!==0)return failure("GIT_FAILED","cannot read migration tracked source paths");
@@ -6660,13 +6660,6 @@ export async function readVersionHistory(input: {
   }
 }
 
-export interface PublicationRefs {
-  revision: Protocol.Sha256;
-  docsTags: string[];
-  bindings: { version: Protocol.VersionId; docsCommit: string; docsTag: string | null;
-    codeCommit: string | null; metadataPath: Protocol.ProjectPath; metadataSha256: Protocol.Sha256 }[];
-}
-
 function committedVersionMetadata(cwd: string, commit: string, version: string): Protocol.Result<{
   meta: VersionMeta; bytes: Uint8Array; metadataPath: string;
 }> {
@@ -6700,79 +6693,40 @@ function committedVersionMetadata(cwd: string, commit: string, version: string):
   return success({ meta: parsed.data, bytes, metadataPath: layout.data.docsPath });
 }
 
-/** Enumerate registered bindings from the exact Git objects that will be published. */
+/** Read the document tags registered by final confirmation filenames in docs HEAD. */
 export async function readPublicationRefs(input: { project: Protocol.ProjectContext }): Protocol.AsyncResult<PublicationRefs> {
   try {
     if (!plainBusinessData(input) || !exactJson(input, ["project"])) return failure("USAGE_ERROR", "publication references require only project");
     const project = finalSourceMust(validateProjectContext(input.project));
     const cwd = path.dirname(project.docsRoot);
-    const head = finalSourceMust(gitObservation(cwd)).head;
-    const host = finalSourceMust(hostRepositoryAvailable(project));
-    const tree = runGitSync(cwd, ["ls-tree", "-r", "-z", "--name-only", head, "--", ".meta/versions"]);
-    if (tree.error !== undefined || tree.status !== 0) return failure("GIT_FAILED", "cannot enumerate publication metadata from docs HEAD");
-    const versions: string[] = [];
-    for (const file of tree.stdout.split("\0").filter(Boolean)) {
-      const match = /^\.meta\/versions\/(v\d+\.\d+)\.yaml$/.exec(file);
-      if (match === null) return failure("SOURCE_INVALID", "publication contains an invalid version metadata path", { file });
-      versions.push(match[1]!);
+    const { head } = finalSourceMust(gitObservation(cwd));
+    const directory = FINAL_ROOT.slice("project-docs/".length);
+    const tree = runGitSync(cwd, ["ls-tree", "-r", "-z", head, "--", directory]);
+    if (tree.error !== undefined || tree.status !== 0) return failure("GIT_FAILED", "cannot enumerate publication registrations from docs HEAD");
+
+    const prefix = directory + "/";
+    const docsTags: string[] = [];
+    for (const entry of tree.stdout.split("\0")) {
+      const match = /^(?:100644|100755) blob [0-9a-f]+\t(.+)$/s.exec(entry);
+      const file = match?.[1];
+      if (file === undefined || !file.startsWith(prefix) || !file.endsWith(".json")) continue;
+      const name = file.slice(prefix.length, -".json".length);
+      if (VERSION_ID_PATTERN.test(name)) docsTags.push(name);
     }
-    versions.sort(compareVersionIds);
-    const bindings: PublicationRefs["bindings"] = [];
-    const docsTags = new Set<string>();
-    const append = (version: string, commit: string, tag: string | null, expected?: VersionMeta): Protocol.Result<VersionMeta> => {
-      const saved = committedVersionMetadata(cwd, commit, version); if (!saved.ok) return saved;
-      const meta = saved.data.meta;
-      const codeCommit = meta.code_result ?? (meta.lifecycle === undefined ? meta.code_base : null);
-      if (meta.lifecycle !== undefined && (isMerged(meta) && meta.revert_anchor?.docs_ref !== version ||
-          meta.revert_anchor !== null && (meta.revert_anchor.docs_ref !== version || meta.revert_anchor.code_result !== meta.code_result) || expected !== undefined &&
-            (expected.revert_anchor?.docs_ref !== version || expected.code_result !== meta.code_result))) {
-        return failure("SOURCE_INVALID", "publication metadata has an inconsistent short tag or code binding", { file: saved.data.metadataPath });
-      }
-      if (codeCommit === null) {
-        if (host) return failure("SOURCE_INVALID", "publication metadata has no code binding for its Git host", { file: saved.data.metadataPath });
-      } else {
-        if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(codeCommit) || !host) return failure("SOURCE_INVALID", "publication code binding is invalid or its host is unavailable");
-        const object = runGitSync(project.cwd, ["cat-file", "-e", codeCommit + "^{commit}"]);
-        if (object.error !== undefined) return failure("GIT_FAILED", "cannot inspect publication code object");
-        if (object.status !== 0) return failure("SOURCE_MISSING", "registered publication code object is unavailable");
-      }
-      if (expected !== undefined && (expected.code_result ?? expected.code_base) !== codeCommit) return failure("SOURCE_INVALID", "registered tag metadata has another code binding");
-      bindings.push({ version, docsCommit: commit, docsTag: tag, codeCommit,
-        metadataPath: saved.data.metadataPath, metadataSha256: sha256Bytes(saved.data.bytes) });
-      return success(meta);
-    };
-    for (const version of versions) {
-      const meta = finalSourceMust(append(version, head, null));
-      if (!isMerged(meta)) continue;
-      const anchor = meta.revert_anchor?.docs_ref;
-      if (anchor !== undefined && anchor !== "") {
-        const tag = anchor.startsWith("refs/tags/") ? anchor : "refs/tags/" + anchor;
-        if (!new RegExp("^refs/tags/(?:ait/)?" + version.replace(".", "\\.") + "$").test(tag) ||
-            meta.lifecycle !== undefined && tag !== "refs/tags/" + version) return failure("SOURCE_INVALID", "registered docs tag does not match its version");
-        const resolved = runGitSync(cwd, ["rev-parse", "--verify", tag + "^{commit}"]);
-        if (resolved.error !== undefined) return failure("GIT_FAILED", "cannot inspect registered publication tag");
-        if (resolved.status !== 0) return failure("SOURCE_MISSING", "registered publication tag is missing: " + tag);
-        const commit = resolved.stdout.trim();
-        if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit)) return failure("SOURCE_INVALID", "publication tag did not resolve to an exact commit");
-        const name = tag.slice("refs/tags/".length);
-        finalSourceMust(append(version, commit, name, meta));
-        if (meta.lifecycle !== undefined) {
-          const direct = runGitSync(cwd, ["rev-parse", "--verify", tag]);
-          if (direct.error !== undefined) return failure("GIT_FAILED", "cannot inspect original short tag object");
-          if (direct.status !== 0 || direct.stdout.trim() !== commit) return failure("SOURCE_INVALID", "version short tag is not the exact document commit");
-          docsTags.add(name);
-        }
-      } else if (meta.docs_commit !== null) {
-        if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(meta.docs_commit)) return failure("SOURCE_INVALID", "legacy docs commit is invalid");
-        const legacy = finalSourceMust(committedVersionMetadata(cwd, meta.docs_commit, version));
-        if ((legacy.meta.code_result ?? legacy.meta.code_base) !== (meta.code_result ?? meta.code_base)) {
-          return failure("SOURCE_INVALID", "legacy registered docs commit has another code binding");
-        }
-      } else return failure("SOURCE_MISSING", "merged publication version has no registered docs anchor");
+    docsTags.sort(compareStr);
+
+    for (const name of docsTags) {
+      const tag = "refs/tags/" + name;
+      const resolved = runGitSync(cwd, ["rev-parse", "--verify", tag + "^{commit}"]);
+      if (resolved.error !== undefined) return failure("GIT_FAILED", "cannot inspect registered publication tag");
+      if (resolved.status !== 0) return failure("SOURCE_MISSING", "registered publication tag is missing: " + tag);
+      const commit = resolved.stdout.trim();
+      if (!GIT_COMMIT_PATTERN.test(commit)) return failure("SOURCE_INVALID", "publication tag did not resolve to an exact commit");
+      const direct = runGitSync(cwd, ["rev-parse", "--verify", tag]);
+      if (direct.error !== undefined) return failure("GIT_FAILED", "cannot inspect original short tag object");
+      if (direct.status !== 0 || direct.stdout.trim() !== commit) return failure("SOURCE_INVALID", "version short tag is not the exact document commit");
     }
-    bindings.sort((a, b) => compareVersionIds(a.version, b.version) || compareStr(a.docsTag ?? "", b.docsTag ?? "") || compareStr(a.docsCommit, b.docsCommit));
-    const tags = [...docsTags].sort(compareStr);
-      return success({ revision: lifecycleDomainHash("ait-publication-refs/1", { head, docsTags: tags, bindings }), docsTags: tags, bindings });
+    return success({ revision: lifecycleDomainHash("ait-publication-refs/1", { head, docsTags }), docsTags });
   } catch (error) { return finalSourceError(error, "cannot read publication references"); }
 }
 

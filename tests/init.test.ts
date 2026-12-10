@@ -1882,10 +1882,24 @@ describe("publication outcomes", () => {
     });
   });
 
-  it("publishes only docs when the actual host is non-Git and there are no registered code bindings", { timeout: 180_000 }, async () => {
+  it("reports an unconfigured remote without changing either local repository", { timeout: 120_000 }, async () => {
+    const fixture = await createLocalPublicationProject();
+    const docs = path.dirname(fixture.project.docsRoot);
+    const before = snapshotTree(fixture.root);
+    const client = projectClient(fixture.root);
+    const missingRemote = { ok: false, code: "REMOTE_NOT_CONFIGURED", error: expect.stringMatching(/no configured remote/i) };
+    expect(await client.publish.push({ dryRun: true })).toMatchObject(missingRemote);
+    expect(await client.publish.push()).toMatchObject(missingRemote);
+    expect(snapshotTree(fixture.root)).toEqual(before);
+    expect(git(fixture.root, ["remote"])).toBe("");
+    expect(git(docs, ["remote"])).toBe("");
+  });
+
+  it("publishes only docs when the project has no host repository or shared host configuration", { timeout: 180_000 }, async () => {
     await withNewPublication(async (fixture) => {
       const docs = path.dirname(fixture.project.docsRoot); writeFile(docs, "release-note.txt", "actual docs-only change\n"); const expected = commitAll(docs, "docs-only publication");
-      const refs = data(await readPublicationRefs({ project: fixture.project }), "actual no-code binding refs"); expect(refs.bindings).toEqual([]);
+      const refs = data(await readPublicationRefs({ project: fixture.project }), "unregistered document history");
+      expect(refs.docsTags).toEqual([]);
       const plan = data(await planPublication({ project: fixture.project, refs }), "actual docs-only plan");
       const result = data(await publishProject({ plan, expectedFingerprint: plan.fingerprint }), "actual docs-only publication");
       expect(result).toMatchObject({ complete: true, codePrerequisite: { state: "not-applicable" }, repositories: [{ name: "host", status: "not-applicable" }, { name: "docs", status: "pushed" }] });
@@ -1942,13 +1956,28 @@ describe("custom branches and restored version", () => {
     }, { hostBranch: "code-main", docsBranch: "docs-main" });
   });
 
-  it("publishes real C/D bindings in order, retries the short tag, and continues the merged version in another local checkout", { timeout: 1_200_000 }, async () => {
+  it("publishes mixed version history in order, retries the registered tag, and continues the merged version in another local checkout", { timeout: 1_200_000 }, async () => {
     await withNewPublication(async (fixture) => {
       const hostRemote = fixture.hostRemote;
       if (hostRemote === null) throw new Error("Bound publication requires the host remote");
       const docs = path.dirname(fixture.project.docsRoot);
       const managed = await buildManagedPublication(fixture);
       const client = managed.client;
+
+      // Import a historical document-only version record into this same Git history.
+      const legacyVersion = "v0.1";
+      const legacyTag = "ait/" + legacyVersion;
+      const legacyMetadataPath = ".meta/versions/" + legacyVersion + ".yaml";
+      const legacyMetadata = {
+        version: legacyVersion, phase: "merged", created_at: "2026-01-01T00:00:00.000Z",
+        merged_at: "2026-01-01T00:00:00.000Z", revert_anchor: { docs_ref: "refs/tags/" + legacyTag },
+      };
+      writeFile(docs, legacyMetadataPath, JSON.stringify(legacyMetadata) + "\n");
+      git(docs, ["add", "--", legacyMetadataPath]);
+      git(docs, ["commit", "--quiet", "-m", "import historical document-only version metadata", "--", legacyMetadataPath]);
+      const legacyDocsCommit = git(docs, ["rev-parse", "HEAD"]);
+      git(docs, ["tag", legacyTag, legacyDocsCommit]);
+
       const expectedArtifacts = new Map<string, Buffer>();
       for (const { id, file, kind } of managed.owners) {
         const delivery = publicData(await client.delivery.prepare({ ownerChunkId: id, version: managed.version, output: "memory" }),
@@ -1998,6 +2027,7 @@ describe("custom branches and restored version", () => {
       const accepted = publicData(await client.acceptance.run(), "five independent publication runs");
       expect(accepted).toMatchObject({ ran: true, passed: true, exitCode: 0, layered: { complete: true, uncovered_runs: [] } });
       if (accepted.layered === undefined) throw new Error("Actual run evidence missing");
+
       const confirmed = publicData(await client.version.confirm({ version: managed.version }), "final bound confirmation");
       expect(confirmed).toMatchObject({ version: managed.version, passed: true, acceptance: { ran: true, passed: true, exitCode: 0,
         layered: { complete: true, uncovered_runs: [] } } });
@@ -2039,14 +2069,13 @@ describe("custom branches and restored version", () => {
         revert_anchor: { docs_ref: managed.version, code_result: codeCommit },
       });
       checkDocs();
-      const refs = data(await readPublicationRefs({ project: fixture.project }), "committed C D and metadata tags");
-      expect(refs.docsTags).toEqual([managed.version]);
-      expect(refs.bindings.length).toBeGreaterThanOrEqual(2);
-      for (const binding of refs.bindings) {
-        expect(binding.codeCommit).toBe(codeCommit);
-        expect(binding.docsCommit).toBe(docsCommit);
-        expect(sha256(gitBuffer(docs, ["show", binding.docsCommit + ":" + binding.metadataPath]))).toBe(binding.metadataSha256);
-      }
+      expect(publicData(await client.version.list(), "mixed merged version history").versions).toMatchObject([
+        { version: legacyVersion, phase: "merged", merged: true },
+        { version: managed.version, phase: "merged", merged: true },
+      ]);
+      expect(JSON.parse(git(docs, ["show", docsCommit + ":" + legacyMetadataPath]))).toEqual(legacyMetadata);
+      const refs = data(await readPublicationRefs({ project: fixture.project }), "registered document tag from mixed history");
+      expect(refs).toEqual({ revision: expect.stringMatching(/^[0-9a-f]{64}$/u), docsTags: [managed.version] });
       const semantic = data(await readMutationSnapshot({ project: fixture.project, version: { kind: "baseline" } }), "merged bound graph").semantic;
       expect(semantic.graphSchema).toBe("ait-specgraph/2");
       expect(semantic.chunks).toHaveLength(10);
@@ -2060,29 +2089,73 @@ describe("custom branches and restored version", () => {
       git(unreachable.root, ["add", "--", "orphan.txt"]);
       git(unreachable.root, ["commit", "--quiet", "-m", "unrelated publication branch"]);
       git(unreachable.root, ["branch", "--set-upstream-to=origin/main", "publication-orphan"]);
-      const unreachRefs = data(await readPublicationRefs({ project: unreachable.project }), "locally available bound C in unrelated branch");
-      const rejected = await planPublication({ project: unreachable.project, refs: unreachRefs });
-      expect(rejected).toMatchObject({ ok: false, code: "PUSH_CODE_BINDING_UNAVAILABLE", details: { effect: "none" } });
-      expect(git(hostRemote, ["rev-parse", "refs/heads/main"])).not.toBe(codeCommit);
-      expect(git(fixture.docsRemote, ["tag", "--list"])).toBe("");
-
+      const orphanCommit = git(unreachable.root, ["rev-parse", "HEAD"]);
+      git(unreachable.root, ["remote", "set-url", "--push", "origin", hostRemote]);
+      git(unreachable.docs, ["remote", "set-url", "--push", "origin", fixture.docsRemote]);
+      const orphanClient = projectClient(unreachable.root);
       const docsBeforePush = git(fixture.docsRemote, ["rev-parse", "refs/heads/main"]);
       const hostBeforePush = git(hostRemote, ["rev-parse", "refs/heads/main"]);
+      const orphanPreview = publicData(await orphanClient.publish.push({ dryRun: true }), "preview unrelated host branch");
+      expect(orphanPreview.publication).toMatchObject({ dryRun: true, complete: false,
+        codePrerequisite: { state: "unverified", observedCommit: null, requiredCommits: [] },
+        repositories: [
+          { name: "host", status: "not-run", refs: [{ source: "refs/heads/publication-orphan",
+            destination: "refs/heads/main", expectedCommit: orphanCommit }] },
+          { name: "docs", status: "not-run" },
+        ],
+      });
+      const rejected = publicData(await orphanClient.publish.push(), "Git rejects the unrelated host history");
+      expect(rejected.publication).toMatchObject({ dryRun: false, complete: false,
+        codePrerequisite: { state: "failed", code: "PUSH_PREREQUISITE_FAILED", observedCommit: null, requiredCommits: [] },
+        repositories: [
+          { name: "host", status: "failed", refs: [{ kind: "branch", status: "failed", code: "GIT_FAILED",
+            expectedCommit: orphanCommit, observedCommit: null, error: expect.stringMatching(/reject|fetch first|non.fast.forward/i) }] },
+          { name: "docs", status: "not-run", refs: [
+            { kind: "branch", status: "not-run", expectedCommit: docsCommit, observedCommit: null },
+            { kind: "tag", status: "not-run", expectedCommit: docsCommit, observedCommit: null },
+          ] },
+        ],
+      });
+      expect(git(hostRemote, ["rev-parse", "refs/heads/main"])).toBe(hostBeforePush);
+      expect(git(fixture.docsRemote, ["rev-parse", "refs/heads/main"])).toBe(docsBeforePush);
+      expect(git(fixture.docsRemote, ["tag", "--list"])).toBe("");
+
       git(unreachable.docs, ["tag", "--delete", managed.version]);
-      const missingTag = await projectClient(unreachable.root).publish.push();
+      const missingTag = await orphanClient.publish.push();
       expect(missingTag).toMatchObject({ ok: false, code: "SOURCE_MISSING",
         error: expect.stringContaining("refs/tags/" + managed.version) });
       git(unreachable.docs, ["tag", managed.version, docsCommit]);
       const unavailableGit = path.join(unreachable.root, "unavailable-host-git");
       fs.renameSync(path.join(unreachable.root, ".git"), unavailableGit);
-      const missingHost = await projectClient(unreachable.root).publish.push();
-      expect(missingHost).toMatchObject({ ok: false, code: "SOURCE_INVALID", error: expect.stringMatching(/host is unavailable/i) });
+      const missingHost = await orphanClient.publish.push();
+      expect(missingHost).toMatchObject({ ok: false, code: "PROJECT_NOT_READY",
+        error: expect.stringMatching(/configured publication host repository is missing/i) });
       expect(git(fixture.docsRemote, ["rev-parse", "refs/heads/main"])).toBe(docsBeforePush);
       expect(git(fixture.docsRemote, ["tag", "--list"])).toBe("");
 
       // This local fixture endpoint produces a real transport failure without a per-ref response.
       const missingPushEndpoint = path.join(fixture.home, "unavailable-push.git");
       git(fixture.root, ["remote", "set-url", "--push", "origin", missingPushEndpoint]);
+      const beforePreview = snapshotTree(fixture.root);
+      const dryRun = publicData(await client.publish.push({ dryRun: true }), "read-only preview of the mixed merged history");
+      expect(dryRun.host.detail).toContain(codeCommit);
+      expect(dryRun.docs.detail).toContain(docsCommit);
+      expect(dryRun.docs.detail).toContain("uncommitted changes");
+      expect(dryRun.publication).toMatchObject({ dryRun: true, complete: false,
+        codePrerequisite: { state: "unverified", observedCommit: null, requiredCommits: [] },
+        repositories: [
+          { name: "host", status: "not-run", refs: [{ kind: "branch", status: "not-run", expectedCommit: codeCommit }] },
+          { name: "docs", status: "not-run", dirty: true, refs: [
+            { kind: "branch", status: "not-run", expectedCommit: docsCommit },
+            { kind: "tag", destination: "refs/tags/" + managed.version, status: "not-run", expectedCommit: docsCommit },
+          ] },
+        ],
+      });
+      expect(snapshotTree(fixture.root)).toEqual(beforePreview);
+      expect(git(hostRemote, ["rev-parse", "refs/heads/main"])).toBe(hostBeforePush);
+      expect(git(fixture.docsRemote, ["rev-parse", "refs/heads/main"])).toBe(docsBeforePush);
+      expect(git(fixture.docsRemote, ["tag", "--list"])).toBe("");
+
       const unknown = publicData(await client.publish.push(), "host transport failure without a ref response");
       expect(unknown).toMatchObject({ host: { status: "failed" }, docs: { status: "failed" }, publication: {
         complete: false, codePrerequisite: { state: "failed", observedCommit: null }, repositories: [
@@ -2131,14 +2204,19 @@ describe("custom branches and restored version", () => {
       const tagPlan = data(await planPublication({ project: fixture.project, refs: tagRefs }), "tag-only plan");
       expect(tagPlan.repositories.every((repository) => repository.commits.length === 0)).toBe(true);
       const completed = publicData(await client.publish.push(), "publish the missing short tag");
-      expect(completed.publication).toMatchObject({ complete: true, codePrerequisite: { state: "verified", observedCommit: codeCommit }, repositories: [
+      expect(completed.publication).toMatchObject({ complete: true,
+        codePrerequisite: { state: "verified", observedCommit: codeCommit, requiredCommits: [] }, repositories: [
         { name: "host", status: "nothing", refs: [{ status: "nothing" }] },
         { name: "docs", status: "pushed", refs: [{ kind: "branch", status: "nothing" },
           { kind: "tag", status: "pushed", expectedCommit: docsCommit, observedCommit: docsCommit }] },
       ] });
       expect(git(fixture.docsRemote, ["tag", "--list"])).toBe(managed.version);
       expect(git(fixture.docsRemote, ["rev-parse", "refs/tags/" + managed.version])).toBe(docsCommit);
-      expect(publicData(await client.publish.push(), "repeat completed publication").publication?.repositories.every((repository) => repository.status === "nothing")).toBe(true);
+      const repeated = publicData(await client.publish.push(), "repeat completed publication");
+      expect(repeated.publication).toMatchObject({ complete: true, repositories: [
+        { name: "host", status: "nothing", refs: [{ kind: "branch", status: "nothing" }] },
+        { name: "docs", status: "nothing", refs: [{ kind: "branch", status: "nothing" }, { kind: "tag", status: "nothing" }] },
+      ] });
       expect(git(fixture.root, ["rev-parse", "HEAD"])).toBe(codeCommit);
       expect(git(docs, ["rev-parse", "HEAD"])).toBe(docsCommit);
       checkHost();

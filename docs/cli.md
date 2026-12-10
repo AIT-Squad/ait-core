@@ -1598,18 +1598,23 @@ ait acceptance show
 ait push [--dry-run] [--git-username <account>]
 ~~~
 
+`version confirm` 建立版本与宿主代码提交的绑定。`version merge` 核对绑定，提交文档仓并创建对应的短标签。
+
+实际发布先将宿主仓当前代码分支推送到已配置的上游。只有宿主分支推送成功或远端已同步，才将文档仓当前分支推送到其已配置的上游，并发布已登记的版本标签。宿主分支推送失败时，文档仓不执行。宿主目录确非 Git 仓库时，仅发布文档并报告宿主仓不适用。预览和实际推送都沿用确认及合入结果，不重新检查版本元数据中的绑定或代码提交可达性。
+
 | 参数 | 必填/默认/语义 |
 | --- | --- |
-| `--dry-run` | 缺省false；只本地预览，不认证远端、不保证可推送。 |
+| `--dry-run` | 缺省 `false`。仅根据本地引用预览各仓的待推内容，不联系远端、不认证、不推送。`publication.complete` 为 `false`。 |
 | `--git-username <account>` | 可省略，仅HTTP账户提示。 |
 
 | 结果与执行 | 规约 |
 | --- | --- |
 | Node映射 | `core.publish.push` |
 | 成功data | {host:{status,detail},docs:{status,detail},publication?:{planId,complete,dryRun,codePrerequisite,repositories:[{name,status,commit,code,error,dirty,refs:[{kind,source,destination,status,expectedCommit,observedCommit,code,error}]}]}}。 |
+| `publication.codePrerequisite` | 反映宿主分支的推送结果。`requiredCommits` 固定为 `[]`。推送成功或远端已同步时，`observedCommit` 是远端宿主分支的提交。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
-| 副作用/错误/重试 | host先docs后，按原已记录短标签发布；逐ref partial/unknown/not-run不可丢，失败不回滚成功远端、不force、不扫v*。 通用输入错误为 `USAGE_ERROR`；来源损坏保留实际 code 和定位；失败先核对公开业务状态与 details，再决定后续调用。 |
+| 副作用/错误/重试 | 逐仓、逐引用报告实际结果，包括仓库的 `partial` 和引用的 `unknown`、`not-run`。部分失败时保留已完成的远端推送。命令不强推，也不扫描任意 `v*` 标签。通用输入错误为 `USAGE_ERROR`；来源损坏保留实际 code 和定位；失败先核对公开业务状态与 details，再决定后续调用。 |
 
 ## 仓库布局与 Git 认证
 
