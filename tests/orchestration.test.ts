@@ -3362,15 +3362,22 @@ describe("module_generation_orchestration_tests | explicit graph conversion", ()
     const fsdRoot = original.find(({ file, role }) => file === scopes.fsd.file && role === "root")!;
     const internalClause = original.find(({ id }) => id === scopes.impl.parent)!.content;
     const moduleContract = "export function doubleValue(value: number): number;";
+    const selectedClause = ["#### `doubleValue`", "共同说明第一行 雪 🧪  ",
+      "共同说明第二行保留组合字符 e\u0301  ", moduleContract, "Returns twice the input. Throws TypeError for non-numeric input.", "", ""].join("\n");
+    const siblingClause = "#### `internalValue`\nexport function internalValue(value: number): number;\nInternal calculation.";
     const moduleCriterion = "2. WHEN 调用公开接口 doubleValue(21) THEN 模块 SHALL 返回 42。";
     const fsd = birth("fsd", scopes.fsd.file, original.filter(({ file }) => file === scopes.fsd.file));
     fsd.graph.add = [{ src: scopes.fsd.parent, dst: fsdRoot.id, rel: "derives" }];
     for (const decision of fsd.decisions) {
       if (decision.action !== "add") continue;
-      if (decision.id === fsdRoot.id) decision.content = decision.content.trimEnd() + "\n" + moduleContract + "\n";
+      if (decision.id === scopes.impl.parent) {
+        decision.content = decision.content.trimEnd() + "\n" + selectedClause + siblingClause + "\n";
+      }
       if (decision.id === moduleTest) decision.content = decision.content.replace("### 对外接口",
         moduleCriterion + "\n\n```yaml\ntarget_file: " + JSON.stringify(tests.target) + "\n```\n\n### 对外接口");
     }
+    fsd.graph.interfaceExports.set = [{ boundary: scopes.impl.parent, symbol: "doubleValue",
+      definition: scopes.impl.parent, implementation: scopes.impl.parent, projectPublic: true }];
     fsd.graph.artifactBindings.set = [{ owner: moduleTest, target: tests.target }];
     const moduleCoverage: Specs.TestCoverage = { test: moduleTest, kind: "module", subjects: [scopes.impl.parent],
       childTests: [], unitTargets: [], testTdds: [], requiredRuns: [{ id: "conversion_module", scenario: null }] };
@@ -3454,14 +3461,55 @@ describe("module_generation_orchestration_tests | explicit graph conversion", ()
     const result = e3Data(await completeGeneration({ project, generationToken: prepared.delivery.token, changedFiles: [implementation.target] }), "record true converted artifact bytes");
     expect(result).toMatchObject({ mode: "result", receipt: { owner: implementation.id, ownerFile: implFile,
       target: implementation.target, artifactSha256: sha256(revised), active: true } });
-    const convertedModule = e3Data(await prepareGeneration({ project, version, owner: moduleTest }), "prepare the independent converted module TEST");
+    const contractChunk = converted.chunks.find(({ id }) => id === scopes.impl.parent)!;
+    const contractDocument = converted.documents.find(({ file }) => file === scopes.fsd.file)!;
+    const documentBytes = fs.readFileSync(path.join(docsRepository, "versions", version, contractDocument.file));
+    const chunkRange = contractDocument.chunks.find(({ id }) => id === contractChunk.id)!;
+    const chunkBytes = documentBytes.subarray(chunkRange.startByte, chunkRange.endByte);
+    const start = chunkBytes.indexOf(Buffer.from("#### `doubleValue`\n"));
+    const end = chunkBytes.indexOf(Buffer.from("#### `internalValue`\n"));
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const expectedContract = chunkBytes.subarray(start, end);
+    expect(expectedContract).toEqual(Buffer.from(selectedClause));
+
+    const artifact = e3Data(await inspectArtifact({ project, target: tests.target }), "read the original converted module TEST");
+    const contextRequest = { snapshot: converted, owner: moduleTest, artifact, prdChanges: [] };
+    const completeContext = e3Data(buildGenerationContext(contextRequest), "assemble the confirmed public module TEST sources");
+    const incomplete = structuredClone(completeContext);
+    const clause = incomplete.items.find(({ source, projection }) => source.chunk === contractChunk.id && projection === "public-interface");
+    if (clause === undefined) throw new Error("Expected the actual provider clause in generation context");
+    expect(clause.content).toBe(selectedClause);
+    expect(clause.ranges).toHaveLength(1);
+    const [clauseStart, clauseEnd] = clause.ranges![0]!;
+    expect(clauseEnd - clauseStart).toBe(expectedContract.length);
+    const partialClause = selectedClause.slice(0, selectedClause.indexOf(moduleContract));
+    clause.content = partialClause;
+    clause.ranges = [[clauseStart, clauseStart + Buffer.byteLength(partialClause)]];
+    incomplete.content = incomplete.content.replace(selectedClause, partialClause);
+    incomplete.bytes = Buffer.byteLength(incomplete.content);
+    incomplete.sha256 = sha256(incomplete.content);
+    const beforePartial = e3Image(workspace);
+    expect(await planDelivery({ context: incomplete, snapshot: converted, prdChanges: [] })).toMatchObject({
+      ok: false, code: "STALE_INPUT", details: { effect: "none", issues: [expect.objectContaining({ file: scopes.fsd.file })] },
+    });
+    expect(e3Image(workspace)).toEqual(beforePartial);
+
+    const convertedModule = e3Data(await prepareGeneration({ project, version, owner: moduleTest, contentMode: "model" }),
+      "prepare the independent converted module TEST");
     if (convertedModule.mode !== "prepare" || convertedModule.delivery.output !== "memory") throw new Error("Expected the converted module TEST delivery");
     expect(convertedModule.delivery.record).toMatchObject({ owner: moduleTest, ownerFile: scopes.fsd.file, target: tests.target });
-    expect(convertedModule.delivery.content).toContain(moduleContract);
-    expect(convertedModule.delivery.content).toContain(moduleCriterion);
-    expect(convertedModule.delivery.content).not.toContain(internalClause);
-    expect(convertedModule.delivery.content).not.toContain(converted.documents.find(({ file }) => file === implFile)!.content);
-    expect(convertedModule.delivery.content).not.toMatch(/"file":"prd\//);
+    const model = convertedModule.delivery.content;
+    const modelBytes = Buffer.from(model.text);
+    const contractSources = model.sources.filter(({ id, view }) => view === "current"
+      && id === `${contractChunk.id} (${contractDocument.file}, public-interface)`);
+    expect(contractSources).toHaveLength(1);
+    expect(Buffer.concat(contractSources[0]!.ranges.map(([from, to]) => modelBytes.subarray(from, to)))).toEqual(expectedContract);
+    expect(model.text).toContain(moduleCriterion);
+    expect(model.text).not.toContain(siblingClause);
+    expect(model.text).not.toContain(internalClause);
+    expect(model.text).not.toContain(converted.documents.find(({ file }) => file === implFile)!.content);
+    expect(model.text).not.toMatch(/"file":"prd\//);
     const convertedUnit = e3Data(await prepareGeneration({ project, version, owner: implTest }), "prepare the converted file unit TEST");
     if (convertedUnit.mode !== "prepare" || convertedUnit.delivery.output !== "memory") throw new Error("Expected the converted unit TEST delivery");
     expect(convertedUnit.delivery.record).toMatchObject({ owner: implTest, ownerFile: implFile, target: unitTarget });
@@ -3485,6 +3533,16 @@ describe("module_generation_orchestration_tests | explicit graph conversion", ()
       expect(result).toMatchObject({ mode: "result", receipt: { owner: delivery.record.owner,
         target, artifactSha256: sha256(content), active: true } });
     }
+    const signed = e3Data(await readGenerationRecords({ project, version: converted.version, mode: "historical" }),
+      "read the actual converted module delivery and receipt");
+    const signedModule = signed.receipts.find(({ owner }) => owner === moduleTest);
+    expect(signedModule).toMatchObject({ owner: moduleTest, ownerFile: scopes.fsd.file,
+      target: tests.target, artifactSha256: sha256(assertModule), active: true });
+    const proof = (id: string) => signed.ledger.records.find(record => record.id === id)?.manifest.sources
+      .filter(({ kind, id, view, projection }) => kind === "chunk" && id === contractChunk.id && view === "current" && projection === "public-interface");
+    const deliveryProof = proof(convertedModule.delivery.record.id);
+    expect(deliveryProof).toHaveLength(1);
+    expect(proof(signedModule!.id)).toEqual(deliveryProof);
     const convertedPlan = e3Data(await configureAcceptance({ project, command: "Run the two converted TEST files", publicPlan: {
       protocol: "spec-evolution/1", version, runs: [
         { id: "conversion_unit", testChunkId: implTest, command: `"${process.execPath}" "${path.join(cwd, unitTarget)}"`, after: [], timeoutMs: 20_000 },
@@ -3506,5 +3564,26 @@ describe("module_generation_orchestration_tests | explicit graph conversion", ()
     const historical = e3Data(await readGenerationRecords({ project, version: { kind: "version", id: initialVersion }, mode: "historical" }), "read the immutable original graph receipt");
     expect(historical.receipts).toContainEqual(expect.objectContaining({ tdd: implFile, artifactSha256: sha256(program) }));
     expect(e3Image(workspace)).toEqual(beforeHistoricalRead);
+
+    expect(e3Data(await mergeVersion({ project, version, accepted: true, confirmationToken: confirmed.confirmationToken }),
+      "merge the signed contract and artifact source").merged).toBe(true);
+    const successor = "v1.2";
+    expect((await fixture.initializeRound(successor)).basedOn).toBe(version);
+    await fixture.apply("prd", scopes.prd, fixture.empty());
+    await fixture.confirmDesign("prd");
+    await fixture.apply("fsd", scopes.fsd, fixture.empty());
+    await fixture.confirmDesign("fsd");
+    await fixture.apply("tdd", scopes.impl, fixture.empty());
+    await fixture.confirmDesign("tdd");
+    const reused = e3Data(await readGenerationRecords({ project, version: { kind: "version", id: successor } }),
+      "read reuse of the signed module TEST in the successor");
+    expect(reused.check).toMatchObject({ passed: true, issues: [] });
+    expect(reused.reuses.filter(({ owner, active }) => owner === moduleTest && active)).toEqual([expect.objectContaining({
+      owner: moduleTest, ownerFile: scopes.fsd.file, target: tests.target, artifactSha256: sha256(assertModule),
+      source: expect.objectContaining({ version, owner: moduleTest, ownerFile: scopes.fsd.file, target: tests.target }),
+    })]);
+    expect(e3Data(await readVersionArtifacts({ project, version: successor }), "read successor originals").entries).toEqual([]);
+    expect(e3Data(await readGenerationRecords({ project, version: converted.version, mode: "historical" }),
+      "reread the actual receipt after successor reuse").ledger.records).toEqual(signed.ledger.records);
   }, 180_000);
 });

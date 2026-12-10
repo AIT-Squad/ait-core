@@ -874,7 +874,16 @@ describe("unit_layer_discussion", () => {
 
     expect(e2Data(await apply(first, { graph: emptyGraph(), decisions: [modify] }), "first sparse edit"))
       .toMatchObject({ changed: [target], retained: [] });
-    const middle = await v028Current(fixture), second = await review();
+    const middle = await v028Current(fixture);
+    const middlePrd = fs.readFileSync(prdPath, "utf8");
+    const beforeSecondDiscussion = treeSnapshot(fixture.root);
+    const pendingBeforeSecondDiscussion = await c21Impacts(fixture);
+    const second = await review();
+    expect(second.input).toMatchObject({ complete: true, request, revision: middle.semantic.revision });
+    expect(second.input.items.filter(({ view, projection }) => view === "current" && projection === "document")
+      .map(({ content }) => content)).toEqual([middlePrd]);
+    expect(treeSnapshot(fixture.root)).toEqual(beforeSecondDiscussion);
+    expect(await c21Impacts(fixture)).toEqual(pendingBeforeSecondDiscussion);
     e25ExpectDiscussionSource(second, "current", middle.semantic, target);
     expect(middle.history?.batches.at(-1)?.changes).toEqual({
       graph: emptyGraph(), decisions: [{ ...modify, placement: { file: E2_PRD_FILE, after: E2_PRD_ROOT } }],
@@ -1143,6 +1152,9 @@ describe("unit_layer_discussion", () => {
     expect(original.content).toContain(V048_CHILD_DEVIATION);
     const corrected = original.content.replace(V048_CHILD_DEVIATION, V048_PARENT_CLAUSE);
     const correction = v048Modify(child, original.id, corrected);
+    await expect(v048Apply(fixture, "fsd.decompose", { ...V048_CHILD_SCOPE, parentSplit: E2_FSD_TEST }, child, [correction]))
+      .rejects.toMatchObject({ code: "CONTEXT_TOKEN_STALE", message: "Submitted target differs from the bound discussion scope" });
+    expect(treeSnapshot(fixture.root)).toEqual(image);
     await expect(v048Apply(fixture, "fsd.decompose", V048_CHILD_SCOPE, child, [correction, {
       id: parent.id, action: "modify", before_hash: parent.source.sha256,
       content: parent.content.replace(V048_PARENT_CLAUSE, "重试时不保留第一次实际回执。"), reason: "尝试用子设计的令牌回写父契约",

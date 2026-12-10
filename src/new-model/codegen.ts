@@ -153,6 +153,8 @@ export interface Item {
   origins: Protocol.ChunkId[];
   reasons: string[];
   continuation?: SourcesItem["continuation"];
+  /** Half-open UTF-8 byte ranges in the original chunk or public-interface body. */
+  ranges?: [startByte: number, endByte: number][];
 }
 
 export interface InputBundle {
@@ -474,6 +476,10 @@ const ITEM_ROLE_ORDER: readonly ItemRole[] = [
   "test",
 ];
 
+function copySourceRanges(ranges: NonNullable<SourcesItem["ranges"]>): NonNullable<Item["ranges"]> {
+  return ranges.map(([start, end]) => [start, end]);
+}
+
 function contextItems(
   bundle: SourcesBundle,
   current: HistoricalSources,
@@ -503,6 +509,7 @@ function contextItems(
       origins: [...item.origins],
       reasons: uniqueSorted(item.roles.map((role) => sourceRoleReason(role, item))),
       ...(item.continuation === undefined ? {} : { continuation: { ...item.continuation } }),
+      ...(item.ranges === undefined ? {} : { ranges: copySourceRanges(item.ranges) }),
     };
   });
 }
@@ -1088,11 +1095,14 @@ function prepareDiscussion(
     ...(testArtifact === undefined ? {} : { testArtifact }),
     ...(sources.data.pendingOrigins === undefined ? {} : { pendingOrigins: sources.data.pendingOrigins }),
   };
-  const shared = {
+  const bundleWithDecisions = (selected: Specs.Decision[]): InputBundle => ({
     revision: input.current.revision,
     scope: input.scope,
     request: input.request,
-    items,
+    items: items.map((item) => item.ranges === undefined ? item : {
+      ...item,
+      ranges: copySourceRanges(item.ranges),
+    }),
     relations,
     requiredDecisions: required,
     beforeRelations,
@@ -1102,9 +1112,6 @@ function prepareDiscussion(
     ...(artifactSources.data.length === 0 ? {} : { artifactSources: artifactSources.data }),
     ...(testArtifact === undefined ? {} : { testArtifact }),
     ...(sources.data.pendingOrigins === undefined ? {} : { pendingOrigins: structuredClone(sources.data.pendingOrigins) }),
-  };
-  const bundleWithDecisions = (selected: Specs.Decision[]): InputBundle => ({
-    ...shared,
     fingerprint: contextFingerprint({ ...fingerprintInput, decisions: selected }),
     complete: true,
   });
@@ -1617,6 +1624,7 @@ function* sourceContentParts(bundle: SourcesBundle): Iterable<string> {
       origins: item.origins,
       roles: item.roles,
       continuation: item.continuation,
+      ranges: item.ranges,
       textBytes: Buffer.byteLength(item.text, "utf8"),
       textSha256: sha256Text(item.text),
     };
@@ -1704,6 +1712,8 @@ export function buildGenerationModelInput(input: GenerationContextInput): Protoc
         (item.roles.includes("target") ||
           (item.source.file === ownerFile && (item.projection === "document" || item.roles.includes("ancestor")))),
     });
+    // Keep original projection ranges in the metadata. buildModelInput maps
+    // the selected text separately into the assembled model body.
     const { text, ...metadata } = item;
     return {
       id: sourceId,

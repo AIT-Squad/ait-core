@@ -9,13 +9,14 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   createSourceResolver,
   materializeSources,
   resolveSources,
   selectDiscussionTargets,
+  type ModelInput,
 } from "../src/context/sources.js";
 
 import { parseSpecDocument } from "../src/doc-model/chunk-parser.js";
@@ -27,6 +28,7 @@ import {
   materializeSpecStorage,
   type Specs,
 } from "../src/doc-model/schemas.js";
+import * as storageIo from "../src/foundation/io.js";
 import { commitWriteSet, readBytes } from "../src/foundation/io.js";
 import { fingerprint } from "../src/foundation/hash.js";
 import {
@@ -37,7 +39,7 @@ import {
 } from "../src/new-model/codegen.js";
 import type * as Protocol from "../src/protocol/types.js";
 import { initializeProject } from "../src/init/init-manager.js";
-import { buildInterfaceReviewContext } from "../src/evidence/interface-review-context.js";
+import { buildInterfaceReviewContext, modelInterfaceReviewContext } from "../src/evidence/interface-review-context.js";
 import { applyLayerDecision, confirmLayer, reopenLayer, reviewLayer } from "../src/new-model/model-manager.js";
 import { openVersion, readLayerConfirmations } from "../src/versioning/version-manager.js";
 
@@ -1258,6 +1260,18 @@ function directContextFixture(options: { childCriteria?: string; parentResult?: 
 
 type ContextItem = Extract<ReturnType<typeof buildGenerationContext>, { ok: true }>["data"]["items"][number];
 
+function modelSourceBytes(model: ModelInput, index: number): Buffer {
+  const source = model.sources[index];
+  if (source === undefined) throw new Error(`Missing model source ${index + 1}`);
+  const bytes = Buffer.from(model.text, "utf8");
+  return Buffer.concat(source.ranges.map(([start, end]) => {
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThanOrEqual(start);
+    expect(end).toBeLessThanOrEqual(bytes.length);
+    return bytes.subarray(start, end);
+  }));
+}
+
 describe("module_context_context_tests | direct TEST graph generation and discussion", () => {
   it("reconstructs a module TEST delivery from persisted sources and the committed target", async () => {
     const workspace = createWorkspace();
@@ -1265,14 +1279,17 @@ describe("module_context_context_tests | direct TEST graph generation and discus
     const fixture = directContextFixture();
     const owner = DIRECT_MODULE_TEST;
     const moduleGroup = "module_context_context_tests";
+    const qualityGroup = "quality_context_tests";
     const unitGroup = "direct_consumer_unit_cases";
-    const groups = new Map([[owner, moduleGroup], [DIRECT_UNIT_TEST, unitGroup]]);
     const testCoverage = fixture.current.testCoverage.map((coverage): Specs.TestCoverage => {
-      const group = groups.get(coverage.test);
-      if (group === undefined) return coverage;
-      return { ...coverage, requiredRuns: coverage.requiredRuns.map((run) => ({
-        ...run, execution: { select: { group } },
-      })) };
+      if (coverage.test === owner) return { ...coverage, requiredRuns: [
+        { id: "leaf-module", scenario: owner, execution: { select: { group: moduleGroup } } },
+        { id: "leaf-quality", scenario: null, execution: { select: { group: qualityGroup } } },
+      ] };
+      if (coverage.test !== DIRECT_UNIT_TEST) return coverage;
+      return { ...coverage, requiredRuns: [
+        { id: "private-unit-run", scenario: null, execution: { select: { group: unitGroup } } },
+      ] };
     });
     const snapshot = reversionSnapshot({ ...fixture.current, project, testCoverage }, BASELINE);
     const { version } = snapshot;
@@ -1286,6 +1303,9 @@ describe("module_context_context_tests | direct TEST graph generation and discus
       '  it("reports the public leaf value", () => {',
       '    expect({ text: "leaf" }).toEqual({ text: "leaf" });',
       '  });',
+      '});',
+      `describe("${qualityGroup}", () => {`,
+      '  it("retains its own acceptance group Ω", () => { expect("leaf").toHaveLength(4); });',
       '});',
       '',
     ].join("\n"));
@@ -1304,14 +1324,33 @@ describe("module_context_context_tests | direct TEST graph generation and discus
     const artifact = { state: "loaded" as const, target, content: Buffer.from(targetFile.bytes).toString("utf8"),
       sha256: targetFile.sha256 };
 
-    const view = expectOk(await readMutationSnapshot({ project, version, scope: { ids: [], files: [] } }),
-      "read the persisted generation index");
-    expect(view.documents).toEqual([]);
     const request = { owner, target: fixture.leaf.document.file, prdChanges: [] };
-    const selection = expectOk(resolveSources({ mode: "generation-selection", view, ...request }),
-      "choose sources for the persisted module TEST");
-    const selected = expectOk(await readMutationSnapshot({ project, version, selection,
-      expectedMutationRevision: view.mutationRevision }), "read the selected sections from storage");
+    const reads = vi.spyOn(storageIo, "readBytes");
+    const documentsRoot = layoutFor(version).documentsRoot;
+    const { selected, specReads } = await (async () => {
+      try {
+        const view = expectOk(await readMutationSnapshot({ project, version, scope: { ids: [], files: [] } }),
+          "read the persisted generation index");
+        expect(view.documents).toEqual([]);
+        const selection = expectOk(resolveSources({ mode: "generation-selection", view, ...request }),
+          "choose sources for the persisted module TEST");
+        const selected = expectOk(await readMutationSnapshot({ project, version, selection,
+          expectedMutationRevision: view.mutationRevision }), "read the selected sections from storage");
+        const specReads = reads.mock.calls.map(([read]) => read).filter(({ path }) =>
+          path.startsWith(documentsRoot + "/"));
+        return { selected, specReads };
+      } finally {
+        reads.mockRestore();
+      }
+    })();
+    const ancestorPath = documentsRoot + "/" + fixture.middle.document.file;
+    const { startByte, endByte } = fixture.middle.document.chunks.find(({ id }) => id === DIRECT_MIDDLE_PARENT)!;
+    expect(specReads.filter(({ path }) => path === ancestorPath)).toEqual([
+      { scope, path: ancestorPath, range: { startByte, endByte } },
+    ]);
+    for (const unselected of [fixture.top, fixture.provider, fixture.implementation]) {
+      expect(specReads.some(({ path }) => path.endsWith("/" + unselected.document.file))).toBe(false);
+    }
     const resolver = expectOk(createSourceResolver({ selected }), "create a resolver from the stored sections");
     const selectedSources = expectOk(resolver.resolve({ profile: "generation", ...request }), "resolve stored source text");
     const input = { selected, selectedSources, owner, prdChanges: request.prdChanges, artifact };
@@ -1348,25 +1387,149 @@ describe("module_context_context_tests | direct TEST graph generation and discus
     expect(reconstructed).toEqual(deliveredBytes);
 
     const model = expectOk(buildGenerationModelInput(input), "deliver the module TEST to the model");
-    const executionSources = model.content.sources.filter(({ id }) => id === "Current TEST execution");
-    expect(executionSources).toEqual([expect.objectContaining({ view: "current", roles: ["test"] })]);
-    const modelBytes = Buffer.from(model.content.text, "utf8");
-    const [executionSource] = executionSources;
-    if (executionSource === undefined) throw new Error("The current TEST execution source is missing");
-    const execution = Buffer.concat(executionSource.ranges.map(([start, end]) => modelBytes.subarray(start, end)));
+    const executionIndex = model.content.sources.findIndex(({ id }) => id === "Current TEST execution");
+    expect(model.content.sources[executionIndex]).toMatchObject({ view: "current", roles: ["test"] });
+    const execution = modelSourceBytes(model.content, executionIndex);
     expect(JSON.parse(execution.toString("utf8"))).toEqual({
       owner,
       target_file: target,
       childTests: [],
       unitTargets: [DIRECT_UNIT_TEST, "[TDD]-direct_provider:TEST"],
-      selections: [{ select: { group: moduleGroup }, requiredRuns: [{ id: `${owner}_run`, scenario: owner }] }],
+      selections: [
+        { select: { group: moduleGroup }, requiredRuns: [{ id: "leaf-module", scenario: owner }] },
+        { select: { group: qualityGroup }, requiredRuns: [{ id: "leaf-quality", scenario: null }] },
+      ],
     });
-    expect(model.content.text).toContain(targetBytes.toString("utf8"));
+    const targetIndex = model.content.sources.findIndex(({ id }) => id === "Current target artifact: " + target);
+    expect(modelSourceBytes(model.content, targetIndex)).toEqual(targetBytes);
     expect(model.items.some(({ source }) => source.chunk === DIRECT_UNIT_TEST)).toBe(false);
     expect(model.content.text).not.toContain(fixture.unitPath);
     expect(model.content.text).not.toContain(unitCase);
     expect(model.content.text).not.toContain(unitGroup);
-    expect(model.content.text).not.toContain(`${DIRECT_UNIT_TEST}_run`);
+    expect(model.content.text).not.toContain("private-unit-run");
+  });
+
+  it("delivers shared ancestor constraints and only the contracts each file consumes", () => {
+    const fixture = directContextFixture();
+    const base = fixture.current;
+    const calls = `${DIRECT_MIDDLE}:queries`;
+    const types = `${DIRECT_MIDDLE}:results`;
+    const field = `${DIRECT_MIDDLE}:result_fields`;
+    const named = (name: string, declaration: string) => '#### `' + name + '`\n' + declaration + '\n\n';
+    const sharedAncestor = "Only accepted requests may reach either entry point. 请求规则。\n";
+    const sharedProvider = "All query results are immutable.  \n\n";
+    const callers = {
+      lookup: named("lookup", "export function lookup(id: string): LookupResult;"),
+      scan: named("scan", "export function scan(limit: number): ScanResult;"),
+      clear: named("clear", "export function clear(): void;"),
+    };
+    const resultTypes = {
+      lookup: named("LookupResult", "export type LookupResult = { readonly row: LookupRow } | null;"),
+      scan: named("ScanResult", "export type ScanResult = { readonly rows: ScanRow[]; readonly next?: string };"),
+    };
+    const fields = {
+      lookup: named("LookupRow", "export type LookupRow = { readonly id: string };"),
+      scan: named("ScanRow", "export type ScanRow = { readonly position: number };"),
+    };
+    const ancestor = {
+      lookup: named("lookupEntry", "export function lookupEntry(id: string): string;"),
+      scan: named("scanEntry", "export function scanEntry(limit: number): string[];"),
+    };
+    const middleFile = fixture.middle.document.file;
+    const middle = fixtureDocument(middleFile, base.version, "# Shared module\n\n", [
+      ...fixture.middle.chunks.map((chunk): FixtureChunkDefinition => ({
+        id: chunk.id, layer: chunk.layer, role: chunk.role, containingChunk: chunk.containingChunk,
+        raw: chunk.id === DIRECT_MIDDLE_PARENT
+          ? chunkRaw(chunk.id, "Shared entry points", sharedAncestor + "### 对外接口\n" + ancestor.lookup + ancestor.scan)
+          : chunk.content + "### 对外接口\n",
+      })),
+      ...([
+        [calls, sharedProvider + callers.lookup + callers.scan + callers.clear],
+        [types, resultTypes.lookup + resultTypes.scan],
+        [field, fields.lookup + fields.scan],
+      ] as const).map(([id, body]): FixtureChunkDefinition => ({
+        id, layer: "fsd", role: "responsibility", containingChunk: DIRECT_MIDDLE,
+        raw: chunkRaw(id, id, "### 对外接口\n" + body),
+      })),
+    ]);
+    const use = (consumer: string, boundaryConsumer: string, provider: string, symbols: string[]) => ({
+      consumer, provider, boundaryConsumer, boundaryProvider: provider, symbols,
+    });
+    const publication = (boundary: string, symbol: string, clause: string, implementation = boundary) => ({
+      boundary, symbol, definition: boundary, implementation, contractSha256: sha256(clause),
+    });
+    const snapshot = rehashSnapshot({ ...base,
+      chunks: base.chunks.filter(({ file }) => file !== middleFile).concat(middle.chunks),
+      documents: base.documents.map((document) => document.file === middleFile ? middle.document : document),
+      edges: base.edges.filter(({ src, dst }) => src !== DIRECT_WORK || dst !== DIRECT_PROVIDER).concat([
+        { src: DIRECT_MIDDLE_PARENT, dst: calls, rel: "depends_on" },
+        { src: calls, dst: types, rel: "depends_on" },
+        { src: types, dst: field, rel: "depends_on" },
+      ]),
+      interfaceExports: base.interfaceExports.filter(({ boundary }) => boundary !== DIRECT_MIDDLE_PARENT).concat([
+        publication(DIRECT_MIDDLE_PARENT, "lookupEntry", ancestor.lookup, DIRECT_WORK),
+        publication(DIRECT_MIDDLE_PARENT, "scanEntry", ancestor.scan, DIRECT_PROVIDER),
+        publication(calls, "lookup", callers.lookup),
+        publication(calls, "scan", callers.scan),
+        publication(calls, "clear", callers.clear),
+        publication(types, "LookupResult", resultTypes.lookup),
+        publication(types, "ScanResult", resultTypes.scan),
+        publication(field, "LookupRow", fields.lookup),
+        publication(field, "ScanRow", fields.scan),
+      ]),
+      dependencyUses: [
+        use(DIRECT_WORK, DIRECT_MIDDLE_PARENT, calls, ["lookup"]),
+        use(DIRECT_PROVIDER, DIRECT_MIDDLE_PARENT, calls, ["scan"]),
+        use(calls, calls, types, ["LookupResult", "ScanResult"]),
+        use(types, types, field, ["LookupRow", "ScanRow"]),
+      ],
+    });
+    const targets = [
+      { kind: "lookup", other: "scan", parent: DIRECT_WORK, owner: CONSUMER_TDD },
+      { kind: "scan", other: "lookup", parent: DIRECT_PROVIDER, owner: "[TDD]-direct_provider" },
+    ] as const;
+    for (const { kind, other, parent, owner } of targets) {
+      const { file } = snapshot.chunks.find(({ id }) => id === owner)!;
+      const { target } = snapshot.artifacts.find((binding) => binding.owner === owner)!;
+      const generation = expectOk(buildGenerationModelInput({ snapshot, owner, prdChanges: [],
+        artifact: { state: "absent", target },
+      }), `generate the ${kind} design`);
+      const discussion = expectOk(buildDiscussionInput({ before: snapshot, current: snapshot, prdChanges: [],
+        scope: { kind: "tdd", file, parent }, request: `Discuss the ${kind} design.`,
+      }), `discuss the ${kind} design`);
+      const targetSpec = snapshot.documents.find((document) => document.file === file)!;
+      const expected = [
+        [DIRECT_MIDDLE_PARENT, sharedAncestor], [DIRECT_MIDDLE_PARENT, ancestor[kind]],
+        [calls, sharedProvider], [calls, callers[kind]], [types, resultTypes[kind]], [field, fields[kind]],
+      ] as const;
+      const modelIndex = JSON.parse(modelSourceBytes(generation.content, 0).toString("utf8")) as {
+        items: { source: Protocol.Source; sourceNumber: number; roles: string[]; view: string }[];
+      };
+      for (const [chunk, text] of expected) {
+        const source = middle.chunks.find(({ id }) => id === chunk)!.source;
+        const originals = modelIndex.items.filter((item) => item.view === "current" && item.source.chunk === chunk);
+        const passages = originals.map(({ sourceNumber }) => modelSourceBytes(generation.content, sourceNumber - 1).toString("utf8"));
+        expect(passages.join("")).toContain(text);
+        expect(originals.every((item) => item.source.sha256 === source.sha256)).toBe(true);
+        expect(discussion.items).toContainEqual(expect.objectContaining({ view: "current", source, content: expect.stringContaining(text) }));
+      }
+      const document = modelIndex.items.find((item) => item.source.file === file && item.roles.includes("target"));
+      if (document === undefined) throw new Error(`Missing target document for ${owner}`);
+      expect(modelSourceBytes(generation.content, document.sourceNumber - 1).toString("utf8")).toBe(targetSpec.content);
+      const unused = [ancestor[other], callers[other], callers.clear, resultTypes[other], fields[other]];
+      const leaked = (texts: string[]) => unused.filter((clause) => texts.some((text) => text.includes(clause)));
+      expect.soft(leaked([generation.content.text]), `unconsumed contracts in ${kind} generation`).toEqual([]);
+      expect.soft(leaked(discussion.items.map(({ content }) => content)), `unconsumed contracts in ${kind} discussion`).toEqual([]);
+    }
+    const review = expectOk(buildInterfaceReviewContext({ snapshot, existing: [], targetChunks: [calls] }),
+      "review the complete provider contract");
+    expect(review.targets.map(({ target_chunk }) => target_chunk)).toEqual([calls]);
+    const model = modelInterfaceReviewContext(review);
+    const provider = model.sources.find(({ chunk_id, hash }) => chunk_id === calls &&
+      hash === sha256(sharedProvider + callers.lookup + callers.scan + callers.clear));
+    if (provider === undefined) throw new Error("Missing the complete reviewed provider contract");
+    expect(modelSourceBytes(model.model_input, provider.content_ref).toString("utf8"))
+      .toBe(sharedProvider + callers.lookup + callers.scan + callers.clear);
   });
 
   it("delivers each module's caller contract and existing TEST artifact through its own binding", () => {

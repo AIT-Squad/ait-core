@@ -1387,6 +1387,8 @@ describe("unit_codegen_prepare | pure discussion and generation contexts", () =>
     for (const [index, context] of contexts.entries()) {
       const text = index === 0 ? firstText : secondText;
       expect(context.content.startsWith(materialized.content)).toBe(true);
+      expect(context.content).not.toContain('"ranges":');
+      for (const item of context.items) expect(item).not.toHaveProperty("ranges");
       expect(context.content.endsWith(text)).toBe(true);
       expect(context.content).toMatch(/"state"\s*:\s*"loaded"/);
       expect(context.content).toContain(sha256(text));
@@ -2835,7 +2837,146 @@ function expectModelArtifact(content: GenerationModelInput, index: number, kind:
     sha256: artifact.state === "loaded" ? artifact.sha256 : null, bytes: bytes.length };
 }
 
+function directContextWithContractRanges() {
+  const fixture = directContextFixture();
+  const ancestorCommon = "共同约束：保持请求次序 📘  \r\n";
+  const providerCommon = "共同约束：保持输入标识 📮  \r\n";
+  const clause = (symbol: string, text: string) => [
+    "#### `" + symbol + "`",
+    "| 项目 | 规约 |",
+    "| --- | --- |",
+    "| 完整声明 | `export function " + symbol + "(): string;` |",
+    "| 行为 | " + text + " |",
+    "",
+  ].join("\r\n");
+  const otherAncestor = clause("previewResult", "仅供预览的独立契约。");
+  const otherProvider = clause("providePreview", "仅供预览的独立返回值。");
+  const ancestorInterface = ancestorCommon + otherAncestor + clause("processValue", "按原顺序处理值。");
+  const providerInterface = providerCommon + otherProvider + clause("provideValue", "返回当前值。");
+  const scopedDocument = (original: FixtureDocument, id: string, body: string) => {
+    const { file, version, content, headerEndByte } = original.document;
+    const header = Buffer.from(content, "utf8").subarray(0, headerEndByte).toString("utf8");
+    return fixtureDocument(file, version, header, original.chunks.map(({ id: chunkId, layer, containingChunk, role, content }) => ({
+      id: chunkId, layer, containingChunk, role,
+      raw: chunkId === id ? chunkRaw(id, id, body, "\r\n") : content,
+    })));
+  };
+  const top = scopedDocument(fixture.top, DIRECT_TOP_PARENT,
+    "处理职责保留功能说明。\r\n### 对外接口\r\n" + ancestorInterface + "### 共同执行条件\r\n保留处理记录。\r\n");
+  const leaf = scopedDocument(fixture.leaf, DIRECT_PROVIDER, "提供方私有正文。\r\n### 对外接口\r\n" + providerInterface);
+  const changed = new Map([top, leaf].map((entry) => [entry.document.file, entry]));
+  const scopedExports = (boundary: string, contract: string, entries: readonly (readonly [string, string])[]) =>
+    entries.map(([symbol, implementation]) => ({ boundary, symbol, implementation, definition: boundary, contractSha256: sha256(contract) }));
+  const snapshot = rehashSnapshot({
+    ...fixture.current,
+    documents: fixture.current.documents.map((document) => changed.get(document.file)?.document ?? document),
+    chunks: fixture.current.chunks.map((chunk) => changed.get(chunk.file)?.chunks.find(({ id }) => id === chunk.id) ?? chunk),
+    interfaceExports: [
+      ...fixture.current.interfaceExports.filter(({ boundary }) => boundary !== DIRECT_PROVIDER),
+      ...scopedExports(DIRECT_TOP_PARENT, ancestorInterface, [["processValue", DIRECT_MIDDLE_PARENT], ["previewResult", DIRECT_PUBLIC_TYPES]]),
+      ...scopedExports(DIRECT_PROVIDER, providerInterface, [["provideValue", DIRECT_PROVIDER], ["providePreview", DIRECT_PROVIDER]]),
+    ],
+  });
+  return { ...fixture, snapshot, providerInterface, otherAncestor, otherProvider };
+}
+
 describe("unit_codegen_prepare | model generation carrier", () => {
+  it("carries original chunk and interface byte ranges through discussion and all generation carriers", () => {
+    const fixture = directContextWithContractRanges();
+    const { snapshot, providerInterface, otherAncestor, otherProvider } = fixture;
+    const scope = { kind: "tdd" as const, file: CONSUMER_TDD_FILE, parent: DIRECT_WORK };
+    const discussionInput = { before: snapshot, current: snapshot, scope, prdChanges: [], request: "保留本制品使用的公开契约原文" };
+    const discussion = expectOk(buildDiscussionInput(discussionInput), "discussion with scoped contracts");
+    const prepared = expectOk(prepareDiscussionInput(discussionInput), "prepare the same discussion");
+    const repeated = expectOk(prepared.withDecisions([]), "reuse the discussion source selection");
+    expect(repeated).toEqual(discussion);
+
+    const selection = selectDirectGeneration(snapshot, CONSUMER_TDD_FILE, DIRECT_UNIT_TEST, []);
+    const loaded = (target: Protocol.ProjectPath, content: string) =>
+      ({ state: "loaded" as const, target, content, sha256: sha256(content) });
+    const artifact = loaded(fixture.unitPath, "// 当前测试 🧪\r\nexpect(value).toBeDefined();");
+    const testedArtifact = loaded(fixture.testedPath, "export const value = '现行实现 Ω';\r\n// 保留尾行  ");
+    const request = { ...selection, artifact, testedArtifact };
+    const inline = expectOk(buildGenerationContext(request), "inline generation with scoped contracts");
+    const references = expectOk(buildGenerationContentReferences(request), "reference generation with scoped contracts");
+    const model = expectOk(buildGenerationModelInput(request), "model generation with scoped contracts");
+    expectDirectReferenceCarrier(inline, references);
+    expectModelEncoding(model);
+    expect(model).toMatchObject({ owner: DIRECT_UNIT_TEST, ownerFile: CONSUMER_TDD_FILE, target: fixture.unitPath, artifact, testedArtifact });
+    const modelMetadata = JSON.parse(modelSourceBytes(model.content, 0).toString("utf8"));
+
+    const ancestor = snapshot.chunks.find(({ id }) => id === DIRECT_TOP_PARENT)!;
+    const provider = snapshot.chunks.find(({ id }) => id === DIRECT_PROVIDER)!;
+    const ancestorBytes = Buffer.from(ancestor.content, "utf8");
+    const providerBytes = Buffer.from(providerInterface, "utf8");
+    const ancestorGap = ancestorBytes.indexOf(otherAncestor);
+    const providerGap = providerBytes.indexOf(otherProvider);
+    expect(ancestorGap).toBeGreaterThan(ancestor.content.indexOf(otherAncestor));
+    expect(providerGap).toBeGreaterThan(providerInterface.indexOf(otherProvider));
+    const expected: { source: Protocol.Source; projection: "full" | "public-interface";
+      role: "ancestor" | "dependency"; original: Buffer; ranges: NonNullable<ContextItem["ranges"]> }[] = [
+      { source: ancestor.source, projection: "full", role: "ancestor", original: ancestorBytes,
+        ranges: [[0, ancestorGap], [ancestorGap + Buffer.byteLength(otherAncestor, "utf8"), ancestorBytes.length]] },
+      { source: provider.source, projection: "public-interface", role: "dependency", original: providerBytes,
+        ranges: [[0, providerGap]] },
+      { source: provider.source, projection: "public-interface", role: "dependency", original: providerBytes,
+        ranges: [[providerGap + Buffer.byteLength(otherProvider, "utf8"), providerBytes.length]] },
+    ];
+    const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+    for (const { source, projection, role, original, ranges } of expected) {
+      const text = ranges.map(([start, end]) => decoder.decode(original.subarray(start, end))).join("");
+      const sourceProjection = projection === "full" ? "content" : projection;
+      const index = selection.selectedSources.items.findIndex((item) => item.view === "current" &&
+        item.source.chunk === source.chunk && item.projection === sourceProjection && item.text === text);
+      expect(index, source.chunk).toBeGreaterThanOrEqual(0);
+      const selected = selection.selectedSources.items[index]!;
+      expect(selected).toMatchObject({ source, ranges, roles: expect.arrayContaining([role]) });
+      const carried = [discussion, prepared.input, repeated, inline, references, model].map(({ items }) => {
+        const item = items.find((item) => item.view === "current" && item.source.chunk === source.chunk &&
+          item.projection === projection && item.content === text);
+        expect(item, source.chunk).toMatchObject({ source, ranges, coveredChunks: [], roles: expect.arrayContaining([role]) });
+        return item!.ranges!;
+      });
+      const independent = [selected.ranges!, ...carried];
+      expect(new Set(independent).size).toBe(independent.length);
+      for (const [position] of ranges.entries()) {
+        expect(new Set(independent.map((rangeList) => rangeList[position])).size).toBe(independent.length);
+      }
+
+      const inlineSection = inline.content.split("\n## Source " + selected.key + "\n")[1]!;
+      const metadataEnd = inlineSection.indexOf("\n\n");
+      expect(JSON.parse(inlineSection.slice(0, metadataEnd))).toMatchObject({ source, projection: sourceProjection, ranges });
+      expect(inlineSection.slice(metadataEnd + 2).startsWith(text +
+        "\n\n<!-- end-source:" + selected.key + " -->\n")).toBe(true);
+      const metadata = modelMetadata.items[index];
+      expect(metadata).toMatchObject({ source, view: "current", projection: sourceProjection, ranges, sourceNumber: index + 2,
+        textBytes: Buffer.byteLength(text, "utf8"), textSha256: sha256(text) });
+      const modelRange = model.content.sources[metadata.sourceNumber - 1]!;
+      expect(modelRange).toMatchObject({ id: metadata.id, view: "current", roles: selected.roles });
+      expect(modelRange.ranges).not.toEqual(ranges);
+      expect(modelSourceBytes(model.content, metadata.sourceNumber - 1)).toEqual(Buffer.from(text, "utf8"));
+    }
+
+    const targetDesign = fixture.implementation.document.content;
+    expect(inline.items.filter(({ source }) => source.file === CONSUMER_TDD_FILE)).toEqual([
+      expect.objectContaining({ projection: "document", content: targetDesign, roles: expect.arrayContaining(["target", "test"]) }),
+    ]);
+    expect(inline.content).toContain(targetDesign);
+    expect(inline.content).toContain(testedArtifact.content);
+    expect(inline.content.endsWith(artifact.content)).toBe(true);
+    expect(model.content.text).toContain(targetDesign);
+    for (const [kind, observation] of [["tested", testedArtifact], ["target", artifact]] as const) {
+      const index = model.content.sources.findIndex(({ id }) => id === "Current " + kind + " artifact: " + observation.target);
+      expect(index).toBeGreaterThanOrEqual(0);
+      expect(modelMetadata.artifacts).toContainEqual(expectModelArtifact(model.content, index, kind, observation));
+    }
+    for (const carrier of [inline.content, model.content.text]) {
+      expect(carrier).not.toContain(otherAncestor);
+      expect(carrier).not.toContain(otherProvider);
+      expect(carrier).not.toContain("提供方私有正文。");
+    }
+  });
+
   it("reconstructs the selected sources and file observations for the ordinary root and both TEST owners", () => {
     const providerCriterionBody = "Verify provider-only behavior under a distinct input.";
     const fixture = directContextFixture({ providerTestBody: providerCriterionBody });
@@ -2926,6 +3067,9 @@ describe("unit_codegen_prepare | model generation carrier", () => {
         expect(modelSource).toMatchObject({ view: item.view, roles: item.roles });
         expect(metadata.items[index]).toMatchObject({ ...item, id: modelSource.id, sourceNumber: sourceIndex + 1,
           textBytes: Buffer.byteLength(text, "utf8"), textSha256: sha256(text) });
+        expect(item).not.toHaveProperty("ranges");
+        expect(inline.items[index]).not.toHaveProperty("ranges");
+        expect(metadata.items[index]).not.toHaveProperty("ranges");
         expect(modelSourceBytes(content, sourceIndex)).toEqual(Buffer.from(text, "utf8"));
       }
       expectDirectPrdChanges(model.items, fixture);

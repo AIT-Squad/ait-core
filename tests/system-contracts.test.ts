@@ -2862,6 +2862,40 @@ const unchangedRequirement = prd + ':boundary_errors';
 const unchangedRequirementMarker = 'PRD_UNCHANGED_BOUNDARY_ERRORS_雪';
 const childEditMarker = 'LEAF_TEST_ONLY_REVISION_雪';
 const greetingSignature = 'export function greet(name: string): string';
+const quote = String.fromCharCode(96);
+function registeredClause(symbol, label, declaration, semantics) {
+  return ['#### ' + quote + symbol + quote, '| 项目 | 规约 |', '| --- | --- |',
+    '| ' + label + ' | ' + quote + declaration + quote + ' |', ...semantics, ''].join('\n');
+}
+const projectMethods = ['core.version.create', 'core.delivery.prepare'];
+const internalMethod = 'core.delivery.inspectLocal';
+const sharedTypes = ['Public.R', 'Public.ApiResult'];
+const projectContracts = [
+  registeredClause(projectMethods[0], '调用签名', 'core.version.create(input: VersionCreateInput): R<VersionCreateResult>', [
+    '| 输入 | version 是必填 string，无默认值。 |',
+    '| 返回 | 返回 version、created_at 和可为 null 的 based_on。 |',
+    '| 错误 | 活动版本已存在时返回 ACTIVE_VERSION_EXISTS。 |',
+  ]),
+  registeredClause(projectMethods[1], '调用签名', 'core.delivery.prepare(input: DeliveryPrepareInput): R<MemoryDelivery \\| DeliveryPointer>', [
+    '| 输入 | tddRootId 和 ownerChunkId 恰选一个。 |',
+    '| 返回 | 内存交付包括正文，文件交付返回 bundle_path、bytes 和 sha256。 |',
+    '| 错误 | TDD 尚未确认时返回 TDD_NOT_CONFIRMED。 |',
+  ]),
+];
+const typeContracts = [
+  registeredClause('Public.R<T>', '完整声明', 'export type R<T extends object> = Promise<api_types.ApiResult<T>>;', [
+    '| 入口取得与运行环境 | ' + quote + 'src/api/types.ts' + quote + ' |',
+  ]),
+  registeredClause('Public.ApiResult<T>', '完整声明', 'export type ApiResult<T extends object> = { ok: true; data: T; } \\| api_types.ApiFailure;', [
+    '| 入口取得与运行环境 | ' + quote + 'src/api/types.ts' + quote + ' |',
+    '| 结果 | 成功分支包含 data。失败分支包含 code 和 error。 |',
+  ]),
+];
+const internalContract = registeredClause(internalMethod, '调用签名', 'core.delivery.inspectLocal(): LocalInstallFacts', [
+  '| 返回 | 只供模块内部诊断本地安装。 |',
+]);
+const published = symbol => '#### ' + quote + symbol + quote + '\n由子模块承接其完整声明。\n';
+const providerSymbols = [...projectMethods, ...sharedTypes, internalMethod];
 const gateChecks = [], sourceReadChecks = [];
 const acceptanceSelections = [], documentMerges = [];
 const rootTarget = 'tests/root_module.test.mjs', moduleTarget = 'tests/leaf_module.test.mjs';
@@ -3028,7 +3062,10 @@ function fsdRows(isRoot) {
   const contract = fixtureInterface('greet');
   const rootBody = isRoot ? rootMarker : moduleMarker;
   const rootInterface = isRoot ? rootContractMarker + '\n' + contract : '';
-  const responsibilityInterface = isRoot ? leafContractMarker + '\n' + contract : contract;
+  const greeting = '#### ' + quote + 'greet' + quote + '\n' + (isRoot ? leafContractMarker + '\n' : '') +
+    contract.slice(contract.indexOf('\n') + 1);
+  const responsibilityInterface = greeting + (isRoot ? providerSymbols.map(published).join('') :
+    [...projectContracts, ...typeContracts, internalContract].join(''));
   return [targetChunk(id, 'root', spec(id, '模块设计范围', rootBody, true) + rootInterface),
     targetChunk(role, 'responsibility', spec(role, '执行实际问候契约', isRoot ? parentNarrative : leafNarrative, true) + responsibilityInterface),
     targetChunk(id + ':TEST', 'test', spec(id + ':TEST', '模块独立验收',
@@ -3118,13 +3155,30 @@ async function design(version) {
       },
     });
   }
-  await discuss('fsd.create', {id: root, parent: prd}, [], graph(), {
+  // The child definitions now exist. Only their parent boundary can register these exports.
+  const parentContracts = graph();
+  parentContracts.interfaces.set.push(
+    {boundary_chunk: parentRole, symbol: 'greet', definition_chunk: parentRole, implementation_chunk: consumerRole},
+    ...providerSymbols.map(symbol => ({boundary_chunk: parentRole, symbol, definition_chunk: consumerRole,
+      implementation_chunk: consumerRole, ...(projectMethods.includes(symbol) ? {project_public: true} : {})})),
+  );
+  await ok('prd.revert');
+  const publicRequirement = requirementBody() +
+    '2. WHEN 调用本项目公开版本与交付接口 THEN 系统 SHALL 返回可检验结果。\n';
+  await discuss('prd.create', {id: prd}, [targetChunk(requirementId, 'responsibility', publicRequirement)], graph(),
+    {edit: [requirementId]});
+  assert.equal((await ok('prd.confirm')).phase, 'prd-confirm');
+  await discuss('fsd.create', {id: root, parent: prd}, [], parentContracts, {
     verify: ({evolution}) => {
+      assert.ok(evolution.required_decisions.some(({id}) => id === parentRole), 'The parent responsibility is available for correction');
       const current = evolution.sources.filter(item => item.view === 'current');
       assert.ok(current.some(item => item.file === fileOf(root) && item.content.includes(rootTestMarker) && item.content.includes(greetingSignature)));
       assert.ok(current.every(item => !item.content.includes(leafTestMarker)), 'Parent discussion excludes the child TEST criteria');
     },
   });
+  const provider = fsdRows(false).find(({id}) => id === consumerRole);
+  provider.text = provider.text.replace('### 对外接口', '承接父职责登记的版本与交付调用，并在本模块维护其类型和内部诊断。\n### 对外接口');
+  await discuss('fsd.decompose', {parentSplit: parentRole, childRootId: leaf}, [provider], graph(), {edit: [consumerRole]});
   await confirmFsd();
   const changes = graph();
   changes.add.push(expectedEdges[2]);
@@ -3208,25 +3262,28 @@ function expectContext(content, identity, existing, implementation) {
   if (kind === 'fsd-test') {
     const isRoot = id === rootCase;
     const testedRoot = isRoot ? root : leaf;
-    const ownSources = currentSources.filter(item => item.source.file === fileOf(testedRoot));
+    const ownSources = currentSources.filter(item => item.source.file === fileOf(testedRoot) && item.projection !== 'public-interface');
     assert.deepEqual(ownSources.map(item => [item.source.chunk, item.projection]).sort(), [[testedRoot, 'content'], [id, 'content']].sort());
     expectTextOnce(current, isRoot ? rootMarker : moduleMarker, id);
     expectTextOnce(current, isRoot ? rootTestMarker : leafTestMarker, id);
-    const boundary = currentSources.filter(item => item.source.chunk === (isRoot ? root : parentRole));
+    const marker = isRoot ? rootContractMarker : leafContractMarker;
+    const boundary = currentSources.filter(item => item.source.chunk === (isRoot ? root : parentRole) && item.text.includes(marker));
     assert.equal(boundary.length, 1);
     assert.deepEqual([boundary[0].source.file, boundary[0].projection], [fileOf(root), isRoot ? 'content' : 'public-interface']);
-    const contract = (isRoot ? rootContractMarker : leafContractMarker) + '\n' + fixtureInterface('greet').trim();
-    const deliveredContract = boundary[0].text.trimEnd();
-    assert.ok(isRoot ? deliveredContract.endsWith(contract) : deliveredContract === contract,
-      id + ' receives the published signature, type, results and error contract');
+    const greeting = fixtureInterface('greet');
+    const contract = marker + '\n' + (isRoot ? greeting : greeting.slice(greeting.indexOf('\n') + 1)).trimEnd();
+    assert.ok(boundary[0].text.trimEnd().endsWith(contract), id + ' receives the existing greeting contract');
     assert.ok(!sections.some(item => item.source.file === fileOf(greet)));
     for (const marker of [parentNarrative, leafNarrative, tddMarker, designMarker, unitTestMarker]) assert.ok(!current.includes(marker), id + ' excludes ' + marker);
     if (isRoot) {
-      assert.ok(!sections.some(item => item.source.file === fileOf(leaf) || item.text.includes(leafTestMarker)));
+      expectProjectContracts(currentSources);
+      assert.ok(!sections.some(item => item.source.chunk === leaf || item.source.chunk === moduleCase || item.text.includes(leafTestMarker)));
       assert.ok(!content.includes(leafTestProgramMarker), 'Parent TEST delivery excludes the existing child test program');
     } else {
       assert.ok(!current.includes(rootMarker), 'Leaf TEST excludes the ancestor root used only for navigation');
       assert.ok(!current.includes(rootTestMarker), 'Leaf TEST excludes parent TEST criteria');
+      assert.ok(currentSources.some(item => item.source.chunk === consumerRole && item.text.trimEnd() === internalContract.trimEnd()),
+        'The registered internal call remains available to its own module TEST');
     }
   }
   let remaining = tail;
@@ -3255,6 +3312,56 @@ function expectContext(content, identity, existing, implementation) {
     assert.deepEqual(runner.value, directRunner);
     assert.equal(runner.rest, '\n', 'The TEST runner selection is the final section');
   }
+}
+function expectProjectContracts(sources) {
+  const provider = sources.filter(item => item.source.file === fileOf(leaf));
+  const expected = [
+    ...projectContracts.map(text => [text.trimEnd(), ['dependency', 'test']]),
+    ...typeContracts.map(text => [text.trimEnd(), ['type', 'test']]),
+  ];
+  assert.deepEqual(sorted(provider.map(item => [item.text.trimEnd(), item.roles])), sorted(expected),
+    'The two project calls and necessary shared types are each recovered once from their registered provider');
+  for (const item of provider) assert.deepEqual([item.source.chunk, item.projection], [consumerRole, 'public-interface']);
+  assert.ok(sources.every(({text}) => !text.includes(internalMethod) && !text.includes('LocalInstallFacts')),
+    'A registered module-only call and its return type stay outside the root TEST delivery');
+}
+function expectRootModel(pointer, firstDelivery, identity, output) {
+  expectOwner(pointer, identity);
+  assert.equal(pointer.version, firstDelivery.version);
+  assert.equal(pointer.source_file, firstDelivery.source_file);
+  assert.notEqual(pointer.generation_token, firstDelivery.generation_token);
+  assert.ok(path.isAbsolute(pointer.bundle_path));
+  assert.equal(path.relative(fs.realpathSync(path.dirname(traceFile)), fs.realpathSync(path.dirname(path.dirname(pointer.bundle_path)))), '');
+  const bytes = fs.readFileSync(pointer.bundle_path);
+  assert.deepEqual([bytes.length, sha(bytes)], [pointer.bytes, pointer.sha256]);
+  const model = JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(bytes));
+  assert.equal(model.mode, 'model-input');
+  const text = Buffer.from(model.text, 'utf8');
+  const decoder = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true});
+  const recover = source => source.ranges.map(([start, end]) => {
+    assert.ok(Number.isSafeInteger(start) && Number.isSafeInteger(end) && 0 <= start && start <= end && end <= text.length);
+    return decoder.decode(text.subarray(start, end));
+  }).join('');
+  const context = JSON.parse(recover(model.sources.find(source => source.id === 'Generation context')));
+  assert.deepEqual([context.owner, context.ownerFile, context.target, context.version],
+    [identity.id, identity.file, identity.target, {kind: 'version', id: pointer.version}]);
+  const sources = context.items.map(({id, sourceNumber, source, projection, roles, view, textBytes, textSha256}) => {
+    const entry = model.sources[sourceNumber - 1];
+    assert.deepEqual([entry.id, entry.view, entry.roles], [id, view, roles]);
+    const original = recover(entry);
+    assert.deepEqual([Buffer.byteLength(original), sha(original)], [textBytes, textSha256]);
+    return {source, projection, roles, text: original, view};
+  });
+  expectProjectContracts(sources.filter(({view}) => view === 'current'));
+  assert.ok(sources.every(({source}) => source.chunk !== leaf && source.chunk !== moduleCase));
+  for (const contract of [...projectContracts, ...typeContracts]) {
+    const heading = contract.split('\n', 1)[0];
+    expectTextOnce(model.text, heading, identity.id);
+  }
+  assert.ok(!model.text.includes(leafTestProgramMarker), 'The model text excludes the actual child TEST artifact');
+  const artifacts = context.artifacts.map(({sourceNumber, target_file, state, bytes, sha256}) =>
+    [target_file, state, bytes, sha256, recover(model.sources[sourceNumber - 1])]);
+  assert.deepEqual(artifacts, [[identity.target, 'loaded', Buffer.byteLength(output), sha(output), output]]);
 }
 const expectedGreeting = () => (round === 1 ? 'Hello, Ada!' : 'Welcome, Ada!');
 function outputFor(identity, version) {
@@ -3322,7 +3429,8 @@ function checkGenerationReads(version, {id}, entry, {reads, workers}) {
       for (const marker of [moduleMarker, leafTestMarker]) required(fileOf(leaf), marker);
       // The selected parent chunk is the physical source of the separately verified public-interface projection.
       required(fileOf(root), leafContractMarker);
-      excluded(fileOf(leaf), leafNarrative);
+      // The leaf responsibility is read for its contract. expectContext excludes its narrative from delivery.
+      required(fileOf(leaf), internalContract.trimEnd());
     } else {
       allowedFiles.push(fileOf(greet));
       assert.ok(records(fileOf(greet)).some(({bytes, ranges}) => coversBytes(ranges, 0, bytes.length)), label + ' reads the entire selected TDD');
@@ -3367,6 +3475,11 @@ async function generate(version) {
     assert.deepEqual(directOwners.map(item => read(item.target)), before);
     const output = outputFor(identity, version);
     save(target, output);
+    if (id === rootCase) {
+      const redelivery = unwrap(installedCli(['codegen', 'prepare', id, '--version', version, '--content-mode', 'model']));
+      expectRootModel(redelivery, delivery, identity, output);
+      delivery = redelivery;
+    }
     const receipt = await ok('generation.registerReceipt', {generationToken: delivery.generation_token});
     expectOwner(receipt, identity);
     assert.equal(receipt.bundle_sha256, delivery.sha256);

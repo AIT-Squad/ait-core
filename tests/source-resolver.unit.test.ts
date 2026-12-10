@@ -3432,8 +3432,9 @@ function signatureTypeClosureFixture(damage?: "missing nested export" | "stale n
     [SIGNATURE_SHADOW, "### 对外接口\n" + shadowInterface],
     [SIGNATURE_CONSUMER, "Consumes the published report.\n### 对外接口\n"],
   ], rootInterface);
+  const methodInterface = alpha + beta + other;
   const api = module(SIGNATURE_MODULE, [[SIGNATURE_METHODS,
-    privateWork + "\n### 对外接口\n" + alpha + beta + other + "### Internal\nexport function callCache(): Shadow.InternalPayload;\n"]]);
+    privateWork + "\n### 对外接口\n" + methodInterface + "### Internal\nexport function callCache(): Shadow.InternalPayload;\n"]]);
   const report = module("[FSD]-product-report", [
     [SIGNATURE_REPORT_TYPE, privateReport + "\n### 对外接口\n" + reportType],
     [SIGNATURE_DETAIL, options.localPublication === undefined ? "### 对外接口\n" + detailExposure
@@ -3502,7 +3503,7 @@ function signatureTypeClosureFixture(damage?: "missing nested export" | "stale n
         boundaryProvider: SIGNATURE_SHADOW, symbols: ["Shadow.Payload", "Shadow.InternalPayload", "Shadow.ExamplePayload"] },
     ],
   });
-  return { snapshot, alpha, beta, apiExposure, adjacentBoundary, rootInterface, reportType, detailType, reportEdge, detailEdge, shadowEdge,
+  return { snapshot, alpha, beta, apiExposure, adjacentBoundary, methodInterface, rootInterface, reportType, detailType, reportEdge, detailEdge, shadowEdge,
     reportFile: report.document.file,
     privateText: [privateWork, privateReport, privateDetail, other, shadowPayload, shadowInternal, shadowExample],
   };
@@ -3691,7 +3692,7 @@ describe("unit_source_resolver | direct TEST owner sources", () => {
     }
   });
 
-  it("reproduces the recorded module projection with both shared-definition clauses in their original delivery order", async () => {
+  it("reproduces the earlier module delivery without signature closure in its original clause order", () => {
     const { snapshot, alpha, beta, apiExposure, adjacentBoundary, reportEdge, detailEdge } =
       signatureTypeClosureFixture(undefined, { adjacentBoundaryClause: true });
     const request = { profile: "generation" as const, target: SIGNATURE_MODULE_FILE, owner: SIGNATURE_MODULE_TEST, prdChanges: [] };
@@ -3712,25 +3713,60 @@ describe("unit_source_resolver | direct TEST owner sources", () => {
     expect(methodItems(legacy)).toEqual([expect.objectContaining({ source: methodSource, roles: ["dependency", "test"],
       projection: "public-interface", view: "current", text: beta + alpha })]);
     expect(boundaryItems(legacy).map(({ text }) => text)).toEqual([apiExposure]);
+    expect(legacy.items.filter((item) => Object.hasOwn(item, "ranges"))).toEqual([]);
+    expect(legacy.items.filter(({ source }) => [SIGNATURE_REPORT_TYPE, SIGNATURE_DETAIL_TYPE].includes(source.chunk))).toEqual([]);
     for (const edge of [reportEdge, detailEdge]) expect(legacy.edges).not.toContainEqual({ view: "current", edge });
     const legacyMaterial = expectOk(materializeSources({ bundle: legacy }), "render the reconstructed legacy evidence");
     const fullMaterial = expectOk(materializeSources({ bundle: fullLegacy }), "render legacy evidence from the full snapshot");
     expect(legacyMaterial.content).toContain(beta + alpha);
     expect(fullMaterial.content).toContain(beta + alpha);
     expect(legacyMaterial.content).toContain(adjacentBoundary);
+  });
 
-    const { result } = await readSignatureTypeSources(snapshot, target, owner);
-    const { selected } = expectOk(result, "read the current signature closure");
-    const currentResolver = expectOk(createSourceResolver({ selected, signatureClosure: true }), "open the current progressive selection");
-    const current = expectOk(currentResolver.resolve(request), "resolve two independently projected public clauses");
-    expect(methodItems(current)).toHaveLength(2);
-    expect(methodItems(current).map(({ text }) => text).sort()).toEqual([alpha, beta].sort());
-    expect(boundaryItems(current)).toHaveLength(2);
-    expect(boundaryItems(current).map(({ text }) => text).sort()).toEqual(apiExposure.replace(adjacentBoundary, "").split(/(?=#### )/u).sort());
-    for (const edge of [reportEdge, detailEdge]) expect(current.edges).toContainEqual({ view: "current", edge });
-    const currentMaterial = expectOk(materializeSources({ bundle: current }), "render the current exact projections");
-    expect(currentMaterial.content).not.toContain(adjacentBoundary);
-    expect(currentMaterial.content).not.toContain(beta + alpha);
+  it.each([
+    { layout: "current ranged evidence", options: {}, withRanges: true },
+    { layout: "recorded evidence without ranges", options: { signatureClosure: true, scopedContracts: false }, withRanges: false },
+  ] as const)("preserves the complete signature closure in $layout", async ({ options, withRanges }) => {
+    const { snapshot, alpha, beta, apiExposure, adjacentBoundary, methodInterface, reportType, detailType,
+      reportEdge, detailEdge, shadowEdge, privateText } = signatureTypeClosureFixture(undefined, { adjacentBoundaryClause: true });
+    const request = { profile: "generation" as const, target: SIGNATURE_MODULE_FILE, owner: SIGNATURE_MODULE_TEST, prdChanges: [] };
+    const { result } = await readSignatureTypeSources(snapshot, request.target, request.owner);
+    const { selected, selection } = expectOk(result, "read the complete signature closure");
+    expect(selection).toEqual({ files: [], chunks: [SIGNATURE_MODULE, SIGNATURE_MODULE_TEST, SIGNATURE_API,
+      SIGNATURE_METHODS, SIGNATURE_REPORT, SIGNATURE_REPORT_TYPE, SIGNATURE_DETAIL_TYPE].sort() });
+    const indexed = expectOk(expectOk(createSourceResolver({ selected, ...options }), "open indexed module sources").resolve(request),
+      "resolve the indexed signature closure");
+    const full = expectOk(expectOk(createSourceResolver({ current: snapshot, ...options }), "open full module sources").resolve(request),
+      "resolve the full signature closure");
+    expect(indexed.items).toEqual(full.items);
+    expect(indexed.edges).toEqual(full.edges);
+
+    const expectedProjections = [
+      { id: SIGNATURE_API, texts: apiExposure.slice(0, -adjacentBoundary.length).split(/(?=#### )/u), roles: ["test"], original: apiExposure },
+      { id: SIGNATURE_METHODS, texts: [alpha, beta], roles: ["dependency", "test"], original: methodInterface },
+      { id: SIGNATURE_REPORT_TYPE, texts: [reportType], roles: ["type", "test"], original: reportType },
+      { id: SIGNATURE_DETAIL_TYPE, texts: [detailType], roles: ["type", "test"], original: detailType },
+    ];
+    for (const { id, texts, roles, original } of expectedProjections) {
+      const items = indexed.items.filter(({ source }) => source.chunk === id);
+      expect(items.map(({ text }) => text).sort()).toEqual([...texts].sort());
+      const source = snapshot.chunks.find((chunk) => chunk.id === id)!.source;
+      for (const item of items) {
+        expect(item).toMatchObject({ view: "current", source, roles, projection: "public-interface" });
+        if (withRanges && item.text !== original) {
+          const start = Buffer.from(original, "utf8").indexOf(item.text);
+          expect(start).toBeGreaterThanOrEqual(0);
+          expectOriginalSelection(item, original, [[start, start + Buffer.byteLength(item.text, "utf8")]]);
+        } else {
+          expect(item).not.toHaveProperty("ranges");
+        }
+      }
+    }
+    if (!withRanges) expect(indexed.items.filter((item) => Object.hasOwn(item, "ranges"))).toEqual([]);
+    for (const edge of [reportEdge, detailEdge]) expect(indexed.edges).toContainEqual({ view: "current", edge });
+    expect(indexed.edges).not.toContainEqual({ view: "current", edge: shadowEdge });
+    const material = expectOk(materializeSources({ bundle: indexed }), "render the exact signature projections");
+    for (const text of [adjacentBoundary, beta + alpha, ...privateText]) expect(material.content).not.toContain(text);
   });
 
   it.each([
@@ -3989,6 +4025,263 @@ describe("unit_source_resolver | direct TEST owner sources", () => {
     expectExactModelSources(model, sources);
     expect(model.text.split(fragment)).toHaveLength(3);
     expect(Buffer.byteLength(JSON.stringify(model), "utf8")).toBeLessThanOrEqual(Buffer.byteLength(JSON.stringify(inline), "utf8"));
+  });
+
+  function scopedContractFixture(shadowField = "string") {
+    const version = DIRECT_CONTEXT_VERSION;
+    const status = `${DIRECT_MIDDLE}:status`;
+    const report = `${DIRECT_MIDDLE}:report`;
+    const payload = `${FSD_ROOT}:payload`;
+    const statusSymbol = "Reports.readStatus";
+    const reportSymbol = "Reports.readReport";
+    const resultSymbol = "Report.Result";
+    const payloadSymbol = "Details.Payload";
+    const shadowSymbol = "Shadow.Result";
+    const crlf = "\r\n";
+    const clause = (symbol: string, declaration: string, behavior: string, error: string) => [
+      `#### \`${symbol}\``, "| 项目 | 规约 |", "| --- | --- |",
+      `| 完整声明 | \`${declaration}\` |`, `| 行为 | ${behavior} |`, `| 错误 | ${error} |`, "",
+    ].join(crlf);
+    const statusContract = clause(statusSymbol, "export function readStatus(id: string): string;",
+      "按原顺序返回状态。", "空 ID 返回 STATUS_ID_REQUIRED。");
+    const reportContract = clause(reportSymbol, "export function readReport(id: string): Report.Result;",
+      "返回保留原始标签的报告及其完整条目。", "无记录时返回 REPORT_NOT_FOUND。");
+    const statusAncestor = clause("Work.readStatus", "export function readStatus(id: string): string;",
+      "仅展示当前状态。", "找不到状态时返回 STATUS_MISSING。");
+    const reportAncestor = clause("Work.readReport", "export function readReport(id: string): Report.Result;",
+      "返回报告及完整条目。", "找不到报告时返回 REPORT_MISSING。");
+    const ancestorIntroduction = "共同约束：保留请求顺序 🧾  \r\n";
+    const ancestorInterface = ancestorIntroduction + statusAncestor + reportAncestor;
+    const ancestorEnd = "### 共同执行限制\r\n共享功能完成后保留记录 📘  \r\n";
+    const providerIntroduction = "共同说明：保留输入标识 📮  \r\n";
+    const providerInterface = providerIntroduction + statusContract + reportContract;
+    const resultContract = clause(resultSymbol, "export interface Result { readonly payload: Details.Payload; }",
+      "保留原始报告数据。", "字段不得缺失。");
+    const payloadContract = clause(payloadSymbol, "export interface Payload { readonly entries: string[]; }",
+      "空条目保留空数组。", "保持条目顺序。");
+    const shadowContract = clause(shadowSymbol, `export interface Result { shadowOnly: ${shadowField}; }`,
+      "另一个提供方的同名类型。", "SHADOW_ONLY。");
+    const part = (id: string, layer: Protocol.Layer, containingChunk: string | null, role: Specs.Chunk["role"], body: string): FixtureChunkDefinition =>
+      ({ id, layer, containingChunk, role, raw: chunkRaw(id, id, body, crlf) });
+    const design = (id: string, role: Specs.Chunk["role"], root: string | null, body: string) => part(id, "fsd", root, role, body);
+    const section = (description: string, contract = "") => description + crlf + "### 对外接口" + crlf + contract;
+    const document = (file: string, parts: FixtureChunkDefinition[]) => fixtureDocument(file, version, "# 原始设计 📘\r\n", parts);
+    const moduleFile = `fsd/${DIRECT_MIDDLE}.md`;
+    const prd = document(PRD_FILE, [part(PRD_ROOT, "prd", null, "root", "原始完整需求。\r\n")]);
+    const top = document(ROOT_FSD_FILE, [
+      design(FSD_ROOT, "root", null, section("只按身份导航的顶层根。")),
+      design(DIRECT_TOP_PARENT, "responsibility", FSD_ROOT, section("共享功能：组装报告与状态。", ancestorInterface) + ancestorEnd),
+      design(PROVIDER, "responsibility", FSD_ROOT, section("提供方私有实现。", providerInterface)),
+      design(SHARED, "responsibility", FSD_ROOT, section("结果私有实现。", resultContract)),
+      design(payload, "responsibility", FSD_ROOT, section("条目私有实现。", payloadContract)),
+      design(UNRELATED, "responsibility", FSD_ROOT, section("无关提供方私有实现。", shadowContract)),
+    ]);
+    const child = document(moduleFile, [
+      design(DIRECT_MIDDLE, "root", null, section("只按身份导航的中层根。")),
+      design(status, "responsibility", DIRECT_MIDDLE, section("此职责只用公开状态。")),
+      design(report, "responsibility", DIRECT_MIDDLE, section("此职责读取公开报告。")),
+    ]);
+    const tdd = (file: string, owner: string, body: string) => document(file, [
+      part(owner, "tdd", null, "root", body),
+      part(`${owner}:TEST`, "tdd", owner, "test", "验证正常返回和缺少输入。\r\n"),
+    ]);
+    const testCoverage = [CONSUMER_TDD, SHARED_TDD].map((root): Specs.TestCoverage => ({
+      test: `${root}:TEST`, kind: "unit", subjects: [root], testTdds: [], childTests: [], unitTargets: [],
+      requiredRuns: [{ id: `unit-${root}`, scenario: null }],
+    }));
+    const expose = (boundary: string, symbol: string, contract: string, implementation = boundary) =>
+      ({ boundary, symbol, definition: boundary, implementation, contractSha256: sha256(contract) });
+    const depends = (src: string, dst: string): Specs.Edge => ({ src, dst, rel: "depends_on" });
+    const uses = (consumer: string, provider: string, symbol: string, boundaryConsumer = consumer) =>
+      ({ consumer, provider, boundaryConsumer, boundaryProvider: provider, symbols: [symbol] });
+    const typeEdges = [depends(PROVIDER, SHARED), depends(SHARED, payload)];
+    const snapshot = snapshotFromParts({
+      graphSchema: "ait-specgraph/2", project: defaultProject(), version,
+      documents: [prd, top, child,
+        tdd(CONSUMER_TDD_FILE, CONSUMER_TDD, `设计中比较过 \`${reportSymbol}\` 的名称。\r\n`),
+        tdd(SHARED_TDD_FILE, SHARED_TDD, "读取完整报告及条目。\r\n")],
+      edges: [
+        { src: PRD_ROOT, dst: FSD_ROOT, rel: "derives" },
+        { src: DIRECT_TOP_PARENT, dst: DIRECT_MIDDLE, rel: "decomposes" },
+        { src: status, dst: CONSUMER_TDD, rel: "details" },
+        { src: report, dst: SHARED_TDD, rel: "details" },
+        depends(DIRECT_TOP_PARENT, PROVIDER), ...typeEdges, depends(PROVIDER, UNRELATED),
+      ],
+      artifacts: [
+        { owner: CONSUMER_TDD, target: "src/status-reader.ts" },
+        { owner: DIRECT_UNIT_TEST, target: "tests/status-reader.unit.test.ts" },
+        { owner: SHARED_TDD, target: "src/report-reader.ts" },
+        { owner: `${SHARED_TDD}:TEST`, target: "tests/report-reader.unit.test.ts" },
+      ],
+      testCoverage,
+      interfaceExports: [
+        expose(DIRECT_TOP_PARENT, "Work.readStatus", ancestorInterface, status),
+        expose(DIRECT_TOP_PARENT, "Work.readReport", ancestorInterface, report),
+        expose(PROVIDER, statusSymbol, providerInterface), expose(PROVIDER, reportSymbol, providerInterface),
+        expose(SHARED, resultSymbol, resultContract), expose(payload, payloadSymbol, payloadContract),
+        expose(UNRELATED, shadowSymbol, shadowContract),
+      ],
+      dependencyUses: [uses(status, PROVIDER, statusSymbol, DIRECT_TOP_PARENT), uses(report, PROVIDER, reportSymbol, DIRECT_TOP_PARENT),
+        uses(PROVIDER, SHARED, resultSymbol), uses(SHARED, payload, payloadSymbol), uses(PROVIDER, UNRELATED, shadowSymbol)],
+    });
+    return { snapshot, status, report, payload, reportSymbol, payloadSymbol, providerInterface, providerIntroduction, ancestorInterface,
+      statusAncestor, reportAncestor, statusContract, reportContract, resultContract, payloadContract, typeEdges };
+  }
+
+  function expectOriginalSelection(item: discussionSources.Item, original: string, expectedRanges: discussionSources.Item["ranges"]): void {
+    const bytes = Buffer.from(original, "utf8");
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    expect(item.ranges).toEqual(expectedRanges);
+    expect(item.ranges!.map(([start, end]) => decoder.decode(bytes.subarray(start, end))).join("")).toBe(item.text);
+  }
+
+  it.each([
+    { target: CONSUMER_TDD_FILE, owner: CONSUMER_TDD, usesReport: false },
+    { target: CONSUMER_TDD_FILE, owner: DIRECT_UNIT_TEST, usesReport: false },
+    { target: SHARED_TDD_FILE, owner: SHARED_TDD, usesReport: true },
+    { target: SHARED_TDD_FILE, owner: `${SHARED_TDD}:TEST`, usesReport: true },
+  ])("preserves exact ancestor and provider ranges for $owner", async ({ target, owner, usesReport }) => {
+    const fixture = scopedContractFixture();
+    const { snapshot, providerInterface, typeEdges } = fixture;
+    const request = { profile: "generation" as const, target, owner, prdChanges: [] };
+    const { result, reads } = await readSignatureTypeSources(snapshot, target, owner);
+    const { selected, selection } = expectOk(result, "read only the selected sibling's material");
+    const expectedChunks = [DIRECT_TOP_PARENT, PROVIDER, usesReport ? fixture.report : fixture.status,
+      ...(usesReport ? [SHARED, fixture.payload] : [])].sort();
+    expect(selection).toEqual({ files: [target], chunks: expectedChunks });
+    expect(reads.flatMap(({ files }) => files)).toEqual([target]);
+    expect(reads.flatMap(({ chunks }) => chunks).sort()).toEqual(expectedChunks);
+    const indexed = expectOk(expectOk(createSourceResolver({ selected }), "bind selected ranges").resolve(request), "resolve selected ranges");
+    const full = expectOk(resolveSources({ ...request, current: snapshot }), "resolve equivalent full input");
+    expect(indexed.items).toEqual(full.items);
+    expect(indexed.edges).toEqual(full.edges);
+    expectFullSelectedTdd(indexed, snapshot, target);
+    if (owner.endsWith(":TEST")) expect(indexed.items.find(({ source }) => source.file === target)?.roles).toContain("test");
+    const ancestor = snapshot.chunks.find(({ id }) => id === DIRECT_TOP_PARENT)!;
+    const ancestry = indexed.items.find(({ source }) => source.chunk === ancestor.id)!;
+    const excluded = usesReport ? fixture.statusAncestor : fixture.reportAncestor;
+    const skipAt = Buffer.from(ancestor.content).indexOf(excluded);
+    const skipEnd = skipAt + Buffer.byteLength(excluded);
+    expect(ancestry).toMatchObject({ view: "current", projection: "content", roles: ["ancestor"], source: ancestor.source });
+    expectOriginalSelection(ancestry, ancestor.content, [[0, skipAt], [skipEnd, Buffer.byteLength(ancestor.content)]]);
+    expect(ancestry.text).toBe(ancestor.content.replace(excluded, ""));
+    const provider = snapshot.chunks.find(({ id }) => id === PROVIDER)!;
+    const entries = indexed.items.filter(({ source }) => source.chunk === PROVIDER);
+    const introEnd = Buffer.byteLength(fixture.providerIntroduction);
+    const statusEnd = introEnd + Buffer.byteLength(fixture.statusContract);
+    expect(entries).toHaveLength(usesReport ? 2 : 1);
+    for (const item of entries) expect(item).toMatchObject({ projection: "public-interface", source: provider.source });
+    if (usesReport) {
+      expectOriginalSelection(entries.find(({ text }) => text === fixture.providerIntroduction)!, providerInterface, [[0, introEnd]]);
+      expectOriginalSelection(entries.find(({ text }) => text === fixture.reportContract)!, providerInterface,
+        [[statusEnd, Buffer.byteLength(providerInterface)]]);
+    } else {
+      expect(entries[0]!.text).toBe(fixture.providerIntroduction + fixture.statusContract);
+      expectOriginalSelection(entries[0]!, providerInterface, [[0, statusEnd]]);
+    }
+    for (const [id, text] of [[SHARED, fixture.resultContract], [fixture.payload, fixture.payloadContract]]) {
+      const source = snapshot.chunks.find((chunk) => chunk.id === id)!.source;
+      expect(indexed.items.filter((item) => item.source.chunk === id)).toEqual(usesReport
+        ? [expect.objectContaining({ source, projection: "public-interface", roles: ["type"], text })] : []);
+    }
+    for (const edge of typeEdges) expect(indexed.edges.some((entry) => entry.edge.src === edge.src && entry.edge.dst === edge.dst)).toBe(usesReport);
+    expect(indexed.items.some(({ source }) => source.chunk === UNRELATED)).toBe(false);
+    const material = expectOk(materializeSources({ bundle: indexed }), "materialize precisely scoped ranges");
+    expect(material.content).not.toContain(usesReport ? fixture.statusContract : fixture.reportContract);
+    expect(material.content).not.toContain(excluded);
+    expect(material.content).not.toContain("提供方私有实现。");
+  });
+
+  it("uses a newly recorded symbol on the existing provider and keeps an interface review complete", async () => {
+    const fixture = scopedContractFixture();
+    const { snapshot, status, reportSymbol, payload, providerInterface } = fixture;
+    const request = { profile: "generation" as const, target: CONSUMER_TDD_FILE, owner: DIRECT_UNIT_TEST, prdChanges: [] };
+    const previous = expectOk(resolveSources({ ...request, current: snapshot }), "resolve the existing registered symbols");
+    expect(previous.items.find(({ projection }) => projection === "document")?.text).toContain(reportSymbol);
+    expect(previous.items.some(({ text }) => text.includes(fixture.reportContract))).toBe(false);
+    const historical = expectOk(createSourceResolver({ current: snapshot, signatureClosure: false }), "open the earlier delivery layout");
+    const recorded = expectOk(historical.resolve(request), "reconstruct the earlier full ancestor and provider layout");
+    const ancestor = snapshot.chunks.find(({ id }) => id === DIRECT_TOP_PARENT)!;
+    expect(recorded.items.filter(({ source }) => source.chunk === DIRECT_TOP_PARENT)).toEqual([
+      expect.objectContaining({ source: ancestor.source, projection: "content", text: ancestor.content }),
+    ]);
+    const priorProvider = recorded.items.find(({ source }) => source.chunk === PROVIDER)!;
+    expect(priorProvider).toMatchObject({ projection: "public-interface", text: providerInterface });
+    expect(priorProvider).not.toHaveProperty("ranges");
+    expectFullSelectedTdd(recorded, snapshot, request.target);
+    const updated = clone(snapshot);
+    const use = updated.dependencyUses.find(({ consumer, provider }) => consumer === status && provider === PROVIDER)!;
+    use.symbols = [...use.symbols, reportSymbol].sort();
+    const current = rehashSnapshot(updated);
+    const { result, reads } = await readSignatureTypeSources(current, request.target, request.owner);
+    const { selected } = expectOk(result, "read the additional contract through the same registered provider");
+    const after = expectOk(expectOk(createSourceResolver({ selected }), "bind the extended selection").resolve(request), "resolve the added registration");
+    const full = expectOk(resolveSources({ ...request, current }), "resolve the new registration in the full snapshot");
+    expect(after.items).toEqual(full.items);
+    expect(after.edges).toEqual(full.edges);
+    expect(current.edges).toEqual(snapshot.edges);
+    expect(reads.flatMap(({ chunks }) => chunks).sort()).toEqual([DIRECT_TOP_PARENT, PROVIDER, status, SHARED, payload].sort());
+    expect(after.items).toContainEqual(expect.objectContaining({ source: expect.objectContaining({ chunk: PROVIDER }), text: providerInterface }));
+    expect(after.items).toContainEqual(expect.objectContaining({ source: expect.objectContaining({ chunk: payload }), text: fixture.payloadContract }));
+    expect(after.items.find(({ source }) => source.chunk === DIRECT_TOP_PARENT)?.text).not.toContain(fixture.reportAncestor);
+    for (const reviewSnapshot of [snapshot, current]) {
+      const review = expectOk(resolveSources({ current: reviewSnapshot, profile: "interface-review", target: ROOT_FSD_FILE }), "review entire public interfaces");
+      for (const [id, text] of [[PROVIDER, providerInterface], [DIRECT_TOP_PARENT, fixture.ancestorInterface]]) {
+        expect(review.items).toContainEqual(expect.objectContaining({ source: expect.objectContaining({ chunk: id }),
+          projection: "public-interface", roles: expect.arrayContaining(["target"]), text }));
+      }
+    }
+  });
+
+  it("locates an invalid required type without reading an unrelated same-name definition", async () => {
+    const fixture = scopedContractFixture();
+    const reportRequest = { profile: "generation" as const, target: SHARED_TDD_FILE, owner: `${SHARED_TDD}:TEST`, prdChanges: [] };
+    const original = await readSignatureTypeSources(fixture.snapshot, reportRequest.target, reportRequest.owner);
+    const unrelated = scopedContractFixture("number").snapshot;
+    const changed = await readSignatureTypeSources(unrelated, reportRequest.target, reportRequest.owner);
+    expectOk(original.result, "read the originally required type");
+    expectOk(changed.result, "read the same required type after the unrelated edit");
+    expect(changed.reads).toEqual(original.reads);
+    const originalBundle = expectOk(resolveSources({ ...reportRequest, current: fixture.snapshot }), "resolve the original report");
+    const changedBundle = expectOk(resolveSources({ ...reportRequest, current: unrelated }), "resolve after an unrelated declaration changes");
+    expect(changedBundle.items).toEqual(originalBundle.items);
+    expect(changedBundle.edges).toEqual(originalBundle.edges);
+    const invalid = clone(unrelated);
+    invalid.interfaceExports.find(({ symbol }) => symbol === fixture.payloadSymbol)!.contractSha256 = ZERO_SHA256;
+    const current = rehashSnapshot(invalid);
+    const fullFailure = expectFailure(resolveSources({ ...reportRequest, current }), "reject the required definition's stale digest");
+    expect(fullFailure).toMatchObject({ code: "SOURCE_INVALID", details: { issues: [expect.objectContaining({
+      file: ROOT_FSD_FILE, chunk: fixture.payload, field: "current.interfaceExports.contractSha256",
+    })] } });
+    const indexed = await readSignatureTypeSources(current, reportRequest.target, reportRequest.owner);
+    expect(expectFailure(indexed.result, "reject the stale definition during indexed reading")).toEqual(fullFailure);
+    expect(indexed.reads).toEqual(original.reads);
+    const status = await readSignatureTypeSources(current, CONSUMER_TDD_FILE, DIRECT_UNIT_TEST);
+    expectOk(status.result, "unrelated status reader still has a complete selection");
+    expect(status.reads.flatMap(({ chunks }) => chunks)).not.toContain(fixture.payload);
+  });
+
+  it("rejects invalid byte lengths and UTF-8 boundaries in materialized ancestor ranges", () => {
+    const { snapshot } = scopedContractFixture();
+    const bundle = expectOk(resolveSources({ current: snapshot, profile: "generation", target: CONSUMER_TDD_FILE,
+      owner: CONSUMER_TDD, prdChanges: [] }), "capture a valid ranged ancestor");
+    const index = bundle.items.findIndex(({ source }) => source.chunk === DIRECT_TOP_PARENT);
+    const original = bundle.items[index]!;
+    const bytes = Buffer.from(original.text, "utf8");
+    const splitInsideCharacter = bytes.indexOf("共") + 1;
+    const invalid: NonNullable<discussionSources.Item["ranges"]>[] = [
+      [[0, bytes.length + 1]],
+      [[0, splitInsideCharacter], [splitInsideCharacter, bytes.length]],
+    ];
+    for (const ranges of invalid) {
+      const altered = clone(bundle);
+      altered.items[index]!.ranges = ranges;
+      const rejected = expectFailure(materializeSources({ bundle: altered }), "reject invalid ancestor range");
+      expect(rejected).toMatchObject({ code: "SOURCE_INVALID", details: { issues: [expect.objectContaining({
+        field: `input.bundle.items[${index}].ranges`,
+      })] } });
+    }
+    expectOk(materializeSources({ bundle }), "the original ranged bundle remains valid");
   });
 
   it("selects direct file design and child module design for different responsibilities in the same FSD", () => {
