@@ -50,6 +50,7 @@ import {
   readPendingLayerImpacts,
   reopenLayer,
   reviewLayer,
+  reviewLayerInContext,
   type Applied,
   type ApplyLayerDecisionInput,
   type CreateResult,
@@ -5423,6 +5424,147 @@ describe("unit_model_manager | module TEST discussion and child correction", () 
     expect(await confirmFsd()).toMatchObject({ batchIds: [latest.batch_id], changedChunks: [E2_CHILD_RESPONSIBILITY] });
     expectSource(await discuss(V048_TDD_SCOPE), E2_TDD_ROOT, latest);
     expectSource(await discuss(sibling), siblingRoot, latest);
+  });
+
+  it("restores qualified public types from an ordinary accepted TDD without selecting the same-named sibling", { timeout: 120_000 }, async () => {
+    const fixture = await e2OpenFixture({ graph: "ait-specgraph/2" });
+    await e2CreatePrdAndConfirm(fixture);
+    const provider = E2_FSD_ROOT + ":records", sibling = E2_FSD_ROOT + ":shadow";
+    const method = "export function readRecord(input: string): e2_records.RecordResult;";
+    const result = "export type RecordResult = { payload: e2_records.RecordPayload };";
+    const payload = "export type RecordPayload = { id: string };";
+    const siblingPayload = "export type RecordPayload = { shadowOnly: number };";
+    const externalSymbol = "readAuditRecord";
+    const externalDeclaration = "export function readAuditRecord(input: string): Promise<string>;";
+    const sharedRule = "Read operations preserve the original identifier.";
+    const clause = (symbol: string, declaration: string) => [
+      "#### `" + symbol + "`",
+      "| 项目 | 规约 |",
+      "| --- | --- |",
+      "| 完整声明 | `" + declaration + "` |",
+      "| 行为 | 保留实际记录及其原始标识。 |",
+      "",
+    ].join("\n");
+    const contract = [clause("readRecord", method), clause("RecordResult", result), clause("RecordPayload", payload)].join("\n");
+    const shadow = [clause("readShadow", "export function readShadow(input: string): Promise<string>;"),
+      clause("RecordResult", "export type RecordResult = { payload: RecordPayload };"),
+      clause("RecordPayload", siblingPayload)].join("\n");
+    const fsd = e2RootFsdChanges();
+    const dependency: Specs.Edge = { src: E2_FSD_RESPONSIBILITY, dst: provider, rel: "depends_on" };
+    const use = { consumer: E2_FSD_RESPONSIBILITY, provider, symbols: ["readRecord"],
+      boundaryConsumer: E2_FSD_RESPONSIBILITY, boundaryProvider: provider };
+    const externalUse = { consumer: sibling, provider: E2_FSD_RESPONSIBILITY, symbols: [externalSymbol],
+      boundaryConsumer: sibling, boundaryProvider: E2_FSD_RESPONSIBILITY };
+    const ancestorDesign = fsd.decisions.find(({ id }) => id === E2_FSD_RESPONSIBILITY);
+    if (ancestorDesign?.action !== "add") throw new Error("Missing the ancestor design");
+    ancestorDesign.content = e2FsdChunk(E2_FSD_RESPONSIBILITY, "协调记录", sharedRule,
+      clause("orchestrate", "export function orchestrate(input: string): Promise<string>;") + "\n" +
+      clause(externalSymbol, externalDeclaration));
+    fsd.graph.add = [{ src: E2_PRD_ROOT, dst: E2_FSD_ROOT, rel: "derives" }, dependency,
+      { src: sibling, dst: E2_FSD_RESPONSIBILITY, rel: "depends_on" }];
+    fsd.graph.nodes.set.push(e2Node(provider, E2_FSD_FILE, "fsd", E2_FSD_ROOT, "responsibility"),
+      e2Node(sibling, E2_FSD_FILE, "fsd", E2_FSD_ROOT, "responsibility"));
+    fsd.decisions.push(
+      e2AddDecision(provider, E2_FSD_FILE,
+        e2FsdChunk(provider, "记录提供方", "返回实际记录。", contract), E2_FSD_TEST, "登记真实的记录契约"),
+      e2AddDecision(sibling, E2_FSD_FILE, e2FsdChunk(sibling, "独立旁支", "返回独立旁支信息。", shadow),
+        provider, "保留同名但无依赖的公开类型"),
+    );
+    for (const [boundary, symbols] of [[provider, ["readRecord", "RecordResult", "RecordPayload"]],
+      [sibling, ["readShadow", "RecordResult", "RecordPayload"]]] as const) {
+      fsd.graph.interfaceExports.set.push(...symbols.map((symbol) => ({ boundary, symbol, definition: boundary, implementation: boundary })));
+    }
+    fsd.graph.interfaceExports.set.push({ boundary: E2_FSD_RESPONSIBILITY, symbol: externalSymbol,
+      definition: E2_FSD_RESPONSIBILITY, implementation: E2_FSD_RESPONSIBILITY });
+    fsd.graph.dependencyUses.set.push(use, externalUse);
+    fsd.graph.artifactBindings.set.push({ owner: E2_FSD_TEST, target: V048_ROOT_TEST_FILE });
+    fsd.graph.testCoverage.set.push({ test: E2_FSD_TEST, kind: "module",
+      subjects: [E2_FSD_RESPONSIBILITY, provider, sibling], childTests: [], unitTargets: [], testTdds: [],
+      requiredRuns: [{ id: "records_module", scenario: null }] });
+    await e2ReviewAndApply({ fixture, layer: "fsd", scope: C21_ROOT_SCOPE, changes: fsd });
+    const review = (await e2ReviewContext(fixture)).context;
+    expect(e2Data(await confirmLayer({ project: fixture.project, layer: "fsd", review: e4BirthReview(review) }),
+      "confirm accepted sibling contracts").phase).toBe("fsd-confirm");
+
+    const providerFile = await v048MigrationFilePlan(fixture, "[TDD]-e2_records", provider, "src/e2-records.ts", 2);
+    await e4ApplyBirth(fixture, providerFile);
+    const siblingFile = await v048MigrationFilePlan(fixture, "[TDD]-e2_shadow_records", sibling, "src/shadow/e2-records.ts", 2);
+    await e4ApplyBirth(fixture, siblingFile);
+    const target = await v048MigrationFilePlan(fixture, E2_TDD_ROOT, E2_FSD_RESPONSIBILITY, E2_ARTIFACT, 2);
+    const design = target.changes.decisions.find(({ id }) => id === target.root);
+    if (design?.action !== "add") throw new Error("Missing the new consumer design");
+    design.content += "\n用原始标识调用 readRecord，消费已登记的记录结果及明细。\n";
+    const { applied } = await e4ApplyBirth(fixture, target);
+    expect(applied.changed).toContain(target.root);
+
+    const working = await e25Working(fixture);
+    const accepted = working.acceptedFiles.find(({ file }) => file === target.file);
+    if (accepted === undefined) throw new Error("The normal TDD apply did not record an accepted source");
+    const full = e2Data(await readLayerCommandContext({ project: fixture.project }), "open the full current TDD context");
+    expect(accepted.batchId).toBe(full.current.history?.batches.at(-1)?.id);
+    const indexed = e2Data(await readMutationSnapshot({ project: fixture.project, version: { kind: "version", id: fixture.version },
+      scope: { files: [], ids: [] } }), "open the indexed current TDD context");
+    const reference = { project: fixture.project, version: fixture.version, source: accepted.source };
+    const providerBinding = { owner: providerFile.root, target: providerFile.target };
+    const providerDetails = { src: provider, dst: providerFile.root, rel: "details" };
+    for (const observed of [full.current, indexed]) {
+      const restored = e2Data(await readLayerSource(reference, observed), "restore the actual accepted TDD source");
+      expect(restored.chunks).toContainEqual(expect.objectContaining({ id: providerFile.root, file: providerFile.file, role: "root" }));
+      expect(restored.artifacts).toContainEqual(providerBinding);
+      expect(restored.edges).toEqual(expect.arrayContaining([dependency, providerDetails]));
+      expect(restored.dependencyUses).toEqual(expect.arrayContaining([use, externalUse]));
+      expect(restored.documents.some(({ file }) => file === siblingFile.file)).toBe(false);
+      expect(restored.artifacts.some(({ owner }) => owner === siblingFile.root)).toBe(false);
+    }
+
+    const input = { project: fixture.project, layer: "tdd" as const, request: fixture.request, scope: target.scope };
+    const indexedDiscussion = e2Data(await reviewLayer(input), "normal indexed TDD discussion of its accepted source");
+    const fullDiscussion = e2Data(await reviewLayerInContext(input, full), "full TDD discussion of the same accepted source");
+    const publicSource = e2Data(readChunk({ snapshot: full.current.semantic, chunk: provider,
+      projection: "public-interface" }), "read the exact full provider interface");
+    if (publicSource.state !== "present") throw new Error("The actual records provider lacks its public interface");
+    const original = Buffer.from(publicSource.content, "utf8");
+    const sections = (discussion: Discussion, view: "before" | "current") => {
+      const items = discussion.input.items.filter((item) => item.view === view);
+      expect(items.some((item) => e2ItemCovers(item, sibling) || item.source.file === siblingFile.file ||
+        item.source.file === providerFile.file || item.content.includes(siblingPayload))).toBe(false);
+      const projected = items.filter((item) => item.projection === "public-interface" && item.source.chunk === provider);
+      expect(projected).toHaveLength(3);
+      return [method, result, payload].map((declaration, index) => {
+        const section = projected.find(({ content }) => content.includes(declaration));
+        if (section?.ranges === undefined) throw new Error("Missing the exact provider section for " + declaration);
+        expect(section.source).toEqual(publicSource.source);
+        expect(section.reasons).toContain((index === 0 ? "public dependency " : "dependency type closure ") + provider);
+        expect(Buffer.concat(section.ranges.map(([start, end]) => original.subarray(start, end))).toString("utf8")).toBe(section.content);
+        const { source, content, ranges, roles, reasons } = section;
+        return { source, content, ranges, roles, reasons };
+      });
+    };
+    const expected = sections(indexedDiscussion, "current");
+    expect(new Set(expected.map(({ ranges }) => JSON.stringify(ranges))).size).toBe(3);
+    expect(sections(indexedDiscussion, "before")).toEqual(expected);
+    expect(sections(fullDiscussion, "current")).toEqual(expected);
+    expect(sections(fullDiscussion, "before")).toEqual(expected);
+
+    const ancestor = full.current.semantic.chunks.find(({ id }) => id === E2_FSD_RESPONSIBILITY)!;
+    expect(ancestor.content).toContain(externalDeclaration);
+    const ancestorBytes = Buffer.from(ancestor.content, "utf8");
+    const ancestorSection = (discussion: Discussion, view: "before" | "current") => {
+      const item = discussion.input.items.find((candidate) => candidate.source.chunk === ancestor.id &&
+        candidate.view === view && candidate.roles.includes("ancestor"));
+      if (item?.ranges === undefined) throw new Error("Missing the scoped ancestor ranges");
+      expect(item.source).toEqual(ancestor.source);
+      expect(item.content).toContain(sharedRule);
+      expect(item.content).not.toContain(externalDeclaration);
+      expect(discussion.input.items.some((source) => source.view === view && source.content.includes(externalDeclaration))).toBe(false);
+      expect(Buffer.concat(item.ranges.map(([from, to]) => ancestorBytes.subarray(from, to))).toString("utf8")).toBe(item.content);
+      const { source, content, ranges, roles, reasons } = item;
+      return { source, content, ranges, roles, reasons };
+    };
+    const currentAncestor = ancestorSection(indexedDiscussion, "current");
+    expect(ancestorSection(fullDiscussion, "current")).toEqual(currentAncestor);
+    expect(ancestorSection(indexedDiscussion, "before")).toEqual(currentAncestor);
+    expect(ancestorSection(fullDiscussion, "before")).toEqual(currentAncestor);
   });
 
   it("corrects an existing child from its confirmed parent while a sibling module has a real pending change", { timeout: 90_000 }, async () => {

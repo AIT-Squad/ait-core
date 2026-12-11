@@ -1569,6 +1569,19 @@ function rootProjectPublicDesign(manifest: Evidence.Manifest): string | undefine
   return canonical({ scope: scope.sha256, interfaces });
 }
 
+function generationPolicySource(manifest: Evidence.Manifest): Evidence.SourceEntry | undefined {
+  const entries = manifest.sources.filter(source => source.id === "generation-policy");
+  const [policy] = entries;
+  return entries.length === 1 && policy?.kind === "policy" && policy.view === "current" && policy.projection === "record" &&
+    policy.version === null && policy.state === "loaded" && isGenerationSha(policy.sha256) ? policy : undefined;
+}
+
+function crossesRootModuleContractFormats(original: Evidence.Manifest, current: Evidence.Manifest): boolean {
+  return usesPreciseGenerationManifest(original) && !usesScopedGenerationManifest(original) &&
+    usesPreciseGenerationManifest(current) && usesScopedGenerationManifest(current) &&
+    rootProjectPublicDesign(current) !== undefined;
+}
+
 function moduleAcceptanceDesignItems(context: GenerationSourceContext): GenerationSourceContext["items"] {
   return context.items.filter(item => item.view === "current" &&
     (item.roles.includes("test") || item.roles.includes("target") || item.projection === "public-interface"));
@@ -3943,7 +3956,13 @@ type ReadParentGenerationEvidence = () => Protocol.AsyncResult<MergedGenerationE
 
 function ordinaryCheckoutReads(project: Protocol.ProjectContext, basedOn: Protocol.VersionId | null) {
   let identity: ReturnType<typeof readVersionIdentity> | undefined;
+  let originalIndex: Protocol.AsyncResult<SelectedGenerationView> | undefined;
+  const parentIndex = (): Protocol.AsyncResult<SelectedGenerationView> => {
+    if (basedOn === null) return Promise.resolve(resultFailure("SOURCE_MISSING", "Generation evidence has no original indexed version"));
+    return originalIndex ??= readMutationSnapshot({ project, version: { kind: "version", id: basedOn }, selection: { files: [], chunks: [] } });
+  };
   return {
+    parentIndex,
     parentEvidence: parentGenerationEvidence(project, basedOn),
     readCheckout: checkoutReader(project),
     recordsFor: cachedGenerationTargetRecords(),
@@ -4268,24 +4287,50 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
     if(matches.length!==1)continue;
     const original=matches[0]!,payload=original.payload;
     if(payload.type!=="reuse" && payload.type!=="receipt")continue;
+    let originalDelivery: Omit<DeliveryRecord, "active"> | undefined;
     if(payload.type==="receipt") {
       const receipt=payload.receipt;
       const deliveries=(parentEntries.get(binding.target) ?? []).filter(entry=>entry.active && entry.payload.type==="delivery" &&
         entry.payload.delivery.id===receipt.deliveryId && sameGenerationOwner(entry.payload.delivery,receipt) &&
         entry.payload.delivery.target===receipt.target && matchesReceiptDelivery(original.record.manifest, entry.record.manifest));
       if(deliveries.length!==1)return resultFailure("SOURCE_INVALID","Baseline receipt has no unique delivery",{file:specFile});
+      const [delivery] = deliveries;
+      if (delivery?.payload.type === "delivery") originalDelivery = delivery.payload.delivery;
     }
     const artifactHash = completedGenerationHash(original);
     if(artifactHash===null)continue;
-    if (snapshot.graphSchema === "ait-specgraph/2" && !writeLinksMatch(recordsFor(binding.target), original))
+    const records = recordsFor(binding.target);
+    if (snapshot.graphSchema === "ait-specgraph/2" && !writeLinksMatch(records, original))
       return resultFailure("SOURCE_INVALID", "The parent's original generation record does not match its exact delivery or reuse", { file: specFile });
+    const crossFormat = isModuleAcceptance(snapshot, specFile) && crossesRootModuleContractFormats(original.record.manifest, manifest.data);
+    if (crossFormat) {
+      const committed = await parentEvidence();
+      if (!committed.ok) {
+        if (unavailableRootModuleContract(committed)) continue;
+        return committed;
+      }
+      if (!matchesConfirmedGeneration(committed.data, binding, records)) continue;
+      const parent = await reads.parentIndex();
+      if (!parent.ok) {
+        if (unavailableRootModuleContract(parent)) continue;
+        return parent;
+      }
+      const compatible = await matchesRootModuleContractAcrossFormats({ parent: parent.data.view, current: snapshot,
+        currentItems: context.data.items, original: original.record.manifest, registered: manifest.data,
+        record: { ...ownerFields, target: binding.target }, round, ...(originalDelivery === undefined ? {} : { delivery: originalDelivery }) });
+      if (!compatible.ok) {
+        if (unavailableRootModuleContract(compatible)) continue;
+        return compatible;
+      }
+      if (!compatible.data) continue;
+    }
     const historicalPrecise = reconstructsPreciseGeneration(source, original.record.manifest);
     const historicalScoped = usesScopedGenerationManifest(original.record.manifest);
     const historicalIndependent = usesIndependentTestDesign(original.record.manifest);
     const historicalContext = await generationSourceContext(source, specFile, binding.target,
       generationResolverForProjection(source, sourceResolver.data, historicalScoped), generationResult(payload).owner, historicalAnalysis, undefined, historicalPrecise, historicalScoped);
     if (!historicalContext.ok) return historicalContext;
-    const originalPolicy = original.record.manifest.sources.find(entry => entry.kind === "policy" && entry.id === "generation-policy");
+    const originalPolicy = generationPolicySource(original.record.manifest);
     if (originalPolicy === undefined) return resultFailure("SOURCE_INVALID", "Parent result lacks its generation policy", { file: specFile });
     const historicalEvidence = await generationManifest({ snapshot: source, context: historicalContext.data, round,
       policy: originalPolicy, validatedSnapshot: true, legacyDesign: !usesEffectiveGenerationManifest(original.record.manifest),
@@ -4321,7 +4366,7 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
       }
     }
     if (historicalScoped && !sameGenerationRanges(original.record.manifest, historicalEvidence.data)) continue;
-    if (checkoutDesignProjection(historicalEvidence.data, observedTestedSource, recordedTestedSource?.sha256 ?? null) !==
+    if (!crossFormat && checkoutDesignProjection(historicalEvidence.data, observedTestedSource, recordedTestedSource?.sha256 ?? null) !==
         designProjection(original.record.manifest)) {
       if (!directModule || historicalPrecise) continue;
       const historical = historicalModuleEvidenceResolver(source);
@@ -5782,12 +5827,7 @@ export async function readIndexedAcceptanceGeneration(view: IndexedView): Protoc
     const graph = await readVersionChangeSource({ project, version: current.version.id, revision, current, files: [file], projection: "graph" });
     return !graph.ok && graph.code === "SOURCE_MISSING" ? resultSuccess(null) : graph;
   };
-  let originalIndex: Protocol.AsyncResult<SelectedGenerationView> | undefined;
-  const predecessorIndex = async (): Protocol.AsyncResult<SelectedGenerationView> => {
-    if (basedOn === null) return resultFailure("SOURCE_MISSING", "Generation evidence has no original indexed version");
-    originalIndex ??= readMutationSnapshot({ project, version: { kind: "version", id: basedOn }, selection: { files: [], chunks: [] } });
-    return originalIndex;
-  };
+  const predecessorIndex = checkoutReads.parentIndex;
   let migrationBaseline: Protocol.AsyncResult<SelectedGenerationView> | undefined;
   const readIndexedReuseOrigin: IndexedMigrationReuseOrigin = async (owner, target) => {
     if (migration?.sourceProfile !== "spec-evolution/1" || migration.sourceGraphSchema !== "ait-specgraph/1" ||
@@ -5978,7 +6018,7 @@ export async function readIndexedAcceptanceGeneration(view: IndexedView): Protoc
           const { graph } = indexed.data.view;
           return resultSuccess({ ...graph, chunks: graph.nodes });
         },
-        currentDesign: snapshot, artifactFor,
+        currentDesign: snapshot, artifactFor, currentIndex: async () => resultSuccess(view),
       });
       if (!checked.ok) return checked;
       if (checked.data === null) {
@@ -6388,13 +6428,15 @@ async function indexedGenerationClosureIds(input: IndexedGenerationSources, owne
   return resultSuccess({ sourceIds: { current, before: ids.before } });
 }
 
-async function readIndexedGenerationItems(input: IndexedGenerationSources, owner: Protocol.ChunkId,
-  file: Protocol.SpecFile, precise: boolean, scoped: boolean, stored: Evidence.Manifest): Protocol.AsyncResult<GenerationContext["items"]> {
+async function readIndexedGenerationItems(input: Pick<IndexedGenerationSources, "view" | "chunks" | "prdChanges">,
+  owner: Protocol.ChunkId, file: Protocol.SpecFile, precise: boolean, scoped: boolean, stored: Evidence.Manifest,
+  historical?: { read: (selection: GenerationReadSelection) => Protocol.AsyncResult<SelectedGenerationView>; prdChanges: readonly PrdChange[] },
+): Protocol.AsyncResult<GenerationContext["items"]> {
   const { view } = input;
   const request = { view, owner, target: file, prdChanges: input.prdChanges };
-  const read = (selection: GenerationReadSelection) => readMutationSnapshot({
+  const read = historical?.read ?? ((selection: GenerationReadSelection) => readMutationSnapshot({
     project: view.project, version: view.version, selection, expectedMutationRevision: view.mutationRevision,
-  });
+  }));
   let selected: SelectedGenerationView;
   if (precise) {
     const captured = await readGenerationSources({ ...request, read });
@@ -6431,10 +6473,88 @@ async function readIndexedGenerationItems(input: IndexedGenerationSources, owner
   }
   const resolver = createSourceResolver({ selected, signatureClosure: precise, ...(!scoped && precise ? { scopedContracts: false } : {}) });
   if (!resolver.ok) return resolver;
-  const changes = input.prdChanges.length === 0 ? resultSuccess([]) : await readSelectedPrdChanges(view, selected);
+  const changes = historical !== undefined ? resultSuccess(historical.prdChanges)
+    : input.prdChanges.length === 0 ? resultSuccess([]) : await readSelectedPrdChanges(view, selected);
   if (!changes.ok) return changes;
   const sources = resolver.data.resolve({ profile: "generation", target: file, owner, artifactAction: "write", prdChanges: changes.data });
   return sources.ok ? resultSuccess(resolvedGenerationItems(sources.data)) : sources;
+}
+
+/** Rewind the metadata and recover only the documents changed since the original delivery. */
+async function indexedGenerationRevision(view: IndexedView, revision: Specs.SemanticRevision): Protocol.AsyncResult<{
+  view: IndexedView;
+  read: (selection: GenerationReadSelection) => Protocol.AsyncResult<SelectedGenerationView>;
+}> {
+  if (view.version.kind !== "version") return resultFailure("SOURCE_INVALID", "Generation revision has no original version");
+  const { project, version } = view;
+  if (revision === view.revision) return resultSuccess({ view, read: selection => readMutationSnapshot({ project, version,
+    selection, expectedMutationRevision: view.mutationRevision }) });
+
+  const request = { project, version: version.id, revision, current: view };
+  const original = await readVersionChangeSource({ ...request, projection: "graph" });
+  if (!original.ok) return original;
+  const { chunks, ...relations } = original.data;
+  const prior = new Map(view.index.chunks.map(chunk => [chunk.id, chunk]));
+  const files = new Map(view.index.documents.map(document => [document.file, document]));
+  const historicalFiles = new Set(chunks.map(chunk => chunk.file));
+  const needed = new Set<Protocol.SpecFile>();
+  const history = view.history?.batches ?? [];
+  const anchor = history.map(batch => batch.candidateSemanticRevision).lastIndexOf(revision);
+  for (const batch of history.slice(anchor + 1)) for (const decision of batch.changes.decisions) {
+    if (decision.action === "keep") continue;
+    if (decision.action !== "add" && historicalFiles.has(decision.before.file)) needed.add(decision.before.file);
+    if ((decision.action === "add" || decision.action === "modify") && decision.placement !== undefined &&
+        historicalFiles.has(decision.placement.file)) needed.add(decision.placement.file);
+  }
+  const changed = needed.size === 0 ? resultSuccess({ documents: [] }) : await readVersionChangeSource({ ...request, files: [...needed] });
+  if (!changed.ok) return changed;
+  const historicalDocuments = changed.data.documents;
+  for (const document of historicalDocuments) files.set(document.file, document);
+  const ranges = new Map(historicalDocuments.flatMap(document => document.chunks.map(range => [range.id, range] as const)));
+  const documents = [...historicalFiles].flatMap(file => {
+    const document = files.get(file);
+    return document === undefined ? [] : [{ file, sha256: document.sha256 }];
+  });
+  const historicalChunks: IndexedView["index"]["chunks"] = [];
+  for (const { id, file, title, summary, startLine, source } of chunks) {
+    const range = ranges.get(id) ?? prior.get(id)?.range;
+    if (range?.sha256 !== source.sha256 || source.file !== file || source.chunk !== id || !sameProtocolVersion(source.version, version)) {
+      return resultFailure("SOURCE_INVALID", "Original generation chunk differs from its index", { file, chunk: id });
+    }
+    historicalChunks.push({ id, file, title, summary, startLine, range });
+  }
+  const index = { documents, chunks: historicalChunks };
+  const historicalView = { ...view, index, graph: { ...relations, graphSchema: view.graph.graphSchema,
+    nodes: chunks.map(({ id, file, layer, role, containingChunk }) => ({ id, file, layer, role, containingChunk })) },
+    documents: [], origins: [], scope: { files: [], ids: [] } };
+  const hashes = hashIndexedRevisions(historicalView);
+  if (!hashes.ok) return hashes;
+  if (hashes.data.revision !== revision) return resultFailure("SOURCE_INVALID", "Reconstructed generation graph differs from its delivery revision");
+  const captured = { ...historicalView, ...hashes.data };
+  const byId = new Map(index.chunks.map(row => [row.id, row]));
+  const historical = new Map(historicalDocuments.map(document => [document.file, document]));
+  return resultSuccess({ view: captured, read: async selection => {
+    // Module TESTs select sections and confirmed PRD bodies. They do not consume whole documents.
+    if (selection.files.length > 0 || selection.migrationPrdChunks?.length)
+      return resultFailure("SOURCE_MISSING", "Original module selection requires unavailable material");
+    const unchanged = selection.chunks.filter(id => !historical.has(byId.get(id)!.file));
+    const current = unchanged.length === 0 ? resultSuccess({ sections: [] }) : await readMutationSnapshot({ project, version,
+      expectedMutationRevision: view.mutationRevision, selection: { files: [], chunks: unchanged } });
+    if (!current.ok) return current;
+    const sections = new Map(current.data.sections.map(section => [section.source.chunk, section] as const));
+    const selected: SelectedGenerationView["sections"] = [];
+    for (const id of selection.chunks) {
+      const row = byId.get(id)!;
+      const document = historical.get(row.file);
+      const section = sections.get(id);
+      if (document !== undefined) {
+        const content = Buffer.from(document.content).subarray(row.range.startByte, row.range.endByte).toString("utf8");
+        selected.push({ source: { file: row.file, chunk: id, version, sha256: row.range.sha256 },
+          originVersion: version, originPath: "project-docs/versions/" + version.id + "/" + row.file, range: row.range, content });
+      } else if (section !== undefined) selected.push(section);
+    }
+    return resultSuccess({ view: captured, sections: selected });
+  } });
 }
 
 async function checkIndexedGenerationManifest(input: IndexedGenerationSources, stored: Evidence.Manifest,
@@ -6737,6 +6857,108 @@ async function checkIndexedGenerationManifest(input: IndexedGenerationSources, s
 }
 
 
+function unavailableRootModuleContract(failure: Protocol.Failure): boolean {
+  return failure.code === "SOURCE_MISSING" || failure.code === "INTERFACE_MISSING" || failure.code === "STALE_INPUT";
+}
+
+/** Verify the historical rule before comparing both views under the current scoped rule. */
+async function matchesRootModuleContractAcrossFormats(input: {
+  parent: IndexedView;
+  original: Evidence.Manifest;
+  registered: Evidence.Manifest;
+  record: GenerationOwnerFields & { target: Protocol.ProjectPath };
+  delivery?: Omit<DeliveryRecord, "active">;
+  round: { instanceId: string; tddEpoch: number };
+} & ({ current: IndexedView; currentItems?: never } | { current: Specs.Snapshot; currentItems: GenerationSourceContext["items"] })):
+Protocol.AsyncResult<boolean> {
+  const { parent, current, original, registered, record, delivery, round } = input;
+  const { project, version } = parent;
+  const { owner, target } = record;
+  const file = recordSpecFile(record);
+  const currentDesign = "index" in current ? selectedGenerationDesign({ view: current, sections: [] }).semantic : current;
+  if (version.kind !== "version" || owner === undefined || parent.business.migration !== undefined ||
+      !isModuleAcceptance(parent.graph, file) || !isModuleAcceptance(currentDesign, file)) return resultSuccess(false);
+  const policy = generationPolicySource(original);
+  const localPolicy = generationPolicySource(registered);
+  if (policy === undefined || canonical(policy) !== canonical(localPolicy) || original.policyVersion !== GENERATION_RULE_VERSION ||
+      registered.policyVersion !== GENERATION_RULE_VERSION) return resultSuccess(false);
+
+  const sourceRevision = delivery?.sourceRevision ?? parent.revision;
+  const recorded = await indexedGenerationRevision(parent, sourceRevision);
+  if (!recorded.ok) return recorded;
+  const archived = recorded.data.view;
+  const parentRound = await readLayerRound({ project, version: version.id });
+  if (!parentRound.ok) return parentRound;
+  const parentInstance = generationInstanceSource(original, version);
+  if (parentInstance?.sha256 !== digest(canonical(parentRound.data))) return resultSuccess(false);
+  const published = rootProjectPublicFingerprint({ ...archived.graph, chunks: archived.graph.nodes }, owner);
+  const currentPublished = rootProjectPublicFingerprint(currentDesign, owner);
+  if (published === undefined || published !== currentPublished ||
+      storedTestResultSource(original, GENERATION_PROJECT_PUBLIC, version)?.sha256 !== published ||
+      storedTestResultSource(registered, GENERATION_PROJECT_PUBLIC, current.version)?.sha256 !== published) return resultSuccess(false);
+
+  // A promoted parent can have a new mutation revision. Observe its actual saved layer history.
+  const parentDesign = selectedGenerationDesign({ view: parent, sections: [] }).semantic;
+  const observed = await readLayerSemanticObservation({ project, version: version.id, snapshot: parentDesign });
+  if (!observed.ok) return observed;
+  const confirmations = await readLayerConfirmations({ project, version: version.id, layer: "prd", projection: "graph" }, observed.data);
+  if (!confirmations.ok) return confirmations;
+  const anchor = archived.history?.batches.map(batch => batch.candidateSemanticRevision).lastIndexOf(sourceRevision) ?? -1;
+  const applicable = anchor < 0 ? confirmations.data : confirmations.data.filter(confirmation => confirmation.batchIds.every(id =>
+    archived.history!.batches.slice(0, anchor + 1).some(batch => batch.id === id)));
+  const prdChanges = confirmedPrdChanges(applicable, observed.data.history);
+  if (!prdChanges.ok) return prdChanges;
+  const requests = new Map<string, Protocol.ChunkId[]>();
+  for (const { confirmationId, chunk } of prdChanges.data) {
+    const chunks = requests.get(confirmationId) ?? [];
+    chunks.push(chunk);
+    requests.set(confirmationId, chunks);
+  }
+  // The index lets the confirmation reader load any selected bodies still present in the parent.
+  const bodies = requests.size === 0 ? resultSuccess<LayerConfirmedGraph[]>([]) : await readLayerConfirmations({
+    project, version: version.id, layer: "prd", sources: [...requests].map(([confirmationId, sourceIds]) => ({ confirmationId, sourceIds })),
+  }, parent);
+  if (!bodies.ok) return bodies;
+  const material = confirmedPrdChanges(bodies.data, observed.data.history);
+  if (!material.ok) return material;
+  const archivedDesign = selectedGenerationDesign({ view: archived, sections: [] }).semantic;
+  const historicalInput = { view: archived, prdChanges: prdChanges.data,
+    chunks: new Map(archivedDesign.chunks.map(chunk => [chunk.id, chunk])) };
+  const historical = { read: recorded.data.read, prdChanges: material.data };
+  const originalItems = await readIndexedGenerationItems(historicalInput, owner, file, true, false, original, historical);
+  if (!originalItems.ok) return originalItems;
+  const manifestInput = { round, policy, validatedSnapshot: true as const, effectiveDesign: true as const, precise: true };
+  const context = { tdd: file, ...generationOwnerProjection(record), target };
+  const historicalEvidence = await generationManifest({ ...manifestInput, snapshot: archivedDesign,
+    context: { ...context, items: originalItems.data, confirmedPrdChanges: material.data }, scoped: false,
+    legacyDesign: !usesEffectiveGenerationManifest(original), independentTestDesign: usesIndependentTestDesign(original),
+    bindPrdTransitions: original.sources.some(source => source.id.startsWith(GENERATION_PRD_TRANSITIONS)) });
+  if (!historicalEvidence.ok) return historicalEvidence;
+  // Keep version identities for the exact old source proof. The round belongs to the saved parent.
+  const design = (manifest: Evidence.Manifest) => manifest.sources.filter(source => source.id !== "generation-instance" && !isArtifactResultSource(source));
+  if (canonical(design(historicalEvidence.data)) !== canonical(design(original))) return resultSuccess(false);
+
+  const originalScoped = await readIndexedGenerationItems(historicalInput, owner, file, true, true, original, historical);
+  if (!originalScoped.ok) return originalScoped;
+  const currentChunks = new Map(currentDesign.chunks.map(chunk => [chunk.id, chunk]));
+  const currentItems = "index" in current
+    ? await readIndexedGenerationItems({ view: current, chunks: currentChunks, prdChanges: [] }, owner, file, true, true, registered)
+    : resultSuccess(input.currentItems!);
+  if (!currentItems.ok) return currentItems;
+  const ranged = scopedGenerationChunkSources(currentItems.data.filter(item => item.projection === "public-interface"));
+  const publicRange = (source: Evidence.SourceEntry) => isGenerationRangeSource(source) &&
+    source.id.endsWith(',"public-interface"]');
+  const rangeProof = (values: Evidence.SourceEntry[]) => canonical(values.filter(publicRange).map(canonical).sort(compare));
+  if (rangeProof(ranged) !== rangeProof(registered.sources)) return resultSuccess(false);
+  const comparison = { ...manifestInput, scoped: true, moduleDesignOnly: true as const };
+  const before = await generationManifest({ ...comparison, snapshot: archivedDesign, context: { ...context, items: originalScoped.data } });
+  if (!before.ok) return before;
+  const after = await generationManifest({ ...comparison, snapshot: currentDesign, context: { ...context, items: currentItems.data } });
+  if (!after.ok) return after;
+  return resultSuccess(rootProjectPublicDesign(after.data) === rootProjectPublicDesign(registered) &&
+    designProjection(before.data) === designProjection(after.data));
+}
+
 type OrdinaryReuseOrigin = {
   version: Protocol.VersionId;
   manifest: Evidence.Manifest;
@@ -6753,6 +6975,7 @@ interface ReadOrdinaryReuseOriginInput extends OrdinaryCheckoutReads {
   parentDesign: () => Protocol.AsyncResult<GenerationOwnershipFacts>;
   currentDesign: GenerationOwnershipFacts;
   artifactFor: IndexedArtifactReader;
+  currentIndex: () => Protocol.AsyncResult<IndexedView>;
 }
 
 async function readOrdinaryReuseOrigin(decoded: DecodedGenerationLedger, reuse: ArtifactReuseRecord | Omit<ArtifactReuseRecord, "active">,
@@ -6780,9 +7003,9 @@ async function readOrdinaryReuseOrigin(decoded: DecodedGenerationLedger, reuse: 
     sameGenerationOwner(generationResult(entry.payload), source) && completedGenerationHash(entry) === source.artifactFingerprint);
   const [original] = matches;
   if (matches.length !== 1 || original === undefined) return resultSuccess(null);
-  if (traceModuleOrigin && rootProjectPublicDesign(original.record.manifest) !== rootProjectPublicDesign(manifest)) {
+  const crossFormat = !sameRound && traceModuleOrigin && crossesRootModuleContractFormats(original.record.manifest, manifest);
+  if (traceModuleOrigin && !crossFormat && rootProjectPublicDesign(original.record.manifest) !== rootProjectPublicDesign(manifest))
     return resultSuccess(null);
-  }
   if (source.checkout === undefined) {
     if (fact.sha256 !== source.artifactFingerprint || !matchesArtifactMode(original.record.manifest, oldVersion, fact.mode) ||
         !matchesArtifactNormalization(original.record.manifest, oldVersion, fact.bytes)) return resultSuccess(null);
@@ -6834,6 +7057,25 @@ async function readOrdinaryReuseOrigin(decoded: DecodedGenerationLedger, reuse: 
         original.payload.receipt.createdAt !== original.record.recordedAt ||
         Date.parse(original.payload.receipt.createdAt) < Date.parse(parent.payload.delivery.createdAt))) return resultSuccess(null);
     delivery = parent.payload.delivery;
+  }
+  if (crossFormat) {
+    if (!writeLinksMatch(records, original)) return resultSuccess(null);
+    const observed = await input.parentIndex();
+    if (!observed.ok) return unavailableRootModuleContract(observed) ? resultSuccess(null) : observed;
+    const parent = observed.data.view;
+    const design = { ...parent.graph, chunks: parent.graph.nodes };
+    const binding = design.artifacts.find(item => item.target === reuse.target);
+    if (binding === undefined || !normalBinding(design, binding) || !recordMatchesBinding(design, generationResult(original.payload), binding))
+      return resultSuccess(null);
+    const committed = await input.parentEvidence();
+    if (!committed.ok) return unavailableRootModuleContract(committed) ? resultSuccess(null) : committed;
+    if (!matchesConfirmedGeneration(committed.data, binding, records)) return resultSuccess(null);
+    const current = await input.currentIndex();
+    if (!current.ok) return current;
+    const matches = await matchesRootModuleContractAcrossFormats({ parent, current: current.data, original: original.record.manifest,
+      registered: manifest, record: reuse, round: input.round, ...(delivery === undefined ? {} : { delivery }) });
+    if (!matches.ok) return unavailableRootModuleContract(matches) ? resultSuccess(null) : matches;
+    if (!matches.data) return resultSuccess(null);
   }
   if (sameRound) {
     const instance = generationInstanceSource(original.record.manifest, input.version);
@@ -8212,6 +8454,7 @@ export async function planArtifactReuses(input: {
     ...(sourceReads===undefined?{}:{sourceReads}) } : undefined, ordinary);
   if (!candidates.ok) return candidates;
   let reopenedSourceLedger: Protocol.AsyncResult<DecodedGenerationLedger> | undefined;
+  let reopenedIndex: Protocol.AsyncResult<IndexedView> | undefined;
   const reopenedArtifacts = new Map<Protocol.ProjectPath, Protocol.AsyncResult<RawArtifactFact>>();
   const existingById = new Map(decoded.data.entries.map((entry) =>
     [entry.record.id, entry] as const));
@@ -8343,6 +8586,7 @@ export async function planArtifactReuses(input: {
             ...(ordinary.checkoutReads ??= ordinaryCheckoutReads(snapshot.project, basedOn)),
             parentDesign: async () => resultSuccess(base.semantic),
             currentDesign: snapshot,
+            currentIndex: () => reopenedIndex ??= readMutationSnapshot({ project: snapshot.project, version: snapshot.version, scope: { files: [], ids: [] } }),
             artifactFor: target => {
               const known = reopenedArtifacts.get(target);
               if (known !== undefined) return known;

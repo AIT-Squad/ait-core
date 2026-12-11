@@ -7,6 +7,7 @@ import {
   SpecsChunkSchema,
   SpecsEdgeSchema,
   SpecsNodeFactSchema,
+  SpecsArtifactBindingSchema,
   SpecsContinuationOriginSchema,
   SpecsSelectedRetirementSourceSchema,
 } from "../doc-model/schemas.js";
@@ -51,6 +52,7 @@ interface PrdChange<Chunk extends PrdChunkIdentity = Specs.Chunk> {
 interface NavigationGraph {
   nodes: readonly Specs.NodeFact[];
   edges: readonly Specs.Edge[];
+  artifacts?: readonly Specs.ArtifactBinding[];
 }
 
 export interface ResolveInput {
@@ -551,6 +553,7 @@ interface SnapshotIndex {
   navigation?: {
     nodes: ReadonlyMap<Protocol.ChunkId, Specs.NodeFact>;
     nodesByFile: ReadonlyMap<Protocol.SpecFile, readonly Specs.NodeFact[]>;
+    artifacts?: readonly Specs.ArtifactBinding[];
   };
   coverage: Map<Protocol.ChunkId, Specs.TestCoverage>;
   parsedDocuments: Map<Protocol.SpecFile, Protocol.Result<Specs.ParsedSpecDocument>>;
@@ -807,6 +810,10 @@ export interface DiscussionImpactSelection {
 type DiscussionGraph = Pick<ConfirmedImpactGraph, "chunks" | "edges"> & Pick<Specs.Snapshot, "graphSchema"> & {
   artifacts: readonly Specs.ArtifactBinding[];
 } & Partial<Pick<ConfirmedImpactGraph, "testCoverage" | "interfaceExports" | "dependencyUses">>;
+
+type DiscussionReadMaterial = Pick<Specs.Snapshot, "project" | "profile" | "version" | "revision" | "documents"> & {
+  chunks: readonly Omit<Specs.Chunk, "content">[];
+};
 
 export interface DiscussionTargetSelection {
   targets: DiscussionTarget[];
@@ -1147,13 +1154,33 @@ function selectConfirmedDiscussionImpact(input: {
   return success({ targets: [...grouped.values()], targetStates });
 }
 
-/** Enumerate the exact specification files for an ordinary design closure before loading text. */
-export function selectDiscussionSourceFiles(input: {
+interface DiscussionFileSelection {
   snapshot: DiscussionGraph;
   scope: Exclude<Scope, { kind: "prd" }>;
   targetChunks: readonly Protocol.ChunkId[];
+  material?: IndexedView | DiscussionReadMaterial;
+  view?: SourceView;
+}
+
+/** Plan the required files, extending the selection as each selected contract becomes available. */
+export function selectDiscussionSourceFiles(input: DiscussionFileSelection): Protocol.Result<Protocol.SpecFile[]> {
+  return selectDiscussionFiles(input);
+}
+
+/** Locate the artifact bindings actually used to resolve qualified references in the discussion. */
+export function selectDiscussionAliasFiles(input: DiscussionFileSelection & {
+  material: IndexedView | DiscussionReadMaterial;
+  includeChunks?: readonly Protocol.ChunkId[];
 }): Protocol.Result<Protocol.SpecFile[]> {
-  const { snapshot, scope } = input;
+  if (!isDirectGraph(input.snapshot) || input.scope.kind !== "tdd") return success([]);
+  const aliases = new Set<Protocol.SpecFile>();
+  const selected = selectDiscussionFiles(input, { files: aliases, includeChunks: input.includeChunks ?? [] });
+  return selected.ok ? success(sortedUnique(aliases)) : selected;
+}
+
+function selectDiscussionFiles(input: DiscussionFileSelection,
+  aliases?: { files: Set<Protocol.SpecFile>; includeChunks: readonly Protocol.ChunkId[] }): Protocol.Result<Protocol.SpecFile[]> {
+  const { snapshot, scope, material, view = "current" } = input;
   if (!isCanonicalSpecFile(scope.file) || specLayer(scope.file) !== (scope.kind === "tdd" ? "tdd" : "fsd")) {
     return failure("USAGE_ERROR", "Discussion target file does not match its layer.", { file: scope.file });
   }
@@ -1185,7 +1212,8 @@ export function selectDiscussionSourceFiles(input: {
     if (seeds.size === 0) addRole(seeds, roots[0]!.id, "ancestor");
   }
   const parent = scope.parent === undefined ? undefined : nodes.get(scope.parent);
-  if (isDirectGraph(snapshot) && scope.kind === "tdd" && parent !== undefined && hasDecomposition(outgoing, parent.id)) {
+  if (isDirectGraph(snapshot) && scope.kind === "tdd" && parent !== undefined &&
+      (view === "current" || targetNodes.length === 0) && hasDecomposition(outgoing, parent.id)) {
     return failure("DEPENDENCY_INVALID", `Responsibility ${parent.id} already decomposes into a child module.`, {
       file: scope.file, chunk: parent.id,
     });
@@ -1198,7 +1226,7 @@ export function selectDiscussionSourceFiles(input: {
       if (chunk.layer === "prd" && chunk.role === "root" && chunk.containingChunk === null) addRole(seeds, chunk.id, "ancestor");
     }
   }
-  const upstream = walkUpstream({ view: "current", chunks: nodes, incoming, graphSchema: snapshot.graphSchema }, seeds);
+  const upstream = walkUpstream({ view, chunks: nodes, incoming, graphSchema: snapshot.graphSchema }, seeds);
   if (!upstream.ok) return upstream;
   const fullPrd = scope.kind === "fsd" && !upstream.data.edges.some((edge) => edge.rel === "decomposes");
   const closure = new Set([...upstream.data.selected.keys()].filter((id) => !upstream.data.navigation.has(id)));
@@ -1206,9 +1234,40 @@ export function selectDiscussionSourceFiles(input: {
     const node = nodes.get(id)!;
     if (!isDirectGraph(snapshot) || node.layer !== "prd" || fullPrd) files.add(node.file);
   }
+  if (material !== undefined && isDirectGraph(snapshot)) {
+    const index = discussionReadIndex(view, snapshot, material);
+    if (!index.ok) return index;
+    const selection = { files, chunks: new Map<Protocol.ChunkId, Protocol.SpecFile>() };
+    const collector = new SourceCollector(selection, view, true);
+    collector.aliasFiles = aliases?.files;
+    const state: SelectionState = { evidence: new Set(), migrationDiscussion: null, legacyRetirement: null };
+    const projected = expandDependencies({ index: index.data, closure: upstream.data, collector, state,
+      prdProjection: fullPrd ? "document" : "changes", restrictUses: true });
+    if (!projected.ok) return projected;
+    if (aliases !== undefined) {
+      const included = collectIncludeChunks({ index: index.data, migration: null, includeChunks: aliases.includeChunks,
+        collector, state, prdProjection: "changes" });
+      if (!included.ok) return included;
+    }
+    return success(sortedUnique([...files, ...selection.chunks.values()]));
+  }
   const projected = walkDependencyFiles({ snapshot, nodes, outgoing, closure, selected: upstream.data.selected, files });
   if (!projected.ok) return projected;
   return success(sortedUnique(files));
+}
+
+function discussionReadIndex(view: SourceView, graph: DiscussionGraph,
+  material: IndexedView | DiscussionReadMaterial): Protocol.Result<SnapshotIndex> {
+  if ("index" in material) return indexedSourceView(view, material, []);
+  const index = buildIndex(view, {
+    project: material.project, profile: material.profile, version: material.version, revision: material.revision,
+    graphSchema: "ait-specgraph/2", chunks: material.chunks.map((chunk) => ({ ...chunk, content: "" })),
+    documents: material.documents, edges: [...graph.edges], artifacts: [...graph.artifacts],
+    testCoverage: [...(graph.testCoverage ?? [])], interfaceExports: [...(graph.interfaceExports ?? [])],
+    dependencyUses: [...(graph.dependencyUses ?? [])], retiring: [],
+  });
+  if (!index.ok) return index;
+  return success({ ...index.data, indexed: { files: new Map(), ranges: new Map(), sections: new Map() } });
 }
 
 function walkDependencyFiles(input: {
@@ -1447,7 +1506,7 @@ function indexEdges(
 function withDiscussionNavigation(index: SnapshotIndex, value: unknown): Protocol.Result<SnapshotIndex> {
   if (value === undefined || !isDirectGraph(index.snapshot)) return success(index);
   const field = `input.navigation.${index.view}`;
-  const graph = ownRecord(value, ["nodes", "edges"], [], field);
+  const graph = ownRecord(value, ["nodes", "edges"], ["artifacts"], field);
   if (!graph.ok) return graph;
   const nodeValues = denseArray(graph.data.nodes, `${field}.nodes`);
   if (!nodeValues.ok) return nodeValues;
@@ -1494,7 +1553,21 @@ function withDiscussionNavigation(index: SnapshotIndex, value: unknown): Protoco
       });
     }
   }
-  return success({ ...index, incoming: linked.data.incoming, outgoing: linked.data.outgoing, navigation: { nodes, nodesByFile } });
+  let artifacts: Specs.ArtifactBinding[] | undefined;
+  if (graph.data.artifacts !== undefined) {
+    const values = denseArray(graph.data.artifacts, field + ".artifacts");
+    if (!values.ok) return values;
+    artifacts = [];
+    for (const value of values.data) {
+      const parsed = SpecsArtifactBindingSchema.safeParse(value);
+      if (!parsed.success || parsed.data.tdd !== undefined || !nodes.has(parsed.data.owner)) {
+        return failure("SOURCE_INVALID", "Discussion navigation requires valid artifact bindings.", { field: field + ".artifacts" });
+      }
+      artifacts.push(parsed.data);
+    }
+  }
+  return success({ ...index, incoming: linked.data.incoming, outgoing: linked.data.outgoing,
+    navigation: { nodes, nodesByFile, ...(artifacts === undefined ? {} : { artifacts }) } });
 }
 
 function migrationSourceIndex(snapshot: Specs.Snapshot, prdOnly = false): Protocol.Result<SnapshotIndex | null> {
@@ -1783,6 +1856,7 @@ class SourceCollector {
     return success(null);
   }
 
+  aliasFiles: Set<Protocol.SpecFile> | undefined;
   readonly items = new Map<string, MutableItem>();
   readonly documents = new Map<string, MutableItem>();
   readonly edges = new Map<string, { view: SourceView; edge: Specs.Edge }>();
@@ -2519,13 +2593,18 @@ function scopedContractReferences(index: SnapshotIndex, collector: SourceCollect
   for (const id of [...implementations]) {
     for (const edge of index.outgoing.get(id) ?? []) if (edge.rel === "details") implementations.add(edge.dst);
   }
-  const artifactAliases = index.snapshot.artifacts.flatMap(({ owner, target }) => {
-    if (!implementations.has(owner)) return [];
+  const matches = (alias: string): boolean => qualified.includes(alias + "." + short) || qualified.includes(alias + "." + name);
+  const nodes = index.navigation?.nodes ?? index.chunks;
+  let matched = false;
+  for (const { owner, target } of index.navigation?.artifacts ?? index.snapshot.artifacts) {
+    if (!implementations.has(owner)) continue;
     const module = /^src\/([\w/\-]+)\.(?:tsx?|jsx?)$/u.exec(target)?.[1];
-    return module === undefined ? [] : [module.replace(/[/-]/g, "_")];
-  });
-  const matches = (alias: string): boolean => qualified.includes(`${alias}.${short}`) || qualified.includes(`${alias}.${name}`);
-  if (artifactAliases.some(matches)) return true;
+    if (module === undefined || !matches(module.replace(/[/-]/g, "_"))) continue;
+    matched = true;
+    const node = nodes.get(owner);
+    if (node?.layer === "tdd" && node.role === "root") collector.aliasFiles?.add(node.file);
+  }
+  if (matched) return true;
   if (!index.chunks.has(owner)) return false;
   // An explicitly registered symbol with this qualified spelling may be an alias.
   // Read only its actual owner, and accept the name only if the declaration binds it.

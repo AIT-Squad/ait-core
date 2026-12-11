@@ -140,39 +140,16 @@ async function reviewIndexedDesign(input: {
   const downstream = await prepareDownstreamDiscussion({ project: command.project, scope, current: facts,
     observed: selected, state: working.state });
   if (!downstream.ok) return downstream;
-  const files = selectDiscussionSourceFiles({ snapshot: facts, scope, targetChunks: downstream.data.writableTargets });
-  if (!files.ok) return files;
-  const sourceFiles = new Set(files.data);
-  if (facts.graphSchema === "ait-specgraph/2" && scope.kind === "fsd") {
-    for (const chunk of facts.chunks) if (chunk.layer === "prd" && chunk.role === "root") sourceFiles.add(chunk.file);
-  }
-  const nodes = new Map(facts.chunks.map((chunk) => [chunk.id, chunk] as const));
-  const includedByFile = new Map<Protocol.SpecFile, (typeof facts.chunks)[number][]>();
   const includeChunks = sortedUniqueStrings([...command.includeChunks, ...downstream.data.testChunks]);
-  for (const id of includeChunks) {
-    const node = nodes.get(id);
-    if (node === undefined) return lifecycleFailure("SOURCE_MISSING", "Included chunk is missing from current specifications", { chunk: id });
-    if (node.layer === "prd") { sourceFiles.add(node.file); continue; }
-    const included = includedByFile.get(node.file) ?? [];
-    included.push(node);
-    includedByFile.set(node.file, included);
-  }
-  for (const [file, included] of includedByFile) {
-    const first = included[0]!;
-    const includedScope = first.layer === "fsd" ? { kind: "fsd" as const, file }
-      : { kind: "tdd" as const, file, parent: first.id };
-    const covered = selectDiscussionSourceFiles({ snapshot: facts, scope: includedScope, targetChunks: included.map(({ id }) => id) });
-    if (!covered.ok) return covered;
-    for (const source of covered.data) sourceFiles.add(source);
-  }
-  const materialized = sourceFiles.size === 0 ? lifecycleSuccess(selected)
-    : await readMutationSnapshot({ project: command.project, version: selected.version,
-        scope: { files: [...sourceFiles].sort(compareLifecycleText), ids: [] }, expectedMutationRevision: selected.mutationRevision });
+  const materialized = await loadDiscussionSourceFiles({ snapshot: facts, scope,
+    targetChunks: downstream.data.writableTargets, includeChunks, view: "current", initial: selected,
+    read: readAdditionalIndexedDiscussionFiles });
   if (!materialized.ok) return materialized;
   const current = indexedDiscussionSnapshot(materialized.data);
   if (!current.ok) return current;
   const before = await readIndexedDiscussionPrior({ project: command.project, context: { ...context, selected: materialized.data }, scope,
-    targets: facts.graphSchema === "ait-specgraph/2" ? downstream.data.writableTargets : downstream.data.binding.ready });
+    targets: facts.graphSchema === "ait-specgraph/2" ? downstream.data.writableTargets : downstream.data.binding.ready,
+    includeChunks });
   if (!before.ok) return before;
   const changes = await downstream.data.readChanges(materialized.data);
   if (!changes.ok) return changes;
@@ -187,6 +164,78 @@ async function reviewIndexedDesign(input: {
   return discussion;
 }
 
+type DiscussionFileSelection = Parameters<typeof selectDiscussionSourceFiles>[0];
+type DiscussionMaterial = NonNullable<DiscussionFileSelection["material"]>;
+
+async function loadDiscussionSourceFiles<T extends DiscussionMaterial>(input: {
+  snapshot: DiscussionFileSelection["snapshot"]; scope: DownstreamScope; targetChunks: readonly Protocol.ChunkId[];
+  includeChunks: readonly Protocol.ChunkId[]; view: "current" | "before"; initial: T;
+  read: (material: T, files: Protocol.SpecFile[]) => Protocol.AsyncResult<T>;
+}): Protocol.AsyncResult<T> {
+  const { snapshot, scope, view } = input;
+  const plans: Pick<DiscussionFileSelection, "scope" | "targetChunks">[] = [];
+  const targetIds = new Set(snapshot.chunks.filter(({ file }) => file === scope.file).map(({ id }) => id));
+  if (view === "current" || targetIds.size !== 0) {
+    plans.push({ scope, targetChunks: view === "current" ? input.targetChunks : input.targetChunks.filter((id) => targetIds.has(id)) });
+  }
+  const fixedFiles = new Set<Protocol.SpecFile>();
+  if (view === "current" && snapshot.graphSchema === "ait-specgraph/2" && scope.kind === "fsd") {
+    for (const chunk of snapshot.chunks) if (chunk.layer === "prd" && chunk.role === "root") fixedFiles.add(chunk.file);
+  }
+  const nodes = new Map(snapshot.chunks.map((chunk) => [chunk.id, chunk] as const));
+  const includedByFile = new Map<Protocol.SpecFile, Specs.NodeFact[]>();
+  for (const id of input.includeChunks) {
+    const node = nodes.get(id);
+    if (node === undefined) {
+      if (view === "before") continue;
+      return lifecycleFailure("SOURCE_MISSING", "Included chunk is missing from current specifications", { chunk: id });
+    }
+    if (node.layer === "prd") { fixedFiles.add(node.file); continue; }
+    const included = includedByFile.get(node.file) ?? [];
+    included.push(node);
+    includedByFile.set(node.file, included);
+  }
+  for (const [file, included] of includedByFile) {
+    const first = included[0]!;
+    const includedScope: DownstreamScope = first.layer === "fsd" ? { kind: "fsd", file }
+      : { kind: "tdd", file, parent: first.id };
+    plans.push({ scope: includedScope, targetChunks: included.map(({ id }) => id) });
+  }
+  const resolveDeclarations = snapshot.graphSchema === "ait-specgraph/2" && scope.kind === "tdd";
+  let material = input.initial;
+  for (;;) {
+    const files = new Set(fixedFiles);
+    for (const plan of plans) {
+      const selected = selectDiscussionSourceFiles({ snapshot, ...plan, view, ...(resolveDeclarations ? { material } : {}) });
+      if (!selected.ok) return selected;
+      for (const file of selected.data) files.add(file);
+    }
+    for (const { file } of material.documents) files.delete(file);
+    if (files.size === 0) return lifecycleSuccess(material);
+    const loaded = await input.read(material, [...files].sort(compareLifecycleText));
+    if (!loaded.ok) return loaded;
+    const arrived = new Set(loaded.data.documents.map(({ file }) => file));
+    for (const file of files) {
+      if (!arrived.has(file)) return lifecycleFailure("SOURCE_MISSING", "Selected discussion document is missing", { file });
+    }
+    if (!resolveDeclarations) return loaded;
+    material = loaded.data;
+  }
+}
+
+async function readAdditionalIndexedDiscussionFiles(view: IndexedView, files: Protocol.SpecFile[]): Protocol.AsyncResult<IndexedView> {
+  const next = await readMutationSnapshot({ project: view.project, version: view.version,
+    scope: { files, ids: [] }, expectedMutationRevision: view.mutationRevision });
+  if (!next.ok) return next;
+  const physical = new Map([...view.physical, ...next.data.physical].map((entry) => [entry.path, entry]));
+  return lifecycleSuccess({ ...view,
+    scope: { files: sortedUniqueStrings([...view.scope.files, ...files]), ids: view.scope.ids },
+    documents: [...view.documents, ...next.data.documents],
+    origins: [...view.origins, ...next.data.origins],
+    physical: [...physical.values()].sort((left, right) => compareLifecycleText(left.path, right.path)),
+  });
+}
+
 function assembleLayerDiscussion(input: {
   input: Required<ReviewLayerInput>; lifecycle: Pick<LayerLifecycleState, "version" | "instanceId" | "epochs">;
   current: Specs.Snapshot; facts: LayerApplyFacts; before: DiscussionPrior; mutationRevision: Specs.MutationRevision;
@@ -197,7 +246,9 @@ function assembleLayerDiscussion(input: {
   const { input: command, lifecycle, current, facts, before, downstream, source, artifacts } = input;
   const testArtifact = input.testArtifact ?? downstream?.testArtifact;
   const includeChunks = sortedUniqueStrings([...command.includeChunks, ...(downstream?.testChunks ?? [])]);
-  const navigation = (graph: DiscussionNavigation): DiscussionNavigation => ({ nodes: graph.nodes, edges: graph.edges });
+  const navigation = ({ nodes, edges, artifacts }: DiscussionNavigation): DiscussionNavigation => ({
+    nodes, edges, ...(artifacts === undefined ? {} : { artifacts }),
+  });
   const bundleInput = { scope: command.scope, request: command.request, before: before.snapshot, current,
     ...(input.navigation === undefined ? {} : { navigation: { current: navigation(input.navigation),
       ...(before.navigation === undefined ? {} : { before: navigation(before.navigation) }) } }),
@@ -244,25 +295,36 @@ function indexedDiscussionSnapshot(view: IndexedView, version: Protocol.VersionR
   const facts = indexedLayerFacts(view);
   const chunks = facts.chunks.flatMap(({ content, ...chunk }) => content === undefined ? []
     : [{ ...chunk, source: { ...chunk.source, version }, content }]);
-  const ids = new Set(chunks.map(({ id }) => id));
-  const snapshot: Omit<Specs.Snapshot, "revision"> = { project: facts.project, profile: facts.profile, version,
+  return scopedDiscussionSnapshot({ project: facts.project, profile: facts.profile, version,
     ...(facts.graphSchema === undefined ? {} : { graphSchema: facts.graphSchema }),
     documents: facts.documents.map((document) => ({ ...document, version })), chunks,
-    edges: facts.edges.filter(({ src, dst }) => ids.has(src) && ids.has(dst)),
-    artifacts: facts.artifacts.filter(({ owner }) => ids.has(owner)),
-    testCoverage: facts.graphSchema === "ait-specgraph/2" ? facts.testCoverage.filter(({ test }) => ids.has(test)) : facts.testCoverage,
-    interfaceExports: facts.interfaceExports.filter(({ boundary }) => ids.has(boundary)),
-    dependencyUses: facts.dependencyUses.filter(({ boundaryConsumer, boundaryProvider }) => ids.has(boundaryConsumer) && ids.has(boundaryProvider)),
+    edges: facts.edges, artifacts: facts.artifacts, testCoverage: facts.testCoverage,
+    interfaceExports: facts.interfaceExports, dependencyUses: facts.dependencyUses,
     retiring: opening ? [] : facts.retiring,
-    ...(opening || facts.continuation === undefined ? {} : { continuation: facts.continuation }) };
-  return rehashLifecycleSemantic(snapshot);
+    ...(opening || facts.continuation === undefined ? {} : { continuation: facts.continuation }) });
+}
+
+function scopedDiscussionSnapshot(snapshot: Omit<Specs.Snapshot, "revision">): Protocol.Result<Specs.Snapshot> {
+  const ids = new Set(snapshot.chunks.map(({ id }) => id));
+  const direct = snapshot.graphSchema === "ait-specgraph/2";
+  // A selected declaration can be published or consumed through an unloaded navigation node.
+  return rehashLifecycleSemantic({ ...snapshot,
+    edges: snapshot.edges.filter(({ src, dst }) => ids.has(src) && ids.has(dst)),
+    artifacts: snapshot.artifacts.filter(({ owner }) => ids.has(owner)),
+    testCoverage: direct ? snapshot.testCoverage.filter(({ test }) => ids.has(test)) : snapshot.testCoverage,
+    interfaceExports: snapshot.interfaceExports.filter(({ boundary, definition, implementation }) => ids.has(boundary) ||
+      direct && (ids.has(definition) || ids.has(implementation))),
+    dependencyUses: snapshot.dependencyUses.filter(({ consumer, provider, boundaryConsumer, boundaryProvider }) => direct
+      ? [consumer, provider, boundaryConsumer, boundaryProvider].some((id) => ids.has(id))
+      : ids.has(boundaryConsumer) && ids.has(boundaryProvider)),
+  });
 }
 
 async function readIndexedDiscussionPrior(input: {
   project: Protocol.ProjectContext; context: IndexedLayerCommandContext; scope: DownstreamScope;
-  targets: readonly Protocol.ChunkId[];
+  targets: readonly Protocol.ChunkId[]; includeChunks: readonly Protocol.ChunkId[];
 }): Protocol.AsyncResult<DiscussionPrior> {
-  const { project, context, scope, targets } = input;
+  const { project, context, scope, targets, includeChunks } = input;
   const { header, working, selected } = context;
   const accepted = working.state.acceptedFiles.filter((entry) => entry.file === scope.file && entry.layer === scopeLayer(scope));
   if (accepted.length > 1) return lifecycleFailure("SOURCE_INVALID", "Target has multiple accepted source references", { file: scope.file });
@@ -275,18 +337,38 @@ async function readIndexedDiscussionPrior(input: {
   const layout = versionMetadataLayout({ version: header.version });
   if (!layout.ok) return layout;
   if (reference.path !== layout.data.projectPath) {
-    const previous = await readLayerSource(referenceInput, selected);
+    const changed = reference.path.startsWith("project-docs/.meta/changes/");
+    const selectDesign = changed && selected.graph.graphSchema === "ait-specgraph/2" && scope.kind === "tdd";
+    const previous = await readLayerSource({ ...referenceInput, ...(selectDesign ? { designFile: scope.file } : {}) }, selected);
     if (!previous.ok) return previous;
-    if (previous.data.graphSchema !== "ait-specgraph/2" || !reference.path.startsWith("project-docs/.meta/changes/")) {
+    if (previous.data.graphSchema !== "ait-specgraph/2" || !changed) {
       return lifecycleSuccess(result(previous.data));
     }
     const batchId = path.posix.basename(reference.path, ".yaml");
     const revision = reference.selection?.sourceRevision ?? selected.history?.batches.find(({ id }) => id === batchId)?.candidateSemanticRevision;
     if (revision === undefined) return lifecycleFailure("SOURCE_MISSING", "Accepted discussion lost its graph revision", { file: reference.path });
-    // The accepted body selection can omit navigation-only files. Recover the graph at that acceptance.
-    const graph = await readVersionChangeSource({ project, version: header.version, current: selected,
-      history: selected.history, revision, projection: "graph" });
-    return graph.ok ? lifecycleSuccess(result(previous.data, { nodes: graph.data.chunks.map(nodeFact), edges: graph.data.edges })) : graph;
+    // Recover the effective graph at acceptance before selecting its contract bodies.
+    const historical = { project, version: header.version, current: selected, history: selected.history, revision };
+    const graph = await readVersionChangeSource({ ...historical, projection: "graph" });
+    if (!graph.ok) return graph;
+    const { chunks, ...graphFacts } = graph.data;
+    const navigation = { nodes: chunks.map(nodeFact), edges: graphFacts.edges, artifacts: graphFacts.artifacts };
+    if (scope.kind !== "tdd") return lifecycleSuccess(result(previous.data, navigation));
+    const { chunks: originalChunks, revision: _revision, ...original } = previous.data;
+    const snapshot = { ...graphFacts, graphSchema: "ait-specgraph/2" as const, chunks };
+    const materialized = await loadDiscussionSourceFiles({ snapshot, scope, targetChunks: targets, includeChunks, view: "before",
+      initial: { ...previous.data, chunks, originalChunks },
+      async read(material, files) {
+        const additional = await readVersionChangeSource({ ...historical, files });
+        if (!additional.ok) return additional;
+        return lifecycleSuccess({ ...material, documents: [...material.documents, ...additional.data.documents],
+          originalChunks: [...material.originalChunks, ...additional.data.chunks] });
+      },
+    });
+    if (!materialized.ok) return materialized;
+    const before = scopedDiscussionSnapshot({ ...original, ...graphFacts,
+      documents: materialized.data.documents, chunks: materialized.data.originalChunks });
+    return before.ok ? lifecycleSuccess(result(before.data, navigation)) : before;
   }
   if (header.basedOn === null) {
     const empty = indexedDiscussionSnapshot({ ...selected, documents: [], graph: { graphSchema: selected.graph.graphSchema,
@@ -314,16 +396,9 @@ async function readIndexedDiscussionPrior(input: {
   if (!identity.ok) return identity;
   if (identity.data !== reference.sha256) return lifecycleFailure("SOURCE_INVALID", "Recorded opening differs from the actual parent specification", { file: reference.path });
   const priorGraph = indexedLayerFacts(metadata.data);
-  const available = new Set(priorGraph.chunks.filter(({ file }) => file === scope.file).map(({ id }) => id));
-  if (available.size === 0) {
-    const snapshot = indexedDiscussionSnapshot(metadata.data, selected.version, true);
-    return snapshot.ok ? lifecycleSuccess(result(snapshot.data,
-      metadata.data.graph.graphSchema === "ait-specgraph/2" ? metadata.data.graph : undefined)) : snapshot;
-  }
-  const files = selectDiscussionSourceFiles({ snapshot: priorGraph, scope, targetChunks: targets.filter((id) => available.has(id)) });
-  if (!files.ok) return files;
-  const previous = await readMutationSnapshot({ project, version: parent, scope: { files: files.data, ids: [] },
-    expectedMutationRevision: metadata.data.mutationRevision });
+  const previous = await loadDiscussionSourceFiles({ snapshot: priorGraph, scope, targetChunks: targets,
+    includeChunks: priorGraph.graphSchema === "ait-specgraph/2" && scope.kind === "tdd" ? includeChunks : [],
+    view: "before", initial: metadata.data, read: readAdditionalIndexedDiscussionFiles });
   if (!previous.ok) return previous;
   const snapshot = indexedDiscussionSnapshot(previous.data, selected.version, true);
   return snapshot.ok ? lifecycleSuccess(result(snapshot.data,

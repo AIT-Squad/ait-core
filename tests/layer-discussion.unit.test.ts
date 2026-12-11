@@ -9,7 +9,7 @@ import * as fs from "node:fs";
 import fsDefault from "node:fs";
 import * as path from "node:path";
 import { executeOperation } from "../src/api/operations.js";
-import type { Decision, EvolutionDiscussionResult, GraphChanges, LayerConfirmResult } from "../src/api/types.js";
+import type { Decision, EvolutionDiscussionResult, GraphChanges, InterfaceReviewContext, InterfaceReviewSubmission, LayerConfirmResult } from "../src/api/types.js";
 import type { ProjectRoot } from "../src/foundation/root.js";
 import * as atomicIo from "../src/foundation/io.js";
 import { encodeIndexedGraph, hashChangeBatch, type IndexedView, type Specs } from "../src/doc-model/schemas.js";
@@ -578,7 +578,43 @@ async function v048CreateFsdFixture(): Promise<E2Fixture> {
   return fixture;
 }
 
-async function createMergedTopCorrectionFixture(): Promise<{ fixture: E2Fixture; sibling: string }> {
+const E2_ARCHIVE_PROVIDER = E2_FSD_ROOT + ":archive";
+const E2_ARCHIVE_DESIGN = "[TDD]-e2-archive";
+const E2_ARCHIVE_FILE = "tdd/" + E2_ARCHIVE_DESIGN + ".md";
+const E2_ARCHIVE_RECEIPT = 'export type ArchiveReceipt = "archive";';
+
+function receiptProviderContract(provider: "audit" | "archive"): string {
+  return provider === "audit" ? 'export function readReceipt(key: string): "audit";'
+    : "export function readReceipt(key: string): ArchiveReceipt;";
+}
+
+async function confirmReceiptProviderFsd(project: Protocol.ProjectContext): Promise<void> {
+  const review = await executeOperation(project.cwd, "fsd.confirm", { reviewContext: true }) as InterfaceReviewContext;
+  expect(review.targets.length).toBeGreaterThan(0);
+  const submission: InterfaceReviewSubmission = {
+    protocol: review.protocol, mutationId: "e2-receipt-" + review.request_fingerprint,
+    requestFingerprint: review.request_fingerprint, reviewer: { kind: "model", identity: "e2-receipt-fixture" },
+    items: review.targets.map((target) => {
+      const source = review.sources.find(({ chunk_id, content }) => chunk_id === target.target_chunk &&
+        content.includes("export function readReceipt"));
+      if (source === undefined) throw new Error("Missing receipt provider for " + target.target_chunk);
+      const line = source.content.split("\n").findIndex((text) => text.includes("export function readReceipt")) + 1;
+      const anchor = { sourceId: source.source_id, startLine: line, endLine: line };
+      return { targetChunk: target.target_chunk, sourceFingerprint: target.source_fingerprint,
+        checks: target.criteria.map((criterion) => ({ criterion, verdict: "supported",
+          rationale: "The receipt lookup takes a string key and returns the designated provider result.", anchors: [anchor] })),
+        scenarios: target.required_scenario_kinds.map((kind) => ({ id: kind, kind, api: "readReceipt",
+          inputJson: JSON.stringify({ key: kind === "invalid_input" ? null : "first" }),
+          expectedResultJson: JSON.stringify(kind === "invalid_input" ? { error: "TypeError" }
+            : target.target_chunk === E2_ARCHIVE_PROVIDER ? "archive" : "audit"),
+          continuation: "Use the receipt result or retry with a string key after invalid input.", basis: [anchor] })),
+      };
+    }),
+  };
+  expect(await executeOperation(project.cwd, "fsd.confirm", { review: submission })).toMatchObject({ phase: "fsd-confirm" });
+}
+
+async function createMergedTopCorrectionFixture(options: { discussionProviders?: true } = {}): Promise<{ fixture: E2Fixture; sibling: string }> {
   const fixture = await e2OpenFixture({ graph: "ait-specgraph/2", commitBaseline: true,
     request: "重试失败时应沿用第一次实际回执。" });
   const { project, version } = fixture;
@@ -592,7 +628,8 @@ async function createMergedTopCorrectionFixture(): Promise<{ fixture: E2Fixture;
 
   const moduleTarget = "tests/e2-top-module.cjs";
   const moduleCoverage: Specs.TestCoverage = {
-    test: E2_FSD_TEST, kind: "module", subjects: [E2_FSD_RESPONSIBILITY, sibling], testTdds: [], childTests: [], unitTargets: [],
+    test: E2_FSD_TEST, kind: "module", subjects: [E2_FSD_RESPONSIBILITY, sibling,
+      ...(options.discussionProviders ? [E2_ARCHIVE_PROVIDER] : [])], testTdds: [], childTests: [], unitTargets: [],
     requiredRuns: [{ id: "module_e2_top", scenario: null, execution: { select: "file" } }],
   };
   const root = emptyGraph();
@@ -603,26 +640,40 @@ async function createMergedTopCorrectionFixture(): Promise<{ fixture: E2Fixture;
   root.add.push({ src: E2_PRD_ROOT, dst: E2_FSD_ROOT, rel: "derives" });
   root.artifactBindings.set.push({ owner: E2_FSD_TEST, target: moduleTarget });
   root.testCoverage.set.push(moduleCoverage);
-  await e2ReviewAndApply({ fixture, layer: "fsd", scope: C21_ROOT_SCOPE, changes: { graph: root, decisions: [
+  const rootDecisions: Specs.ChangeSet["decisions"] = [
     e2AddDecision(E2_FSD_ROOT, E2_FSD_FILE, e2FsdChunk(E2_FSD_ROOT, "回执模块", "组织回执与审计。"), null, "建立顶层模块"),
     e2AddDecision(E2_FSD_RESPONSIBILITY, E2_FSD_FILE,
       e2FsdChunk(E2_FSD_RESPONSIBILITY, "回执保留", V048_CHILD_DEVIATION), E2_FSD_ROOT, "记录原有回执设计"),
-    e2AddDecision(sibling, E2_FSD_FILE, e2FsdChunk(sibling, "独立审计", "统计已记录的事件。"),
-      E2_FSD_RESPONSIBILITY, "建立相邻的独立职责"),
+    e2AddDecision(sibling, E2_FSD_FILE, e2FsdChunk(sibling, "独立审计", "统计已记录的事件。",
+      options.discussionProviders ? receiptProviderContract("audit") : ""), E2_FSD_RESPONSIBILITY, "建立相邻的独立职责"),
     e2AddDecision(E2_FSD_TEST, E2_FSD_FILE, e2FsdChunk(E2_FSD_TEST, "TEST 顶层模块", "验证处理回执和审计计数。")
       .replace("### 对外接口", "```yaml\ntarget_file: " + moduleTarget + "\n```\n\n### 对外接口"), sibling, "建立模块验收"),
-  ] } });
-  expect(await executeOperation(project.cwd, "fsd.confirm", {})).toMatchObject({ phase: "fsd-confirm" });
+  ];
+  if (options.discussionProviders) {
+    root.nodes.set.push(node(E2_ARCHIVE_PROVIDER, E2_FSD_FILE, "fsd", E2_FSD_ROOT, "responsibility"));
+    rootDecisions.push(e2AddDecision(E2_ARCHIVE_PROVIDER, E2_FSD_FILE,
+      e2FsdChunk(E2_ARCHIVE_PROVIDER, "归档读取", "提供归档中的原始回执。"), sibling, "建立可切换的提供方"));
+    root.add.push({ src: E2_FSD_RESPONSIBILITY, dst: sibling, rel: "depends_on" });
+    root.interfaceExports.set.push({ boundary: sibling, definition: sibling, implementation: sibling, symbol: "readReceipt" });
+    root.dependencyUses.set.push({ consumer: E2_FSD_RESPONSIBILITY, provider: sibling,
+      boundaryConsumer: E2_FSD_RESPONSIBILITY, boundaryProvider: sibling, symbols: ["readReceipt"] });
+  }
+  await e2ReviewAndApply({ fixture, layer: "fsd", scope: C21_ROOT_SCOPE, changes: { graph: root, decisions: rootDecisions } });
+  if (options.discussionProviders) await confirmReceiptProviderFsd(project);
+  else expect(await executeOperation(project.cwd, "fsd.confirm", {})).toMatchObject({ phase: "fsd-confirm" });
 
   const testHeader = 'const assert = require("node:assert/strict");\n';
   const artifacts = [{ owner: E2_FSD_TEST, file: moduleTarget, content: testHeader +
     'assert.equal(require("../src/receipt.cjs")(["first", "retry"]), "retry");\n' +
-    'assert.equal(require("../src/audit.cjs")(["first", "retry"]), 2);\n' }];
+    'assert.equal(require("../src/audit.cjs")(["first", "retry"]), 2);\n' + (options.discussionProviders
+      ? 'assert.equal(require("../src/audit.cjs").readReceipt("first"), "audit");\n' +
+        'assert.equal(require("../src/archive.cjs").readReceipt("first"), "archive");\n' : "") }];
   const design = (chunk: string, title: string, target: string, body: string) =>
     ["<!-- @id:" + chunk + " -->", "## " + title, "```yaml", "target_file: " + target, "```", body, ""].join("\n");
   for (const { parent, name, implementation, expected } of [
     { parent: E2_FSD_RESPONSIBILITY, name: "receipt", implementation: "values.at(-1)", expected: "retry" },
     { parent: sibling, name: "audit", implementation: "values.length", expected: 2 },
+    ...(options.discussionProviders ? [{ parent: E2_ARCHIVE_PROVIDER, name: "archive", implementation: "values[0]", expected: "first" }] : []),
   ]) {
     const id = "[TDD]-e2-" + name, test = id + ":TEST", file = "tdd/" + id + ".md";
     const implementationTarget = "src/" + name + ".cjs", unitTarget = "tests/e2-" + name + ".cjs";
@@ -634,11 +685,16 @@ async function createMergedTopCorrectionFixture(): Promise<{ fixture: E2Fixture;
     graph.testCoverage.set.push({ test, kind: "unit", subjects: [id], testTdds: [], childTests: [], unitTargets: [],
       requiredRuns: [{ id: "unit_e2_" + name, scenario: null, execution: { select: "file" } }] }, structuredClone(moduleCoverage));
     await e2ReviewAndApply({ fixture, layer: "tdd", scope: { kind: "tdd", file, parent }, changes: { graph, decisions: [
-      e2AddDecision(id, file, design(id, name, implementationTarget, "实现该职责的文件级行为。"), null, "细化直属制品"),
+      e2AddDecision(id, file, design(id, name, implementationTarget, "实现该职责的文件级行为。" +
+        (id === E2_ARCHIVE_DESIGN ? "\n\n### 对外接口\n" + E2_ARCHIVE_RECEIPT : "")), null, "细化直属制品"),
       e2AddDecision(test, file, design(test, "TEST " + name, unitTarget,
         `1. 验证输入 ["first", "retry"] 时返回 ${JSON.stringify(expected)}。`), id, "建立单测"),
     ] } });
-    artifacts.push({ owner: id, file: implementationTarget, content: "module.exports = (values) => " + implementation + ";\n" },
+    const implementationBody = "module.exports = (values) => " + implementation + ";\n";
+    const lookup = options.discussionProviders && (name === "audit" || name === "archive")
+      ? 'module.exports.readReceipt = (key) => { if (typeof key !== "string") throw new TypeError("string key required"); return ' +
+        JSON.stringify(name) + '; };\n' : "";
+    artifacts.push({ owner: id, file: implementationTarget, content: implementationBody + lookup },
       { owner: test, file: unitTarget, content: testHeader +
         'assert.equal(require("../' + implementationTarget + '")(["first", "retry"]), ' + JSON.stringify(expected) + ');\n' });
   }
@@ -880,8 +936,11 @@ describe("unit_layer_discussion", () => {
     const pendingBeforeSecondDiscussion = await c21Impacts(fixture);
     const second = await review();
     expect(second.input).toMatchObject({ complete: true, request, revision: middle.semantic.revision });
-    expect(second.input.items.filter(({ view, projection }) => view === "current" && projection === "document")
-      .map(({ content }) => content)).toEqual([middlePrd]);
+    const middleDocument = middle.semantic.documents.find(({ file }) => file === E2_PRD_FILE)!;
+    expect(second.input.items.filter(({ view, projection }) => view === "current" && projection === "document"))
+      .toEqual([expect.objectContaining({ content: middlePrd, source: {
+        chunk: E2_PRD_ROOT, file: E2_PRD_FILE, version: middleDocument.version, sha256: middleDocument.sha256,
+      } })]);
     expect(treeSnapshot(fixture.root)).toEqual(beforeSecondDiscussion);
     expect(await c21Impacts(fixture)).toEqual(pendingBeforeSecondDiscussion);
     e25ExpectDiscussionSource(second, "current", middle.semantic, target);
@@ -1123,6 +1182,115 @@ describe("unit_layer_discussion", () => {
       action: "modify", before_hash: changed.source.sha256, content: corrected.replace(V048_PARENT_CLAUSE, V048_CHILD_DEVIATION),
     }])).rejects.toMatchObject({ code: "CONTEXT_TOKEN_STALE", details: { effect: "none" } });
     expect(treeSnapshot(fixture.root)).toEqual(afterWrite);
+  });
+
+  it("resolves inherited and accepted TDD sources using the provider and declaration from each view", { timeout: 120_000 }, async () => {
+    const { fixture, sibling: audit } = await createMergedTopCorrectionFixture({ discussionProviders: true });
+    const { project, request, version } = fixture;
+    const receipt = "[TDD]-e2-receipt";
+    const auditDesign = "[TDD]-e2-audit";
+    const scope = { kind: "tdd", file: "tdd/" + receipt + ".md", parent: E2_FSD_RESPONSIBILITY } as const;
+    const auditScope = { kind: "tdd", file: "tdd/" + auditDesign + ".md", parent: audit } as const;
+    const opening = (await v028Current(fixture)).semantic;
+    const prd = await v048Analyze(fixture, "prd.create", V048_PRD_SCOPE);
+    expect(await v048Apply(fixture, "prd.create", V048_PRD_SCOPE, prd, [])).toMatchObject({ chunks: [] });
+    expect(await executeOperation(project.cwd, "prd.confirm", {})).toMatchObject({ phase: "prd-confirm", confirmed_batches: [] });
+
+    const dependency = (dst: string): GraphChanges["add"][number] => ({ src: E2_FSD_RESPONSIBILITY, dst, rel: "depends_on" });
+    const remap = v048Graph();
+    remap.remove.push(dependency(audit));
+    remap.add.push(dependency(E2_ARCHIVE_PROVIDER));
+    remap.uses.remove.push({ consumer_chunk: E2_FSD_RESPONSIBILITY, provider_chunk: audit, symbol: "readReceipt" });
+    remap.uses.set.push({ consumer_chunk: E2_FSD_RESPONSIBILITY, provider_chunk: E2_ARCHIVE_PROVIDER,
+      boundary_consumer: E2_FSD_RESPONSIBILITY, boundary_provider: E2_ARCHIVE_PROVIDER, symbols: ["ArchiveReceipt", "readReceipt"] });
+    remap.interfaces.set.push(
+      { boundary_chunk: E2_ARCHIVE_PROVIDER, definition_chunk: E2_ARCHIVE_PROVIDER, implementation_chunk: E2_ARCHIVE_DESIGN, symbol: "readReceipt" },
+      { boundary_chunk: E2_ARCHIVE_PROVIDER, definition_chunk: E2_ARCHIVE_DESIGN, implementation_chunk: E2_ARCHIVE_DESIGN, symbol: "ArchiveReceipt" },
+    );
+    const receiptResponsibility = opening.chunks.find(({ id }) => id === E2_FSD_RESPONSIBILITY)!;
+    const archiveResponsibility = opening.chunks.find(({ id }) => id === E2_ARCHIVE_PROVIDER)!;
+    const fsd = await v048Analyze(fixture, "fsd.create", V048_FSD_SCOPE);
+    expect(await v048Apply(fixture, "fsd.create", V048_FSD_SCOPE, fsd, [
+      v048Modify(fsd, receiptResponsibility.id, receiptResponsibility.content.replace(V048_CHILD_DEVIATION,
+        "从归档接口读取实际回执，再应用原有回退条件。")),
+      v048Modify(fsd, archiveResponsibility.id, archiveResponsibility.content.trimEnd() + "\n" + receiptProviderContract("archive") + "\n"),
+    ], remap)).toMatchObject({ mode: "written", file: E2_FSD_FILE });
+    await confirmReceiptProviderFsd(project);
+    const current = (await v028Current(fixture)).semantic;
+    expect((await e25Working(fixture)).acceptedFiles.some(({ file }) => file === scope.file)).toBe(false);
+
+    const discuss = async (expectedReads: readonly string[], includeChunks?: string[]) => {
+      const tree = treeSnapshot(fixture.root), pending = await c21Impacts(fixture);
+      const reads = vi.spyOn(fsDefault.promises, "readFile");
+      try {
+        const discussion = e2Data(await reviewLayer({ project, request, layer: "tdd", scope,
+          ...(includeChunks === undefined ? {} : { includeChunks }) }), "review the actual indexed TDD design");
+        expect(discussion.input).toMatchObject({ scope, request, complete: true });
+        for (const id of [audit, E2_ARCHIVE_PROVIDER, E2_ARCHIVE_DESIGN, auditDesign]) {
+          expect(discussion.input.requiredDecisions).not.toContain(id);
+        }
+        const designFiles = new Set(reads.mock.calls.map(([file]) => String(file).replaceAll("\\", "/"))
+          .flatMap((file) => [scope.file, auditScope.file, E2_ARCHIVE_FILE].filter((candidate) => file.endsWith("/" + candidate))));
+        expect(designFiles).toEqual(new Set(expectedReads));
+        expect(treeSnapshot(fixture.root)).toEqual(tree);
+        expect(await c21Impacts(fixture)).toEqual(pending);
+        return discussion;
+      } finally { reads.mockRestore(); }
+    };
+    const expectContract = (discussion: Discussion, view: "before" | "current", snapshot: Specs.Snapshot, id: string, signature: string) => {
+      const source = snapshot.chunks.find((chunk) => chunk.id === id)!.source;
+      expect(discussion.input.items).toContainEqual(expect.objectContaining({ view,
+        source: expect.objectContaining({ chunk: source.chunk, file: source.file, sha256: source.sha256 }),
+        projection: "public-interface", content: expect.stringContaining(signature),
+      }));
+    };
+    const expectProvider = (discussion: Discussion, view: "before" | "current", snapshot: Specs.Snapshot, provider: string) => {
+      const { dependencyUses, beforeDependencyUses, relations, beforeRelations } = discussion.input;
+      expect((view === "before" ? beforeDependencyUses : dependencyUses).filter(({ consumer }) => consumer === E2_FSD_RESPONSIBILITY))
+        .toEqual(snapshot.dependencyUses.filter(({ consumer }) => consumer === E2_FSD_RESPONSIBILITY));
+      const effective = view === "before" ? beforeRelations : relations;
+      expect(effective).toContainEqual(dependency(provider));
+      expect(effective).not.toContainEqual(dependency(provider === audit ? E2_ARCHIVE_PROVIDER : audit));
+    };
+
+    const first = await discuss([scope.file, E2_ARCHIVE_FILE]);
+    expect(first.input.revision).toBe(current.revision);
+    expect(first.input.requiredDecisions).toContain(receipt);
+    expectProvider(first, "before", opening, audit);
+    expectProvider(first, "current", current, E2_ARCHIVE_PROVIDER);
+    expectContract(first, "before", opening, audit, receiptProviderContract("audit"));
+    expectContract(first, "current", current, E2_ARCHIVE_PROVIDER, receiptProviderContract("archive"));
+    expectContract(first, "current", current, E2_ARCHIVE_DESIGN, E2_ARCHIVE_RECEIPT);
+    expect(first.input.interfaceExports).toContainEqual(expect.objectContaining({ boundary: E2_ARCHIVE_PROVIDER,
+      symbol: "ArchiveReceipt", definition: E2_ARCHIVE_DESIGN, implementation: E2_ARCHIVE_DESIGN }));
+    expect(first.input.items.some((item) => e2ItemCovers(item, auditDesign) || e2ItemCovers(item, E2_FSD_ROOT) ||
+      item.view === "before" && e2ItemCovers(item, E2_ARCHIVE_DESIGN))).toBe(false);
+
+    const explicit = await discuss([scope.file, E2_ARCHIVE_FILE, auditScope.file], [auditDesign]);
+    expectProvider(explicit, "before", opening, audit);
+    expectProvider(explicit, "current", current, E2_ARCHIVE_PROVIDER);
+    e25ExpectDiscussionSource(explicit, "current", current, auditDesign);
+    expect(explicit.input.requiredDecisions).toEqual(first.input.requiredDecisions);
+
+    expect((await c21DecideFile({ fixture, layer: "tdd", scope, append: { [receipt]: "按归档契约保留实际回执。" } })).applied.changed)
+      .toEqual([receipt]);
+    const accepted = (await v028Current(fixture)).semantic;
+    const receiptAcceptance = (await e25Working(fixture)).acceptedFiles.find(({ file }) => file === scope.file);
+    expect(receiptAcceptance).toMatchObject({ layer: "tdd", source: { path: expect.stringMatching(/^project-docs\/\.meta\/changes\//) } });
+    expect((await c21DecideFile({ fixture, layer: "tdd", scope: auditScope, append: { [auditDesign]: "独立审计新增已记录事件的计数说明。" } })).applied.changed)
+      .toEqual([auditDesign]);
+    const latest = (await v028Current(fixture)).semantic;
+    expect((await e25Working(fixture)).acceptedFiles.find(({ file }) => file === scope.file)).toEqual(receiptAcceptance);
+
+    const historical = await discuss([scope.file, E2_ARCHIVE_FILE, auditScope.file], [auditDesign]);
+    expect(historical).toMatchObject({ version, input: { revision: latest.revision } });
+    expect(historical.input.requiredDecisions).toEqual([receipt + ":TEST"]);
+    expectProvider(historical, "before", accepted, E2_ARCHIVE_PROVIDER);
+    expectProvider(historical, "current", latest, E2_ARCHIVE_PROVIDER);
+    expectContract(historical, "before", accepted, E2_ARCHIVE_DESIGN, E2_ARCHIVE_RECEIPT);
+    expectContract(historical, "current", latest, E2_ARCHIVE_DESIGN, E2_ARCHIVE_RECEIPT);
+    e25ExpectDiscussionSource(historical, "before", accepted, receipt);
+    e25ExpectDiscussionSource(historical, "current", latest, auditDesign);
   });
 
   it("corrects the existing child after an empty PRD confirmation using only its actual owning parent", { timeout: 60_000 }, async () => {

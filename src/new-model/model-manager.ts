@@ -64,7 +64,7 @@ import {
   type LayerLifecycleState,
 } from "../doc-model/schemas.js";
 import type * as Protocol from "../protocol/types.js";
-import { selectDiscussionTargets, type DiscussionTarget, type SourcesRequest } from "../context/sources.js";
+import { selectDiscussionAliasFiles, selectDiscussionTargets, type DiscussionTarget, type SourcesRequest } from "../context/sources.js";
 import {
   prepareDiscussionInput,
   type ArtifactSource,
@@ -5133,7 +5133,8 @@ export function commandLifecycle(context: LayerApplyCommandContext): Protocol.Re
   return state === undefined ? lifecycleFailure("SOURCE_MISSING", "The current layer lifecycle is unavailable") : lifecycleSuccess(state);
 }
 
-export type DiscussionNavigation = Pick<IndexedView["graph"], "nodes" | "edges">;
+export type DiscussionNavigation = Pick<IndexedView["graph"], "nodes" | "edges"> &
+  Partial<Pick<IndexedView["graph"], "artifacts">>;
 
 export interface DiscussionPrior {
   snapshot: Specs.Snapshot;
@@ -6366,7 +6367,8 @@ interface AcceptedDiscussionSources {
 /** Determine the accepted source files using the graph and indexed document identities. */
 function acceptedSourceFiles(snapshot: Pick<LayerApplyFacts, "chunks" | "edges" | "interfaceExports" | "dependencyUses" | "testCoverage" | "migration">,
   documents: readonly { file: Protocol.SpecFile }[], sources: AcceptedDiscussionSources, file: Protocol.SpecFile,
-  changes: Specs.ChangeSet): Protocol.Result<{ files: Set<Protocol.SpecFile>; relevant: Set<Protocol.ChunkId> }> {
+  changes: Specs.ChangeSet, aliasFiles: readonly Protocol.SpecFile[] = [],
+): Protocol.Result<{ files: Set<Protocol.SpecFile>; relevant: Set<Protocol.ChunkId> }> {
   const byId = new Map(snapshot.chunks.map((chunk) => [chunk.id, chunk]));
   const byFile = new Map<Protocol.SpecFile, LayerApplyFacts["chunks"]>();
   for (const chunk of snapshot.chunks) {
@@ -6382,9 +6384,10 @@ function acceptedSourceFiles(snapshot: Pick<LayerApplyFacts, "chunks" | "edges" 
   const select = (id: Protocol.ChunkId): void => {
     if (!relevant.has(id)) { relevant.add(id); relevantQueue.push(id); }
   };
-  const addFile = (selected: Protocol.SpecFile): Protocol.Result<null> => {
+  const addFile = (selected: Protocol.SpecFile, followAncestors = true): Protocol.Result<null> => {
     if (!documentFiles.has(selected)) return lifecycleFailure("SOURCE_MISSING", "Accepted source requires its complete current document", { file: selected });
-    if (!files.has(selected)) { files.add(selected); queue.push(selected); }
+    if (!files.has(selected) && followAncestors) queue.push(selected);
+    files.add(selected);
     return lifecycleSuccess(null);
   };
   const addChunk = (id: string, selected = true): Protocol.Result<null> => {
@@ -6448,10 +6451,28 @@ function acceptedSourceFiles(snapshot: Pick<LayerApplyFacts, "chunks" | "edges" 
       }
     }
   }
+  // Alias-only files retain original ownership rows for historical readers.
+  // They do not seed the discussion or expand its contract closure.
+  for (const aliasFile of aliasFiles) {
+    const alias = addFile(aliasFile, false);
+    if (!alias.ok) return alias;
+  }
   return lifecycleSuccess({ files, relevant });
 }
 
-function acceptedSourceSnapshot(snapshot: Specs.Snapshot, bundle: InputBundle, file: Protocol.SpecFile, changes: Specs.ChangeSet): Protocol.Result<Specs.Snapshot> {
+function acceptedAliasFiles(snapshot: LayerApplyFacts, scope: SpecScope, targetChunks: readonly Protocol.ChunkId[],
+  includeChunks: readonly Protocol.ChunkId[]): Protocol.Result<Protocol.SpecFile[]> {
+  return snapshot.graphSchema === "ait-specgraph/2" && scope.kind === "tdd" && isOrdinaryScope(snapshot, scope)
+    ? selectDiscussionAliasFiles({ snapshot, scope, targetChunks, includeChunks, material: {
+        project: snapshot.project, profile: snapshot.profile, version: snapshot.version, revision: snapshot.revision,
+        documents: snapshot.documents, chunks: snapshot.chunks,
+      } })
+    : lifecycleSuccess([]);
+}
+
+function acceptedSourceSnapshot(snapshot: Specs.Snapshot, bundle: InputBundle, changes: Specs.ChangeSet,
+  aliasFiles: readonly Protocol.SpecFile[]): Protocol.Result<Specs.Snapshot> {
+  const file = bundle.scope.file;
   const sources: AcceptedDiscussionSources = {
     current: bundle.items.filter((item) => item.view === "current" && item.state === "active").map((item) => ({
       file: item.source.file, chunks: [item.source.chunk, ...item.coveredChunks.map(({ chunk }) => chunk)], target: item.roles.includes("target"),
@@ -6460,7 +6481,7 @@ function acceptedSourceSnapshot(snapshot: Specs.Snapshot, bundle: InputBundle, f
     originalFiles: bundle.items.filter((item) => item.view === "before").map(({ source }) => source.file),
     artifactPaths: (bundle.artifactSources ?? []).map(({ path }) => path),
   };
-  const selected = acceptedSourceFiles(snapshot, snapshot.documents, sources, file, changes);
+  const selected = acceptedSourceFiles(snapshot, snapshot.documents, sources, file, changes, aliasFiles);
   return selected.ok ? materializeAcceptedSource(snapshot, selected.data, sources, file, changes) : selected;
 }
 
@@ -6529,15 +6550,54 @@ function materializeAcceptedSource(snapshot: LayerApplyFacts,
   const originalFiles = new Set(sources.originalFiles);
   const originalChunks = migration?.sourceChunks.filter((chunk) => originalFiles.has(chunk.file)) ?? [];
   const originalIds = new Set(originalChunks.map((chunk) => chunk.id));
+  const interfaceExports = snapshot.interfaceExports.filter((entry) =>
+    relevant.has(entry.boundary) && ids.has(entry.definition) && ids.has(entry.implementation));
+  const dependencyUses = snapshot.dependencyUses.filter((use) => (relevant.has(use.consumer) || relevant.has(use.boundaryConsumer)) &&
+    [use.consumer, use.provider, use.boundaryConsumer, use.boundaryProvider].every((id) => ids.has(id)));
+  if (snapshot.graphSchema === "ait-specgraph/2" && migration === undefined && changes.continuation === undefined &&
+      file.startsWith("tdd/")) {
+    // A use outside the accepted body set can still distinguish an independent
+    // ancestor contract from shared prose. Keep one real graph row per such
+    // symbol. The existing accepted selection restores those rows by key.
+    const discussionAncestors = new Set(chunks.filter(({ id, layer, role }) =>
+      relevant.has(id) && layer === "fsd" && role === "responsibility").map(({ id }) => id));
+    const contractsByAncestor = new Map<Protocol.ChunkId, Set<string>>();
+    for (const { boundary, implementation, symbol } of interfaceExports) {
+      if (boundary !== implementation || !discussionAncestors.has(boundary)) continue;
+      const symbols = contractsByAncestor.get(boundary) ?? new Set<string>();
+      symbols.add(symbol);
+      contractsByAncestor.set(boundary, symbols);
+    }
+    const witnessed = new Map<Protocol.ChunkId, Set<string>>();
+    const recordUse = (use: Specs.Snapshot["dependencyUses"][number], retain: boolean): void => {
+      let added = false;
+      for (const boundary of new Set([use.provider, use.boundaryProvider])) {
+        if (use.consumer === boundary) continue;
+        const contracts = contractsByAncestor.get(boundary);
+        if (contracts === undefined) continue;
+        const symbols = witnessed.get(boundary) ?? new Set<string>();
+        for (const symbol of use.symbols) {
+          if (!contracts.has(symbol) || symbols.has(symbol)) continue;
+          symbols.add(symbol);
+          added = true;
+        }
+        if (symbols.size > 0) witnessed.set(boundary, symbols);
+      }
+      if (retain && added) dependencyUses.push(use);
+    };
+    for (const use of dependencyUses) recordUse(use, false);
+    const selectedUses = new Set(dependencyUses);
+    for (const use of snapshot.dependencyUses) {
+      if (!selectedUses.has(use)) recordUse(use, true);
+    }
+  }
   const selected: Omit<Specs.Snapshot, "revision"> = { profile: snapshot.profile, project: snapshot.project, version: snapshot.version,
     ...(snapshot.graphSchema === undefined ? {} : { graphSchema: snapshot.graphSchema }), chunks, documents,
     edges: snapshot.edges.filter((edge) => ids.has(edge.src) && ids.has(edge.dst)),
     artifacts: snapshot.artifacts.filter((binding) => ids.has(binding.owner)),
     testCoverage: snapshot.testCoverage.filter(({ test }) => coverageIds.has(test) &&
       (snapshot.graphSchema !== "ait-specgraph/2" || ids.has(test))),
-    interfaceExports: snapshot.interfaceExports.filter((entry) => relevant.has(entry.boundary) && ids.has(entry.definition) && ids.has(entry.implementation)),
-    dependencyUses: snapshot.dependencyUses.filter((use) => (relevant.has(use.consumer) || relevant.has(use.boundaryConsumer)) &&
-      [use.consumer, use.provider, use.boundaryConsumer, use.boundaryProvider].every((id) => ids.has(id))),
+    interfaceExports, dependencyUses,
     ...(migration === undefined ? {} : { migration: { ...migration,
       sourceChunks: originalChunks, sourceDocuments: migration.sourceDocuments.filter((document) => originalFiles.has(document.file)),
       sourceEdges: migration.sourceEdges.filter((edge) => originalIds.has(edge.src) && originalIds.has(edge.dst)),
@@ -7016,23 +7076,32 @@ function validateIndexedDiscussionScope(view: IndexedView, scope: SpecScope, fac
 
 async function readIndexedAcceptedSource(input: {
   before: IndexedView; after: IndexedView; facts: LayerApplyFacts; scope: SpecScope;
-  sources: AcceptedDiscussionSources; changes: Specs.ChangeSet;
+  sources: AcceptedDiscussionSources; changes: Specs.ChangeSet; includeChunks: readonly Protocol.ChunkId[];
 }): Protocol.AsyncResult<Specs.Snapshot> {
-  const { before, after, facts, scope, sources, changes } = input;
+  const { before, after, facts, scope, sources, changes, includeChunks } = input;
   const selection = acceptedSourceFiles(facts, after.index.documents, sources, scope.file, changes);
   if (!selection.ok) return selection;
-  const known = new Set(after.documents.map(({ file }) => file));
-  const missing = [...selection.data.files].filter((file) => !known.has(file)).sort(compareLifecycleText);
-  if (missing.length === 0) return materializeAcceptedSource(facts, selection.data, sources, scope.file, changes);
-  const additional = await readMutationSnapshot({ project: before.project, version: before.version,
-    scope: { files: missing, ids: [] }, expectedMutationRevision: before.mutationRevision });
-  if (!additional.ok) return additional;
   const expected = new Map(after.index.documents.map(({ file, sha256 }) => [file, sha256] as const));
-  if (additional.data.documents.some(({ file, sha256 }) => expected.get(file) !== sha256)) {
-    return lifecycleFailure("SOURCE_INVALID", "Accepted source is missing its actual updated document", { file: scope.file });
-  }
-  return materializeAcceptedSource(indexedLayerFacts({ ...after, documents: [...after.documents, ...additional.data.documents] }),
-    selection.data, sources, scope.file, changes);
+  const read = async (files: Iterable<Protocol.SpecFile>, material: LayerApplyFacts): Protocol.AsyncResult<LayerApplyFacts> => {
+    const known = new Set(material.documents.map(({ file }) => file));
+    const missing = [...files].filter((file) => !known.has(file)).sort(compareLifecycleText);
+    if (missing.length === 0) return lifecycleSuccess(material);
+    const additional = await readMutationSnapshot({ project: before.project, version: before.version,
+      scope: { files: missing, ids: [] }, expectedMutationRevision: before.mutationRevision });
+    if (!additional.ok) return additional;
+    if (additional.data.documents.some(({ file, sha256 }) => expected.get(file) !== sha256)) {
+      return lifecycleFailure("SOURCE_INVALID", "Accepted source is missing its actual updated document", { file: scope.file });
+    }
+    return lifecycleSuccess(indexedLayerFacts({ ...after, documents: [...material.documents, ...additional.data.documents] }));
+  };
+  const discussed = await read(selection.data.files, facts);
+  if (!discussed.ok) return discussed;
+  const aliases = acceptedAliasFiles(discussed.data, scope, sources.targetChunks ?? [], includeChunks);
+  if (!aliases.ok) return aliases;
+  for (const alias of aliases.data) selection.data.files.add(alias);
+  const complete = await read(aliases.data, discussed.data);
+  if (!complete.ok) return complete;
+  return materializeAcceptedSource(complete.data, selection.data, sources, scope.file, changes);
 }
 
 /** Read only contract sources that the selected mutation did not already capture. */
@@ -7238,7 +7307,8 @@ async function applyIndexedLayerDecision(input: CheckedLayerDecision, context: I
   const recordedWrites: Foundation.WriteSet[] = [];
   const live = after.index.documents.some(({ file }) => file === scope.file);
   if (live) {
-    const accepted = await readIndexedAcceptedSource({ before, after, facts: afterFacts, scope, sources: sources.data, changes: actual });
+    const accepted = await readIndexedAcceptedSource({ before, after, facts: afterFacts, scope, sources: sources.data, changes: actual,
+      includeChunks: sortedUniqueStrings([...input.includeChunks, ...(downstream.data?.testChunks ?? [])]) });
     if (!accepted.ok) return accepted;
     const observed = accepted.data;
     const record = batch === null ? await prepareRetainedLayerSource({ project, version, file: scope.file,
@@ -7462,9 +7532,14 @@ async function applyCheckedLayerDecision(input: CheckedLayerDecision, context: L
     workingState.pending = downstreamPending.data;
   }
   const recordedWrites: Foundation.WriteSet[] = [];
+  const targetExists = proposal.after.semantic.documents.some((document) => document.file === scope.file);
+  const aliasFiles = targetExists
+    ? acceptedAliasFiles(proposal.after.semantic, scope, downstream.data?.writableTargets ?? [], includeChunks)
+    : lifecycleSuccess([]);
+  if (!aliasFiles.ok) return aliasFiles;
   if (batch !== null) {
-    const accepted = proposal.after.semantic.documents.some((document) => document.file === scope.file)
-      ? acceptedSourceSnapshot(proposal.after.semantic, decisionBundle.data, scope.file, actualChanges)
+    const accepted = targetExists
+      ? acceptedSourceSnapshot(proposal.after.semantic, decisionBundle.data, actualChanges, aliasFiles.data)
       : lifecycleSuccess(null);
     if (!accepted.ok) return accepted;
     const recorded = await prepareLayerChange({ project: input.project, version, file: scope.file,
@@ -7478,14 +7553,13 @@ async function applyCheckedLayerDecision(input: CheckedLayerDecision, context: L
         ...consumed });
       workingState.acceptedFiles.sort((left, right) => compareLifecycleText(left.file, right.file));
     }
-  } else if ((current.data.semantic.projection === "indexed/1" || input.token.downstream !== undefined) &&
-      proposal.after.semantic.documents.some((document) => document.file === scope.file)) {
+  } else if ((current.data.semantic.projection === "indexed/1" || input.token.downstream !== undefined) && targetExists) {
     const prior = workingState.acceptedFiles.find(({ file }) => file === scope.file);
     const designFingerprint = fileDesignFingerprint(proposal.after.semantic, scope.file);
     let reference = before.data.reference ?? workingState.base;
     let batchId = prior?.batchId ?? null;
     if (current.data.semantic.projection === "indexed/1") {
-      const accepted = acceptedSourceSnapshot(proposal.after.semantic, decisionBundle.data, scope.file, actualChanges);
+      const accepted = acceptedSourceSnapshot(proposal.after.semantic, decisionBundle.data, actualChanges, aliasFiles.data);
       if (!accepted.ok) return accepted;
       const recorded = await prepareRetainedLayerSource({ project: input.project, version, file: scope.file,
         current: proposal.after, accepted: accepted.data, base: workingState.base });
