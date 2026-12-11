@@ -2387,10 +2387,10 @@ export async function inheritedModules(core: CoreApi, opened: VersionCreateResul
 | 调用签名 | `core.search.baselineSummary(input?: BaselineSummaryInput): R<BaselineSummary>` |
 | 调用与缺省语义 | `scope?: "prd" \| "fsd" \| "tdd"`，省略表示全部基线条目；不接受 `"all"` 或 `format` 字段 |
 | 返回语义 | 默认全部基线索引摘要，按索引顺序；可筛 PRD/FSD/TDD |
-| 错误、前置条件与副作用 | 只读，不重建索引；空索引/无匹配层返回 `items: []`，损坏索引 `INDEX_UNREADABLE` |
+| 错误、前置条件与副作用 | 只读，不重建索引。合法空索引或所选层无匹配条目时返回 `items: []`。基线索引文件可读，但 YAML 无法解析或内容不符合受支持的索引格式时，返回 `ok:false` 和 `code:"INDEX_UNREADABLE"`，错误消息包含索引路径。索引文件读取失败也返回 `INDEX_UNREADABLE`。 |
 | Node 用法 | `await core.search.baselineSummary({scope:"prd"})`；实际 ID/版本/令牌取本轮公开来源，先判断结果信封。 |
 | CLI 调用 | `ait baseline-summary [--scope prd\|fsd\|tdd\|all] [--format yaml\|json]` |
-| CLI 与 Node 的既有差异 | Node 返回 {scope,items}，scope 可省略或 prd/fsd/tdd。CLI 接受 prd/fsd/tdd/all，缺省 all；成功默认输出 items 的 YAML 序列，--format json 输出 {ok:true,data:items}，不返回 Node 外层 scope/items 对象。 |
+| CLI 与 Node 的既有差异 | Node 返回 {scope,items}，scope 可省略或 prd/fsd/tdd。CLI 接受 prd/fsd/tdd/all，缺省 all；成功默认输出 items 的 YAML 序列，--format json 输出 {ok:true,data:items}，不返回 Node 外层 scope/items 对象。同样的可读索引内容损坏时，CLI 在 stdout 输出带 `ok:false`、`code:"INDEX_UNREADABLE"` 和 `error` 的单行 JSON，退出码为 `1`。此失败格式适用于默认输出和显式指定的两种 `--format`。 |
 
 | 输入字段 | 类型 | 必填性 | 默认值及说明 |
 | --- | --- | --- | --- |
@@ -2542,7 +2542,7 @@ export async function inheritedModules(core: CoreApi, opened: VersionCreateResul
 | 调用签名 | `core.session.get(): R<SessionContext>` |
 | 调用与缺省语义 | 无额外缺省规则；输入按下表及该方法语义。 |
 | 返回语义 | 读取项目根、活动版本、相位、分层三态计数、基线是否为空及事实文本 |
-| 错误、前置条件与副作用 | 只读；无活动版本为正常状态，多活动版本报 `ACTIVE_VERSION_CONFLICT`，损坏存储不伪装未初始化 |
+| 错误、前置条件与副作用 | 只读。缺少 `project-docs` 目录时返回 `NOT_AT_PROJECT_ROOT`。无活动版本时，成功结果的 `active_version` 和 `phase` 为 `null`。多活动版本报 `ACTIVE_VERSION_CONFLICT`。基线索引文件不可读时报 `READ_FAILED`。文件可读，但 YAML 无法解析或内容不符合受支持的索引格式时，返回 `ok:false` 和 `code:"SOURCE_INVALID"`，由 `details.issues[].file` 定位索引来源。 |
 | Node 用法 | `await core.session.get()`；实际 ID/版本/令牌取本轮公开来源，先判断结果信封。 |
 | CLI 调用 | 无一一对应的已定稿命令，不为展示方便虚构。 |
 

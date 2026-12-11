@@ -472,7 +472,7 @@ const OPEN_CONFIG_CASES: OpenConfigCase[] = [
 // chunk_parser 边界
 // ---------------------------------------------------------------------------
 
-describe("chunk_parser 边界", () => {
+describe("module_specgraph_model_doc_model_tests | chunk_parser 边界", () => {
   // [:TEST 1] 多 chunk 边界正确、围栏内标记屏蔽、首段归入 fileHeader
   it("多 chunk 归属：边界、heading/level、行号、fileHeader、尾段", () => {
     const text = [
@@ -572,7 +572,7 @@ describe("chunk_parser 边界", () => {
 // chunk_parser 围栏
 // ---------------------------------------------------------------------------
 
-describe("chunk_parser 围栏", () => {
+describe("module_specgraph_model_doc_model_tests | chunk_parser 围栏", () => {
   // [:TEST 1] 围栏内示例 @id 被屏蔽
   it("围栏内 @id/@ref 屏蔽，作为普通文本保留在 chunk 内容中", () => {
     // 以行数组书写围栏定界，避免模板字符串自嵌套
@@ -639,7 +639,7 @@ describe("chunk_parser 围栏", () => {
 // chunk_parser id 形态
 // ---------------------------------------------------------------------------
 
-describe("chunk_parser id 形态", () => {
+describe("module_specgraph_model_doc_model_tests | chunk_parser id 形态", () => {
   const LEGAL_IDS = [
     "[PRD]-ait-core",
     "[PRD]-a",
@@ -742,7 +742,7 @@ describe("chunk_parser id 形态", () => {
 // chunk_parser refs
 // ---------------------------------------------------------------------------
 
-describe("chunk_parser refs", () => {
+describe("module_specgraph_model_doc_model_tests | chunk_parser refs", () => {
   it("@ref/@extract 记录 kind/raw/line，不建边", () => {
     const text = [
       "<!-- @id:[PRD]-refs-demo -->", // 1
@@ -801,7 +801,7 @@ describe("chunk_parser refs", () => {
 // chunk_parser 摘要（@summary / @prd-no-impl 元注释）
 // ---------------------------------------------------------------------------
 
-describe("chunk_parser 摘要", () => {
+describe("module_specgraph_model_doc_model_tests | chunk_parser 摘要", () => {
   // [:TEST 3] summary 无注释即 null，不得由首行/标题派生
   it("① 无 @summary 的 chunk：summary === null，且不等于首行文本", () => {
     const text = [
@@ -1009,7 +1009,7 @@ describe("chunk_parser 摘要", () => {
 // chunk_parser 确定性
 // ---------------------------------------------------------------------------
 
-describe("chunk_parser 确定性", () => {
+describe("module_specgraph_model_doc_model_tests | chunk_parser 确定性", () => {
   it("两次读取相同旧 Markdown 的结果相等，且各自拥有独立正文", () => {
     const text = "<!-- @id:[PRD]-share -->\n<!-- @summary: 摘要 -->\n正文。";
     const first = parseText(text, "share.md");
@@ -1024,7 +1024,7 @@ describe("chunk_parser 确定性", () => {
 // schemas 当前形态
 // ---------------------------------------------------------------------------
 
-describe("schemas 当前形态", () => {
+describe("module_specgraph_model_doc_model_tests | schemas 当前形态", () => {
   // [:TEST 4] 每个持久化 schema 的当前形态样本通过；归一后仍有未知字段即拒绝并按字段路径报告
   for (const c of CURRENT_SHAPE_CASES) {
     it(`${c.name}：Python 当前形态样本通过、未知字段 ${c.unknownField} 拒绝且报字段路径`, () => {
@@ -1158,7 +1158,7 @@ describe("schemas 当前形态", () => {
 // schemas 历史形态归一
 // ---------------------------------------------------------------------------
 
-describe("schemas 历史形态归一", () => {
+describe("module_specgraph_model_doc_model_tests | schemas 历史形态归一", () => {
   // [:TEST 7] Python 早期形态（缺后期字段）归一后与 Python 默认值语义一致
 
   it("版本元数据缺 docs_commit/code_base/code_result/confirmed_plan/revert_anchor/recovery_journal/historical_anchor_repairs（Python v2.3 形态）", () => {
@@ -1384,7 +1384,7 @@ describe("schemas 历史形态归一", () => {
 // schemas 约束
 // ---------------------------------------------------------------------------
 
-describe("schemas 约束", () => {
+describe("module_specgraph_model_doc_model_tests | schemas 约束", () => {
   // [:TEST 6] summary 120 通过、121 拒绝
   it("summary 120 字通过（VersionChunkEntry / BaselineChunkEntry / ChangeRecord）", () => {
     const summary = "x".repeat(120);
@@ -1692,7 +1692,7 @@ describe("schemas 约束", () => {
 // schemas 生成状态
 // ---------------------------------------------------------------------------
 
-describe("schemas 生成状态", () => {
+describe("module_specgraph_model_doc_model_tests | schemas 生成状态", () => {
   it.each([
     { name: "版本", state: MIN_GENERATION_STATE, file: "generation-version.yaml" },
     { name: "baseline", state: MIN_BASELINE_GENERATION_STATE, file: "generation-baseline.yaml" },
@@ -1882,7 +1882,7 @@ describe("schemas 生成状态", () => {
 // schemas 配置
 // ---------------------------------------------------------------------------
 
-describe("schemas 配置", () => {
+describe("module_specgraph_model_doc_model_tests | schemas 配置", () => {
   for (const c of OPEN_CONFIG_CASES) {
     it(c.name + "：generation_receipts 缺省/report/block 合法且未知配置保留", () => {
       // 缺省策略由消费方归一为 report；schema 允许历史配置没有该键。
@@ -1979,7 +1979,7 @@ describe("schemas 配置", () => {
 // schemas 生成交付输入
 // ---------------------------------------------------------------------------
 
-describe("schemas 生成交付输入", () => {
+describe("module_specgraph_model_doc_model_tests | schemas 生成交付输入", () => {
   it.each(["v0.10", null])("内存交付 version=%s 保留正文、UTF-8 字节数与 hash，不添加文件来源", (version) => {
     const input: GenerationDeliveryInput = { ...MIN_GENERATION_INPUT, version, content: GENERATION_CONTENT };
     const parsed = GenerationDeliveryInputSchema.parse(input);
@@ -2029,8 +2029,6 @@ describe("schemas 生成交付输入", () => {
   it.each([
     { field: "version", value: undefined },
     { field: "version", value: 13 },
-    { field: "tdd_root", value: undefined },
-    { field: "tdd_root", value: null },
     { field: "target_file", value: undefined },
     { field: "target_file", value: false },
     { field: "bundle_sha256", value: "a".repeat(63) },
@@ -2062,7 +2060,7 @@ describe("schemas 生成交付输入", () => {
 // schemas CoreResult
 // ---------------------------------------------------------------------------
 
-describe("schemas CoreResult", () => {
+describe("module_specgraph_model_doc_model_tests | schemas CoreResult", () => {
   it.each([
     {},
     { value: 1, nested: { items: ["item"] } },

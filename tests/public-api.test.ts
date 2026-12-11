@@ -281,7 +281,7 @@ async function node(cwd: string, source: string, timeoutMs = 90_000, environment
   return JSON.parse(result.stdout) as unknown;
 }
 
-describe("legacy compatibility and stable public contracts", () => {
+describe("module_api_api_tests | legacy compatibility and stable public contracts", () => {
   it("retains precise public types and overloads", () => {
     const core = client(directory());
     expectTypeOf(core).toEqualTypeOf<T.CoreApi>();
@@ -783,13 +783,19 @@ describe("legacy compatibility and stable public contracts", () => {
     fs.writeFileSync(indexFile, stringify({ chunks: [] }));
     expect(ok(await core.search.baselineSummary())).toEqual({ scope: "all", items: [] });
     expect(ok(await core.session.get()).baseline_empty).toBe(true);
+  }, 60_000);
+
+  it("reports the same corrupt baseline index through the session, summary, and CLI contracts", async () => {
+    const { cwd, core } = await fixture();
+    ok(await core.version.create({ version: VERSION }));
+    const indexFile = path.join(cwd, "project-docs/.meta/chunks-index.yaml");
     fs.writeFileSync(indexFile, "chunks: [invalid");
     await unchanged(cwd, async () => {
+      error(await core.session.get(), "SOURCE_INVALID");
       error(await core.search.baselineSummary(), "INDEX_UNREADABLE");
-      error(await core.session.get(), "INDEX_UNREADABLE");
       const result = await command(cwd, [path.join(path.dirname(packageEntry()), "bin.js"), "baseline-summary"]);
       expect(result.status).toBe(1);
-      expect(JSON.parse(result.stdout)).toMatchObject({ ok: false, code: "INDEX_UNREADABLE" });
+      error(JSON.parse(result.stdout), "INDEX_UNREADABLE");
     });
   }, 60_000);
 
@@ -1735,14 +1741,18 @@ const snapshot = () => {
   visit('.');
   return rows;
 };
-const moduleRun = 'owned_module', childRun = 'owned_child', unitRun = 'owned_unit';
-const childGroup = 'child greeting';
+const moduleRun = 'owned_module', unitRun = 'owned_unit';
+const childRun = 'owned_child', otherChildRun = 'owned_child_other';
+const childGroups = [
+  { id: 'child greeting', cases: [childRun] },
+  { id: 'other greetings', cases: [otherChildRun] },
+];
 const moduleCoverage = { test_chunk: moduleTest, kind: 'module', subjects: [implementation],
   child_tests: [], unit_targets: [], test_tdd_roots: [],
   runs: [{ id: moduleRun, scenario_chunk: null, execution: { select: 'file' } }] };
 const childCoverage = { test_chunk: childTest, kind: 'module', subjects: [leaf],
   child_tests: [], unit_targets: [], test_tdd_roots: [],
-  runs: [{ id: childRun, scenario_chunk: null, execution: { select: { group: childGroup } } }] };
+  runs: childGroups.map(({ id: group, cases: [id] }) => ({ id, scenario_chunk: null, execution: { select: { group } } })) };
 const unitCoverage = { test_chunk: unitTest, kind: 'unit', subjects: [tdd],
   child_tests: [], unit_targets: [], test_tdd_roots: [],
   runs: [{ id: unitRun, scenario_chunk: null, execution: { select: 'file' } }] };
@@ -1913,28 +1923,24 @@ const script = (id, api, assertion) => [
   'import fs from "node:fs";',
   'import { ' + api + ' } from "../src/owned_files.mjs";',
   'const trace = ' + JSON.stringify(runTrace) + ';',
-  'const caseName = ' + JSON.stringify(id) + ';',
-  'const run = () => test(caseName, () => {',
+  'const run = (caseName, check) => test(caseName, () => {',
   '  fs.appendFileSync(trace, caseName + "\\n");',
-  '  ' + assertion,
+  '  check();',
   '  const control = ' + JSON.stringify(failureControl) + ';',
   '  if (fs.existsSync(control)) assert.notEqual(fs.readFileSync(control, "utf8"), caseName);',
   '});',
   ...(id === childRun ? [
-    'const group = ' + JSON.stringify(childGroup) + ';',
-    'const otherGroup = "other greetings", otherCase = "another child scenario";',
+    'const groups = ' + JSON.stringify(childGroups) + ';',
     'if (process.argv[2] === "--list-groups") {',
-    '  process.stdout.write(JSON.stringify({ groups: [',
-    '    { id: group, cases: [caseName] }, { id: otherGroup, cases: [otherCase] },',
-    '  ] }));',
+    '  process.stdout.write(JSON.stringify({ groups }));',
     '} else {',
-    '  describe(group, run);',
-    '  describe(otherGroup, () => test(otherCase, () => {',
-    '    fs.appendFileSync(trace, "unselected_child\\n");',
+    '  const [primary, other] = groups;',
+    '  describe(primary.id, () => run(primary.cases[0], () => { ' + assertion + ' }));',
+    '  describe(other.id, () => run(other.cases[0], () => {',
     '    assert.equal(childGreeting(), "雪 🧪");',
     '  }));',
     '}',
-  ] : ['run();']),
+  ] : ['run(' + JSON.stringify(id) + ', () => { ' + assertion + ' });']),
 ].join('\n') + '\n';
 const implementationCode = [
   'export const greeting = "雪 🧪";',
@@ -2022,7 +2028,7 @@ assert.deepEqual(verification.findings, []);
 const planned = value(await core.acceptance.show()).layered;
 const runs = [
   [moduleRun, moduleTest, moduleTarget, 'file'],
-  [childRun, childTest, childTarget, { group: childGroup }],
+  ...childGroups.map(({ id: group, cases: [id] }) => [id, childTest, childTarget, { group }]),
   [unitRun, unitTest, unitTarget, 'file'],
 ];
 assert.deepEqual(planned.required_runs.map(run => [run.id, run.test_chunk, run.file, run.execution.select]).sort(), runs.sort());
@@ -2046,12 +2052,17 @@ function assertExecuted(evidence, status, exitCode) {
   assert.equal(evidence.exit_code, exitCode);
   assert.ok(evidence.started_at && evidence.finished_at);
 }
+function assertFullRunOrder(trace) {
+  assert.equal(trace[0], unitRun);
+  assert.deepEqual(trace.slice(1, -1).sort(), [childRun, otherChildRun]);
+  assert.equal(trace.at(-1), moduleRun);
+}
 const confirmed = value(await core.version.confirm({ version }));
 assert.equal(confirmed.version, version);
 assert.equal(confirmed.passed, true);
 assert.equal(confirmed.acceptance.exitCode, 0);
 assert.equal(confirmed.acceptance.layered.complete, true);
-assert.deepEqual(observedRuns(), [unitRun, childRun, moduleRun]);
+assertFullRunOrder(observedRuns());
 const confirmedEvidence = evidenceByRun(confirmed.acceptance);
 for (const item of confirmedEvidence.values()) assertExecuted(item, 'passed', 0);
 assert.equal(new Set([...confirmedEvidence.values()].map(item => item.evidence_id)).size, runs.length);
@@ -2082,10 +2093,13 @@ fs.writeFileSync(failureControl, childRun);
 let runCount = observedRuns().length;
 const childFailure = value(await core.acceptance.run());
 assert.equal(childFailure.passed, false);
-assert.deepEqual(observedRuns().slice(runCount), [unitRun, childRun]);
+const childFailureTrace = observedRuns().slice(runCount);
+assert.equal(childFailureTrace[0], unitRun);
+assert.deepEqual(childFailureTrace.slice(1).sort(), [childRun, otherChildRun]);
 const childEvidence = evidenceByRun(childFailure);
 assertExecuted(childEvidence.get(unitRun), 'passed', 0);
 assertExecuted(childEvidence.get(childRun), 'failed', 1);
+assertExecuted(childEvidence.get(otherChildRun), 'passed', 0);
 const blocked = childEvidence.get(moduleRun);
 assert.equal(blocked.status, 'not_run');
 assert.deepEqual([blocked.started_at, blocked.finished_at, blocked.exit_code], [null, null, null]);
@@ -2101,6 +2115,7 @@ assert.equal(moduleFailure.passed, false);
 assert.deepEqual(observedRuns().slice(runCount), [childRun, moduleRun]);
 const parentEvidence = evidenceByRun(moduleFailure);
 assert.deepEqual(parentEvidence.get(unitRun), childEvidence.get(unitRun));
+assert.deepEqual(parentEvidence.get(otherChildRun), childEvidence.get(otherChildRun));
 assertExecuted(parentEvidence.get(childRun), 'passed', 0);
 const failed = parentEvidence.get(moduleRun);
 assertExecuted(failed, 'failed', 1);
@@ -2113,7 +2128,7 @@ fs.unlinkSync(failureControl);
 runCount = observedRuns().length;
 const reconfirmed = value(await core.version.confirm({ version }));
 assert.equal(reconfirmed.passed, true);
-assert.deepEqual(observedRuns().slice(runCount), [unitRun, childRun, moduleRun]);
+assertFullRunOrder(observedRuns().slice(runCount));
 assert.equal(value(await core.version.inspect({ version })).confirmation.state, 'valid');
 runCount = observedRuns().length;
 assert.equal(value(await core.version.merge({ version })).version, version);
@@ -2133,7 +2148,7 @@ assert.deepEqual(value(cli(['specgraph', 'query', leaf, '--version', version, '-
 assert.deepEqual(snapshot(), beforeHistory);
 process.stdout.write(JSON.stringify({ generatedFiles: cases.length, independentRuns: runs.length, merged: true }));
 `, 240_000);
-    expect(result).toEqual({ generatedFiles: 4, independentRuns: 3, merged: true });
+    expect(result).toEqual({ generatedFiles: 4, independentRuns: 4, merged: true });
   }, 260_000);
 });
 

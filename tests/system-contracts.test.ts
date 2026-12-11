@@ -823,6 +823,7 @@ type PublicContracts = [
   T.VersionRevertResult, T.BackfillTagsResult, T.DiscussionResult, T.DocumentWrittenResult,
   T.DocumentResult, T.DecomposeWrittenResult, T.DecomposeResult, T.LayerConfirmResult,
   T.LayerRevertResult, T.DeliveryMetadata, T.MemoryDelivery, T.DeliveryPointer,
+  T.ModelMemoryDelivery, T.ModelDeletionMemory,
   T.DepsResult, T.ViewEdge, T.ImpactResult, T.SpecGraph, T.BaselineIndex,
   T.ValidationReport, T.GovernanceFinding, T.EdgeRef, T.SearchHit, T.SearchResult,
   T.BaselineSummaryItem, T.BaselineSummary, T.BaselineStats, T.StatePanel,
@@ -863,8 +864,16 @@ check<T.LayerRevertResult>(core.tdd.revert());
 check<T.MemoryDelivery>(core.delivery.prepare({ tddRootId: "[TDD]-demo" }));
 check<T.MemoryDelivery>(core.delivery.prepare({ tddRootId: "[TDD]-demo", output: "memory" }));
 check<T.DeliveryPointer>(core.delivery.prepare({ tddRootId: "[TDD]-demo", output: "file" }));
+check<T.ModelMemoryDelivery>(core.delivery.prepare({ ownerChunkId: "[TDD]-demo", contentMode: "model" }));
+check<T.ModelDeletionMemory>(core.delivery.prepare({ ownerChunkId: "[TDD]-demo", artifactAction: "delete", contentMode: "model" }));
+type DeliveryVariants = T.MemoryDelivery | T.DeliveryPointer | T.DeletionMemory | T.DeletionPointer |
+  T.ModelMemoryDelivery | T.ModelDeletionMemory;
 declare const deliveryInput: T.DeliveryPrepareInput;
-check<T.MemoryDelivery | T.DeliveryPointer | T.DeletionMemory | T.DeletionPointer>(core.delivery.prepare(deliveryInput));
+declare const allDeliveryVariants: T.R<DeliveryVariants>;
+const wideDelivery = core.delivery.prepare(deliveryInput);
+check<DeliveryVariants>(wideDelivery);
+const acceptsAllDeliveryVariants: typeof wideDelivery = allDeliveryVariants;
+void acceptsAllDeliveryVariants;
 check<T.DepsResult>(core.graph.query({ target: "[FSD]-demo", direction: "out", rels: ["details", "depends_on"], version: "baseline" }));
 check<T.ImpactResult>(core.graph.impact({ target: "[FSD]-demo" }));
 check<T.SpecGraph>(core.graph.sync());
@@ -1186,7 +1195,7 @@ afterAll(() => {
     else fs.rmSync(resolved, { recursive: true, force: true, maxRetries: 3 });
   }
 });
-describe("legacy installed public contracts", () => {
+describe("module_root_installed_ownership | legacy installed public contracts", () => {
   beforeAll(ensureLegacySuite, TIMEOUT);
   it("prepares only missing fixture docs Git before real installed wrapper refresh and preserves all historical bytes", async () => {
     const sourceBefore = managed(fixture), cwd = cloneFixture(), docs = projectDocs(cwd), admin = path.join(docs, ".git");
@@ -1233,10 +1242,22 @@ describe("legacy installed public contracts", () => {
 
   it("returns stable legacy receipt error envelopes before writing", async () => {
     const cwd = cloneFixture();
-    const before = managed(cwd);
-    expect(await coreCall(cwd, "generation.registerReceipt", { generationToken: "invalid" })).toMatchObject({ ok: false, code: "GENERATION_TOKEN_INVALID" });
-    expect(await coreCall(cwd, "generation.registerReceipt", { generationToken: `gen-v1.00000000-0000-0000-0000-000000000000.${"0".repeat(64)}` })).toMatchObject({ ok: false, code: "GENERATION_TOKEN_STALE" });
-    expectSame(before, managed(cwd));
+    async function rejectReceipt(generationToken: string, code: string): Promise<void> {
+      const before = snapshot(cwd);
+      expect(await coreCall(cwd, "generation.registerReceipt", { generationToken })).toMatchObject({ ok: false, code });
+      expectSame(before, snapshot(cwd));
+    }
+
+    await rejectReceipt("invalid", "NO_ACTIVE_VERSION");
+    const feature = await startFeature(cwd);
+    await writeFeature(feature);
+    await create(cwd, ["tdd", "create", TDD, "--parent", `${CHILD_FSD}:implementation`], tddContent());
+    await rejectReceipt("invalid", "TDD_NOT_CONFIRMED");
+    await ok(cwd, ["tdd", "confirm"]);
+
+    await rejectReceipt("invalid", "GENERATION_TOKEN_INVALID");
+    const unknownToken = `gen-v1.00000000-0000-0000-0000-000000000000.${"0".repeat(64)}`;
+    await rejectReceipt(unknownToken, "GENERATION_TOKEN_STALE");
   }, TIMEOUT);
 
   it("completes the installed Node-only workflow with memory delivery and responsive acceptance workers", async () => {
@@ -1348,7 +1369,7 @@ describe("legacy installed public contracts", () => {
   }, TIMEOUT);
 });
 
-describe("legacy cross-domain write and version gates", () => {
+describe("module_root_system_contract_tests | legacy cross-domain write and version gates", () => {
   beforeAll(ensureLegacySuite, TIMEOUT);
   it.each(["dispatch", "bin"] as const)("%s rejects malformed FSD declarations and unknown endpoints before writing", async (entry) => {
     const feature = await startFeature(cloneFixture());
@@ -1812,7 +1833,7 @@ async function takeover(sourceDocs: string, label: string, real = false): Promis
   }
 }
 
-describe("legacy Python-project takeover", () => {
+describe("module_root_system_contract_tests | legacy Python-project takeover", () => {
   beforeAll(ensureLegacySuite, TIMEOUT);
   it("copies both original nonignored working trees without staging new files or copying ignored dependencies", async () => {
     const source = caseDir(), sourceDocs = projectDocs(source);
@@ -1884,6 +1905,10 @@ describe("legacy Python-project takeover", () => {
   it("always continues a built-in Python-shaped merged project through actual generation and merge", async () => {
     await takeover(projectDocs(fixture), "built-in Python-shaped fixture (not evidence of real Python takeover)");
   }, TIMEOUT);
+});
+
+describe("legacy Python-project takeover", () => {
+  beforeAll(ensureLegacySuite, TIMEOUT);
   if (LEGACY_CORPUS_DIRS.length === 0) {
     it.skip("real Python takeover NOT EXECUTED: missing AIT_CORPUS_DIRS");
   } else {

@@ -94,7 +94,7 @@ describe("quality_foundation_tests", () => {
   });
 });
 
-describe("root_resolve", () => {
+describe("module_foundation_foundation_tests", () => {
   it("preserves the ProjectRootError type for root resolution failures", () => {
     const cwd = mkTmp();
     expect(() => resolveProjectRoot(cwd)).toThrow(ProjectRootError);
@@ -109,9 +109,7 @@ describe("root_resolve", () => {
       expect(() => resolveProjectRoot(inside)).toThrow(ProjectRootError);
     }
   });
-});
 
-describe("module_foundation_foundation_tests", () => {
   it("restores selected project bytes when a later write cannot create its parent", async () => {
     const cwd = mkTmp();
     makeLegalSkeleton(cwd);
@@ -281,9 +279,7 @@ describe("module_foundation_foundation_tests", () => {
       syncGit.mockRestore();
     }
   });
-});
 
-describe("yaml_schema_io", () => {
   const SCHEMA = z
     .object({
       name: z.string(),
@@ -371,9 +367,7 @@ describe("yaml_schema_io", () => {
       expect((err as NodeJS.ErrnoException).code).toBe("ENOENT");
     }
   });
-});
 
-describe("config_store", () => {
   function writeShared(root: string, text: string): void {
     fs.writeFileSync(path.join(root, "config.yaml"), text, "utf8");
   }

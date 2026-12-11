@@ -258,8 +258,8 @@ describe("quality_clone_tests", () => {
   });
 });
 
-describe("shared repository configuration", { timeout: 30_000 }, () => {
-  it("round-trips shared configuration without changing either repository HEAD or remotes", async () => {
+describe("unit_clone_manager", { timeout: 120_000 }, () => {
+  it("round-trips shared configuration without changing either repository HEAD or remotes", { timeout: 30_000 }, async () => {
     const cwd = directory("repositories"), core = api(cwd);
     unwrap(await core.project.init({ name: "repositories" }));
     git(cwd, "init", "--template=");
@@ -287,7 +287,7 @@ describe("shared repository configuration", { timeout: 30_000 }, () => {
     expect(gitState()).toEqual(before);
   });
 
-  it("reports a linked metadata directory as a malformed project through the public API", async () => {
+  it("reports a linked metadata directory as a malformed project through the public API", { timeout: 30_000 }, async () => {
     const cwd = directory("repositories-linked"), core = api(cwd);
     unwrap(await core.project.init({ name: "repositories-linked" }));
     const meta = path.join(cwd, "project-docs", ".meta"), actualMeta = path.join(cwd, "external-meta");
@@ -297,9 +297,7 @@ describe("shared repository configuration", { timeout: 30_000 }, () => {
     rejection(await core.project.getRepositories(), "PROJECT_DOCS_MALFORMED");
     expect(treeHash(actualMeta)).toBe(before);
   });
-});
 
-describe("unit_clone_manager", { timeout: 120_000 }, () => {
   it("clones docs before host and restores empty skeleton directories without rewriting tracked remote content", async () => {
     const fixture = await makeFixture({ omitBranches: true }), cwd = directory("empty-skeleton 中文 space");
     const remotePaths = git(fixture.docsRemote, "ls-tree", "-r", "--name-only", "HEAD").split(/\r?\n/).filter(Boolean);
@@ -406,9 +404,7 @@ describe("unit_clone_manager", { timeout: 120_000 }, () => {
     expect(call?.args.slice(-3)).toEqual(["--", docsUrl, "."]); expect(call?.remote).toEqual({ url: docsUrl, operation: "read" });
     expect(call?.args.some((arg) => /<repository-url>|<credentials>|<redacted>/.test(arg))).toBe(false);
   });
-});
 
-describe("docs-first clone", { timeout: 120_000 }, () => {
   it("clones a legacy project in place with two non-main default branches through the public API", async () => {
     const fixture = await makeFixture({ rootLabel: "unicode-中文", omitBranches: true, profile: "legacy-v019" });
     const cwd = directory("destination with space 中文");

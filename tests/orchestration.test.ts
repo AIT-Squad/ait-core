@@ -1481,6 +1481,8 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
       before: "// 单测原件 🧪  \r\n", result: "require('node:assert/strict').equal(require('../src/direct-value.cjs')(21), 42);\r\n" };
     const range = { id: "direct_module_range", group: "range", name: "doubles a negative value", input: -1, expected: -2 };
     const zero = { id: "direct_module_zero", group: "zero", name: "preserves zero", input: 0, expected: 0 };
+    const unassignedGroup = "unselected";
+    const unassignedCase = "doubles a positive value";
     const moduleRuns = [range, zero];
     const groups = Object.fromEntries(moduleRuns.map(({ group, name, input, expected }) => [group, [{ name, input, expected }]]));
     const moduleProgram = (cases = groups, options: { format?: "groups"; reportedFile?: string } = {}) => [
@@ -1691,6 +1693,8 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
     for (const [program, message, issueCount] of [
       [moduleProgram({ [range.group]: groups[range.group]! }), `missing or empty: ${zero.group}`, 1],
       [moduleProgram({ ...groups, [zero.group]: [] }, { format: "groups" }), `missing or empty: ${zero.group}`, 1],
+      [moduleProgram({ ...groups, [unassignedGroup]: [{ name: unassignedCase, input: 2, expected: 4 }] }),
+        `unassigned regular cases: ${JSON.stringify(`${unassignedGroup} > ${unassignedCase}`)}`, moduleRuns.length],
       [moduleProgram(groups, { reportedFile: unit.target }), "a case from a different file", 2],
     ] as const) {
       fs.writeFileSync(modulePath, program, "utf8");
@@ -1812,7 +1816,7 @@ describe("module_generation_orchestration_tests | explicit retirement and origin
   });
 });
 
-describe("v031_retiring_profile", () => {
+describe("module_generation_orchestration_tests | v031_retiring_profile", () => {
   const spec: E3TddSpec = { id: TDD, file: `tdd/${TDD}.md`,
     target: "src/v031-retired.ts", marker: "完整旧 TDD 雪 🧪 END_V031_OLD_TDD" };
   const dependencyContract = "export function legacyDependency(value: string): Uint8Array;";
@@ -2262,7 +2266,7 @@ describe("v031_retiring_profile", () => {
   });
 });
 
-describe("context delivery", () => {
+describe("facts for host orchestration | context delivery", () => {
   it("defaults to complete memory content without accessing a temporary bundle and still persists a verifiable delivery", async () => {
     const body = Array.from({ length: 5000 }, (_, index) => `${index}: 内存完整正文 雪 🧪 é  `).join("\n")
       + "\n规格原文：下一步由宿主决定，不能删除这句原文。";
@@ -2537,7 +2541,7 @@ describe("context delivery", () => {
   }, 30_000);
 });
 
-describe("generation receipts", () => {
+describe("module_generation_orchestration_tests | generation receipts", () => {
   it("records actual artifact bytes after generation and makes unchanged registration idempotent", async () => {
     const { root } = await fixture();
     const before = artifact(root, "// before\r\n");
@@ -2740,7 +2744,7 @@ describe("generation receipts", () => {
   });
 });
 
-describe("B0 compact receipt scanning", () => {
+describe("module_generation_orchestration_tests | B0 compact receipt scanning", () => {
   it("keeps multi-TDD Unicode scans compact, bounded, filterable, and fail-closed", async () => {
     const { root, tdds, deliveries, artifacts } = await scannerFixture();
     const beforeCleanScan = treeSnapshot(root);
@@ -2844,7 +2848,7 @@ describe("B0 compact receipt scanning", () => {
   }, 60_000);
 });
 
-describe("read-only receipt verification", () => {
+describe("module_generation_orchestration_tests | read-only receipt verification", () => {
   it.each(["report", "block"] as const)("keeps a clean merged receipt verifiable under %s policy through internal, public, dispatch, and bin entry points", async (policy) => {
     const { root, pointer, artifactBytes } = await mergedReceiptFixture(policy);
     const before = treeSnapshot(root);
@@ -3158,7 +3162,7 @@ const guardCases: GuardCase[] = [
     .map((input, index) => guardCase(`incomplete input ${index}`, "write", input, "allow")),
 ];
 
-describe("pure write guard", () => {
+describe("facts for host orchestration | pure write guard", () => {
   it.each(guardCases)("$name", ({ request, decision }) => {
     const before = JSON.stringify(request);
     const first = evaluateWriteGuard(request);
@@ -3198,7 +3202,7 @@ function readSessionWithoutWrites(root: ProjectRoot) {
   return first;
 }
 
-describe("session context", () => {
+describe("facts for host orchestration | session context", () => {
   it("distinguishes empty baseline and no active version without changing state command behavior", async () => {
     const root = makeRoot();
     expect(readSessionWithoutWrites(root)).toMatchObject({ active_version: null, phase: null, baseline_empty: true, layers: emptyLayers() });

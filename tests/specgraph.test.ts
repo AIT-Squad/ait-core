@@ -366,7 +366,7 @@ function expectCorpusFilesUnchanged(before: Map<string, { sha256: string; mtime:
 // :TEST 第 1 条 — sync
 // ---------------------------------------------------------------------------
 
-describe("legacy-v019 compatibility | preserved graph-model and query protections", () => {
+describe("module_specgraph_specgraph_tests | legacy-v019 graph model and queries", () => {
 describe("sync", () => {
   it("只建节点不推断边：节点与基线索引一致、edges 为空", () => {
     const root = makeRoot();
@@ -1709,6 +1709,8 @@ describe("边界", () => {
   });
 });
 
+});
+
 // ---------------------------------------------------------------------------
 // :TEST 第 5 条 — 显式选择的 legacy-v019 历史语料
 // ---------------------------------------------------------------------------
@@ -1767,7 +1769,8 @@ function rawListLength(file: string, key: "specs" | "edges"): number {
 }
 
 const historicalCorpora = configuredCorpusProjectDocs();
-if (historicalCorpora.length > 0) describe("显式 legacy-v019 历史图语料", () => {
+if (historicalCorpora.length > 0) describe("legacy-v019 compatibility | preserved graph-model and query protections", () => {
+describe("显式 legacy-v019 历史图语料", () => {
   for (const src of historicalCorpora) {
     const label = src;
 

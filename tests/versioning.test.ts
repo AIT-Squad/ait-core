@@ -644,7 +644,7 @@ async function dispatchOk(
 // :TEST 1 — 生命周期全流程
 // ---------------------------------------------------------------------------
 
-describe("生命周期全流程", () => {
+describe("module_versioning_new_model_tests | 生命周期全流程", () => {
   it(
     "create→commit→confirm→merge 全流程；第二开放版本 ACTIVE_VERSION_EXISTS；confirm 指纹持久化且 docs/.meta 零额外落盘；merge 原子落盘",
     { timeout: T },
@@ -835,7 +835,7 @@ describe("生命周期全流程", () => {
 // :TEST 1/2 — confirm 门禁
 // ---------------------------------------------------------------------------
 
-describe("confirm 门禁", () => {
+describe("module_versioning_versioning_tests | confirm 门禁", () => {
   it(
     "六不变式违例 → INVARIANT_VIOLATION 拒绝且零落盘",
     { timeout: T },
@@ -949,7 +949,7 @@ describe("confirm 门禁", () => {
 // :TEST 1/3/4 — merge 原子性
 // ---------------------------------------------------------------------------
 
-describe("merge 原子性", () => {
+describe("module_versioning_versioning_tests | merge 原子性", () => {
   it(
     "未 confirm → CONFIRMATION_REQUIRED；计划已过期 → CONFIRMATION_STALE，均在写入前拒绝",
     { timeout: T },
@@ -1072,7 +1072,7 @@ describe("merge 原子性", () => {
 // :TEST 5 — revert 双态
 // ---------------------------------------------------------------------------
 
-describe("revert 双态", () => {
+describe("module_versioning_migration_reopen_tests | revert 双态", () => {
   /** 历史字段形态必须写入文档锚点本身，不能只改当前工作区的元数据。 */
   function anchorHistoricalMeta(root: ProjectRoot, meta: unknown): string {
     saveModel(metaPathOf(root, V), meta);
@@ -1423,7 +1423,7 @@ describe("revert 双态", () => {
 // :TEST 6 — publish
 // ---------------------------------------------------------------------------
 
-describe("publish", () => {
+describe("module_versioning_versioning_tests | publish", () => {
   /** 建 bare 远端 + 上游；返回 bare 路径（posix 形态）。 */
   function setupRemote(repoDir: string, name: string): string {
     const holder = mkTmp();
@@ -1575,7 +1575,7 @@ describe("publish", () => {
 // tag 已存在 → 无 docs_commit → 以 docs_commit 重建。故 no_docs_commit 用例
 // 必须先删掉标签，否则会先命中 tag_present。
 
-describe("backfill-tags", () => {
+describe("module_versioning_version_readview_tests | backfill-tags", () => {
   it(
     "缺标签 → 以 docs_commit 补建 ait/<v>，记入 backfilled，不改写版本元数据",
     { timeout: T },
@@ -1715,7 +1715,7 @@ function dropChunkText(original: string, chunkId: string): string {
   return original.slice(0, at) + original.slice(end);
 }
 
-describe("读取诊断", () => {
+describe("module_versioning_version_readview_tests | 读取诊断", () => {
   it(
     "版本工作区文档重复 chunk id → CHUNK_PARSE_ERROR，带文件与行号，零落盘",
     { timeout: T },
@@ -2017,7 +2017,7 @@ function prdOverrideArgs(
   ];
 }
 
-describe("override 冲突门禁", () => {
+describe("governance_current_impact_obligations | override 冲突门禁", () => {
   it(
     "基线含 [PRD]-new：prd create [PRD]-new --overrides [PRD]-demo 成功（create 不拦截），version confirm 拒绝 MODIFY_RENAME_COLLISION 且 docs/.meta 零落盘",
     { timeout: T },
@@ -2241,7 +2241,7 @@ function expectManagedUnchanged(root: ProjectRoot, before: Map<string, string>[]
   before.forEach((digest, index) => expectSameDigest(digest, after[index]!));
 }
 
-describe("生成回执门禁", () => {
+describe("module_versioning_versioning_tests | 生成回执门禁", () => {
   it.each([false, true])("缺回执（prepare=%s）：report 报告且允许确认，block 零落盘拒绝", { timeout: T }, async (prepared) => {
     const { root } = makeEnv();
     const vm = await buildGenerationVersion(root);
@@ -2401,7 +2401,7 @@ const CONTENT_CORRUPTIONS = [
   { name: "旁路添加未登记 chunk", file: "prd/[PRD]-demo", code: "SPEC_CONTENT_MISMATCH", mutate: (text: string) => text + "\n\n" + seedRequirement("[PRD]-demo:unmanaged", "未登记需求") },
 ];
 
-describe("实际正文门禁", () => {
+describe("governance_current_impact_obligations | 实际正文门禁", () => {
   for (const gate of ["confirm", "merge"] as const) {
     it.each(CONTENT_CORRUPTIONS)(gate + " 拒绝 $name 且受管目录零落盘", { timeout: T }, async ({ file, code, mutate }) => {
       const { root } = makeEnv();
@@ -2431,7 +2431,7 @@ async function versionOverBaseline(root: ProjectRoot): Promise<VersionManager> {
   return vm;
 }
 
-describe("原始图端点门禁", () => {
+describe("governance_current_impact_obligations | 原始图端点门禁", () => {
   for (const gate of ["confirm", "merge"] as const) {
     for (const side of ["baseline", "version"] as const) {
       it.each([false, true])(gate + " 拒绝 " + side + " 原始图悬空边（双端缺失=%s）且零落盘", { timeout: T }, async (bothMissing) => {
@@ -2551,7 +2551,7 @@ async function documentVersionOverTddBaseline(root: ProjectRoot): Promise<Versio
   return vm;
 }
 
-describe("连续两轮基线字节隔离", () => {
+describe("module_versioning_new_model_tests | 连续两轮基线字节隔离", () => {
   it("第一轮 merge 清理生命周期；第二轮逐层写入、confirm、返工、commit 与未合入 revert 均不改基线或历史", { timeout: T }, async () => {
     const { root } = makeEnv();
     const vm = await buildGenerationVersion(root);
@@ -2569,7 +2569,7 @@ describe("连续两轮基线字节隔离", () => {
   });
 });
 
-describe("既有治理策略的版本门禁", () => {
+describe("governance_current_impact_obligations | 既有治理策略的版本门禁", () => {
   it.each(["confirm", "merge"] as const)("纯文档版本 %s 仍阻断缺失的基线制品，零提交且受管目录零落盘", { timeout: T }, async (gate) => {
     const { root } = makeEnv();
     const vm = await documentVersionOverTddBaseline(root);
@@ -2894,7 +2894,7 @@ function copyProjectDocsWithGit(src: string, base: string): string {
   return dst;
 }
 
-describe("语料副本隔离", () => {
+describe("module_versioning_migration_reopen_tests | 语料副本隔离", () => {
   it("保留两仓历史、工程跟踪与忽略制品，原验收在复制的依赖上运行且子进程不继承语料目录", { timeout: T }, async () => {
     const { root: source } = makeEnv();
     fs.appendFileSync(path.join(source.cwd, ".gitignore"), "node_modules/\nsrc/demo.ts\nacceptance.json\n");

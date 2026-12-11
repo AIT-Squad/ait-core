@@ -381,7 +381,7 @@ async function advanceToFsdConfirm(mgr: NewModelManager): Promise<void> {
 // 全流程（:TEST 第 1 条）
 // ---------------------------------------------------------------------------
 
-describe("全流程", () => {
+describe("unit_model_manager | 全流程", () => {
   let root: ProjectRoot;
   let mgr: NewModelManager;
 
@@ -585,7 +585,7 @@ describe("全流程", () => {
 // FSD yaml 声明（v0.6 新增）
 // ---------------------------------------------------------------------------
 
-describe("FSD yaml 声明", () => {
+describe("unit_model_manager | FSD yaml 声明", () => {
   let root: ProjectRoot;
   let mgr: NewModelManager;
 
@@ -975,7 +975,7 @@ describe("FSD yaml 声明", () => {
 // 令牌（:TEST 第 2 条）
 // ---------------------------------------------------------------------------
 
-describe("令牌", () => {
+describe("unit_model_manager | 令牌", () => {
   let root: ProjectRoot;
   let mgr: NewModelManager;
 
@@ -1086,7 +1086,7 @@ describe("令牌", () => {
 // 内容闸与写时门禁（:TEST 第 3 条）——逐条构造违例输入，断言零落盘
 // ---------------------------------------------------------------------------
 
-describe("内容闸与写时门禁", () => {
+describe("unit_model_manager | 内容闸与写时门禁", () => {
   let root: ProjectRoot;
   let mgr: NewModelManager;
 
@@ -1308,7 +1308,7 @@ async function composeInto(
   return written;
 }
 
-describe("文件合成", () => {
+describe("unit_model_manager | 文件合成", () => {
   let root: ProjectRoot;
   let mgr: NewModelManager;
 
@@ -1444,7 +1444,7 @@ const LEGAL_EDGES: Array<[string, string, EdgeRel]> = [
   ["[FSD]-p:svc", "[TDD]-svc", "details"],
 ];
 
-describe("validator", () => {
+describe("quality_new_model_tests | validator", () => {
   it("合法图零违例；空视图零违例", () => {
     expect(validateInvariants(makeView(LEGAL_IDS, LEGAL_EDGES))).toEqual([]);
     expect(validateInvariants(makeView([], []))).toEqual([]);
@@ -1651,7 +1651,7 @@ describe("validator", () => {
   });
 });
 
-describe("v0.10 行内 code span 关系扫描", () => {
+describe("quality_new_model_tests | v0.10 行内 code span 关系扫描", () => {
   const examples = [
     ["单反引号与中文", "说明 `<!-- @ref:[FSD]-demo -->` 和 `<!-- @extract:src/a.ts -->` 是语法示例。"],
     ["双反引号内含不同长度反引号", "说明 ``单个 `、三个 ``` 与 <!-- @ref:[FSD]-demo --> / <!-- @extract:src/a.ts -->``。"],
@@ -1798,7 +1798,7 @@ async function createVersionTdd(root: ProjectRoot, action: "add" | "modify", con
   return { mgr, id, target, content, file: versionFile(root, "tdd/" + id + ".md") };
 }
 
-describe("codegenPrepare", () => {
+describe("quality_new_model_tests | codegenPrepare", () => {
   let root: ProjectRoot;
 
   beforeEach(() => {
@@ -1931,7 +1931,7 @@ describe("codegenPrepare", () => {
 
 });
 
-describe("B0 codegen 请求内读会话", () => {
+describe("quality_new_model_tests | B0 codegen 请求内读会话", () => {
   let root: ProjectRoot;
 
   beforeEach(() => {
@@ -2118,7 +2118,7 @@ describe("B0 codegen 请求内读会话", () => {
 });
 
 
-describe("v0.10 FSD 声明生产路径", () => {
+describe("unit_model_manager | v0.10 FSD 声明生产路径", () => {
   it.each([
     ["未知 sibling", "depends_on: [ghost]", "MISSING_ENDPOINT"],
     ["自依赖", "depends_on: [splitA]", "FSD_DECLARATION_INVALID"],
@@ -2207,7 +2207,7 @@ describe("v0.10 FSD 声明生产路径", () => {
   });
 });
 
-describe("v0.10 持久化故障回滚", () => {
+describe("unit_model_manager | v0.10 持久化故障回滚", () => {
   const cases = (["create-new", "create-modify", "decompose-new", "decompose-modify"] as const)
     .flatMap((operation) => (["graph", "index", "meta"] as const).map((stage) => ({ operation, stage })));
   it.each(cases)("$operation 在 $stage 落盘失败恢复全部原始字节与存在性", async ({ operation, stage }) => {
@@ -2256,7 +2256,7 @@ describe("v0.10 持久化故障回滚", () => {
 });
 
 
-describe("v0.10 validator 与真实入口", () => {
+describe("unit_model_manager | v0.10 validator 与真实入口", () => {
   it("真实创建的孤立 FSD 根无 TDD 也报孤儿；缺结构父的 TEST 不豁免", async () => {
     const { root, mgr } = makeProject();
     await advanceToPrdConfirm(mgr);
@@ -2352,12 +2352,6 @@ describe("v0.10 validator 与真实入口", () => {
     },
   );
 
-  it("路径规范化使用显式平台语义：Windows 折叠大小写，POSIX 保留", () => {
-    expect(normalizeTargetFile("SRC/a/../SVC.ts", "win32")).toBe("src/svc.ts");
-    expect(normalizeTargetFile("SRC/a/../SVC.ts", "linux")).toBe("SRC/SVC.ts");
-    expect(normalizeTargetFile("SRC/SVC.ts", "linux")).not.toBe(normalizeTargetFile("src/svc.ts", "linux"));
-  });
-
   it.each(["../escape.ts", "src/../../escape.ts", "/outside.ts", "C:/outside.ts", "C:outside.ts", "\\\\server\\share\\x.ts"])(
     "项目外 target_file %s 在纯校验和真实入口拒绝", async (target) => {
       expectThrowCode(() => normalizeTargetFile(target), "INVALID_TARGET_FILE");
@@ -2412,8 +2406,16 @@ describe("v0.10 validator 与真实入口", () => {
   });
 });
 
+describe("quality_new_model_tests | v0.10 validator 与真实入口", () => {
+  it("路径规范化使用显式平台语义：Windows 折叠大小写，POSIX 保留", () => {
+    expect(normalizeTargetFile("SRC/a/../SVC.ts", "win32")).toBe("src/svc.ts");
+    expect(normalizeTargetFile("SRC/a/../SVC.ts", "linux")).toBe("SRC/SVC.ts");
+    expect(normalizeTargetFile("SRC/SVC.ts", "linux")).not.toBe(normalizeTargetFile("src/svc.ts", "linux"));
+  });
+});
 
-describe("v0.10 codegen 权威来源", () => {
+
+describe("quality_new_model_tests | v0.10 codegen 权威来源", () => {
   it.each([["LF", "\n"], ["CRLF", "\r\n"]])("baseline 正文逐字保留 %s 与末尾空白", (_label, newline) => {
     const root = makeRoot();
     setupCodegenBaseline(root);
@@ -2535,7 +2537,9 @@ describe("v0.10 codegen 权威来源", () => {
     expect(codegenPrepare(root, VERSION, "[TDD]-leaf")).toEqual(ordinary);
     expect(codegenPrepare(root, VERSION, "[TDD]-tests")).toEqual(acceptance);
   });
+});
 
+describe("unit_model_manager | v0.10 codegen 权威来源", () => {
   it("TDD 返工清空生成凭证和确认计划，重新确认后旧 token 仍失效", async () => {
     const root = makeRoot();
     setupCodegenBaseline(root);
@@ -2562,7 +2566,7 @@ describe("v0.10 codegen 权威来源", () => {
 });
 
 
-describe("持久化形态", () => {
+describe("unit_model_manager | 持久化形态", () => {
   it.each(["prd", "fsd", "tdd"] as const)("%s 层 receipt、schema、冻结变更记录及返工复位", async (layer) => {
     const { root, mgr } = makeProject();
     if (layer !== "prd") await advanceToPrdConfirm(mgr);
@@ -2676,7 +2680,7 @@ async function formalWriteFixture(operation: WriteOperation) {
   return { root, mgr, layer, id, parent, content, request };
 }
 
-describe("v0.12 显式文档路径", () => {
+describe("unit_model_manager | v0.12 显式文档路径", () => {
   const forms = [
     { label: "name", input: "document", relative: "document.md" },
     { label: "kind/name", input: "{kind}/document", relative: "document.md" },
@@ -2813,7 +2817,7 @@ async function missingChunkFixture(operation: MissingChunkOperation, baseline: b
   return { root, id, request, otherContent };
 }
 
-describe("v0.12 提交必须包含请求 chunk", () => {
+describe("unit_model_manager | v0.12 提交必须包含请求 chunk", () => {
   const operations: MissingChunkOperation[] = ["prd", "fsd", "tdd", "split", "decompose"];
   const cases = operations.flatMap((operation) => [false, true].map((baseline) => ({ operation, baseline })));
 
@@ -2873,7 +2877,7 @@ async function decomposeOverrideFixture() {
   return { root, mgr };
 }
 
-describe("v0.12 完整讨论意图", () => {
+describe("unit_model_manager | v0.12 完整讨论意图", () => {
   it.each(WRITE_OPERATIONS)("%s 的 A 文件令牌不能写入 B 文件，整树不变", async (operation) => {
     const { root, content, request } = await formalWriteFixture(operation);
     const contextToken = tokenOf(await request({ file: "first.md" }));

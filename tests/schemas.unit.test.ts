@@ -1158,6 +1158,49 @@ describe("unit_schemas | 严格 Specs schema 与共享 hash/storage", () => {
     for (const name of names) expect(docModelSchemas, name).toHaveProperty(name);
   });
 
+  const bundleContent = "## Generation bundle\n完整正文\n";
+  describe.each([
+    { carrier: "content", source: { content: bundleContent } },
+    { carrier: "bundle_path", source: { bundle_path: join(tmpdir(), "ait-generation-bundle.md") } },
+  ])("GenerationDeliveryInputSchema with $carrier", ({ source }) => {
+    const schema = docModelSchemas.GenerationDeliveryInputSchema;
+    const delivery = {
+      version: "v0.10",
+      target_file: "tests/model.test.ts",
+      bundle_sha256: rawSha256(bundleContent),
+      bytes: Buffer.byteLength(bundleContent, "utf8"),
+      ...source,
+    };
+    const owner = MODEL_MODULE_TEST;
+    const ownerFile = "fsd/[FSD]-product-model.md";
+
+    it.each([
+      { label: "historical TDD root", identity: { tdd_root: "[TDD]-model_module_tests" } },
+      { label: "owner and ownerFile", identity: { owner, ownerFile } },
+    ])("accepts $label", ({ identity }) => {
+      expect(schema.parse({ ...delivery, ...identity })).toMatchObject(identity);
+    });
+
+    it.each([
+      { label: "no identity", identity: {} },
+      { label: "owner only", identity: { owner } },
+      { label: "ownerFile only", identity: { ownerFile } },
+    ])("rejects $label with the cross-field ownership issue", ({ identity }) => {
+      const result = schema.safeParse({ ...delivery, ...identity });
+      if (result.success) throw new Error("Expected a complete delivery identity");
+      expect(result.error.issues).toContainEqual(expect.objectContaining({
+        code: "custom",
+        path: ["ownerFile"],
+      }));
+    });
+
+    it("locates an explicit null at tdd_root", () => {
+      const result = schema.safeParse({ ...delivery, tdd_root: null });
+      if (result.success) throw new Error("Expected explicit null tdd_root to be invalid");
+      expect(issuePathsDeep(result.error.issues)).toContain("tdd_root");
+    });
+  });
+
   it("migration restore correlation 与既有 receipt/reuse effects 经实际 storage codec 往返不丢字段或改写状态", () => {
     withTempDir((dir) => {
       const project: Protocol.ProjectContext = {

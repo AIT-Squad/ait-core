@@ -2495,6 +2495,7 @@ interface TestEntrypointPlan {
   list?: string[];
   timeoutMs: number;
   selectionSha256: Protocol.Sha256;
+  legacySelectionSha256: Protocol.Sha256;
   preparationSha256?: Protocol.Sha256;
 }
 
@@ -2696,14 +2697,15 @@ function needsTestEntrypointConfiguration(snapshot: GenerationGraphFacts, owner:
 
 function testEntrypointPlan(
   snapshot: GenerationGraphFacts, record: GenerationOwnerFields & { target: Protocol.ProjectPath },
-  artifactSha256: Protocol.Sha256, configuration: TestRunnerConfiguration, bindPreparation = false,
+  artifactSha256: Protocol.Sha256, configuration: TestRunnerConfiguration, bindPreparation: boolean,
 ): Protocol.Result<TestEntrypointPlan | null> {
   const { owner, target } = record;
   const runner = configuration.testRunner;
-  if (snapshot.graphSchema !== "ait-specgraph/2" || owner === undefined || runner === undefined && !bindPreparation)
-    return resultSuccess(null);
-  const coverage = snapshot.testCoverage.find(entry => entry.test === owner);
+  if (snapshot.graphSchema !== "ait-specgraph/2" || owner === undefined) return resultSuccess(null);
+  const rows = snapshot.testCoverage.filter(row => row.test === owner);
+  const [coverage] = rows;
   if (coverage === undefined) return resultSuccess(null);
+  if (rows.length !== 1) return testEntrypointFailure(owner, target, [], "TEST entrypoints require unique graph coverage");
   const legacy = coverage.requiredRuns.every(run => run.execution === undefined);
   if (legacy) return resultSuccess(null);
   const runs: TestEntrypointPlan["runs"] = [];
@@ -2713,11 +2715,19 @@ function testEntrypointPlan(
     });
     runs.push({ id, select: execution.select });
   }
-  if (runner === undefined) return testEntrypointFailure(owner, target, runs, "TEST entrypoints require acceptance_runner for the bound file");
   runs.sort((left, right) => compare(left.id, right.id));
   const groups = runs.filter(run => run.select !== "file");
-  if (!snapshot.artifacts.some(binding => binding.target === target && binding.owner === owner))
-    return testEntrypointFailure(owner, target, runs, "TEST entrypoints require the owner's actual bound artifact");
+  const binding = snapshot.artifacts.find(entry => entry.target === target && entry.owner === owner);
+  if (binding === undefined || !normalBinding(snapshot, binding) || !recordMatchesBinding(snapshot, record, binding) ||
+      !snapshot.chunks.some(chunk => chunk.id === owner && chunk.role === "test")) {
+    return testEntrypointFailure(owner, target, runs, "TEST entrypoints require the owner's unique bound artifact");
+  }
+  if (runner === undefined) {
+    // The explicit plan can still execute whole-file TESTs. A shared runner proof is issued only once that runner is configured.
+    const hasPreparations = coverage.requiredRuns.some(run => (run.execution?.prepare?.length ?? 0) > 0);
+    if (groups.length === 0 && !bindPreparation && !hasPreparations) return resultSuccess(null);
+    return testEntrypointFailure(owner, target, runs, "TEST entrypoints require acceptance_runner for the bound file");
+  }
   const fileRuns = runs.filter(run => run.select === "file");
   if (fileRuns.length > 0 && !runner.file.includes("{file}"))
     return testEntrypointFailure(owner, target, fileRuns, "acceptance_runner.file must pass the bound {file}");
@@ -2734,12 +2744,14 @@ function testEntrypointPlan(
   const preparation = bindPreparation ? testPreparationFingerprint(configuration.shared.file, runner, owner, target, coverage)
     : resultSuccess(undefined);
   if (!preparation.ok) return preparation;
+  const selection = { owner, target, artifact: artifactSha256, runs, protocol: runner.protocol,
+    ...(fileRuns.length === 0 ? {} : { file: runner.file }),
+    ...(groups.length === 0 ? {} : { group: runner.group, list }) };
   return resultSuccess({ owner, target, runs, ...(list === undefined ? {} : { list }),
     timeoutMs: runner.timeoutMs ?? DEFAULT_ACCEPTANCE_RUNNER_TIMEOUT_MS,
     ...(preparation.data === undefined ? {} : { preparationSha256: preparation.data }),
-    selectionSha256: digest(canonical({ owner, target, artifact: artifactSha256, runs, protocol: runner.protocol,
-      ...(fileRuns.length === 0 ? {} : { file: runner.file }),
-      ...(groups.length === 0 ? {} : { group: runner.group, list }) })),
+    selectionSha256: digest(canonical({ ...selection, file: runner.file, coverage: "complete-file/1" })),
+    legacySelectionSha256: digest(canonical(selection)),
   });
 }
 
@@ -2793,6 +2805,7 @@ function parseListedTestCases(project: Protocol.ProjectContext, plan: TestEntryp
   try { listed = JSON.parse(output) as unknown; }
   catch { return invalid("TEST list did not produce valid JSON"); }
   const cases = new Map<string, string[]>();
+  const unassigned: string[] = [];
   if (Array.isArray(listed)) {
     const target = path.resolve(project.cwd, plan.target);
     const selectors = new Map<string, { pattern: RegExp; runs: TestEntrypointPlan["runs"] }>();
@@ -2814,7 +2827,9 @@ function parseListedTestCases(project: Protocol.ProjectContext, plan: TestEntryp
       const row = plainRecord(item);
       if (typeof row?.name !== "string" || row.name.trim().length === 0 || typeof row.file !== "string" ||
           row.file.trim().length === 0 || row.file.includes("\0")) return invalid("TEST list has an invalid case or file");
-      if (!sameAbsolutePath(path.resolve(project.cwd, row.file), target)) return invalid("TEST list returned a case from a different file");
+      if (!sameAbsolutePath(path.resolve(project.cwd, row.file), target)) {
+        return invalid(`TEST list returned a case from a different file ${JSON.stringify(row.file)}: ${JSON.stringify(row.name)}`);
+      }
       // The Vitest list uses a display delimiter. The runner filters the space-joined title path.
       const name = row.name.replaceAll(" > ", " ");
       const delimiter = row.name.lastIndexOf(" > ");
@@ -2822,16 +2837,21 @@ function parseListedTestCases(project: Protocol.ProjectContext, plan: TestEntryp
       const matched: string[] = [];
       for (const [group, selector] of selectors) {
         if (!selector.pattern.test(name)) continue;
-        if (!selector.pattern.test(suite)) return invalid("TEST list group matches outside the suite path: " + group, selector.runs);
+        if (!selector.pattern.test(suite)) {
+          return invalid(`TEST list group matches outside the suite path: ${group} in ${JSON.stringify(row.name)}`, selector.runs);
+        }
         matched.push(group);
       }
-      if (matched.length > 1) return invalid("TEST list case matches multiple groups: " + matched.join(", "),
+      if (matched.length > 1) return invalid(`TEST list case matches multiple groups (${matched.join(", ")}): ${JSON.stringify(row.name)}`,
         matched.flatMap(group => selectors.get(group)!.runs));
       const [group] = matched;
-      if (group === undefined) continue;
-      const members = cases.get(group) ?? [];
-      members.push(row.name);
-      cases.set(group, members);
+      if (group === undefined) {
+        unassigned.push(row.name);
+      } else {
+        const members = cases.get(group) ?? [];
+        members.push(row.name);
+        cases.set(group, members);
+      }
     }
   } else {
     const data = plainRecord(listed);
@@ -2847,15 +2867,29 @@ function parseListedTestCases(project: Protocol.ProjectContext, plan: TestEntryp
       if (members === null || members.some(member => member.trim().length === 0))
         return invalid("TEST list returned an invalid case in group " + group.id, affected);
       cases.set(group.id, members);
+      if (matching.length === 0) {
+        for (const name of members) unassigned.push(`${group.id} > ${name}`);
+      }
     }
   }
   const missing = runs.filter(run => run.select !== "file" && !cases.get(run.select.group)?.length);
-  if (missing.length > 0) return resultFailure("GENERATION_INVALID", "TEST list is missing declared groups or cases", {
-    issues: missing.map(run => generationIssue("GENERATION_INVALID", "TEST list group is missing or empty: " +
-      (run.select === "file" ? "" : run.select.group), { file: plan.target, chunk: plan.owner, field: run.id })),
-  });
-  const groups = [...new Set(runs.flatMap(run => run.select === "file" ? [] : [run.select.group]))].sort(compare);
-  return resultSuccess(digest(canonical(groups.map(id => ({ id, cases: [...cases.get(id)!].sort(compare) })))));
+  const missingIssues = missing.map(run => generationIssue("GENERATION_INVALID", "TEST list group is missing or empty: " +
+    (run.select === "file" ? "" : run.select.group), { file: plan.target, chunk: plan.owner, field: run.id }));
+  const fileCovered = plan.runs.some(run => run.select === "file");
+  if (!fileCovered && unassigned.length > 0) {
+    const message = "TEST list contains unassigned regular cases: " + unassigned.sort(compare).map(name => JSON.stringify(name)).join(", ");
+    const failure = invalid(message);
+    return missingIssues.length === 0 ? failure : resultFailure("GENERATION_INVALID", message, {
+      issues: [...missingIssues, ...(failure.details?.issues ?? [])],
+    });
+  }
+  if (missingIssues.length > 0) return resultFailure("GENERATION_INVALID", "TEST list is missing declared groups or cases", { issues: missingIssues });
+  const inventory = [...cases].sort(([left], [right]) => compare(left, right))
+    .map(([id, members]) => ({ id, cases: members.sort(compare) }));
+  // Keep each file-wide case's full Vitest name, including its suite path and duplicate instances.
+  const complete = Array.isArray(listed) && unassigned.length > 0
+    ? { groups: inventory, fileCases: unassigned.sort(compare) } : inventory;
+  return resultSuccess(digest(canonical(complete)));
 }
 
 async function listTestCases(project: Protocol.ProjectContext, plan: TestEntrypointPlan): Protocol.AsyncResult<Protocol.Sha256> {
@@ -2871,8 +2905,10 @@ async function listTestCases(project: Protocol.ProjectContext, plan: TestEntrypo
   }));
 }
 
-function testResultEntries(plan: TestEntrypointPlan, version: Protocol.VersionRef, cases: Protocol.Sha256 | undefined): Evidence.SourceEntry[] {
-  return [testResultSource(GENERATION_TEST_ENTRYPOINTS, version, plan.selectionSha256),
+function testResultEntries(plan: TestEntrypointPlan, version: Protocol.VersionRef, cases: Protocol.Sha256 | undefined,
+  complete = true): Evidence.SourceEntry[] {
+  const selection = complete ? plan.selectionSha256 : plan.legacySelectionSha256;
+  return [testResultSource(GENERATION_TEST_ENTRYPOINTS, version, selection),
     ...(cases === undefined ? [] : [testResultSource(GENERATION_TEST_CASES, version, cases)]),
     ...(plan.preparationSha256 === undefined ? [] :
       [testResultSource(GENERATION_TEST_PREPARATIONS, version, plan.preparationSha256)])];
@@ -2881,11 +2917,12 @@ function testResultEntries(plan: TestEntrypointPlan, version: Protocol.VersionRe
 async function bindTestEntrypoints(input: {
   snapshot: Specs.Snapshot; record: GenerationOwnerFields & { target: Protocol.ProjectPath }; fact: LoadedGenerationArtifact;
   manifest: Evidence.Manifest; configuration: TestRunnerConfiguration; original?: Evidence.Manifest; bindPreparation?: boolean;
-}): Protocol.AsyncResult<Evidence.Manifest> {
-  const { snapshot, record, fact, manifest, configuration, original, bindPreparation } = input;
+}): Protocol.AsyncResult<{ manifest: Evidence.Manifest; replacedLegacySelection: boolean }> {
+  const { snapshot, record, fact, manifest, configuration, original, bindPreparation = false } = input;
   if (fact.target !== record.target) return resultFailure("GENERATION_INVALID", "TEST entrypoints require the actual bound artifact", { file: record.target });
   const plan = testEntrypointPlan(snapshot, record, fact.sha256, configuration, bindPreparation);
-  if (!plan.ok || plan.data === null) return plan.ok ? resultSuccess(manifest) : plan;
+  if (!plan.ok) return plan;
+  if (plan.data === null) return resultSuccess({ manifest, replacedLegacySelection: false });
   let cases: Protocol.Sha256 | undefined;
   if (plan.data.list !== undefined) {
     cases = reusableTestCases(plan.data, original);
@@ -2895,16 +2932,18 @@ async function bindTestEntrypoints(input: {
       cases = listed.data;
     }
   }
-  return Evidence.bindSources({ policyVersion: manifest.policyVersion,
+  const bound = Evidence.bindSources({ policyVersion: manifest.policyVersion,
     sources: [...manifest.sources, ...testResultEntries(plan.data, snapshot.version, cases)] });
+  const previous = storedTestResultSource(original, GENERATION_TEST_ENTRYPOINTS);
+  return bound.ok ? resultSuccess({ manifest: bound.data, replacedLegacySelection: previous?.sha256 === plan.data.legacySelectionSha256 }) : bound;
 }
 
 function checkedTestEntrypoints(input: {
   snapshot: GenerationGraphFacts & Pick<Specs.Snapshot, "version">;
   record: GenerationOwnerFields & { target: Protocol.ProjectPath }; artifactSha256: Protocol.Sha256;
-  manifest: Evidence.Manifest; configuration: TestRunnerConfiguration;
+  manifest: Evidence.Manifest; configuration: TestRunnerConfiguration; requireComplete?: boolean;
 }): Protocol.Result<Evidence.SourceEntry[]> {
-  const { snapshot, record, artifactSha256, manifest, configuration } = input;
+  const { snapshot, record, artifactSha256, manifest, configuration, requireComplete = true } = input;
   const stored = manifest.sources.filter(isTestEntrypointSource);
   // Older receipts without this source can be used with the explicit version plan. A newly
   // configured runner still requires its own entrypoint proof for these artifacts.
@@ -2912,18 +2951,24 @@ function checkedTestEntrypoints(input: {
   const plan = testEntrypointPlan(snapshot, record, artifactSha256, configuration, bindPreparation);
   if (!plan.ok) return plan;
   if (plan.data === null && stored.length === 0) return resultSuccess([]);
+  let message = "TEST entrypoint evidence does not match the current file or runner selection";
   if (plan.data !== null) {
-    const cases = plan.data.list === undefined ? undefined : reusableTestCases(plan.data, manifest);
-    const expected = testResultEntries(plan.data, snapshot.version, cases);
+    const selection = storedTestResultSource(manifest, GENERATION_TEST_ENTRYPOINTS, snapshot.version);
+    const complete = selection?.sha256 === plan.data.selectionSha256;
+    const cases = plan.data.list === undefined ? undefined : storedTestResultSource(manifest, GENERATION_TEST_CASES, snapshot.version)?.sha256 ?? undefined;
+    const expected = testResultEntries(plan.data, snapshot.version, cases, complete);
     if ((plan.data.list === undefined || cases !== undefined) &&
         canonical([...stored].sort((a, b) => compare(a.id, b.id))) === canonical(expected.sort((a, b) => compare(a.id, b.id)))) {
-      return resultSuccess(expected);
+      // The original whole-file command already covered its bound file. Old grouped
+      // inventories only proved that their declared groups selected something.
+      if (complete || plan.data.runs.some(run => run.select === "file") || !requireComplete) return resultSuccess(expected);
+      message = "TEST entrypoint evidence requires a complete file inventory";
     }
   }
-  return resultFailure("STALE_INPUT", "TEST entrypoint evidence does not match the current file or runner selection", {
+  return resultFailure("STALE_INPUT", message, {
     file: record.target, ...(record.owner === undefined ? {} : { chunk: record.owner }),
     ...(plan.data === null ? {} : { issues: plan.data.runs.map(run => generationIssue("GENERATION_SPEC_CHANGED",
-      "TEST entrypoint evidence changed", { file: record.target, chunk: plan.data!.owner, field: run.id })) }),
+      message, { file: record.target, chunk: plan.data!.owner, field: run.id })) }),
   });
 }
 
@@ -3155,7 +3200,7 @@ async function currentRoundReuseCandidates(
     let reuseManifest = withArtifactResultSources(reuseSources.data, snapshot.version, artifact, retainedEntry?.record.manifest);
     if (reuseManifest.ok && reads?.verificationConfiguration !== undefined && retainedEntry !== undefined)
       reuseManifest = await currentTestResultManifest(snapshot, { ...ownerFields, target: binding.target }, artifact.sha256, reuseManifest.data,
-        retainedEntry.record.manifest, reads.verificationConfiguration);
+        retainedEntry.record.manifest, reads.verificationConfiguration, false);
     if (!reuseManifest.ok) return reuseManifest;
     result.push({kind:"normal-baseline",tddRoot:binding.owner,manifest:reuseManifest.data,artifact:fact.data,
       originalTestProof: retainedEntry?.record.manifest ?? original.record.manifest,
@@ -4581,7 +4626,7 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
     let reuseManifest = withArtifactResultSources(analyzed.data, snapshot.version, fact.data, retained?.record.manifest);
     if (reuseManifest.ok && observed !== undefined && retained !== undefined)
       reuseManifest = await currentTestResultManifest(snapshot, { ...ownerFields, target: binding.target }, fact.data.sha256, reuseManifest.data,
-        retained.record.manifest, observed.readRunnerConfiguration);
+        retained.record.manifest, observed.readRunnerConfiguration, false);
     if (!reuseManifest.ok) return reuseManifest;
     result.push({kind:"normal-baseline",tddRoot:binding.owner,manifest:reuseManifest.data,
       artifact:fact.data, originalTestProof: retained?.record.manifest ?? original.record.manifest,
@@ -5080,15 +5125,18 @@ function isEarlierGenerationEpoch(source: Evidence.SourceEntry, round: IndexedGe
 function generationSourcesMatchAfterTddReopen(input: {
   version: Protocol.VersionRef; round: { instanceId: string; tddEpoch: number };
   stored: Evidence.Manifest; current: Evidence.Manifest;
+  replacedLegacySelection?: boolean;
 }): Protocol.Result<boolean> {
   const stored = generationInstanceSource(input.stored, input.version);
   const current = generationInstanceSource(input.current, input.version);
   if (stored === undefined || current === undefined || current.sha256 !== digest(canonical(input.round)) ||
       !isEarlierGenerationEpoch(stored, input.round)) return resultSuccess(false);
+  const updated = (source: Evidence.SourceEntry) => isIndexedSelectionSource(source) ||
+    input.replacedLegacySelection === true && source.id === GENERATION_TEST_ENTRYPOINTS;
   const rebound = Evidence.bindSources({ policyVersion: input.stored.policyVersion,
-    sources: [...input.stored.sources.filter(source => !isIndexedSelectionSource(source))
+    sources: [...input.stored.sources.filter(source => !updated(source))
       .map(source => source === stored ? { ...source, sha256: current.sha256 } : source),
-      ...input.current.sources.filter(isIndexedSelectionSource)] });
+      ...input.current.sources.filter(updated)] });
   if (!rebound.ok) return rebound;
   const fresh = Evidence.compareSources({ stored: rebound.data, current: input.current });
   return fresh.ok ? resultSuccess(fresh.data.status === "fresh") : fresh;
@@ -7290,12 +7338,13 @@ async function checkIndexedRetirementOriginal(project: Protocol.ProjectContext, 
 
 async function currentTestResultManifest(snapshot: Specs.Snapshot,
   record: GenerationOwnerFields & { target: Protocol.ProjectPath }, artifactSha256: Protocol.Sha256,
-  manifest: Evidence.Manifest, stored: Evidence.Manifest, readConfiguration: ReadGenerationConfiguration): Protocol.AsyncResult<Evidence.Manifest> {
+  manifest: Evidence.Manifest, stored: Evidence.Manifest, readConfiguration: ReadGenerationConfiguration,
+  requireComplete = true): Protocol.AsyncResult<Evidence.Manifest> {
   const design = bindIndexedResultDesign(snapshot, record, manifest, stored);
   if (!design.ok || !needsTestEntrypointConfiguration(snapshot, record.owner, stored)) return design;
   const configuration = await readConfiguration();
   if (!configuration.ok) return configuration;
-  const tested = checkedTestEntrypoints({ snapshot, record, artifactSha256, manifest: stored, configuration: configuration.data });
+  const tested = checkedTestEntrypoints({ snapshot, record, artifactSha256, manifest: stored, configuration: configuration.data, requireComplete });
   return !tested.ok ? tested : tested.data.length === 0 ? design :
     Evidence.bindSources({ policyVersion: design.data.policyVersion, sources: [...design.data.sources, ...tested.data] });
 }
@@ -7403,7 +7452,7 @@ async function readSelectedGenerationRecords(
           if (!artifact.ok) return artifact;
           if (artifact.data.state === "loaded") current = await currentTestResultManifest(snapshot.data, result,
             completedGenerationHash(entry) ?? artifact.data.sha256, current.data,
-            entry.record.manifest, readRunnerConfiguration);
+            entry.record.manifest, readRunnerConfiguration, false);
         }
         if (current.ok) {
           const strict = Evidence.compareSources({ stored: entry.record.manifest, current: current.data });
@@ -8291,6 +8340,7 @@ Protocol.AsyncResult<ArtifactConfirmationTarget[]> {
   const reuses = new Map(records.map(record => [record.target, record]));
   const entries = reads.decoded?.entries ?? [];
   const targets: ArtifactConfirmationTarget[] = [];
+  let readRunnerConfiguration: ReadGenerationConfiguration | undefined;
   for (const binding of [...snapshot.artifacts].sort((left, right) => compare(left.target, right.target))) {
     const { owner, target } = binding;
     const tdd = recordSpecFile(bindingOwnerFields(snapshot, binding));
@@ -8333,6 +8383,14 @@ Protocol.AsyncResult<ArtifactConfirmationTarget[]> {
           const freshness = Evidence.compareSources({ stored: parent.record.manifest, current: manifest.data });
           if (!freshness.ok) return freshness;
           if (freshness.data.status === "fresh") {
+            if (needsTestEntrypointConfiguration(snapshot, receipt.owner, entry.record.manifest)) {
+              readRunnerConfiguration ??= generationConfigurationReader(project, snapshot.profile);
+              const configuration = await readRunnerConfiguration();
+              if (!configuration.ok) return configuration;
+              const proof = checkedTestEntrypoints({ snapshot, record: receipt, artifactSha256: artifact.data.sha256,
+                manifest: entry.record.manifest, configuration: configuration.data });
+              if (!proof.ok) return proof;
+            }
             targets.push({ ...targetIdentity, state: "reuse", evidenceId: receipt.id });
             continue;
           }
@@ -8519,6 +8577,7 @@ export async function planArtifactReuses(input: {
     candidate.values.designFingerprint = candidate.manifest.fingerprint;
     const previous = candidate.state.evidenceId === null ? undefined : existingById.get(candidate.state.evidenceId);
     const original = previous?.record.manifest ?? candidate.originalTestProof;
+    let replacedLegacySelection = false;
     if (candidate.artifact !== undefined && needsTestEntrypointConfiguration(snapshot, candidate.values.owner, original)) {
       const testConfiguration = await readRunnerConfiguration();
       if (!testConfiguration.ok) return testConfiguration;
@@ -8530,8 +8589,9 @@ export async function planArtifactReuses(input: {
       const proof = await bindTestEntrypoints({ snapshot, record: candidate.values, fact: candidate.artifact,
         manifest: candidate.manifest, configuration: testConfiguration.data, bindPreparation, ...(original === undefined ? {} : { original }) });
       if (!proof.ok) return proof;
-      candidate.manifest = proof.data;
-      candidate.values.designFingerprint = proof.data.fingerprint;
+      candidate.manifest = proof.data.manifest;
+      candidate.values.designFingerprint = proof.data.manifest.fingerprint;
+      replacedLegacySelection = proof.data.replacedLegacySelection;
     }
     let renew = false;
     if (candidate.state.status === "verified") {
@@ -8573,7 +8633,7 @@ export async function planArtifactReuses(input: {
         const { instanceId, epochs, base } = ordinary.opening.data.state;
         const confirmedRound = { instanceId, tddEpoch: epochs.tdd };
         const sources = generationSourcesMatchAfterTddReopen({ version: snapshot.version,
-          round: confirmedRound, stored: existing.record.manifest, current: candidate.manifest });
+          round: confirmedRound, stored: existing.record.manifest, current: candidate.manifest, replacedLegacySelection });
         if (!sources.ok) return sources;
         renew = sources.data;
         if (renew && record.source.version === version) {
@@ -8626,7 +8686,8 @@ export async function planArtifactReuses(input: {
           }
         }
       }
-      if (!renew && kind === "normal-baseline" && existing.active && record.createdAt === existing.record.recordedAt &&
+      if (!renew && (kind === "normal-baseline" || replacedLegacySelection) &&
+          existing.active && record.createdAt === existing.record.recordedAt &&
           reuseMatchesCandidate({ ...record, designFingerprint: candidate.manifest.fingerprint }, candidate) &&
           canonical(existing.record.manifest.sources.filter(entry => !isTestEntrypointSource(entry) && !isIndexedDesignSource(entry) && !isIndexedSelectionSource(entry))) ===
             canonical(candidate.manifest.sources.filter(entry => !isTestEntrypointSource(entry) && !isIndexedDesignSource(entry) && !isIndexedSelectionSource(entry)))) renew = true;
@@ -9615,7 +9676,7 @@ async function planVerifiedGenerationResult(observed: ReceiptObservationData, sn
     if (!read.ok) return read;
     const proof = await bindTestEntrypoints({ snapshot, record: delivery, fact: fact.data, manifest: completed, configuration: read.data });
     if (!proof.ok) return proof;
-    completed = proof.data;
+    completed = proof.data.manifest;
   }
   const evidenceRecord: Evidence.Record<Evidence.EvidenceVersion> = { id, kind: "generation", schema: "generation/1",
     version: evidenceVersion(delivery.version), recordedAt, payload: bytes, payloadHash: sha256Bytes(bytes), manifest: completed };
