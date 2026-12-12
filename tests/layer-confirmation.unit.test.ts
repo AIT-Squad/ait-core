@@ -19,7 +19,7 @@ import { readRecords } from "../src/evidence/registry.js";
 import * as EvidenceRegistry from "../src/evidence/registry.js";
 import { commitWriteSet } from "../src/foundation/io.js";
 import type { ProjectRoot } from "../src/foundation/root.js";
-import { confirmLayer, readLayerCommandContext } from "../src/new-model/model-manager.js";
+import { confirmLayer, readLayerCommandContext, reopenLayer } from "../src/new-model/model-manager.js";
 import type * as Protocol from "../src/protocol/types.js";
 import { emptySpecState } from "../src/specgraph/graph-model.js";
 import { readMutationSnapshot } from "../src/specgraph/snapshot.js";
@@ -1084,7 +1084,7 @@ async function generateConfirmationArtifact(fixture: E2Fixture, owner: string, t
   expect(completed).toMatchObject({ mode: "result", receipt: { artifactSha256: e2Sha256(content) } });
 }
 
-async function prepareConfirmationArtifacts(fixture: E2Fixture) {
+async function confirmFsdWithReviewedDesign(fixture: E2Fixture) {
   const { project } = fixture;
   await openFsd(fixture, true);
   // Creating the child attached its prerequisite to the parent's own TEST coverage.
@@ -1098,7 +1098,12 @@ async function prepareConfirmationArtifacts(fixture: E2Fixture) {
   const source = e2Data(await readLayerSource({ ...fixtureInput(fixture), source: accepted.source }), "read accepted root TEST source");
   expect(source.testCoverage.find(({ test }) => test === E2_FSD_TEST)).toMatchObject({ childTests: [E2_CHILD_TEST] });
   const { context } = await e2ReviewContext(fixture);
-  e2Data(await confirmLayer({ project, layer: "fsd", review: e4BirthReview(context) }), "confirm FSD for final confirmation");
+  e2Data(await confirmLayer({ project, layer: "fsd", review: e4BirthReview(context) }), "confirm the reviewed FSD");
+}
+
+async function prepareConfirmationArtifacts(fixture: E2Fixture) {
+  const { project } = fixture;
+  await confirmFsdWithReviewedDesign(fixture);
   await openTdd(fixture, { confirmationContracts: true });
   e2Data(await confirmLayer({ project, layer: "tdd" }), "confirm TDD for final confirmation");
   await generateConfirmationArtifact(fixture, E2_TDD_ROOT, E2_ARTIFACT, [
@@ -1283,6 +1288,9 @@ describe("unit_layer_confirmation", () => {
     expect(saved?.after.chunks.find(({ id }) => id === E2_PRD_REQUIREMENT)?.content).toBe(e2PrdRequirementContent());
     expect((await working(fixture)).pending).toEqual(expect.arrayContaining(downstream));
     expect(e2Data(await readVersionSnapshot(input), "read confirmed phase").phase).toBe("prd-confirm");
+    const beforeFsd = await observe(fixture);
+    expect(e2Failure(await confirmLayer({ project: fixture.project, layer: "fsd" }), "PHASE_NOT_OPEN").details?.effect).toBe("none");
+    expect(await observe(fixture)).toEqual(beforeFsd);
   });
 
   it("rejects a missing accepted-layer source and preserves confirmation and evidence", { timeout: 30_000 }, async () => {
@@ -1387,6 +1395,10 @@ describe("unit_layer_confirmation", () => {
     const fsdEpoch = (await working(fixture)).epochs.fsd;
     const review = e2Data(await readRecords({ ...input, kind: "review" }), "read confirmed review");
 
+    const beforeTdd = await observe(fixture);
+    expect(e2Failure(await confirmLayer({ project: fixture.project, layer: "tdd" }), "PHASE_NOT_OPEN").details?.effect).toBe("none");
+    expect(await observe(fixture)).toEqual(beforeTdd);
+
     expect(await openTdd(fixture)).toMatchObject({ mode: "written", file: E2_TDD_FILE, chunks: expect.arrayContaining([E2_TDD_ROOT, E2_TDD_TEST]) });
     const current = e2Data(await readMutationSnapshot({ project: fixture.project, version: { kind: "version", id: fixture.version } }), "read live direct TEST graph");
     expect(current.semantic.graphSchema).toBe("ait-specgraph/2");
@@ -1402,6 +1414,76 @@ describe("unit_layer_confirmation", () => {
     expect((await working(fixture)).epochs.fsd).toBe(fsdEpoch);
     expect(e2Data(await readRecords({ ...input, kind: "review" }), "read retained review")).toEqual(review);
     expect(e2Data(await readVersionSnapshot(input), "read current TDD phase").phase).toBe("tdd-creating");
+  });
+
+  it("reconfirms retained FSD and TDD in order and admits generation after the TDD confirmation", { timeout: 60_000 }, async () => {
+    const fixture = await openFixture();
+    const input = fixtureInput(fixture);
+    const { project } = input;
+    await confirmFsdWithReviewedDesign(fixture);
+    await openTdd(fixture, { confirmationContracts: true });
+    const firstTdd = e2Data(await confirmLayer({ project, layer: "tdd" }), "confirm the original TDD");
+    const original = await observe(fixture);
+    const [, originalFsd = [], originalTdd = []] = original.confirmed;
+    const originalDesign = await v028Current(fixture);
+    const retainedTdd = original.working.acceptedFiles.find(({ file }) => file === E2_TDD_FILE);
+    if (retainedTdd?.batchId == null) throw new Error("Missing the original accepted TDD source");
+    const generation = { ...input, owner: E2_TDD_ROOT, contentMode: "inline" as const };
+
+    expect(e2Data(await reopenLayer({ project, layer: "prd" }), "reopen the unchanged PRD").phase).toBe("prd-creating");
+    const beforePrd = await observe(fixture);
+    for (const layer of ["fsd", "tdd"] as const) {
+      expect(e2Failure(await confirmLayer({ project, layer }), "PHASE_NOT_OPEN").details?.effect).toBe("none");
+    }
+    expect(await observe(fixture)).toEqual(beforePrd);
+
+    expect(e2Data(await confirmLayer({ project, layer: "prd" }), "reconfirm unchanged PRD")).toMatchObject({
+      phase: "prd-confirm", confirmedBatchIds: [],
+    });
+    const beforeFsd = await observe(fixture);
+    expect(e2Failure(await confirmLayer({ project, layer: "tdd" }), "PHASE_NOT_OPEN").details?.effect).toBe("none");
+    expect(await observe(fixture)).toEqual(beforeFsd);
+    expect(e2Data(await confirmLayer({ project, layer: "fsd" }), "directly reconfirm retained FSD")).toMatchObject({
+      phase: "fsd-confirm", interfaceReview: { state: "valid" },
+    });
+
+    const beforeTdd = await observe(fixture);
+    const [, fsd = []] = beforeTdd.confirmed;
+    expect(fsd).toEqual([...originalFsd, expect.objectContaining({ batchIds: [], changedChunks: [] })]);
+    expect(fsd.at(-1)?.id).not.toBe(originalFsd.at(-1)?.id);
+    expect(beforeTdd.reviews.records).toEqual(original.reviews.records);
+    expect(e2Failure(await prepareGeneration(generation), "TDD_NOT_CONFIRMED").details?.effect).toBe("none");
+    expect(await observe(fixture)).toEqual(beforeTdd);
+
+    const sourcePath = path.join(project.cwd, retainedTdd.source.path);
+    const sourceBytes = fs.readFileSync(sourcePath);
+    fs.unlinkSync(sourcePath);
+    const beforeFailure = treeSnapshot(fixture.root);
+    try {
+      expect(e2Failure(await confirmLayer({ project, layer: "tdd" }), "SOURCE_MISSING").details).toMatchObject({
+        effect: "none", issues: expect.arrayContaining([
+          expect.objectContaining({ code: "SOURCE_MISSING", file: retainedTdd.source.path }),
+        ]),
+      });
+      expect(treeSnapshot(fixture.root)).toEqual(beforeFailure);
+    } finally {
+      fs.writeFileSync(sourcePath, sourceBytes);
+    }
+    expect(await observe(fixture)).toEqual(beforeTdd);
+
+    expect(e2Data(await confirmLayer({ project, layer: "tdd" }), "directly reconfirm retained TDD")).toMatchObject({
+      phase: "tdd-confirm", confirmedChunks: firstTdd.confirmedChunks, confirmedBatchIds: [retainedTdd.batchId],
+    });
+    const tdd = await identities(fixture, "tdd");
+    expect(tdd).toEqual([...originalTdd, expect.objectContaining({ batchIds: [], changedChunks: [] })]);
+    expect(tdd.at(-1)?.id).not.toBe(originalTdd.at(-1)?.id);
+    expect(await identities(fixture, "fsd")).toEqual(fsd);
+    const currentDesign = await v028Current(fixture);
+    expect(currentDesign.semantic).toEqual(originalDesign.semantic);
+    expect(currentDesign.history).toEqual(originalDesign.history);
+    expect(e2Data(await prepareGeneration(generation), "prepare from the retained TDD")).toMatchObject({
+      mode: "prepare", delivery: { record: { owner: E2_TDD_ROOT, ownerFile: E2_TDD_FILE, target: E2_ARTIFACT } },
+    });
   });
 
   it("prepares and uses one progress proposal before planning artifact reuse for reopened indexed TDD", async () => {

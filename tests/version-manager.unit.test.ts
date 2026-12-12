@@ -1997,6 +1997,141 @@ describe("unit_version_manager | current lifecycle and ordinary state", () => {
           details: { effect: "none", issues: [expect.objectContaining({ file: invalid.designFile })] } });
       }
       expectSameDigest(before, treeDigest(base));
+
+      const selection = { project, version: version.id };
+      const root = { cwd: base, root: path.dirname(project.docsRoot), docs: project.docsRoot, meta: project.metaRoot };
+      const implScope = { kind: "tdd", file: e3IMPL_FILE, parent: e3FSD_RESP } as const;
+      const reviewTdd = async () => e4Data(await reviewLayer({ project, layer: "tdd", request: e3REQUEST, scope: implScope }),
+        "discuss the directly owned TDD");
+      const confirmTdd = () => confirmLayer({ project, layer: "tdd" });
+      const readCurrent = async () => e4Data(await readMutationSnapshot({ project, version }), "direct graph and history");
+      const readConfirmations = async (layer: "fsd" | "tdd") => e4Data(await readLayerConfirmations({
+        ...selection, layer, projection: "identities",
+      }), "effective " + layer + " confirmations");
+      const confirmFsd = async () => {
+        const { semantic } = await readCurrent();
+        const { records } = e4Data(await readInterfaceReviewRecords(selection), "current FSD review records");
+        const review = e4Data(buildInterfaceReviewContext({ snapshot: semantic, existing: records }), "current FSD review context");
+        return confirmLayer({ project, layer: "fsd", review: e3ReviewSubmission(review) });
+      };
+      const oldDiscussion = await reviewTdd();
+      const initial = e4Data(await confirmTdd(), "confirm the original directly owned TDD");
+      expect(initial).toMatchObject({ phase: "tdd-confirm", confirmedBatchIds: [accepted.batchId] });
+      const original = await readCurrent();
+      const expectChunkStates = async (phase: Protocol.Phase, openLayers: Protocol.Layer[]) => {
+        const expected = original.semantic.chunks.map(({ id, layer }) => ({
+          id, layer, action: "add", state: openLayers.includes(layer) ? "working" : "committed",
+        } as const));
+        const detail = e4Data(await readVersionSnapshot(selection), "detailed version state in " + phase);
+        expect(detail.phase).toBe(phase);
+        expect(detail.chunkStates).toHaveLength(expected.length);
+        expect(detail.chunkStates).toEqual(expect.arrayContaining(expected));
+
+        const counts = {
+          prd: { working: 0, staged: 0, committed: 0 },
+          fsd: { working: 0, staged: 0, committed: 0 },
+          tdd: { working: 0, staged: 0, committed: 0 },
+        };
+        for (const { layer, state } of detail.chunkStates) counts[layer][state]++;
+        const session = e4Data(await readVersionSnapshot({ project, projection: "session" }), "session counts in " + phase);
+        expect(session).toMatchObject({ version: version.id, phase, counts });
+      };
+      await expectChunkStates("tdd-confirm", []);
+      const originalFsd = await readConfirmations("fsd");
+      const originalTdd = await readConfirmations("tdd");
+      const originalState = e4Data(await readLayerWorkingState(selection), "original confirmed design sources")!.state;
+      const documents = path.join(root.root, "versions", version.id);
+      const changes = path.join(project.metaRoot, "changes");
+      const originalDocuments = treeDigest(documents);
+      const originalChanges = treeDigest(changes);
+      const expectSameDesign = async () => {
+        const current = await readCurrent();
+        expect(current.semantic).toEqual(original.semantic);
+        expect(current.history).toEqual(original.history);
+        expectSameDigest(originalDocuments, treeDigest(documents));
+        expectSameDigest(originalChanges, treeDigest(changes));
+      };
+
+      expect(e4Data(await reopenLayer({ project, layer: "tdd" }), "reopen only the TDD"))
+        .toMatchObject({ phase: "tdd-creating", restoredFiles: [], invalidated: { chunks: [e3IMPL_ROOT, e3IMPL_TEST] } });
+      await expectChunkStates("tdd-creating", ["tdd"]);
+      const reopenedTdd = e4Data(await readLayerWorkingState(selection), "TDD reopened under a new generation")!;
+      expect(reopenedTdd.state.epochs).toEqual({ ...originalState.epochs, tdd: originalState.epochs.tdd + 1 });
+      expect(reopenedTdd.state.acceptedFiles).toEqual(originalState.acceptedFiles);
+      const beforeStale = managedSnapshot(root);
+      expect(await applyLayerDecision({ project, layer: "tdd", request: e3REQUEST, contextToken: oldDiscussion.contextToken,
+        changes: { decisions: [], graph: e3EmptyGraph() } })).toMatchObject({ ok: false, code: "CONTEXT_TOKEN_STALE" });
+      expectManagedUnchanged(root, beforeStale);
+      const withoutTdd = e4Data(planLayerWorkingState({ project, capture: reopenedTdd,
+        state: { ...reopenedTdd.state, acceptedFiles: reopenedTdd.state.acceptedFiles.filter(({ file }) => file !== e3IMPL_FILE) } }),
+      "prepare a fixture with the TDD acceptance missing");
+      e4Data(await commitWriteSet({ writeSet: withoutTdd }), "remove only the TDD acceptance for the negative case");
+      try {
+        const beforeMissing = managedSnapshot(root);
+        const missing = e4Failure(await confirmTdd(), "IMPACT_UNRESOLVED");
+        expect(missing.details).toMatchObject({ effect: "none", issues: [e3IMPL_ROOT, e3IMPL_TEST].map(chunk =>
+          expect.objectContaining({ file: e3IMPL_FILE, chunk, severity: "block", field: "confirmationSources" })) });
+        await expectChunkStates("tdd-creating", ["tdd"]);
+        expectManagedUnchanged(root, beforeMissing);
+      } finally {
+        fs.writeFileSync(path.join(project.metaRoot, "spec-lifecycle", version.id + ".json"), reopenedTdd.before);
+      }
+
+      await expectSameDesign();
+      expect(e4Data(await confirmTdd(), "reconfirm the identical TDD source without new decisions"))
+        .toMatchObject({ phase: "tdd-confirm", confirmedBatchIds: [accepted.batchId] });
+      expect(await readConfirmations("tdd")).toEqual([...originalTdd, expect.objectContaining({ batchIds: [], changedChunks: [] })]);
+      await expectChunkStates("tdd-confirm", []);
+
+      expect(e4Data(await reopenLayer({ project, layer: "fsd" }), "reopen the parent design"))
+        .toMatchObject({ phase: "fsd-creating", restoredFiles: [], invalidated: { chunks: expect.arrayContaining([e3FSD_RESP, e3IMPL_ROOT]) } });
+      await expectChunkStates("fsd-creating", ["fsd", "tdd"]);
+      expect(await reviewLayer({ project, layer: "tdd", request: e3REQUEST, scope: implScope }))
+        .toMatchObject({ ok: false, code: "PHASE_NOT_OPEN" });
+      expect(e4Data(await confirmFsd(), "reconfirm the same FSD responsibilities").phase).toBe("fsd-confirm");
+      expect(await readConfirmations("fsd")).toEqual([...originalFsd, expect.objectContaining({ batchIds: [], changedChunks: [] })]);
+      const discussion = await reviewTdd();
+      expect(discussion.input.requiredDecisions).toEqual([e3IMPL_ROOT, e3IMPL_TEST]);
+      expect(discussion.input.targetStates).toEqual([]);
+      expect(discussion.input.upstreamChanges).toEqual([]);
+      const lifecycle = e4Data(await readLayerLifecycleView(selection), "current TDD pending sources");
+      expect(lifecycle.pending).toEqual([]);
+      expect(lifecycle.targetStates ?? []).toEqual([]);
+      const afterFsd = e4Data(await readLayerWorkingState(selection), "retained TDD acceptance after the FSD reconfirmation")!;
+      expect(afterFsd.state.acceptedFiles.find(({ file }) => file === e3IMPL_FILE)).toEqual(accepted);
+      await expectChunkStates("fsd-confirm", ["tdd"]);
+      expect(e4Data(await confirmTdd(), "directly reconfirm the retained TDD after the FSD confirmation"))
+        .toMatchObject({ phase: "tdd-confirm", confirmedBatchIds: [accepted.batchId] });
+      await expectChunkStates("tdd-confirm", []);
+      await expectSameDesign();
+
+      e4Data(await reopenLayer({ project, layer: "prd" }), "reopen the governing requirement for a real change");
+      await expectChunkStates("prd-creating", ["prd", "fsd", "tdd"]);
+      const requirement = original.semantic.chunks.find(({ id }) => id === e3PRD_REQ)!;
+      const prd = original.semantic.documents.find(({ file }) => file === e3PRD_FILE)!;
+      const note = "2. WHEN the service rejects an input THEN it SHALL preserve the previous result.";
+      await e4ReviewApply(project, "prd", { kind: "prd", file: e3PRD_FILE }, { graph: e3EmptyGraph(), decisions: [{
+        id: requirement.id, action: "modify", reason: "Add a real requirement for rejected input",
+        before: { file: prd.file, documentSha256: prd.sha256, range: prd.chunks.find(({ id }) => id === requirement.id)! },
+        content: requirement.content.trimEnd() + "\n" + note + "\n",
+      }] });
+      const changed = await readCurrent();
+      const prdBatch = changed.history?.batches.at(-1);
+      expect(prdBatch?.changes.decisions.map(({ id, action }) => [id, action])).toEqual([[e3PRD_REQ, "modify"]]);
+      expect(e4Data(await confirmLayer({ project, layer: "prd" }), "confirm the new requirement source").confirmedBatchIds)
+        .toContain(prdBatch?.id);
+      const head = e4Data(await readMutationSnapshot({ project, version, scope: { ids: [], files: [] } }), "current indexed phase source");
+      const progress = e4Data(await prepareVersionProgress({ ...selection, before: head, working: head, layer: "fsd",
+        expectedPhase: "prd-confirm", nextPhase: "fsd-creating", commit: "none" }), "open FSD without a new decision");
+      e4Data(await commitWriteSet({ writeSet: progress.writes }), "save the FSD phase transition");
+      const beforeUnaccepted = managedSnapshot(root);
+      const refused = e4Failure(await confirmFsd());
+      expect(["SPEC_INVALID", "IMPACT_UNRESOLVED"]).toContain(refused.code);
+      expect(refused.details).toMatchObject({ effect: "none", issues: expect.arrayContaining([
+        expect.objectContaining({ file: e3FSD_FILE, severity: "block" }),
+      ]) });
+      expect(e4Data(await readVersionSnapshot(selection), "changed upstream keeps FSD open").phase).toBe("fsd-creating");
+      expectManagedUnchanged(root, beforeUnaccepted);
     });
   });
 

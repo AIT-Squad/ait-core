@@ -3328,6 +3328,7 @@ async function selectReviewInvalidations(input: {
       for (const item of items.data) reviewedIds.add(item.targetChunk);
       if (items.data.some((item) => input.forceScopeIds.has(item.targetChunk))) selected.add(record.id);
     }
+    if (input.before === input.snapshot) return lifecycleSuccess([...selected].sort(compareLifecycleText));
     const targets = changedReviewTargets({ before: input.before, current: input.snapshot,
       affectedIds: input.affectedIds, reviewedIds });
     if (targets.size === 0) return lifecycleSuccess([...selected].sort(compareLifecycleText));
@@ -3512,10 +3513,15 @@ async function planEvidenceInvalidations(
     }
   }
   const hashes = affectedSourceHashes(input.snapshots, ids);
+  // Ordinary /2 reopen records a new eligibility round against the same design.
+  // Scope the review transition to the explicitly reopened targets.
+  const snapshot = input.snapshots[input.snapshots.length - 1]!;
+  const ordinaryReopen = reopened?.semantic === snapshot && snapshot.graphSchema === "ait-specgraph/2" && snapshot.migration === undefined;
+  const before = input.snapshots.length > 1 || ordinaryReopen ? input.snapshots[0] : undefined;
   return planLayerEvidenceWrites(input, ids, kinds, hashes, selectRecord, (ledger) =>
     selectReviewInvalidations({ project: input.project, version: input.version,
-      snapshot: input.snapshots[input.snapshots.length - 1]!,
-      ...(input.snapshots.length < 2 ? {} : { before: input.snapshots[0]! }),
+      snapshot,
+      ...(before === undefined ? {} : { before }),
       ledger, affectedIds: ids, forceScopeIds: forceReviewIds }),
     reopened === undefined ? undefined : (ledger) => selectReopenedAcceptance(ledger, reopened, ids, hashes));
 }
@@ -5389,8 +5395,7 @@ async function readConfirmedDiscussionBatches(input: {
   if (!(state.confirmations ?? []).some((entry) => entry.layer === incoming && !entry.invalidated)) {
     return lifecycleSuccess({ batches: [] });
   }
-  const recoverTddSources = layer === "tdd" && graph.graphSchema === "ait-specgraph/2" &&
-    state.pending.some(issue => issue.code === "IMPACT_PENDING" && issue.file?.startsWith("tdd/"));
+  const recoverTddSources = layer === "tdd" && graph.graphSchema === "ait-specgraph/2";
   const confirmations = await readLayerConfirmations({ project, version: state.version, layer: incoming, projection: "graph" }, observed, recoverTddSources);
   if (!confirmations.ok) return confirmations;
   const byId = new Map((history?.batches ?? []).map((batch) => [batch.id, batch] as const));
@@ -5489,8 +5494,6 @@ function selectDownstreamScope(graph: DiscussionGraph, scope: DownstreamScope, s
 ): Protocol.Result<DownstreamSelection> {
   const prior = state.acceptedFiles.find(({ file }) => file === scope.file);
   const consumed = new Set(prior?.confirmationSources?.map(discussionSourceIdentity));
-  const pending = new Set(state.pending.filter(issue => issue.code === "IMPACT_PENDING" && issue.file === scope.file).map(issue => issue.chunk));
-  if (pending.size === 0) batches = batches.filter(entry => entry.reconfirmedBySource === undefined);
   const recordBySource = new Map(batches.flatMap((entry) => entry.impact.sources.map((source) =>
     [JSON.stringify([source.confirmation_id, source.batch_id, source.source_id]), entry] as const)));
   const carried = batches.flatMap((entry) => entry.impact.sources);
@@ -5503,17 +5506,20 @@ function selectDownstreamScope(graph: DiscussionGraph, scope: DownstreamScope, s
   const keyFor = (target: Protocol.ChunkId, fact: ConfirmedImpactTarget["sources"][number]): DiscussionSourceKey[] => {
     if (fact.confirmation_id === null) return [];
     const record = recordBySource.get(JSON.stringify([fact.confirmation_id, fact.batch_id, fact.source_id]));
-    const reconfirmed = record?.reconfirmedBySource?.get(fact.source_id);
-    if (reconfirmed !== undefined && !pending.has(target)) return [];
-    return [{ confirmationId: reconfirmed ?? fact.confirmation_id, source: fact.source_id, target,
-      ...(record?.parent === undefined ? {} : { parentBatchId: record.parent.batchId }) }];
+    const original: DiscussionSourceKey = { confirmationId: fact.confirmation_id, source: fact.source_id, target,
+      ...(record?.parent === undefined ? {} : { parentBatchId: record.parent.batchId }) };
+    // The effective confirmation authorizes the new discussion. A decision
+    // that consumed this same original source still settles this target.
+    const confirmationId = record?.reconfirmedBySource?.get(fact.source_id) ?? original.confirmationId;
+    const current = { ...original, confirmationId };
+    return consumed.has(discussionSourceIdentity(original)) || consumed.has(discussionSourceIdentity(current)) ? [] : [current];
   };
   const targetStates: ConfirmedImpactTarget[] = [];
   const selected: DiscussionSourceKey[] = [];
   const ready: Protocol.ChunkId[] = [];
   const blocked: DiscussionSourceBinding["blocked"] = [];
   for (const target of selection.data.targetStates ?? []) {
-    const remaining = target.sources.filter((fact) => keyFor(target.id, fact).some((key) => !consumed.has(discussionSourceIdentity(key))));
+    const remaining = target.sources.filter((fact) => keyFor(target.id, fact).length > 0);
     if (remaining.length === 0) continue;
     const keys = remaining.flatMap((fact) => keyFor(target.id, fact));
     targetStates.push({ ...target, sources: remaining });
@@ -5553,7 +5559,7 @@ function selectDownstreamScope(graph: DiscussionGraph, scope: DownstreamScope, s
     const targetChunks = target.targetChunks.filter((id) => {
       const evidence = selection.data.targetStates?.find(({ id: candidate }) => candidate === id);
       return evidence?.sources.some((fact) => fact.source_id === target.source && fact.batch_id === target.batchId &&
-        fact.confirmation_id === target.confirmationId && keyFor(id, fact).some((key) => !consumed.has(discussionSourceIdentity(key)))) === true;
+        fact.confirmation_id === target.confirmationId && keyFor(id, fact).length > 0) === true;
     });
     return targetChunks.length === 0 ? [] : [{ ...target, targetChunks }];
   });
@@ -6462,7 +6468,7 @@ function acceptedSourceFiles(snapshot: Pick<LayerApplyFacts, "chunks" | "edges" 
 
 function acceptedAliasFiles(snapshot: LayerApplyFacts, scope: SpecScope, targetChunks: readonly Protocol.ChunkId[],
   includeChunks: readonly Protocol.ChunkId[]): Protocol.Result<Protocol.SpecFile[]> {
-  return snapshot.graphSchema === "ait-specgraph/2" && scope.kind === "tdd" && isOrdinaryScope(snapshot, scope)
+  return snapshot.graphSchema === "ait-specgraph/2" && scope.kind !== "prd" && isOrdinaryScope(snapshot, scope)
     ? selectDiscussionAliasFiles({ snapshot, scope, targetChunks, includeChunks, material: {
         project: snapshot.project, profile: snapshot.profile, version: snapshot.version, revision: snapshot.revision,
         documents: snapshot.documents, chunks: snapshot.chunks,
@@ -6554,8 +6560,9 @@ function materializeAcceptedSource(snapshot: LayerApplyFacts,
     relevant.has(entry.boundary) && ids.has(entry.definition) && ids.has(entry.implementation));
   const dependencyUses = snapshot.dependencyUses.filter((use) => (relevant.has(use.consumer) || relevant.has(use.boundaryConsumer)) &&
     [use.consumer, use.provider, use.boundaryConsumer, use.boundaryProvider].every((id) => ids.has(id)));
+  const acceptedModuleTest = chunks.some((chunk) => chunk.file === file && chunk.layer === "fsd" && chunk.role === "test");
   if (snapshot.graphSchema === "ait-specgraph/2" && migration === undefined && changes.continuation === undefined &&
-      file.startsWith("tdd/")) {
+      (file.startsWith("tdd/") || acceptedModuleTest)) {
     // A use outside the accepted body set can still distinguish an independent
     // ancestor contract from shared prose. Keep one real graph row per such
     // symbol. The existing accepted selection restores those rows by key.
@@ -7641,6 +7648,8 @@ export async function reopenLayer(input: ReopenLayerInput): Protocol.AsyncResult
   const changeId = semanticChangeId("layer-reopen", { version, instanceId: capture.data.instanceId,
     layer: parsed.data.layer, epoch: capture.data.epochs[parsed.data.layer], revision: current.data.revision });
   const preserveMigrationResults = parsed.data.layer === "tdd" && current.data.semantic.migration !== undefined;
+  // An ordinary reopen ends the prior round's eligibility. The ledger keeps
+  // the original evidence, and later confirmation can verify its unchanged sources.
   const evidence = preserveMigrationResults ? lifecycleSuccess<EvidenceInvalidationPlan>({ writes: [], recordIds: [], deliveryIds: [] })
     : await planEvidenceInvalidations({ project: parsed.data.project, version, mutationId: changeId,
         ids: invalidated, snapshots: [current.data.semantic], graphChanged: false,

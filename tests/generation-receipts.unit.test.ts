@@ -1495,7 +1495,7 @@ describe("unit_generation_receipts | indexed migration retirement", () => {
 });
 
 describe("unit_generation_receipts | direct module TEST reuse", () => {
-  const checkDirectModuleReuse = async (scenario: "reviewed-sources" | "leaf-interface" | "named-clause" | "projection-generation" | "root-publication" | "root-contract-format" | "tdd-reopen" | "same-version-tdd-reopen" | "checkout-handoff" | "unit-execution" | "legacy-group-coverage") => {
+  const checkDirectModuleReuse = async (scenario: "reviewed-sources" | "leaf-interface" | "named-clause" | "projection-generation" | "root-publication" | "root-contract-format" | "tdd-reopen" | "same-version-tdd-reopen" | "checkout-handoff" | "unit-execution" | "legacy-group-coverage" | "fsd-reopen") => {
     const verifyLeafInterface = scenario === "leaf-interface";
     const projectionGeneration = scenario === "projection-generation";
     const rootPublication = scenario === "root-publication";
@@ -1503,7 +1503,8 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
     const typedContract = projectionGeneration || rootPublication || rootContractFormat;
     const scopedAncestor = scenario === "named-clause";
     const namedClause = scopedAncestor || typedContract;
-    const hasWidth = !namedClause || scopedAncestor;
+    const fsdReopen = scenario === "fsd-reopen";
+    const hasWidth = (!namedClause || scopedAncestor) && !fsdReopen;
     const checkoutHandoff = scenario === "checkout-handoff";
     const legacyGroups = scenario === "legacy-group-coverage";
     const grouped = scenario === "same-version-tdd-reopen" || legacyGroups;
@@ -1822,6 +1823,7 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
     };
     let parentToken = "", leafToken = "";
     for (const { owner, ownerFile, target, bytes } of artifacts) {
+      if (fsdReopen && owner !== leafTest) continue;
       const prepare = () => prepareGeneration({ project, version: E3_VERSION, owner, output: "memory", contentMode: "references" });
       let delivered: Awaited<ReturnType<typeof prepare>>;
       if (rootContractFormat && owner === parentTest) {
@@ -2023,6 +2025,92 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       mode: legacyGroups ? "historical" : "current" }), "read original direct receipts");
     expect(original.check).toMatchObject({ passed: true, issues: [] });
     if (grouped) expect(captureListings()).toEqual([leafListing]);
+    if (fsdReopen) {
+      const readRound = async () => {
+        const working = e3Data(await readLayerWorkingState({ project, version: E3_VERSION }), "read the active layer evidence");
+        if (working === null) throw new Error("Expected the active ordinary version");
+        return working.state;
+      };
+      const before = await readRound();
+      const oldTdd = before.acceptedFiles.find(({ file }) => file === tddFile);
+      const oldModule = before.acceptedFiles.find(({ file }) => file === leafFile);
+      expect(oldTdd).toMatchObject({ batchId: null, retainedEpoch: before.epochs.tdd,
+        source: { selection: { file: tddFile, graphSchema: "ait-specgraph/2" } } });
+      expect(oldModule).toMatchObject({ batchId: null, retainedEpoch: before.epochs.fsd,
+        source: { selection: { file: leafFile, graphSchema: "ait-specgraph/2" } } });
+      const [receipt] = original.receipts;
+      const receiptRecord = original.ledger.records.find(({ id }) => id === receipt?.id);
+      if (oldTdd === undefined || oldModule === undefined || receipt?.artifactAction !== "write" || receiptRecord === undefined) {
+        throw new Error("Expected retained discussions and a real module write receipt");
+      }
+      expect(receipt).toMatchObject({ owner: leafTest, ownerFile: leafFile, target: leafTarget, active: true });
+      expect(e3Data(await reopenLayer({ project, layer: "fsd" }), "reopen FSD with no design changes").phase).toBe("fsd-creating");
+      expect(await readRound()).toMatchObject({ instanceId: before.instanceId,
+        epochs: { ...before.epochs, fsd: before.epochs.fsd + 1, tdd: before.epochs.tdd + 1 },
+        historyLength: before.historyLength, historyHead: before.historyHead,
+        acceptedFiles: expect.arrayContaining([oldTdd, oldModule]) });
+      await confirmGenerationLayer(project, "fsd");
+      const afterFsd = await readRound();
+      expect(afterFsd).toMatchObject({ historyLength: before.historyLength, historyHead: before.historyHead });
+      expect(afterFsd.acceptedFiles.find(({ file }) => file === tddFile)).toEqual(oldTdd);
+      expect(afterFsd.acceptedFiles.find(({ file }) => file === leafFile)?.source).toEqual(oldModule.source);
+
+      const selection = { project, version: E3_WORKING, owner: leafTest, target: leafTarget };
+      const readHistory = async () => e3Data(await readGenerationRecords({ ...selection, mode: "historical" }), "read module TEST history");
+      const beforeRetry = await readHistory();
+      const sourcePath = path.join(workspace.root, oldTdd.source.path);
+      const unavailable = sourcePath + ".unavailable";
+      fs.renameSync(sourcePath, unavailable);
+      try {
+        expect(await confirmLayer({ project, layer: "tdd" })).toMatchObject({ ok: false, code: "SOURCE_MISSING",
+          details: { effect: "none", issues: expect.arrayContaining([expect.objectContaining({ file: oldTdd.source.path })]) } });
+        expect(await readHistory()).toEqual(beforeRetry);
+      } finally {
+        fs.renameSync(unavailable, sourcePath);
+      }
+
+      const snapshot = await readDesign(E3_WORKING);
+      const planReuses = async (mutationId: string) => e3Data(await planArtifactReuses({ snapshot, mutationId,
+        recordedAt: "2026-12-12T12:00:00.000Z" }), "plan from the retained discussions");
+      const testPath = path.join(workspace.root, leafTarget);
+      const testBytes = fs.readFileSync(testPath);
+      fs.appendFileSync(testPath, "// Edited after the original TEST receipt.\r\n");
+      try {
+        const drifted = await planReuses("receipt-fsd-reopen-drift");
+        expect(drifted.records.some(({ owner }) => owner === leafTest)).toBe(false);
+        expect(await readHistory()).toEqual(beforeRetry);
+      } finally {
+        fs.writeFileSync(testPath, testBytes);
+      }
+
+      const plan = await planReuses("receipt-fsd-reopen-retained");
+      expect(plan.targets).toEqual(expect.arrayContaining([
+        { owner: implementation, tdd: tddFile, target: implementationTarget, state: "generate", analysisSource: oldTdd.source },
+        { owner: unitTest, tdd: tddFile, target: unitTarget, state: "generate", analysisSource: oldTdd.source },
+      ]));
+      await confirmGenerationLayer(project, "tdd");
+      const afterTdd = await readRound();
+      expect(afterTdd).toMatchObject({ historyLength: before.historyLength, historyHead: before.historyHead });
+      expect(afterTdd.acceptedFiles.find(({ file }) => file === tddFile)?.source).toEqual(oldTdd.source);
+      const current = e3Data(await readGenerationRecords(selection), "verify the confirmed TEST reuse");
+      expect(current.check).toMatchObject({ passed: true, issues: [] });
+      expect(current.receipts).toEqual([{ ...receipt, active: false }]);
+      expect(current.reuses).toEqual([expect.objectContaining({ active: true, owner: leafTest, ownerFile: leafFile,
+        target: leafTarget, artifactSha256: sha256(testBytes), source: { version: E3_VERSION, owner: leafTest,
+          ownerFile: leafFile, target: leafTarget, designFingerprint: receiptRecord.manifest.fingerprint,
+          artifactFingerprint: receipt.artifactSha256 } })]);
+      expect(current.ledger.records.find(({ id }) => id === receipt.id)).toEqual(receiptRecord);
+      expect(fs.readFileSync(testPath)).toEqual(testBytes);
+      expect(await resolveGenerationToken({ project, generationToken: leafToken })).toMatchObject({ ok: false, code: "STALE_INPUT" });
+      expect(e3Data(await Acceptance.readAcceptanceRecords({ project, version: E3_VERSION }), "read TEST execution evidence").evidence).toEqual([]);
+      for (const { owner, target } of artifacts.filter(({ owner }) => owner === implementation || owner === unitTest)) {
+        const prepared = e3Data(await prepareGeneration({ project, version: E3_VERSION, owner, output: "memory" }),
+          "deliver the retained TDD for " + owner);
+        if (prepared.mode !== "prepare" || prepared.delivery.output !== "memory") throw new Error("Expected a real TDD delivery");
+        expect(prepared.delivery.record).toMatchObject({ owner, ownerFile: tddFile, target, version: E3_WORKING });
+      }
+      return;
+    }
     const parentReceipt = original.receipts.find(({ owner }) => owner === parentTest);
     if (parentReceipt === undefined) throw new Error("Expected the parent's actual write receipt");
     expect(parentReceipt).toMatchObject({ owner: parentTest, ownerFile: parentFile, target: parentTarget,
@@ -3428,6 +3516,8 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
     () => checkDirectModuleReuse("projection-generation"));
   it("retains a leaf module TEST after parent prose changes and rejects a changed public signature", { timeout: 180_000 },
     () => checkDirectModuleReuse("leaf-interface"));
+  it("retains prior ordinary TDD and module TEST evidence after an FSD reconfirmation with no new writes", { timeout: 180_000 },
+    () => checkDirectModuleReuse("fsd-reopen"));
   it("renews a verified baseline module TEST after reopening only TDD and still runs all TESTs", { timeout: 180_000 },
     () => checkDirectModuleReuse("tdd-reopen"));
   it("collects two groups when signing a direct module TEST and renews the same-version reuse without listing again", { timeout: 180_000 },

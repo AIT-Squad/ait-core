@@ -1172,7 +1172,7 @@ export function selectDiscussionAliasFiles(input: DiscussionFileSelection & {
   material: IndexedView | DiscussionReadMaterial;
   includeChunks?: readonly Protocol.ChunkId[];
 }): Protocol.Result<Protocol.SpecFile[]> {
-  if (!isDirectGraph(input.snapshot) || input.scope.kind !== "tdd") return success([]);
+  if (!isDirectGraph(input.snapshot)) return success([]);
   const aliases = new Set<Protocol.SpecFile>();
   const selected = selectDiscussionFiles(input, { files: aliases, includeChunks: input.includeChunks ?? [] });
   return selected.ok ? success(sortedUnique(aliases)) : selected;
@@ -1241,12 +1241,16 @@ function selectDiscussionFiles(input: DiscussionFileSelection,
     const collector = new SourceCollector(selection, view, true);
     collector.aliasFiles = aliases?.files;
     const state: SelectionState = { evidence: new Set(), migrationDiscussion: null, legacyRetirement: null };
+    const prdProjection = fullPrd ? "document" : "changes";
     const projected = expandDependencies({ index: index.data, closure: upstream.data, collector, state,
-      prdProjection: fullPrd ? "document" : "changes", restrictUses: true });
+      prdProjection, restrictUses: true });
     if (!projected.ok) return projected;
+    const tested = collectDiscussionModuleContracts(index.data, upstream.data, collector, state);
+    if (!tested.ok) return tested;
     if (aliases !== undefined) {
-      const included = collectIncludeChunks({ index: index.data, migration: null, includeChunks: aliases.includeChunks,
-        collector, state, prdProjection: "changes" });
+      const includeChunks = view === "before" ? aliases.includeChunks.filter((id) => nodes.has(id)) : aliases.includeChunks;
+      const included = collectIncludeChunks({ index: index.data, migration: null, includeChunks,
+        collector, state, prdProjection, discussion: true });
       if (!included.ok) return included;
     }
     return success(sortedUnique([...files, ...selection.chunks.values()]));
@@ -1267,7 +1271,8 @@ function discussionReadIndex(view: SourceView, graph: DiscussionGraph,
     dependencyUses: [...(graph.dependencyUses ?? [])], retiring: [],
   });
   if (!index.ok) return index;
-  return success({ ...index.data, indexed: { files: new Map(), ranges: new Map(), sections: new Map() } });
+  const files = new Map([...index.data.documents.values()].map(({ file, sha256 }) => [file, sha256]));
+  return success({ ...index.data, indexed: { files, ranges: new Map(), sections: new Map() } });
 }
 
 function walkDependencyFiles(input: {
@@ -2570,7 +2575,11 @@ function signatureReferences(declarations: readonly string[]): string {
 function contractReferenceText(projection: PresentInterface, symbol: string, clause: string | undefined,
   allowOccurrences = false): readonly string[] {
   if (clause === undefined) return declarationLines([...contractProseLines(projection.content, "declarations")], symbol);
-  if (!allowOccurrences || !clause.trimStart().startsWith("|")) return namedClauseDeclarations(clause, symbol);
+  if (!allowOccurrences) return namedClauseDeclarations(clause, symbol);
+  if (!clause.trimStart().startsWith("|")) {
+    const named = namedClauseDeclarations(clause, symbol);
+    return named.length > 0 ? named : declarationLines([...contractProseLines(clause, "declarations")], symbol);
+  }
   // readContractOccurrences already matched the complete declaration row and its explicit alias.
   return clause.split(/\r\n|\n|\r/u).flatMap((line) => {
     const row = contractTableCells(line);
@@ -2582,11 +2591,12 @@ function scopedContractReferences(index: SnapshotIndex, collector: SourceCollect
   symbol: string, references: string): boolean {
   const name = symbol.split("<", 1)[0]!;
   const short = name.split(".").at(-1)!;
-  if (contractSymbolPresent(references, name) || contractSymbolPresent(references, short)) return true;
+  const named = contractSymbolPresent(references, name) || contractSymbolPresent(references, short);
+  if (named && collector.aliasFiles === undefined) return true;
   const qualified = [...references.matchAll(/[$_\p{ID_Start}][$_\p{ID_Continue}]*(?:\.[$_\p{ID_Start}][$_\p{ID_Continue}]*)+/gu)]
     .map(([name]) => name)
-    .filter((name) => name.endsWith(`.${short}`) && name.split(".", 1)[0]!.includes("_"));
-  if (qualified.length === 0) return false;
+    .filter((name) => name.endsWith(`.${short}`));
+  if (qualified.length === 0) return named;
   const record = exports.find((entry) => entry.symbol === symbol);
   const owner = record?.definition ?? provider;
   const implementations = new Set([owner, provider, record?.implementation ?? owner]);
@@ -2595,17 +2605,21 @@ function scopedContractReferences(index: SnapshotIndex, collector: SourceCollect
   }
   const matches = (alias: string): boolean => qualified.includes(alias + "." + short) || qualified.includes(alias + "." + name);
   const nodes = index.navigation?.nodes ?? index.chunks;
+  let hasArtifactOwner = false;
   let matched = false;
   for (const { owner, target } of index.navigation?.artifacts ?? index.snapshot.artifacts) {
     if (!implementations.has(owner)) continue;
-    const module = /^src\/([\w/\-]+)\.(?:tsx?|jsx?)$/u.exec(target)?.[1];
-    if (module === undefined || !matches(module.replace(/[/-]/g, "_"))) continue;
-    matched = true;
     const node = nodes.get(owner);
-    if (node?.layer === "tdd" && node.role === "root") collector.aliasFiles?.add(node.file);
+    const module = /^src\/([\w/\-]+)\.(?:tsx?|jsx?)$/u.exec(target)?.[1];
+    if (module === undefined || node?.layer !== "tdd" || node.role !== "root") continue;
+    hasArtifactOwner = true;
+    if (!matches(module.replace(/[/-]/g, "_"))) continue;
+    matched = true;
+    collector.aliasFiles?.add(node.file);
   }
-  if (matched) return true;
-  if (!index.chunks.has(owner)) return false;
+  if (matched || named) return true;
+  // A different registered owner with the same short name needs no body read.
+  if (hasArtifactOwner || !qualified.some((name) => name.split(".", 1)[0]!.includes("_")) || !index.chunks.has(owner)) return false;
   // An explicitly registered symbol with this qualified spelling may be an alias.
   // Read only its actual owner, and accept the name only if the declaration binds it.
   const projection = captureContractInterface(index, collector, owner);
@@ -2660,7 +2674,10 @@ function collectSignatureTypes(input: ContractRequest, declarations: readonly Co
     for (const use of usesByConsumer.get(owner) ?? []) {
       const exports = exportsByBoundary.get(use.boundaryProvider) ?? [];
       for (const symbol of use.symbols) {
-        if (!scopedContractReferences(index, collector, exports, use.provider, symbol, references)) continue;
+        const publications = use.provider === use.boundaryProvider && !exports.some((record) => record.symbol === symbol)
+          ? directProviderPublications(index, exportsByBoundary, use.provider, symbol).filter((record) => record.definition === use.provider)
+          : exports;
+        if (!scopedContractReferences(index, collector, publications, use.provider, symbol, references)) continue;
         const previous = bindings.get(symbol);
         if (previous !== undefined &&
           (previous.boundary !== use.boundaryProvider || previous.use?.provider !== use.provider)) {
@@ -2672,19 +2689,12 @@ function collectSignatureTypes(input: ContractRequest, declarations: readonly Co
           { boundary: use.boundaryProvider, use, symbol });
       }
     }
-    {
-      const exports = exportsByBoundary.get(publication.boundary) ?? [];
-      for (const record of exports) {
-        if (record.symbol === publication.symbol || record.definition !== owner ||
-          !scopedContractReferences(index, collector, exports, owner, record.symbol, references)) continue;
-        const previous = bindings.get(record.symbol);
-        if (previous !== undefined && previous.boundary !== record.boundary) {
-          return failure("DEPENDENCY_INVALID", `Public type ${record.symbol} has conflicting providers.`, {
-            file: nodes.get(owner)!.file, chunk: owner, field: `${index.view}.dependencyUses.symbols`,
-          });
-        }
-        if (previous === undefined) bindings.set(record.symbol, { boundary: record.boundary, symbol: record.symbol });
-      }
+    const publications = exportsByBoundary.get(publication.boundary) ?? [];
+    // The boundary can publish types defined elsewhere. Use them only when no explicit binding matched.
+    for (const record of publications) {
+      if (record.symbol === publication.symbol || bindings.has(record.symbol) ||
+          !scopedContractReferences(index, collector, publications, record.definition, record.symbol, references)) continue;
+      bindings.set(record.symbol, { boundary: record.boundary, symbol: record.symbol });
     }
     for (const { boundary: providerBoundary, use, symbol } of bindings.values()) {
       const exports = exportsByBoundary.get(providerBoundary) ?? [];
@@ -3446,13 +3456,40 @@ function moduleAcceptanceSources(index: SnapshotIndex, owner: Specs.Chunk, root:
       if (!added.ok) return added;
     }
   }
+  const contract = collectModulePublicContracts(index, root, origins, collector, state);
+  return contract.ok ? ancestry : contract;
+}
+
+/** Follow the registered public input of each actual module TEST in the discussion. */
+function collectDiscussionModuleContracts(index: SnapshotIndex, closure: Closure,
+  collector: SourceCollector, state: SelectionState): Protocol.Result<null> {
+  if (!isDirectGraph(index.snapshot)) return success(null);
+  const nodes = index.navigation?.nodes ?? index.chunks;
+  for (const id of closure.selected.keys()) {
+    const test = nodes.get(id);
+    if (test?.layer !== "fsd" || test.role !== "test") continue;
+    const root = test.containingChunk === null ? undefined : nodes.get(test.containingChunk);
+    if (root?.role !== "root" || root.layer !== "fsd" || root.file !== test.file) {
+      return failure("SOURCE_INVALID", "Module TEST " + id + " has no containing FSD root.", { file: test.file, chunk: id });
+    }
+    const selected = collectModulePublicContracts(index, root, closure.origins.get(id)!, collector, state, false);
+    if (!selected.ok) return selected;
+  }
+  return success(null);
+}
+
+function collectModulePublicContracts(index: SnapshotIndex, root: Specs.NodeFact, origins: Iterable<Protocol.ChunkId>,
+  collector: SourceCollector, state: SelectionState, projectUnregisteredBoundary = true): Protocol.Result<null> {
   const boundary = (index.incoming.get(root.id) ?? []).find(edge => edge.rel === "decomposes")?.src ?? root.id;
-  const contract = interfaceWithTypes({ index, collector, state, boundary, origins,
-    roles: ["test"], requireNonEmpty: false, publicModule: root.id, boundaryInFull: boundary === root.id });
-  if (!contract.ok) return contract;
+  if (projectUnregisteredBoundary || index.snapshot.interfaceExports.some((record) => record.boundary === boundary)) {
+    const contract = interfaceWithTypes({ index, collector, state, boundary, origins,
+      roles: ["test"], requireNonEmpty: false, publicModule: root.id, boundaryInFull: boundary === root.id });
+    if (!contract.ok) return contract;
+  }
   if (boundary === root.id && !collector.historicalContractLayout) {
     const boundaries = new Map<Protocol.ChunkId, Set<string>>();
-    const members = new Set((index.chunksByFile.get(root.file) ?? []).filter((node) =>
+    const modules = index.navigation?.nodesByFile ?? index.chunksByFile;
+    const members = new Set((modules.get(root.file) ?? []).filter((node) =>
       node.layer === "fsd" && node.role === "responsibility" && node.containingChunk === root.id).map(({ id }) => id));
     for (const record of index.snapshot.interfaceExports) {
       if (record.projectPublic !== true || !members.has(record.boundary)) continue;
@@ -3466,7 +3503,7 @@ function moduleAcceptanceSources(index: SnapshotIndex, owner: Specs.Chunk, root:
       if (!projected.ok) return projected;
     }
   }
-  return ancestry;
+  return success(null);
 }
 
 function collectDirectGeneration(input: {
@@ -3601,7 +3638,7 @@ function collectExistingTarget(input: {
     const nodes = input.index.navigation?.nodes ?? input.index.chunks;
     // The previous target leads to its own parent through its own graph.
     const parent = scope?.parent === undefined ? undefined : nodes.get(scope.parent);
-    if (parent !== undefined && (input.index.navigation === undefined || input.index.view === "current" || parent.layer === "prd")) {
+    if (parent !== undefined && (!direct || parent.layer === "prd")) {
       addSeed(seeds, parent.id, "ancestor");
     }
     if (!chunks.data.some((chunk) => input.discussionTargets!.has(chunk.id))) {
@@ -3650,6 +3687,10 @@ function collectExistingTarget(input: {
     ...(direct || input.discussionTargets !== undefined ? { restrictUses: true } : {}),
   });
   if (!closure.ok) return closure;
+  if (input.profile === "design-discussion") {
+    const tested = collectDiscussionModuleContracts(input.index, closure.data, input.collector, input.state);
+    if (!tested.ok) return tested;
+  }
   if (input.profile === "interface-review") {
     if (specLayer(input.target) !== "fsd") {
       return failure("USAGE_ERROR", "interface-review target must be an FSD SpecFile.", {
@@ -4413,6 +4454,7 @@ function collectIncludeChunks(input: {
   collector: SourceCollector;
   state: SelectionState;
   prdProjection: PrdProjection;
+  discussion?: boolean;
 }): Protocol.Result<null> {
   if (input.includeChunks.length === 0) return success(null);
   const activeSeeds = new Map<Protocol.ChunkId, Set<SourceRole>>();
@@ -4449,6 +4491,10 @@ function collectIncludeChunks(input: {
       restrictUses: isDirectGraph(input.index.snapshot),
     });
     if (!active.ok) return active;
+    if (input.discussion) {
+      const tested = collectDiscussionModuleContracts(input.index, active.data, input.collector, input.state);
+      if (!tested.ok) return tested;
+    }
   }
   if (input.migration !== null && migrationSeeds.size !== 0) {
     const fullDocuments = new Set<Protocol.SpecFile>();
@@ -5409,8 +5455,16 @@ function resolveSourcesWithIndexes(input: ResolveInput & SourcesRequest, indexes
     collector,
     state,
     prdProjection,
+    discussion: profile === "design-discussion" && origin === null,
   });
   if (!included.ok) return included;
+  if (profile === "design-discussion" && origin === null && direct && before.data !== null && isDirectGraph(before.data.snapshot)) {
+    const original = before.data;
+    const historical = collectIncludeChunks({ index: original, migration: null,
+      includeChunks: includes.data.filter((id) => original.chunks.has(id)),
+      collector, state, prdProjection, discussion: true });
+    if (!historical.ok) return historical;
+  }
   let selectedChanges: readonly SelectedPrdChange[] = changes.data;
   if (collector.selection === undefined && direct && origin === null && artifactAction === "write" &&
       (profile === "generation" || profile === "design-discussion")) {

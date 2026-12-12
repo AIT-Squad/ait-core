@@ -3415,6 +3415,7 @@ interface GenerationAnalysisReads {
   testCorrection?: CorrectedTestDesign;
   receiptSemantic?: true;
   confirmationSources?: Map<Protocol.SpecFile, GenerationConfirmationSource[]>;
+  effectiveFsdConfirmations?: ReadonlySet<Protocol.Sha256>;
   reconfirmedAt?: Map<Protocol.SpecFile, number>;
   accepted?: Map<string, Specs.Snapshot>;
   currentResolver?: SourceResolver;
@@ -3624,6 +3625,9 @@ async function ordinaryGenerationAnalysisForGraph(
     const records = await readLayerConfirmations({ project, version: version.id, layer: "fsd", projection: "graph" },
       current.data, snapshot.graphSchema === "ait-specgraph/2");
     if (!records.ok) return records;
+    const checkedIds = new Set(records.data.map(record => record.id));
+    reads.effectiveFsdConfirmations = new Set(working.confirmations?.filter(record =>
+      record.layer === "fsd" && !record.invalidated && checkedIds.has(record.id)).map(record => record.id));
     const batches = confirmedGenerationBatches(records.data, current.data.history);
     if (!batches.ok) return batches;
     const impact = queryConfirmedImpact({ current: snapshot, batches: batches.data, layer: "tdd" });
@@ -3707,7 +3711,7 @@ async function bindCurrentGenerationAnalysis(snapshot: Specs.Snapshot, tdd: Prot
   const working = reads.working?.ok === true ? reads.working.data?.state : undefined;
   if (working === undefined) return resultFailure("SOURCE_MISSING", "Accepted TDD analysis has no working state", { file: tdd });
   const scoped = usesScopedGenerationManifest(stored ?? manifest);
-  const read = await readOrdinaryAcceptedGenerationSource(snapshot, selected, working.epochs.tdd, reads, !scoped);
+  const read = await readOrdinaryAcceptedGenerationSource(snapshot, selected, working.epochs.tdd, reads, !scoped, context);
   if (!read.ok) return read;
   if (read.data === null)
     return resultFailure("TDD_NOT_CONFIRMED", "The retained TDD analysis belongs to a prior epoch", { file: tdd });
@@ -3726,7 +3730,30 @@ async function bindCurrentGenerationAnalysis(snapshot: Specs.Snapshot, tdd: Prot
   return bindGenerationConfirmations(manifest, snapshot.version, current.data.sources);
 }
 
-/** A retained source is current across later TDD writes only when they explain the entire epoch advance. */
+/** Locate the exclusive end of the registered discussion's original view. */
+function retainedGenerationBoundary(selected: LayerAcceptedFile, working: LayerWorkingState,
+  batches: readonly Specs.ChangeBatch[]): number | null {
+  if (selected.batchId !== null || !working.acceptedFiles.includes(selected)) return null;
+  const { source, file } = selected;
+  const selection = source.selection;
+  if (selection === undefined) return canonical(source) === canonical(working.base) ? 0 : null;
+  if (selection.file !== file || selection.graphSchema !== "ait-specgraph/2") return null;
+  const index = batches.findIndex(({ id, validation, candidateSemanticRevision }) =>
+    source.path === `project-docs/.meta/changes/${id}.yaml` && selection.sourceRevision === candidateSemanticRevision &&
+    validation.pendingAllowed && (validation.stage === "prd" || validation.stage === "fsd" || validation.stage === "tdd"));
+  return index < 0 ? null : index + 1;
+}
+
+function rewritesRetainedArtifactDesign({ decisions, graph }: Specs.ChangeSet, file: Protocol.SpecFile,
+  members: ReadonlySet<Protocol.ChunkId>): boolean {
+  return decisions.some(decision => decision.action !== "keep" && (members.has(decision.id) ||
+    decision.action !== "add" && decision.before.file === file ||
+    (decision.action === "add" || decision.action === "modify") && decision.placement?.file === file)) ||
+    graph.nodes.set.some(node => node.file === file || members.has(node.id)) || graph.nodes.remove.some(id => members.has(id)) ||
+    graph.artifactBindings.set.some(binding => members.has(binding.owner)) || graph.artifactBindings.removeOwners.some(id => members.has(id));
+}
+
+/** Keep the historical graph's original interpretation of epoch advances. */
 function hasOrdinaryTddWritesSinceAcceptance(selected: LayerAcceptedFile, tddEpoch: number, history: Specs.ChangeHistory | null): boolean {
   const selection = selected.source.selection;
   const retainedEpoch = selected.retainedEpoch;
@@ -3748,13 +3775,19 @@ function hasOrdinaryTddWritesSinceAcceptance(selected: LayerAcceptedFile, tddEpo
 }
 
 async function retainedGenerationDesignMatches(snapshot: Specs.Snapshot, selected: LayerAcceptedFile, source: Specs.Snapshot,
-  reads: GenerationAnalysisReads): Protocol.AsyncResult<boolean> {
+  reads: GenerationAnalysisReads, target?: Pick<GenerationSourceContext, "owner" | "target">): Protocol.AsyncResult<boolean> {
   const { file } = selected;
-  const binding = snapshot.artifacts.find(entry => bindingOwnerFields(snapshot, entry).tdd === file);
+  const binding = snapshot.artifacts.find(entry => {
+    const identity = bindingOwnerFields(snapshot, entry);
+    return target === undefined ? identity.tdd === file : recordSpecFile(identity) === file && entry.target === target.target &&
+      (target.owner === undefined || entry.owner === target.owner);
+  });
   if (binding === undefined || !normalBinding(snapshot, binding) || !normalBinding(source, binding) ||
+      recordSpecFile(bindingOwnerFields(source, binding)) !== file ||
       !matchesAcceptedLayerDesign(snapshot, source, selected, ordinaryDirectTddDesign(snapshot, file))) return resultSuccess(false);
-  const coverage = testGenerationCoverage(snapshot, file);
-  const acceptedCoverage = testGenerationCoverage(source, file);
+  const owner = bindingOwnerFields(snapshot, binding).owner;
+  const coverage = testGenerationCoverage(snapshot, file, owner);
+  const acceptedCoverage = testGenerationCoverage(source, file, owner);
   if (ordinaryDirectTddDesign(snapshot, file)
     ? canonical(coverage.map(testCoverageDesign)) !== canonical(acceptedCoverage.map(testCoverageDesign))
     : canonical(coverage) !== canonical(acceptedCoverage)) return resultSuccess(false);
@@ -3763,7 +3796,7 @@ async function retainedGenerationDesignMatches(snapshot: Specs.Snapshot, selecte
     if (!resolver.ok) return resolver;
     reads.currentResolver = resolver.data;
   }
-  const context = await generationSourceContext(snapshot, file, binding.target, reads.currentResolver, bindingOwnerFields(snapshot,binding).owner, reads);
+  const context = await generationSourceContext(snapshot, file, binding.target, reads.currentResolver, owner, reads);
   if (!context.ok) return context;
   const reader = createChunkReader({ snapshot: source });
   if (!reader.ok) return reader;
@@ -3771,7 +3804,7 @@ async function retainedGenerationDesignMatches(snapshot: Specs.Snapshot, selecte
   const interfaces = effectiveGenerationItems(snapshot, context.data).filter(item => item.projection === "public-interface");
   const consumed = [...new Set([...tested, ...interfaces, ...context.data.items.filter(item => item.ranges !== undefined)])];
   const selectedItems = consumed.some(item => item.ranges !== undefined)
-    ? acceptedGenerationItems(source, file, bindingOwnerFields(snapshot, binding).owner) : resultSuccess([]);
+    ? acceptedGenerationItems(source, file, owner) : resultSuccess([]);
   if (!selectedItems.ok) return selectedItems.code === "SOURCE_MISSING" || selectedItems.code === "INTERFACE_MISSING"
     ? resultSuccess(false) : selectedItems;
   return resultSuccess(consumed.every(item =>
@@ -3780,7 +3813,8 @@ async function retainedGenerationDesignMatches(snapshot: Specs.Snapshot, selecte
 
 /** Validate the actual reference before checking whether a prior retained decision still applies. */
 async function readOrdinaryAcceptedGenerationSource(snapshot: Specs.Snapshot, selected: LayerAcceptedFile,
-  epoch: number, reads: GenerationAnalysisReads, fileDesignOnly = false): Protocol.AsyncResult<Specs.Snapshot | null> {
+  epoch: number, reads: GenerationAnalysisReads, fileDesignOnly = false,
+  target?: Pick<GenerationSourceContext, "owner" | "target">): Protocol.AsyncResult<Specs.Snapshot | null> {
   if (snapshot.version.kind !== "version") return resultFailure("USAGE_ERROR", "Accepted analysis requires a working version");
   if (selected.batchId === null && (selected.retainedEpoch === undefined || selected.retainedEpoch > epoch)) {
     return resultFailure("SOURCE_INVALID", `Retained analysis has an invalid ${selected.layer.toUpperCase()} epoch`, { file: selected.file });
@@ -3806,15 +3840,22 @@ async function readOrdinaryAcceptedGenerationSource(snapshot: Specs.Snapshot, se
   // Direct FSD TEST retention is checked against its effective FSD confirmation by the target planner.
   if (priorEpoch && selected.layer === "tdd") {
     if (snapshot.migration !== undefined || snapshot.profile !== GENERATION_RULE_VERSION) return resultSuccess(null);
-    if (!hasOrdinaryTddWritesSinceAcceptance(selected, epoch, current.data.history)) {
+    const direct = snapshot.graphSchema === "ait-specgraph/2";
+    if (direct) {
       const approved = await ordinaryGenerationAnalysis(snapshot, selected.file, reads);
       if (!approved.ok) return approved;
-      const confirmedAt = reads.reconfirmedAt?.get(selected.file);
-      const anchor = current.data.history?.batches.findIndex(batch => batch.candidateSemanticRevision === selected.source.selection?.sourceRevision);
-      if (snapshot.graphSchema !== "ait-specgraph/2" || approved.data.selected !== selected ||
-          confirmedAt === undefined || anchor === undefined || anchor < 0 || anchor >= confirmedAt) return resultSuccess(null);
-    }
-    const matches = await retainedGenerationDesignMatches(snapshot, selected, source.data, reads);
+      const working = reads.working?.ok ? reads.working.data?.state : undefined;
+      const confirmations = reads.effectiveFsdConfirmations;
+      if (working === undefined || working.epochs.tdd !== epoch || confirmations === undefined || confirmations.size === 0 ||
+          selected.confirmationIds?.some(id => !confirmations.has(id)) ||
+          approved.data.sources.length > 0 && approved.data.selected !== selected) return resultSuccess(null);
+      const batches = current.data.history?.batches ?? [];
+      const boundary = retainedGenerationBoundary(selected, working, batches);
+      const members = new Set([...source.data.chunks, ...snapshot.chunks].filter(chunk => chunk.file === selected.file).map(chunk => chunk.id));
+      if (boundary === null || batches.slice(boundary).some(batch =>
+        rewritesRetainedArtifactDesign(batch.changes, selected.file, members))) return resultSuccess(null);
+    } else if (!hasOrdinaryTddWritesSinceAcceptance(selected, epoch, current.data.history)) return resultSuccess(null);
+    const matches = await retainedGenerationDesignMatches(snapshot, selected, source.data, reads, direct ? target : undefined);
     if (!matches.ok) return matches;
     if (!matches.data) return resultSuccess(null);
   }
@@ -3828,12 +3869,13 @@ async function readAcceptedReuseSource(input: {
   selected: LayerAcceptedFile;
   tddEpoch: number;
   reads: AcceptedReuseReads;
+  binding?: Specs.ArtifactBinding;
   migration?: true;
 }): Protocol.AsyncResult<Specs.Snapshot | null> {
   const { snapshot, selected, reads } = input;
   if (snapshot.version.kind !== "version" || selected.layer !== "tdd") return resultSuccess(null);
   if (selected.batchId === null && input.migration !== true)
-    return readOrdinaryAcceptedGenerationSource(snapshot, selected, input.tddEpoch, reads);
+    return readOrdinaryAcceptedGenerationSource(snapshot, selected, input.tddEpoch, reads, false, input.binding);
   if (selected.batchId === null && (selected.retainedEpoch === undefined || selected.retainedEpoch > input.tddEpoch))
     return resultSuccess(null);
   const version = snapshot.version.id;
@@ -4504,7 +4546,7 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
       const selected=accepted[0]!;
       if((confirmed.data.sources.length > 0 && confirmed.data.selected !== selected) ||
         !independentTestDesign && selected.designFingerprint!==layerFileDesignFingerprint(snapshot,specFile))continue;
-      const analysis = await readAcceptedReuseSource({ snapshot, selected, tddEpoch: round.tddEpoch, reads: acceptedReads });
+      const analysis = await readAcceptedReuseSource({ snapshot, selected, tddEpoch: round.tddEpoch, reads: acceptedReads, binding });
       if (!analysis.ok) return analysis;
       if (analysis.data === null) continue;
       const acceptedSource = analysis.data;
@@ -8118,9 +8160,9 @@ async function readConfirmedModuleCoverage(input: {
   if (snapshot.graphSchema !== "ait-specgraph/2" || accepted.graphSchema !== "ait-specgraph/2" ||
       selection.layer !== "fsd" || snapshot.version.kind !== "version") return resultSuccess(null);
   const file = selection.file, owner = binding.owner;
-  const [prior] = testGenerationCoverage(accepted, file, owner);
-  const [current] = testGenerationCoverage(snapshot, file, owner);
-  if (prior?.kind !== "module" || current?.kind !== "module" ||
+  const priorRows = testGenerationCoverage(accepted, file, owner), currentRows = testGenerationCoverage(snapshot, file, owner);
+  const [prior] = priorRows, [current] = currentRows;
+  if (priorRows.length !== 1 || currentRows.length !== 1 || prior?.kind !== "module" || current?.kind !== "module" ||
       canonical({ ...current, unitTargets: prior.unitTargets }) !== canonical(prior)) return resultSuccess(null);
   const originalDesign = { ...snapshot, testCoverage: snapshot.testCoverage.map(row => row.test === owner ? prior : row) };
   if (layerFileDesignFingerprint(originalDesign, file) !== selection.designFingerprint) return resultSuccess(null);
@@ -8168,11 +8210,9 @@ async function readConfirmedModuleCoverage(input: {
   let confirmedCoverage: Specs.TestCoverage[];
   let confirmedGraph: { chunks: Pick<Specs.Chunk, "id">[]; edges: Specs.Edge[] };
   if (earlyRetention) {
-    if (anchor < 0 || anchor + 1 >= confirmation.afterIndex) return resultSuccess(null);
-    start = anchor + 1;
-    const confirmedIds = new Set(confirmations.data.flatMap(record => record.batchIds));
-    if (!batches.slice(start, confirmation.afterIndex).some(batch => batch.validation.stage === "fsd" &&
-      acceptedIds.has(batch.id) && confirmedIds.has(batch.id))) return resultSuccess(null);
+    const boundary = retainedGenerationBoundary(selection, working, batches);
+    if (boundary === null || boundary > confirmation.afterIndex) return resultSuccess(null);
+    start = boundary;
     const confirmed = await readVersionChangeSource({ project, version, revision: confirmation.afterRevision,
       current: snapshot, history, files: [file] });
     if (!confirmed.ok) return confirmed;
@@ -8183,7 +8223,7 @@ async function readConfirmedModuleCoverage(input: {
     const design = { ...snapshot, ...confirmed.data,
       chunks: confirmed.data.chunks.sort((left, right) => compare(left.id, right.id)),
       testCoverage: confirmed.data.testCoverage.map(row => row.test === owner ? { ...module, unitTargets: prior.unitTargets } : row) };
-    if (layerFileDesignFingerprint(design, file) !== selection.designFingerprint) return resultSuccess(null);
+    if (!normalBinding(design, binding) || layerFileDesignFingerprint(design, file) !== selection.designFingerprint) return resultSuccess(null);
   } else {
     const confirmed = await readGraphAt(confirmation.afterRevision, [file]);
     if (!confirmed.ok) return confirmed;
@@ -8215,14 +8255,8 @@ async function readConfirmedModuleCoverage(input: {
     if (earlyRetention && index === confirmation.afterIndex && canonical(confirmedCoverage) !== canonical([latest])) return resultSuccess(null);
     if (index === acceptedBoundary && canonical(latest) !== canonical(prior)) return resultSuccess(null);
     const batch = batches[index]!;
-    const { decisions, graph } = batch.changes;
-    if (earlyRetention && (decisions.some(decision => decision.action !== "keep" && (ids.has(decision.id) ||
-      decision.action !== "add" && decision.before.file === file ||
-      (decision.action === "add" || decision.action === "modify") && decision.placement?.file === file)) ||
-      graph.nodes.set.some(node => node.file === file || ids.has(node.id)) || graph.nodes.remove.some(id => ids.has(id)) ||
-      graph.artifactBindings.set.some(binding => ids.has(binding.owner)) || graph.artifactBindings.removeOwners.some(id => ids.has(id)))) {
-      return resultSuccess(null);
-    }
+    const { graph } = batch.changes;
+    if (earlyRetention && rewritesRetainedArtifactDesign(batch.changes, file, ids)) return resultSuccess(null);
     const rows = graph.testCoverage.set.filter(row => row.test === owner);
     if (rows.length === 0 && !graph.testCoverage.removeTests.includes(owner)) continue;
     const next = rows[0];
@@ -8415,14 +8449,14 @@ Protocol.AsyncResult<ArtifactConfirmationTarget[]> {
     if (designChanged && !pending && selection !== undefined &&
         (selection.designFingerprint === currentDesign || directModule || independent) &&
         (approval.data.sources.length === 0 || approval.data.selected === selection) && working !== undefined) {
-      const read = await readOrdinaryAcceptedGenerationSource(snapshot, selection, working.epochs[layer], reads.analysis);
+      const read = await readOrdinaryAcceptedGenerationSource(snapshot, selection, working.epochs[layer], reads.analysis, false, binding);
       if (!read.ok) return read;
       const acceptedSource = read.data;
       if (acceptedSource !== null && normalBinding(acceptedSource, binding) && (directModule
         ? layerFileDesignFingerprint(acceptedSource, tdd) === selection.designFingerprint
         : matchesAcceptedLayerDesign(snapshot, acceptedSource, selection, independent))) {
-        const confirmModule = directModule && (selection.designFingerprint !== currentDesign ||
-          selection.batchId === null && selection.retainedEpoch !== working.epochs.fsd);
+        const earlierModule = directModule && selection.batchId === null && selection.retainedEpoch !== working.epochs.fsd;
+        const confirmModule = directModule && (selection.designFingerprint !== currentDesign || earlierModule);
         const invalidatedModuleAnalysis = directModule && selection.confirmationIds?.some(id =>
           working.confirmations?.some(record => record.id === id && record.invalidated));
         const confirmedCoverage = confirmModule && !invalidatedModuleAnalysis
@@ -8431,7 +8465,7 @@ Protocol.AsyncResult<ArtifactConfirmationTarget[]> {
         if (!confirmedCoverage.ok) return confirmedCoverage;
         if (invalidatedModuleAnalysis || confirmModule && confirmedCoverage.data === null) {
           missingTestSource = { chunk: owner, field: "testCoverage" };
-        } else if (testChanges.data.changed) {
+        } else if (testChanges.data.changed || earlierModule) {
           const acceptedCoverage = confirmedCoverage.data === null ? testGenerationCoverage(acceptedSource, tdd, owner) : [confirmedCoverage.data];
           const designCoverage = (row: Specs.TestCoverage) => canonical(ordinaryDirectTddDesign(snapshot, tdd) ? testCoverageDesign(row) : row);
           const coverageByTest = new Map(acceptedCoverage.map(row => [row.test, designCoverage(row)]));

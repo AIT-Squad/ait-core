@@ -1791,6 +1791,10 @@ async function e48Snapshot(project: Protocol.ProjectContext, version: Protocol.V
 async function e48CloseFsdCoverage(project: Protocol.ProjectContext, version: string): Promise<void> {
   expect(e4Data(await reopenLayer({ project, layer: "fsd" }), "review coverage after its actual unit design").phase).toBe("fsd-creating");
   await e4ReviewApply(project, "fsd", e48FsdScope, { decisions: [], graph: e3EmptyGraph() });
+  await e48ConfirmFsdCoverage(project, version);
+}
+
+async function e48ConfirmFsdCoverage(project: Protocol.ProjectContext, version: string): Promise<void> {
   const current = await e48Snapshot(project, { kind: "version", id: version });
   const records = e4Data(await readInterfaceReviewRecords({ project, version }), "direct graph interface reviews");
   const review = e4Data(buildInterfaceReviewContext({ snapshot: current, existing: records.records }), "direct FSD contract");
@@ -3123,6 +3127,76 @@ describe("unit_generation_coordinator | direct TEST owner lifecycle", () => {
         await expectGenerationGate(project, "TDD_NOT_CONFIRMED",
           () => registerGenerationReceiptForDelivery({ project, generationToken: implementation.token }));
       }
+    });
+  });
+
+  it("admits the module TEST after FSD reconfirmation without a new batch and rejects its old token", { timeout: 120_000 }, async () => {
+    await withGenerationWorkspace(async (base) => {
+      const { context: project } = e4Data(await initializeProject({ cwd: base, name: "direct_generation_reopen",
+        entrypoint: versioningEntrypoint() }), "initialize the module TEST reconfirmation project");
+      const version = { kind: "version", id: e3VERSION } as const;
+      const selection = { project, version: version.id, owner: e3FSD_TEST, output: "memory" } as const;
+      const emptyDecision = { decisions: [], graph: e3EmptyGraph() };
+      const snapshot = async () => e4Data(await readMutationSnapshot({ project, version }), "read the actual module TEST history");
+
+      e4Data(await openVersion({ project, version: version.id }), "open the ordinary module TEST version");
+      e4Data(await E4Acceptance.configureAcceptance({ project, runner: e48Runner }), "configure the direct TEST runner");
+      await e4ReviewApply(project, "prd", e48PrdScope, e3PrdChanges());
+      e4Data(await confirmLayer({ project, layer: "prd" }), "confirm the actual PRD");
+      await e4ReviewApply(project, "fsd", e48FsdScope, e48FsdBirth());
+      await e4ReviewApply(project, "fsd", e48FsdScope, emptyDecision);
+      await e48ConfirmFsdCoverage(project, version.id);
+      await e4ReviewApply(project, "tdd", e48TddScope, e48TddBirth(5));
+      expect(e4Data(await confirmLayer({ project, layer: "tdd" }), "confirm the actual TDD and added unit coverage").phase)
+        .toBe("tdd-confirm");
+
+      const initial = e4Data(await prepareGeneration(selection), "prepare the original module TEST delivery");
+      if (initial.mode !== "prepare") throw new Error("Expected a real module TEST token before reopening");
+      const oldReceipt = { project, generationToken: initial.delivery.token };
+      const before = await snapshot();
+      const accepted = e4Data(await readLayerWorkingState({ project, version: version.id }), "accepted module TEST source")
+        ?.state.acceptedFiles.find(({ file, layer }) => layer === "fsd" && file === e3FSD_FILE);
+      if (accepted === undefined) throw new Error("Expected the module TEST's retained FSD source");
+      expect(accepted).toMatchObject({ batchId: null, source: { selection: { file: e3FSD_FILE } } });
+      const anchor = before.history?.batches.findIndex(({ id, candidateSemanticRevision, validation }) =>
+        validation.stage === "fsd" && accepted.source.path === "project-docs/.meta/changes/" + id + ".yaml" &&
+        accepted.source.selection?.sourceRevision === candidateSemanticRevision) ?? -1;
+      expect(anchor).toBeGreaterThanOrEqual(0);
+
+      const reopened = e4Data(await reopenLayer({ project, layer: "fsd" }), "reopen the confirmed FSD");
+      expect(reopened.phase).toBe("fsd-creating");
+      await expectGenerationGate(project, "TDD_NOT_CONFIRMED", () => prepareGeneration(selection));
+      await expectGenerationGate(project, "TDD_NOT_CONFIRMED", () => registerGenerationReceiptForDelivery(oldReceipt));
+      await e48ConfirmFsdCoverage(project, version.id);
+      await e4ReviewApply(project, "tdd", e48TddScope, emptyDecision);
+      expect(e4Data(await confirmLayer({ project, layer: "tdd" }), "reconfirm the unchanged TDD").phase).toBe("tdd-confirm");
+
+      const after = await snapshot();
+      expect(after.history).toEqual(before.history);
+      expect(after.semantic.testCoverage.find(({ test }) => test === e3FSD_TEST)).toEqual(e48ModuleCoverage([e3IMPL_TEST]));
+      const current = e4Data(await readLayerWorkingState({ project, version: version.id }), "effective FSD reconfirmation");
+      expect(current?.state.acceptedFiles.find(({ file, layer }) => layer === "fsd" && file === e3FSD_FILE)?.source)
+        .toEqual(accepted.source);
+      expect(current?.state.confirmations?.slice().reverse().find(({ layer, invalidated }) => layer === "fsd" && !invalidated)
+        ?.afterIndex).toBe(anchor + 1);
+      const state = e4Data(await readVersionSnapshot({ project, version: version.id }), "reconfirmed version state");
+      expect(await verifyConfirmedTdd(after, state, e3FSD_FILE)).toEqual({ ok: true, data: null });
+      await expectGenerationGate(project, "STALE_INPUT", () => registerGenerationReceiptForDelivery(oldReceipt));
+
+      const renewed = e4Data(await prepareGeneration(selection), "prepare the module TEST after empty FSD reconfirmation");
+      if (renewed.mode !== "prepare" || renewed.delivery.output !== "memory") throw new Error("Expected the complete module TEST bundle");
+      const { delivery } = renewed;
+      expect(delivery.token).not.toBe(oldReceipt.generationToken);
+      expect(delivery.record).toMatchObject({ version, owner: e3FSD_TEST, ownerFile: e3FSD_FILE, target: e4TEST_ARTIFACT });
+      const moduleTest = after.semantic.chunks.find(({ id }) => id === e3FSD_TEST);
+      if (moduleTest === undefined) throw new Error("Expected the current module TEST clauses");
+      expect(delivery.content).toContain(moduleTest.content);
+      expect(delivery.content).toContain(e48ModuleSignature);
+      expect(delivery.bytes).toBe(Buffer.byteLength(delivery.content));
+      expect(delivery.sha256).toBe(e3Sha256(delivery.content));
+      const receipt = await e4WriteReceipt(project, delivery, e4TestProgram);
+      expect(receipt).toMatchObject({ version, owner: e3FSD_TEST, ownerFile: e3FSD_FILE,
+        target: e4TEST_ARTIFACT, deliveryId: delivery.record.id });
     });
   });
 });

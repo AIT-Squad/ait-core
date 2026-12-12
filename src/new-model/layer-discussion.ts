@@ -201,7 +201,7 @@ async function loadDiscussionSourceFiles<T extends DiscussionMaterial>(input: {
       : { kind: "tdd", file, parent: first.id };
     plans.push({ scope: includedScope, targetChunks: included.map(({ id }) => id) });
   }
-  const resolveDeclarations = snapshot.graphSchema === "ait-specgraph/2" && scope.kind === "tdd";
+  const resolveDeclarations = snapshot.graphSchema === "ait-specgraph/2";
   let material = input.initial;
   for (;;) {
     const files = new Set(fixedFiles);
@@ -353,7 +353,6 @@ async function readIndexedDiscussionPrior(input: {
     if (!graph.ok) return graph;
     const { chunks, ...graphFacts } = graph.data;
     const navigation = { nodes: chunks.map(nodeFact), edges: graphFacts.edges, artifacts: graphFacts.artifacts };
-    if (scope.kind !== "tdd") return lifecycleSuccess(result(previous.data, navigation));
     const { chunks: originalChunks, revision: _revision, ...original } = previous.data;
     const snapshot = { ...graphFacts, graphSchema: "ait-specgraph/2" as const, chunks };
     const materialized = await loadDiscussionSourceFiles({ snapshot, scope, targetChunks: targets, includeChunks, view: "before",
@@ -397,7 +396,7 @@ async function readIndexedDiscussionPrior(input: {
   if (identity.data !== reference.sha256) return lifecycleFailure("SOURCE_INVALID", "Recorded opening differs from the actual parent specification", { file: reference.path });
   const priorGraph = indexedLayerFacts(metadata.data);
   const previous = await loadDiscussionSourceFiles({ snapshot: priorGraph, scope, targetChunks: targets,
-    includeChunks: priorGraph.graphSchema === "ait-specgraph/2" && scope.kind === "tdd" ? includeChunks : [],
+    includeChunks: priorGraph.graphSchema === "ait-specgraph/2" ? includeChunks : [],
     view: "before", initial: metadata.data, read: readAdditionalIndexedDiscussionFiles });
   if (!previous.ok) return previous;
   const snapshot = indexedDiscussionSnapshot(previous.data, selected.version, true);

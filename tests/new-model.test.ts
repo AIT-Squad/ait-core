@@ -5571,6 +5571,156 @@ describe("unit_model_manager | module TEST discussion and child correction", () 
     expect(ancestorSection(fullDiscussion, "before")).toEqual(currentAncestor);
   });
 
+  it("restores qualified alias owners after empty and modified top-level and recursive FSD module TEST decisions", { timeout: 180_000 }, async () => {
+    const fixture = await e2OpenFixture({ graph: "ait-specgraph/2" });
+    await e2CreatePrdAndConfirm(fixture);
+    const provider = `${E2_FSD_ROOT}:records`;
+    const sibling = `${E2_FSD_ROOT}:shadow`;
+    const api = "export function orchestrate(input: string, options?: e2_records.RecordResult): Promise<string>;";
+    const result = "export type RecordResult = { payload: e2_records.RecordPayload };";
+    const payload = "export type RecordPayload = { id: string };";
+    const clause = (symbol: string, declaration: string) => [
+      "#### `" + symbol + "`",
+      "| 项目 | 规约 |",
+      "| --- | --- |",
+      "| 完整声明 | `" + declaration + "` |",
+      "| 行为 | 保留回执的原始标识。 |",
+      "",
+    ].join("\n");
+    const dependency: Specs.Edge = { src: E2_FSD_RESPONSIBILITY, dst: provider, rel: "depends_on" };
+    const use = { consumer: E2_FSD_RESPONSIBILITY, provider, symbols: ["RecordResult"],
+      boundaryConsumer: E2_FSD_RESPONSIBILITY, boundaryProvider: provider };
+    const publicApi = { boundary: E2_FSD_RESPONSIBILITY, symbol: "orchestrate", definition: E2_FSD_RESPONSIBILITY,
+      implementation: E2_FSD_RESPONSIBILITY, projectPublic: true as const };
+    const root = e2RootFsdChanges();
+    const parent = root.decisions.find(({ id }) => id === E2_FSD_RESPONSIBILITY);
+    if (parent?.action !== "add") throw new Error("Missing the actual parent responsibility");
+    parent.content = e2FsdChunk(parent.id, "批次编排", "按原始标识处理批次。", clause("orchestrate", api));
+    root.graph.add = [{ src: E2_PRD_ROOT, dst: E2_FSD_ROOT, rel: "derives" }, dependency];
+    root.graph.nodes.set.push(e2Node(provider, E2_FSD_FILE, "fsd", E2_FSD_ROOT, "responsibility"),
+      e2Node(sibling, E2_FSD_FILE, "fsd", E2_FSD_ROOT, "responsibility"));
+    root.decisions.push(
+      e2AddDecision(provider, E2_FSD_FILE, e2FsdChunk(provider, "真实记录类型", "提供回执类型。", [
+        clause("readRecord", "export function readRecord(input: string): Promise<string>;"),
+        clause("RecordResult", result), clause("RecordPayload", payload),
+      ].join("\n")), E2_FSD_TEST, "登记真正供模块验收调用的记录类型"),
+      e2AddDecision(sibling, E2_FSD_FILE, e2FsdChunk(sibling, "独立旁支", "提供独立类型。", [
+        clause("readShadow", "export function readShadow(input: string): Promise<string>;"),
+        clause("RecordPayload", "export type RecordPayload = { shadowOnly: number };"),
+      ].join("\n")), provider, "建立同一类型短名的独立提供方"),
+    );
+    root.graph.interfaceExports.set.push(publicApi,
+      ...["readRecord", "RecordResult", "RecordPayload"].map((symbol) => ({ boundary: provider, symbol, definition: provider, implementation: provider })),
+      { boundary: sibling, symbol: "RecordPayload", definition: sibling, implementation: sibling });
+    root.graph.dependencyUses.set.push(use);
+    root.graph.artifactBindings.set.push({ owner: E2_FSD_TEST, target: V048_ROOT_TEST_FILE });
+    const rootCoverage: Specs.TestCoverage = { test: E2_FSD_TEST, kind: "module",
+      subjects: [E2_FSD_RESPONSIBILITY, provider, sibling], childTests: [], unitTargets: [], testTdds: [],
+      requiredRuns: [{ id: "records_root_module", scenario: null }] };
+    root.graph.testCoverage.set.push(rootCoverage);
+    await e2ReviewAndApply({ fixture, layer: "fsd", scope: C21_ROOT_SCOPE, changes: root });
+
+    const child = e2ChildFsdChanges();
+    const implementation = child.decisions.find(({ id }) => id === E2_CHILD_RESPONSIBILITY);
+    if (implementation?.action !== "add") throw new Error("Missing the actual child responsibility");
+    implementation.content = e2FsdChunk(implementation.id, "叶模块职责", "细化已登记的批次编排入口。",
+      "export function runLayer(input: string): Promise<string>;");
+    child.graph.artifactBindings.set.push({ owner: E2_CHILD_TEST, target: V048_LEAF_TEST_FILE });
+    child.graph.testCoverage.set.push({ ...rootCoverage, childTests: [E2_CHILD_TEST] }, {
+      test: E2_CHILD_TEST, kind: "module", subjects: [E2_CHILD_RESPONSIBILITY], childTests: [], unitTargets: [], testTdds: [],
+      requiredRuns: [{ id: "records_child_module", scenario: null }],
+    });
+    await e2ReviewAndApply({ fixture, layer: "fsd", scope: C21_CHILD_SCOPE, changes: child });
+    const { context } = await e2ReviewContext(fixture);
+    expect(e2Data(await confirmLayer({ project: fixture.project, layer: "fsd", review: e4BirthReview(context) }),
+      "confirm the actual module contracts").phase).toBe("fsd-confirm");
+
+    const providerFile = await v048MigrationFilePlan(fixture, "[TDD]-e2_records", provider, "src/e2-records.ts", 2);
+    await e4ApplyBirth(fixture, providerFile);
+    const shadowFile = await v048MigrationFilePlan(fixture, "[TDD]-e2_shadow_records", sibling, "src/shadow/e2-records.ts", 2);
+    await e4ApplyBirth(fixture, shadowFile);
+    await executeOperation(fixture.project.cwd, "fsd.revert", {});
+
+    for (const { scope, test, testFile, parentEdge } of [
+      { scope: C21_ROOT_SCOPE, test: E2_FSD_TEST, testFile: V048_ROOT_TEST_FILE, parentEdge: root.graph.add[0]! },
+      { scope: C21_CHILD_SCOPE, test: E2_CHILD_TEST, testFile: V048_LEAF_TEST_FILE, parentEdge: child.graph.add[0]! },
+    ]) {
+      const request = { project: fixture.project, layer: "fsd" as const, request: fixture.request, scope };
+      for (const edit of [undefined, "验收公开批次入口时验证嵌套回执标识。"] as const) {
+        const before = await v028Current(fixture);
+        const original = before.semantic.chunks.find(({ id }) => id === test)!.content;
+        const content = edit === undefined ? original : original.replace("\n### 对外接口\n", `\n${edit}\n\n### 对外接口\n`);
+        const { applied } = await e2ReviewAndApply({ fixture, layer: "fsd", scope, changes: (discussion) => ({
+          graph: e2EmptyGraphDelta(), decisions: e2SparseDecisions({ discussion, snapshot: before.semantic,
+            modifications: edit === undefined ? {} : { [test]: content } }),
+        }) });
+        expect(applied).toMatchObject({ mode: "applied", changed: edit === undefined ? [] : [test] });
+        const full = e2Data(await readLayerCommandContext({ project: fixture.project }), "read the complete accepted FSD state");
+        const current = full.current.semantic;
+        const accepted = (await e25Working(fixture)).acceptedFiles.find(({ file }) => file === scope.file);
+        if (accepted === undefined) throw new Error(`Missing the accepted FSD source for ${scope.file}`);
+        expect(accepted).toMatchObject({ layer: "fsd", batchId: edit === undefined ? null : full.current.history!.batches.at(-1)!.id });
+        if (edit === undefined) expect(full.current.history).toEqual(before.history);
+        const target = current.chunks.find(({ id }) => id === test)!;
+        expect(target.content).toBe(content);
+
+        const indexed = e2Data(await readMutationSnapshot({ project: fixture.project, version: current.version,
+          scope: { files: [], ids: [] } }), "read the index for the same accepted FSD state");
+        const reference = { project: fixture.project, version: fixture.version, source: accepted.source };
+        const contracts = current.interfaceExports.filter(({ boundary, symbol }) =>
+          boundary === provider && (symbol === "RecordResult" || symbol === "RecordPayload") ||
+          boundary === publicApi.boundary && symbol === publicApi.symbol);
+        expect(contracts).toHaveLength(3);
+        for (const observed of [full.current, indexed]) {
+          const restored = e2Data(await readLayerSource(reference, observed), "restore one actual module TEST acceptance");
+          expect(restored.chunks.find(({ id }) => id === test)).toEqual(target);
+          expect(restored.chunks.find(({ id }) => id === providerFile.root))
+            .toMatchObject({ file: providerFile.file, layer: "tdd", role: "root" });
+          expect(restored.edges).toEqual(expect.arrayContaining([parentEdge, dependency,
+            { src: provider, dst: providerFile.root, rel: "details" }]));
+          expect(restored.artifacts).toEqual(expect.arrayContaining([
+            { owner: test, target: testFile }, { owner: providerFile.root, target: providerFile.target },
+          ]));
+          expect(restored.interfaceExports).toEqual(expect.arrayContaining(contracts));
+          expect(restored.dependencyUses).toContainEqual(use);
+          expect(restored.artifacts.some(({ owner }) => owner === shadowFile.root)).toBe(false);
+          expect(restored.documents.some(({ file }) => file === shadowFile.file)).toBe(false);
+        }
+
+        const completeDiscussion = e2Data(await reviewLayerInContext(request, full), "read the accepted source against the complete graph");
+        const indexedDiscussion = e2Data(await reviewLayer(request), "read the same acceptance through the normal indexed discussion");
+        const sections = (discussion: Discussion, view: "before" | "current") => ([
+          [publicApi.definition, api, `test scope ${publicApi.definition}`],
+          [provider, result, `dependency type closure ${provider}`],
+          [provider, payload, `dependency type closure ${provider}`],
+        ] as const).map(([chunk, declaration, reason]) => {
+          const item = discussion.input.items.find((candidate) => candidate.view === view && candidate.source.chunk === chunk &&
+            candidate.projection === "public-interface" && candidate.content.includes(declaration) && candidate.reasons.includes(reason));
+          if (item === undefined) throw new Error(`Missing ${view} module contract ${declaration} for ${test}`);
+          expect(item.roles).toContain(chunk === provider ? "dependency" : "test");
+          return { source: item.source, content: item.content, ranges: item.ranges, roles: item.roles, reasons: item.reasons };
+        });
+        const expected = sections(completeDiscussion, "current");
+        const providerText = e2Data(readChunk({ snapshot: current, chunk: provider, projection: "public-interface" }), "read the full provider interface");
+        if (providerText.state !== "present") throw new Error("Missing actual provider declarations");
+        for (const section of expected.slice(1)) {
+          if (section.ranges === undefined) throw new Error("Nested declarations must retain their separate byte ranges");
+          const bytes = Buffer.from(providerText.content, "utf8");
+          expect(section.source).toEqual(providerText.source);
+          expect(Buffer.concat(section.ranges.map(([start, end]) => bytes.subarray(start, end))).toString("utf8")).toBe(section.content);
+        }
+        expect(expected[1]!.ranges).not.toEqual(expected[2]!.ranges);
+        for (const discussion of [completeDiscussion, indexedDiscussion]) {
+          expect(sections(discussion, "current")).toEqual(expected);
+          expect(sections(discussion, "before")).toEqual(expected);
+          expect(discussion.input.items.some((item) => item.source.file.startsWith("tdd/") ||
+            item.coveredChunks.some(({ file }) => file.startsWith("tdd/")) ||
+            item.projection === "public-interface" && item.source.chunk === sibling)).toBe(false);
+        }
+      }
+    }
+  });
+
   it("corrects an existing child from its confirmed parent while a sibling module has a real pending change", { timeout: 90_000 }, async () => {
     const fixture = await v048CreateFsdFixture("decompose");
     const { cwd } = fixture.project;

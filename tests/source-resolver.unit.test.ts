@@ -3366,6 +3366,7 @@ function signatureTypeClosureFixture(damage?: "missing nested export" | "stale n
   adjacentBoundaryClause?: boolean;
   forwardedDiscussion?: true;
   topLevel?: "project public" | "unmarked";
+  artifactQualifiedResult?: "report" | "archive";
 } = {}) {
   const version = DIRECT_CONTEXT_VERSION;
   const projectPublic = options.topLevel === "project public";
@@ -3389,9 +3390,11 @@ function signatureTypeClosureFixture(damage?: "missing nested export" | "stale n
   ].join("\n");
   const expose = (symbol: string) => "#### `" + symbol + "`\n短声明，仅公开真实提供方的契约。\n";
   const methodSymbol = (name: string) => (options.overload === undefined ? "Public." : "core.reports.") + name;
+  const resultType = options.artifactQualifiedResult === undefined
+    ? "Report.Result" : options.artifactQualifiedResult + "_types.Result";
   const method = (name: string, parameter: string, semantics: string, errors?: string) => {
     const symbol = methodSymbol(name);
-    if (options.overload === undefined) return clause(symbol, "export function " + name + "(" + parameter + "): Report.Result;", semantics, errors);
+    if (options.overload === undefined) return clause(symbol, "export function " + name + "(" + parameter + "): " + resultType + ";", semantics, errors);
     const result = options.overload === "foreign result" ? "Shadow.Result" : "Result";
     const row = options.overload === "示例" ? "示例" : "Node 返回重载";
     return clause(symbol, "core.reports." + name + "(" + parameter + "): R<unknown>", semantics) +
@@ -3431,7 +3434,9 @@ function signatureTypeClosureFixture(damage?: "missing nested export" | "stale n
   const reportExposure = expose("Report.Result");
   const detailExposure = expose("Detail.Payload");
   const upperReportExposure = options.localPublication === undefined ? reportExposure : reportExposure + detailExposure;
-  const shadowInterface = shadowPayload + shadowInternal + shadowExample;
+  const shadowResult = options.artifactQualifiedResult === undefined ? ""
+    : clause("Shadow.Result", "export interface Result { shadowOnly: string; }", "Another provider owns this name.");
+  const shadowInterface = shadowPayload + shadowInternal + shadowExample + shadowResult;
   const privateWork = "Private cache implementation marker for signature methods.";
   const privateReport = "Private report provider implementation marker.";
   const privateDetail = "Private nested type provider marker.";
@@ -3459,6 +3464,18 @@ function signatureTypeClosureFixture(damage?: "missing nested export" | "stale n
     responsibility(SIGNATURE_TDD, "tdd", null, "root", "Compose the published report in a file.\n"),
     responsibility(SIGNATURE_TDD_TEST, "tdd", SIGNATURE_TDD, "test", "Verify nested payload values.\n"),
   ]);
+  const aliasOwner = (name: string, definition: string) => {
+    const owner = `[TDD]-signature_${name}_types`;
+    const file = `tdd/${owner}.md`;
+    const document = fixtureDocument(file, version, "# Type implementation design\n", [
+      responsibility(owner, "tdd", null, "root", `Private implementation of ${name} types.\n`),
+    ]);
+    return { file, owner, definition, document, target: `src/${name}/types.ts` };
+  };
+  const aliasOwners = options.artifactQualifiedResult === undefined ? [] : [
+    aliasOwner(options.artifactQualifiedResult, SIGNATURE_REPORT_TYPE),
+    aliasOwner("shadow", SIGNATURE_SHADOW),
+  ];
   const dependency = (src: string, dst: string): Specs.Edge => ({ src, dst, rel: "depends_on" });
   const reportEdge = dependency(SIGNATURE_API, SIGNATURE_REPORT);
   const detailEdge = dependency(SIGNATURE_REPORT_TYPE, SIGNATURE_DETAIL);
@@ -3466,7 +3483,9 @@ function signatureTypeClosureFixture(damage?: "missing nested export" | "stale n
   const publicBindings = (boundary: string, definition: string, text: string, symbols: string[]) => symbols.map((symbol) =>
     ({ boundary, definition, implementation: definition, contractSha256: sha256(text), symbol }));
   const snapshot = snapshotFromParts({
-    graphSchema: "ait-specgraph/2", project: defaultProject(), version, documents: [prd, front, api, report, ...(options.localPublication === undefined ? [detail] : []), tdd],
+    graphSchema: "ait-specgraph/2", project: defaultProject(), version,
+    documents: [prd, front, api, report, ...(options.localPublication === undefined ? [detail] : []), tdd,
+      ...aliasOwners.map(({ document }) => document)],
     edges: [
       { src: PRD_ROOT, dst: FSD_ROOT, rel: "derives" },
       { src: SIGNATURE_API, dst: SIGNATURE_MODULE, rel: "decomposes" },
@@ -3474,6 +3493,7 @@ function signatureTypeClosureFixture(damage?: "missing nested export" | "stale n
       ...(options.localPublication === undefined
         ? [{ src: SIGNATURE_DETAIL, dst: "[FSD]-product-report-detail", rel: "decomposes" as const }] : []),
       { src: SIGNATURE_CONSUMER, dst: SIGNATURE_TDD, rel: "details" },
+      ...aliasOwners.map(({ definition, owner }) => ({ src: definition, dst: owner, rel: "details" as const })),
       ...(options.forwardedDiscussion ? forwardedConsumers.map(({ consumer }) => dependency(consumer, SIGNATURE_API))
         : [dependency(SIGNATURE_CONSUMER, SIGNATURE_REPORT)]),
       reportEdge, detailEdge, shadowEdge,
@@ -3483,6 +3503,7 @@ function signatureTypeClosureFixture(damage?: "missing nested export" | "stale n
       { owner: SIGNATURE_MODULE_TEST, target: "tests/signature-module.test.ts" },
       { owner: SIGNATURE_TDD, target: "src/signature-consumer.ts" },
       { owner: SIGNATURE_TDD_TEST, target: "tests/signature-consumer.test.ts" },
+      ...aliasOwners.map(({ owner, target }) => ({ owner, target })),
     ],
     testCoverage: [
       ...(options.topLevel === undefined ? [] : [{ test: ROOT_TEST, kind: "module" as const,
@@ -3502,7 +3523,8 @@ function signatureTypeClosureFixture(damage?: "missing nested export" | "stale n
       ...publicBindings(SIGNATURE_REPORT, SIGNATURE_REPORT_TYPE, upperReportExposure, ["Report.Result"]),
       ...(damage === "missing nested export" ? [] : publicBindings(options.localPublication === undefined ? SIGNATURE_DETAIL : SIGNATURE_REPORT,
         options.localPublication === "different provider" ? SIGNATURE_SHADOW : localDetail, originalDetail, ["Detail.Payload"])),
-      ...publicBindings(SIGNATURE_SHADOW, SIGNATURE_SHADOW, shadowInterface, ["Shadow.Payload", "Shadow.InternalPayload", "Shadow.ExamplePayload"]),
+      ...publicBindings(SIGNATURE_SHADOW, SIGNATURE_SHADOW, shadowInterface, ["Shadow.Payload", "Shadow.InternalPayload",
+        "Shadow.ExamplePayload", ...(shadowResult === "" ? [] : ["Shadow.Result"])]),
     ],
     dependencyUses: [
       ...(options.forwardedDiscussion ? forwardedConsumers.map(({ consumer, symbol }) => ({ consumer, provider: SIGNATURE_METHODS,
@@ -3514,11 +3536,12 @@ function signatureTypeClosureFixture(damage?: "missing nested export" | "stale n
       { consumer: SIGNATURE_REPORT_TYPE, provider: localDetail, boundaryConsumer: SIGNATURE_REPORT_TYPE,
         boundaryProvider: SIGNATURE_DETAIL, symbols: ["Detail.Payload"] },
       { consumer: SIGNATURE_METHODS, provider: SIGNATURE_SHADOW, boundaryConsumer: SIGNATURE_API,
-        boundaryProvider: SIGNATURE_SHADOW, symbols: ["Shadow.Payload", "Shadow.InternalPayload", "Shadow.ExamplePayload"] },
+        boundaryProvider: SIGNATURE_SHADOW, symbols: ["Shadow.Payload", "Shadow.InternalPayload", "Shadow.ExamplePayload",
+          ...(shadowResult === "" ? [] : ["Shadow.Result"])] },
     ],
   });
   return { snapshot, alpha, beta, apiExposure, adjacentBoundary, methodInterface, rootInterface, reportType, detailType, reportEdge, detailEdge, shadowEdge,
-    reportFile: report.document.file,
+    reportFile: report.document.file, aliasOwners, shadowInternal,
     privateText: [privateWork, privateReport, privateDetail, other, shadowPayload, shadowInternal, shadowExample],
   };
 }
@@ -3772,6 +3795,70 @@ describe("unit_source_resolver | direct TEST owner sources", () => {
     expect(indexed.edges).toEqual(full.edges);
     expect(indexed.items.filter(({ projection }) => projection === "public-interface"))
       .toEqual(discussion.items.filter(({ projection }) => projection === "public-interface"));
+  });
+
+  it.each([
+    { label: "top-level FSD", scope: { kind: "fsd", file: ROOT_FSD_FILE, parent: PRD_ROOT },
+      root: FSD_ROOT, test: ROOT_TEST },
+    { label: "recursive child FSD", scope: { kind: "decompose", file: SIGNATURE_MODULE_FILE,
+      parent: SIGNATURE_API, childRoot: SIGNATURE_MODULE }, root: SIGNATURE_MODULE, test: SIGNATURE_MODULE_TEST },
+  ] as const)("locates actual type alias owners and preserves the write scope for $label", ({ scope, root, test }) => {
+    const before = signatureTypeClosureFixture(undefined, { topLevel: "project public", artifactQualifiedResult: "archive" });
+    const current = signatureTypeClosureFixture(undefined, { topLevel: "project public", artifactQualifiedResult: "report" });
+    const request = { before: before.snapshot, current: current.snapshot, scope, prdChanges: [],
+      request: "Review the module with its TEST as read-only material.", discussionTargets: [root], includeChunks: [test] };
+    const full = expectOk(buildDiscussionInput(request), "assemble the complete discussion with the selected TEST");
+    expect(full.requiredDecisions).toEqual([root]);
+
+    for (const [view, fixture] of [["before", before], ["current", current]] as const) {
+      const { snapshot, aliasOwners, alpha, reportType, detailType, reportFile, shadowInternal } = fixture;
+      const [actualOwner, sameNameOwner] = aliasOwners;
+      const expectedFiles = [ROOT_FSD_FILE, SIGNATURE_MODULE_FILE, reportFile, SIGNATURE_DETAIL_FILE,
+        ...(scope.kind === "fsd" ? [PRD_FILE] : [])].sort();
+      const selection = { snapshot, scope, targetChunks: [test], view };
+      const indexed = captureDirectSources(snapshot, { files: expectedFiles, chunks: [] }).view;
+      for (const material of [indexed, snapshot]) {
+        expect(expectOk(discussionSources.selectDiscussionSourceFiles({ ...selection, material }),
+          "select the requested TEST and its public contract sources")).toEqual(expectedFiles);
+        expect(expectOk(discussionSources.selectDiscussionAliasFiles({ ...selection, material }),
+          "locate the bound owner of the qualified return type")).toEqual([actualOwner!.file]);
+        expect(expectOk(discussionSources.selectDiscussionAliasFiles({ ...selection, material,
+          targetChunks: [root], includeChunks: [test] }), "locate the same owner for an explicit read-only TEST"))
+          .toEqual([actualOwner!.file]);
+      }
+
+      const items = full.items.filter((item) => item.view === view);
+      expect(items).toContainEqual(expect.objectContaining({ projection: "public-interface",
+        source: snapshot.chunks.find(({ id }) => id === SIGNATURE_METHODS)!.source, content: alpha }));
+      for (const [id, content] of [[SIGNATURE_REPORT_TYPE, reportType], [SIGNATURE_DETAIL_TYPE, detailType]] as const) {
+        expect(items.filter(({ source }) => source.chunk === id)).toEqual([expect.objectContaining({
+          source: snapshot.chunks.find((chunk) => chunk.id === id)!.source,
+          projection: "public-interface", roles: ["dependency", "test"], content,
+        })]);
+      }
+      expect(items.some(({ source }) => [actualOwner!.file, sameNameOwner!.file].includes(source.file))).toBe(false);
+      // The child module publishes readInternal locally. Its return type is required there,
+      // while the same-short-name Shadow.Result is unused in either scope.
+      const shadowItems = items.filter(({ source }) => source.chunk === SIGNATURE_SHADOW);
+      expect(shadowItems).toEqual(scope.kind === "decompose" ? [expect.objectContaining({
+        source: snapshot.chunks.find(({ id }) => id === SIGNATURE_SHADOW)!.source,
+        projection: "public-interface", roles: ["dependency", "test"], content: shadowInternal,
+      })] : []);
+      const text = items.map(({ content }) => content).join("\n");
+      for (const marker of ["Navigation root [FSD]-product-report",
+        "Private report provider implementation marker.", "Private nested type provider marker."]) {
+        expect(text).not.toContain(marker);
+      }
+      if (scope.kind === "decompose") expect(text).not.toContain("Navigation root " + FSD_ROOT + "\n");
+    }
+
+    const aliasOwner = current.aliasOwners[0]!.owner;
+    const aliasDesign = current.snapshot.chunks.find(({ id }) => id === aliasOwner)!;
+    const rejected = expectFailure(buildDiscussionInput({ ...request, decisions: [{ id: aliasOwner, action: "modify",
+      before: chunkSourceRef(current.snapshot, aliasOwner), content: aliasDesign.content + "Attempt to edit a type owner.\n",
+      reason: "Try to modify the owner used to resolve the qualified type" }] }), "reject a write to the read-only owner");
+    expect(rejected.code).toBe("SPEC_INVALID");
+    expect(rejected.error).toContain(aliasOwner);
   });
 
   it("reproduces the earlier module delivery without signature closure in its original clause order", () => {

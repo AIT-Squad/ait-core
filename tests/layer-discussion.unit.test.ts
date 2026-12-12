@@ -5,6 +5,7 @@ import {
   it,
   vi,
 } from "vitest";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import fsDefault from "node:fs";
 import * as path from "node:path";
@@ -12,7 +13,8 @@ import { executeOperation } from "../src/api/operations.js";
 import type { Decision, EvolutionDiscussionResult, GraphChanges, InterfaceReviewContext, InterfaceReviewSubmission, LayerConfirmResult } from "../src/api/types.js";
 import type { ProjectRoot } from "../src/foundation/root.js";
 import * as atomicIo from "../src/foundation/io.js";
-import { encodeIndexedGraph, hashChangeBatch, type IndexedView, type Specs } from "../src/doc-model/schemas.js";
+import { encodeIndexedGraph, encodeIndexedIndex, encodeMigrationStorage, hashChangeBatch, hashIndexedRevisions,
+  type IndexedView, type IndexedViewInput, type Specs } from "../src/doc-model/schemas.js";
 import { emptySpecState, type Edge } from "../src/specgraph/graph-model.js";
 import {
   applyLayerDecision,
@@ -614,7 +616,7 @@ async function confirmReceiptProviderFsd(project: Protocol.ProjectContext): Prom
   expect(await executeOperation(project.cwd, "fsd.confirm", { review: submission })).toMatchObject({ phase: "fsd-confirm" });
 }
 
-async function createMergedTopCorrectionFixture(options: { discussionProviders?: true } = {}): Promise<{ fixture: E2Fixture; sibling: string }> {
+async function createMergedTopCorrectionFixture(options: { discussionProviders?: true; receiptChild?: true } = {}): Promise<{ fixture: E2Fixture; sibling: string }> {
   const fixture = await e2OpenFixture({ graph: "ait-specgraph/2", commitBaseline: true,
     request: "重试失败时应沿用第一次实际回执。" });
   const { project, version } = fixture;
@@ -659,6 +661,30 @@ async function createMergedTopCorrectionFixture(options: { discussionProviders?:
       boundaryConsumer: E2_FSD_RESPONSIBILITY, boundaryProvider: sibling, symbols: ["readReceipt"] });
   }
   await e2ReviewAndApply({ fixture, layer: "fsd", scope: C21_ROOT_SCOPE, changes: { graph: root, decisions: rootDecisions } });
+  const childCoverage: Specs.TestCoverage = {
+    test: E2_CHILD_TEST, kind: "module", subjects: [E2_CHILD_RESPONSIBILITY], testTdds: [], childTests: [], unitTargets: [],
+    requiredRuns: [{ id: "v048_leaf_module", scenario: null, execution: { select: "file" } }],
+  };
+  if (options.receiptChild) {
+    const child = e2ChildFsdChanges();
+    const responsibility = child.decisions.find(({ id }) => id === E2_CHILD_RESPONSIBILITY);
+    const test = child.decisions.find(({ id }) => id === E2_CHILD_TEST);
+    if (responsibility?.action !== "add" || test?.action !== "add") throw new Error("Missing child fixture additions");
+    responsibility.content = e2FsdChunk(E2_CHILD_RESPONSIBILITY, "Receipt handling", V048_CHILD_DEVIATION);
+    const target = ["```yaml", "target_file: " + V048_LEAF_TEST_FILE, "```", "", "### 对外接口"].join("\n");
+    test.content = test.content.replace("### 对外接口", target);
+    moduleCoverage.childTests.push(E2_CHILD_TEST);
+    child.graph.artifactBindings.set.push({ owner: E2_CHILD_TEST, target: V048_LEAF_TEST_FILE });
+    child.graph.testCoverage.set.push(childCoverage, structuredClone(moduleCoverage));
+    await e2ReviewAndApply({ fixture, layer: "fsd", scope: C21_CHILD_SCOPE, changes: child });
+    const parentTest = rootDecisions.find(({ id }) => id === E2_FSD_TEST);
+    if (parentTest?.action !== "add") throw new Error("Missing root module TEST design");
+    const rootReview = await v048Analyze(fixture, "fsd.create", V048_FSD_SCOPE);
+    expect(await v048Apply(fixture, "fsd.create", V048_FSD_SCOPE, rootReview, [
+      v048Modify(rootReview, E2_FSD_TEST, parentTest.content.replace("验证处理回执和审计计数。",
+        "验证回执子模块与顶层审计协作时，调用方仍能读取回执和审计计数。")),
+    ])).toMatchObject({ mode: "written", chunks: [E2_FSD_TEST] });
+  }
   if (options.discussionProviders) await confirmReceiptProviderFsd(project);
   else expect(await executeOperation(project.cwd, "fsd.confirm", {})).toMatchObject({ phase: "fsd-confirm" });
 
@@ -668,10 +694,13 @@ async function createMergedTopCorrectionFixture(options: { discussionProviders?:
     'assert.equal(require("../src/audit.cjs")(["first", "retry"]), 2);\n' + (options.discussionProviders
       ? 'assert.equal(require("../src/audit.cjs").readReceipt("first"), "audit");\n' +
         'assert.equal(require("../src/archive.cjs").readReceipt("first"), "archive");\n' : "") }];
+  if (options.receiptChild) artifacts.push({ owner: E2_CHILD_TEST, file: V048_LEAF_TEST_FILE, content: testHeader +
+    'assert.equal(require("../src/receipt.cjs")(["first", "retry"]), "retry");\n' });
   const design = (chunk: string, title: string, target: string, body: string) =>
     ["<!-- @id:" + chunk + " -->", "## " + title, "```yaml", "target_file: " + target, "```", body, ""].join("\n");
   for (const { parent, name, implementation, expected } of [
-    { parent: E2_FSD_RESPONSIBILITY, name: "receipt", implementation: "values.at(-1)", expected: "retry" },
+    { parent: options.receiptChild ? E2_CHILD_RESPONSIBILITY : E2_FSD_RESPONSIBILITY,
+      name: "receipt", implementation: "values.at(-1)", expected: "retry" },
     { parent: sibling, name: "audit", implementation: "values.length", expected: 2 },
     ...(options.discussionProviders ? [{ parent: E2_ARCHIVE_PROVIDER, name: "archive", implementation: "values[0]", expected: "first" }] : []),
   ]) {
@@ -681,9 +710,10 @@ async function createMergedTopCorrectionFixture(options: { discussionProviders?:
     graph.nodes.set.push(node(id, file, "tdd", null, "root"), node(test, file, "tdd", id, "test"));
     graph.add.push({ src: parent, dst: id, rel: "details" });
     graph.artifactBindings.set.push({ owner: id, target: implementationTarget }, { owner: test, target: unitTarget });
-    moduleCoverage.unitTargets.push(test);
+    const owningModule = parent === E2_CHILD_RESPONSIBILITY ? childCoverage : moduleCoverage;
+    owningModule.unitTargets.push(test);
     graph.testCoverage.set.push({ test, kind: "unit", subjects: [id], testTdds: [], childTests: [], unitTargets: [],
-      requiredRuns: [{ id: "unit_e2_" + name, scenario: null, execution: { select: "file" } }] }, structuredClone(moduleCoverage));
+      requiredRuns: [{ id: "unit_e2_" + name, scenario: null, execution: { select: "file" } }] }, structuredClone(owningModule));
     await e2ReviewAndApply({ fixture, layer: "tdd", scope: { kind: "tdd", file, parent }, changes: { graph, decisions: [
       e2AddDecision(id, file, design(id, name, implementationTarget, "实现该职责的文件级行为。" +
         (id === E2_ARCHIVE_DESIGN ? "\n\n### 对外接口\n" + E2_ARCHIVE_RECEIPT : "")), null, "细化直属制品"),
@@ -791,18 +821,53 @@ async function e2CheckInheritedChildOpening(fixture: E2Fixture, current: Specs.S
   const parentVersion = { kind: "version", id: "v0.9" } as const;
   const originalVersion = { kind: "baseline" } as const;
   const document = current.documents.find(({ file }) => file === E2_PRD_FILE);
-  const requirement = current.chunks.find(({ id }) => id === E2_PRD_REQUIREMENT);
-  if (document === undefined || requirement === undefined) throw new Error("Missing original PRD for the parent capture");
-  const { content: _content, ...prdBinding } = requirement;
+  if (document === undefined) throw new Error("Missing original PRD for the parent capture");
+  const originalDocument = { ...document, version: originalVersion };
+  const originalChunks = current.chunks.filter(({ file }) => file === E2_PRD_FILE)
+    .map((chunk) => ({ ...chunk, source: { ...chunk.source, version: originalVersion } }));
+  const { content: _content, ...prdBinding } = originalChunks.find(({ id }) => id === E2_PRD_REQUIREMENT)!;
   const originPath = "project-docs/docs/" + document.file;
   const original = { file: document.file, sha256: document.sha256, version: originalVersion };
-  const parentView: IndexedView = {
-    ...context.selected,
-    version: parentVersion,
-    migrationSourceReferences: [original],
-    migrationSourceOrigins: [{ ...original, originPath, originVersion: originalVersion }],
-    migrationPrdSources: [{ ...prdBinding, source: { ...prdBinding.source, version: originalVersion } }],
+  const { graph, index, physical, policy, profileState } = context.selected;
+  const migration: NonNullable<Specs.Snapshot["migration"]> = {
+    protocol: "spec-migration/1", sourceProfile: "spec-evolution/1", sourceGraphSchema: "ait-specgraph/1",
+    targetGraphSchema: "ait-specgraph/2", baselineFingerprint: document.sha256, sourceChunks: originalChunks,
+    sourceDocuments: [originalDocument], sourceEdges: [], sourceTestCoverage: [], sourceInterfaceExports: [], sourceDependencyUses: [],
+    artifacts: [], auxiliaryFiles: [], expectedArtifacts: [], authorizedEffects: [], artifactStates: [],
+    dispositions: { protocol: "spec-migration/1", artifacts: [], auxiliary_files: [], chunks: originalChunks.map(({ id, source }) => ({
+      source_id: id, before_hash: source.sha256, action: "retain", target_ids: [id], reason: "Inherit the original PRD text.",
+    })) },
+    observation: { revision: document.sha256, hostCommit: "fixture-host", docsCommit: "fixture-docs",
+      specRevision: document.sha256, configRevision: policy.fingerprint },
   };
+  const captured = (path: string, bytes: string | Uint8Array): IndexedView["physical"][number] => ({
+    path, before: { state: "loaded", sha256: createHash("sha256").update(bytes).digest("hex") },
+  });
+  const parentFiles: IndexedView["physical"] = [
+    captured("project-docs/.meta/specgraph-v0.9.yaml", e2Data(encodeIndexedGraph(graph), "encode the parent graph")),
+    captured("project-docs/.meta/chunks-index-v0.9.yaml", e2Data(encodeIndexedIndex(index, "indexed/1"), "encode the parent index")),
+    captured("project-docs/.meta/spec-migration/v0.9.json",
+      e2Data(encodeMigrationStorage(migration, [originalDocument]), "encode the parent's original PRD reference")),
+    ...physical.filter(({ path }) => path === "project-docs/.meta/profile.json"),
+    { path: "project-docs/.meta/spec-retiring/v0.9.json", before: { state: "absent" } },
+    { path: "project-docs/.meta/spec-history/v0.9.json", before: { state: "absent" } },
+  ];
+  const captureParent = (scope: IndexedView["scope"], originalContent: string): Protocol.Result<IndexedView> => {
+    const documents = current.documents.filter(({ file }) => scope.files.includes(file)).map((entry) => ({ ...entry, version: parentVersion }));
+    const origins = documents.map(({ file }) => ({ file, path: "project-docs/versions/" + parentVersion.id + "/" + file }));
+    const view: IndexedViewInput = { project, version: parentVersion, index, graph, documents, origins, scope,
+      projection: "indexed/1", policy, profileState, history: null, business: { migration, retiring: [] },
+      physical: [...parentFiles, captured(originPath, originalContent),
+        ...documents.map(({ content }, position) => captured(origins[position]!.path, content))],
+      migrationSourceReferences: [original],
+      migrationSourceOrigins: [{ ...original, originPath, originVersion: originalVersion }],
+      migrationPrdSources: [prdBinding],
+    };
+    const revisions = hashIndexedRevisions(view);
+    return revisions.ok ? { ok: true, data: { ...view, ...revisions.data } } : revisions;
+  };
+  const parentMetadataScope: IndexedView["scope"] = { files: [], ids: [] };
+  const parentView = e2Data(captureParent(parentMetadataScope, document.content), "capture the verified migrated parent");
   const opening = { ...state.base, sha256: context.selected.revision, revision: context.selected.mutationRevision };
   const successor = {
     ...context,
@@ -811,22 +876,19 @@ async function e2CheckInheritedChildOpening(fixture: E2Fixture, current: Specs.S
       acceptedFiles: state.acceptedFiles.filter(({ file }) => file !== E2_CHILD_FSD_FILE) } },
   };
   const command = { project, layer: "fsd" as const, request, scope: C21_CHILD_SCOPE };
-  // Reuse the fixture's graph and body bytes; simulate only the historical parent's source read.
+  // Simulate only the parent reads; each requested projection has its own verified bodies and physical facts.
   const reads: { readMutationSnapshot(input: Parameters<typeof readMutationSnapshot>[0] & { scope?: IndexedView["scope"] }):
     Protocol.AsyncResult<Specs.MutationSnapshot | IndexedView> } = snapshotReads;
   const read = reads.readMutationSnapshot;
-  const invalidParent: Protocol.Failure = {
-    ok: false, code: "SOURCE_INVALID", error: "Migration original does not match its captured bytes",
-    details: { effect: "none", retryable: false, issues: [
-      { code: "SOURCE_INVALID", message: "Migration original does not match its captured bytes", severity: "block", file: originPath },
-    ] },
-  };
-  let parentFailure: Protocol.Failure | undefined;
+  let originalContent = document.content;
   const capture = vi.spyOn(reads, "readMutationSnapshot").mockImplementation(async (input) => {
     if (input.version.kind !== "version" || input.version.id !== parentVersion.id) return read(input);
-    if (parentFailure !== undefined) return parentFailure;
-    if (input.scope?.files.length === 0) return { ok: true, data: parentView };
-    return read({ ...input, version: context.selected.version });
+    if (input.scope === undefined) throw new Error("The read must request a finite parent projection");
+    const selected = captureParent(input.scope, originalContent);
+    if (selected.ok && input.expectedMutationRevision !== undefined) {
+      expect(selected.data.mutationRevision).toBe(input.expectedMutationRevision);
+    }
+    return selected;
   });
   try {
     const inherited = e2Data(await reviewLayerInContext(command, successor), "review the first inherited child on the opening revision");
@@ -844,7 +906,10 @@ async function e2CheckInheritedChildOpening(fixture: E2Fixture, current: Specs.S
     expect(stale.error).toBe("Recorded opening differs from the actual parent specification");
     expect(stale.details?.issues).toContainEqual(expect.objectContaining({ file: opening.path }));
 
-    parentFailure = invalidParent;
+    originalContent += "\nChanged migration original.\n";
+    const invalidParent = e2Failure(captureParent(parentMetadataScope, originalContent), "SOURCE_INVALID");
+    expect(invalidParent.error).toBe("Migration original does not match its captured bytes");
+    expect(invalidParent.details?.issues).toContainEqual(expect.objectContaining({ file: originPath }));
     expect(await reviewLayerInContext(command, successor)).toEqual(invalidParent);
   } finally { capture.mockRestore(); }
 }
@@ -1291,6 +1356,116 @@ describe("unit_layer_discussion", () => {
     expectContract(historical, "current", latest, E2_ARCHIVE_DESIGN, E2_ARCHIVE_RECEIPT);
     e25ExpectDiscussionSource(historical, "before", accepted, receipt);
     e25ExpectDiscussionSource(historical, "current", latest, auditDesign);
+  });
+
+  it("resolves inherited and accepted contracts in top-level and recursive FSD discussions", { timeout: 120_000 }, async () => {
+    const { fixture, sibling: audit } = await createMergedTopCorrectionFixture({ discussionProviders: true, receiptChild: true });
+    const { project, request, version } = fixture;
+    const auditDesign = "[TDD]-e2-audit";
+    const receiptDesign = "[TDD]-e2-receipt";
+    const inherited = (await v028Current(fixture)).semantic;
+    const prd = await v048Analyze(fixture, "prd.create", V048_PRD_SCOPE);
+    expect(await v048Apply(fixture, "prd.create", V048_PRD_SCOPE, prd, [])).toMatchObject({ chunks: [] });
+    expect(await executeOperation(project.cwd, "prd.confirm", {})).toMatchObject({ phase: "prd-confirm", confirmed_batches: [] });
+
+    const discuss = async (scope: SpecScope, includeChunks?: string[]) => {
+      const tree = treeSnapshot(fixture.root), pending = await c21Impacts(fixture);
+      const reads = vi.spyOn(fsDefault.promises, "readFile");
+      const discussion = await (async () => {
+        try {
+          const result = e2Data(await reviewLayer({ project, request, layer: "fsd", scope,
+            ...(includeChunks === undefined ? {} : { includeChunks }) }), "review the indexed FSD sources");
+          const designFiles = reads.mock.calls.map(([file]) => String(file).replaceAll("\\", "/"));
+          expect(designFiles.some((file) => file.endsWith("/tdd/" + receiptDesign + ".md"))).toBe(false);
+          return result;
+        } finally { reads.mockRestore(); }
+      })();
+      expect(discussion).toMatchObject({ version, input: { scope, request, complete: true } });
+      expect(discussion.input.requiredDecisions).not.toContain(auditDesign);
+      expect(discussion.input.requiredDecisions).not.toContain(E2_ARCHIVE_DESIGN);
+      expect(discussion.input.items.some((item) => e2ItemCovers(item, receiptDesign))).toBe(false);
+      expect(treeSnapshot(fixture.root)).toEqual(tree);
+      expect(await c21Impacts(fixture)).toEqual(pending);
+      return discussion;
+    };
+    const dependency = (dst: string): Specs.Edge => ({ src: E2_FSD_RESPONSIBILITY, dst, rel: "depends_on" });
+    const expectProvider = (discussion: Discussion, view: "before" | "current", snapshot: Specs.Snapshot,
+      provider: "audit" | "archive") => {
+      const id = provider === "audit" ? audit : E2_ARCHIVE_PROVIDER;
+      const { items, relations, beforeRelations, dependencyUses, beforeDependencyUses } = discussion.input;
+      expect((view === "before" ? beforeRelations : relations).filter(({ src, rel }) =>
+        src === E2_FSD_RESPONSIBILITY && rel === "depends_on")).toEqual([dependency(id)]);
+      const uses = snapshot.dependencyUses.filter(({ consumer }) => consumer === E2_FSD_RESPONSIBILITY);
+      expect(uses).toEqual([expect.objectContaining({ provider: id })]);
+      expect((view === "before" ? beforeDependencyUses : dependencyUses)
+        .filter(({ consumer }) => consumer === E2_FSD_RESPONSIBILITY)).toEqual(uses);
+      const chunk = snapshot.chunks.find((entry) => entry.id === id)!;
+      expect(items.some((item) => item.view === view && e2ItemCovers(item, id) &&
+        item.content.includes(receiptProviderContract(provider)) &&
+        [item.source, ...item.coveredChunks].some((source) => source.chunk === id && source.sha256 === chunk.source.sha256))).toBe(true);
+      if (provider === "archive") {
+        const { source } = snapshot.chunks.find(({ id }) => id === E2_ARCHIVE_DESIGN)!;
+        expect(items).toContainEqual(expect.objectContaining({ view, projection: "public-interface",
+          source: expect.objectContaining({ chunk: source.chunk, file: source.file, sha256: source.sha256 }),
+          content: expect.stringContaining(E2_ARCHIVE_RECEIPT),
+        }));
+      } else {
+        expect(items.some((item) => item.view === view && e2ItemCovers(item, E2_ARCHIVE_DESIGN))).toBe(false);
+      }
+    };
+
+    const topOpening = await discuss(C21_ROOT_SCOPE);
+    expectProvider(topOpening, "before", inherited, "audit");
+    expectProvider(topOpening, "current", inherited, "audit");
+    const remap = v048Graph();
+    remap.remove.push(dependency(audit));
+    remap.add.push(dependency(E2_ARCHIVE_PROVIDER));
+    remap.uses.remove.push({ consumer_chunk: E2_FSD_RESPONSIBILITY, provider_chunk: audit, symbol: "readReceipt" });
+    remap.uses.set.push({ consumer_chunk: E2_FSD_RESPONSIBILITY, provider_chunk: E2_ARCHIVE_PROVIDER,
+      boundary_consumer: E2_FSD_RESPONSIBILITY, boundary_provider: E2_ARCHIVE_PROVIDER, symbols: ["readReceipt"] });
+    remap.interfaces.set.push(
+      { boundary_chunk: E2_ARCHIVE_PROVIDER, definition_chunk: E2_ARCHIVE_PROVIDER, implementation_chunk: E2_ARCHIVE_DESIGN, symbol: "readReceipt" },
+      { boundary_chunk: E2_ARCHIVE_PROVIDER, definition_chunk: E2_ARCHIVE_DESIGN, implementation_chunk: E2_ARCHIVE_DESIGN, symbol: "ArchiveReceipt" },
+    );
+    const top = await v048Analyze(fixture, "fsd.create", V048_FSD_SCOPE);
+    const receipt = inherited.chunks.find(({ id }) => id === E2_FSD_RESPONSIBILITY)!;
+    const archive = inherited.chunks.find(({ id }) => id === E2_ARCHIVE_PROVIDER)!;
+    expect(await v048Apply(fixture, "fsd.create", V048_FSD_SCOPE, top, [
+      v048Modify(top, receipt.id, receipt.content.replace(V048_CHILD_DEVIATION, V048_PARENT_CLAUSE)),
+      v048Modify(top, archive.id, archive.content.trimEnd() + "\n" + receiptProviderContract("archive") + "\n"),
+    ], remap)).toMatchObject({ mode: "written", file: E2_FSD_FILE });
+    const next = (await v028Current(fixture)).semantic;
+    expect((await e25Working(fixture)).acceptedFiles.map(({ file }) => file)).not.toContain(E2_CHILD_FSD_FILE);
+
+    const topAccepted = await discuss(C21_ROOT_SCOPE);
+    expectProvider(topAccepted, "before", next, "archive");
+    expectProvider(topAccepted, "current", next, "archive");
+    e25ExpectDiscussionSource(topAccepted, "before", next, E2_FSD_RESPONSIBILITY);
+
+    const childOpening = await discuss(C21_CHILD_SCOPE);
+    expectProvider(childOpening, "before", inherited, "audit");
+    expectProvider(childOpening, "current", next, "archive");
+    expect(childOpening.input.requiredDecisions).toContain(E2_CHILD_RESPONSIBILITY);
+    expect(childOpening.input.requiredDecisions).not.toContain(E2_FSD_RESPONSIBILITY);
+    expect(childOpening.input.items.some((item) => e2ItemCovers(item, E2_FSD_ROOT) || e2ItemCovers(item, auditDesign))).toBe(false);
+    const explicit = await discuss(C21_CHILD_SCOPE, [auditDesign]);
+    expectProvider(explicit, "before", inherited, "audit");
+    expectProvider(explicit, "current", next, "archive");
+    e25ExpectDiscussionSource(explicit, "before", inherited, auditDesign);
+    e25ExpectDiscussionSource(explicit, "current", next, auditDesign);
+    expect(explicit.input.requiredDecisions).toEqual(childOpening.input.requiredDecisions);
+
+    expect((await c21DecideFile({ fixture, layer: "fsd", scope: C21_CHILD_SCOPE,
+      append: { [E2_CHILD_RESPONSIBILITY]: V048_PARENT_CLAUSE } })).applied.changed).toEqual([E2_CHILD_RESPONSIBILITY]);
+    const accepted = (await v028Current(fixture)).semantic;
+    expect((await e25Working(fixture)).acceptedFiles.find(({ file }) => file === E2_CHILD_FSD_FILE))
+      .toMatchObject({ layer: "fsd", source: { path: expect.stringMatching(/^project-docs\/\.meta\/changes\//) } });
+    const childAccepted = await discuss(C21_CHILD_SCOPE, [auditDesign]);
+    expectProvider(childAccepted, "before", accepted, "archive");
+    expectProvider(childAccepted, "current", accepted, "archive");
+    e25ExpectDiscussionSource(childAccepted, "before", accepted, E2_CHILD_RESPONSIBILITY);
+    e25ExpectDiscussionSource(childAccepted, "before", accepted, auditDesign);
+    e25ExpectDiscussionSource(childAccepted, "current", accepted, auditDesign);
   });
 
   it("corrects the existing child after an empty PRD confirmation using only its actual owning parent", { timeout: 60_000 }, async () => {

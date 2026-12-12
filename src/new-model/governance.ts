@@ -624,31 +624,36 @@ function layerImpactIssues(input: {
 }
 
 /** Verify the exact accepted identities without recomputing discussion or graph impact. */
-function acceptedLayerImpactIssues(input: {
-  snapshot: Pick<Graph, "graphSchema" | "nodes" | "edges">;
+async function acceptedLayerImpactIssues(input: {
+  view: IndexedView;
+  captured?: Specs.MutationSnapshot;
   targets?: ReadonlySet<Protocol.ChunkId>;
-  index: Pick<Index, "chunks">;
   state: LayerWorkingState;
   stage: Protocol.Layer;
   accepted: readonly Specs.ChangeBatch[];
   committed: readonly Specs.ChangeBatch[];
   invalidated: ReadonlySet<string>;
   phase: VersionMeta["phase"];
-}): Protocol.Result<Protocol.Issue[]> {
-  const { stage, state } = input;
+  reconfirmingRetainedLayer?: boolean;
+}): Protocol.AsyncResult<Protocol.Issue[]> {
+  const { stage, state, view: { graph: snapshot, index: specIndex } } = input;
   if (stage === "prd") return { ok: true, data: [] };
   const upstream = stage === "fsd" ? "prd" : "fsd";
   const confirmations = new Map((state.confirmations ?? []).map((record, index) => [record.id, { record, index }] as const));
   const accepted = new Map(input.accepted.map((batch) => [batch.id, batch] as const));
   const effective = new Set(input.committed.map(({ id }) => id));
-  const current = new Map(input.snapshot.nodes.map((node) => [node.id, node] as const));
-  const roots = new Map(input.snapshot.nodes.filter(({ role, containingChunk }) => role === "root" && containingChunk === null)
+  const current = new Map(snapshot.nodes.map((node) => [node.id, node] as const));
+  const roots = new Map(snapshot.nodes.filter(({ role, containingChunk }) => role === "root" && containingChunk === null)
     .map((node) => [node.file, node.id] as const));
-  const parents = new Map(input.snapshot.edges.filter(({ rel }) => rel === "decomposes").map(({ dst, src }) => [dst, src] as const));
+  const parents = new Map(snapshot.edges.filter(({ rel }) => rel === "decomposes").map(({ dst, src }) => [dst, src] as const));
+  const checkingFsd = stage === "fsd" && (input.phase === "fsd-creating" || input.reconfirmingRetainedLayer === true);
+  const ordinaryFsd = checkingFsd && snapshot.graphSchema === "ait-specgraph/2";
+  const reopenedFsd = ordinaryFsd && (state.confirmations?.some(({ layer }) => layer === "fsd") === true ||
+    input.accepted.some(({ id, validation }) => validation.stage === "fsd" && input.invalidated.has(id)));
   const files = new Map(state.acceptedFiles.map((record) => [record.file, record] as const));
   const orderByBatch = new Map(input.accepted.map(({ id }, index) => [id, index] as const));
   const fsdConfirmed = ["fsd-confirm", "tdd-creating", "tdd-confirm", "version-confirmed", "merged"].includes(input.phase);
-  const latestFsdConfirmation = input.snapshot.graphSchema !== "ait-specgraph/2" && stage === "tdd" && fsdConfirmed
+  const latestFsdConfirmation = snapshot.graphSchema !== "ait-specgraph/2" && stage === "tdd" && fsdConfirmed
     ? (state.confirmations ?? []).filter(({ layer }) => layer === "fsd").at(-1) : undefined;
   const restoredFsdTest = (source: Protocol.ChunkId, target: Specs.NodeFact,
     original: NonNullable<typeof latestFsdConfirmation>): boolean => {
@@ -659,7 +664,7 @@ function acceptedLayerImpactIssues(input: {
     const root = roots.get(target.file);
     const matchesBinding = ({ src, dst, rel }: Specs.Edge): boolean => rel === "details" && src === source &&
       (dst === target.id || dst === root && target.containingChunk === root);
-    if (!input.snapshot.edges.some(matchesBinding)) return false;
+    if (!snapshot.edges.some(matchesBinding)) return false;
 
     // A restored batch may also contain superseded chunks. Verify the TEST's
     // own historical body against the current index and reject later changes
@@ -678,7 +683,7 @@ function acceptedLayerImpactIssues(input: {
       if (decision === undefined) continue;
       if ((decision.action !== "add" && decision.action !== "modify") || !effective.has(batch.id)) return false;
       const sourceFile = decision.placement?.file ?? (decision.action === "modify" ? decision.before.file : undefined);
-      const indexed = input.index.chunks.find(({ id }) => id === source);
+      const indexed = specIndex.chunks.find(({ id }) => id === source);
       return sourceFile === test.file && indexed?.file === test.file &&
         indexed.range.sha256 === createHash("sha256").update(decision.content, "utf8").digest("hex");
     }
@@ -694,6 +699,7 @@ function acceptedLayerImpactIssues(input: {
     governanceFailure<Protocol.Issue[]>(code, message, [{ code, message, severity: "block", file, chunk: target, field: "confirmationSources" }]);
   for (const file of state.acceptedFiles) {
     if (file.layer !== stage) continue;
+    let original: Specs.Snapshot | undefined;
     for (const evidence of file.confirmationSources ?? []) {
       const { target, source, confirmationId, parentBatchId } = evidence;
       // Older receipts never identified a writable target.
@@ -734,11 +740,29 @@ function acceptedLayerImpactIssues(input: {
         }
         const parentFile = files.get(parent.file);
         const inherited = parentFile?.confirmationSources?.some((fact) => sameAcceptedOrigin(fact, evidence) && fact.target === parent.id) === true;
-        // A retained parent in the current epoch is eligible for the existing reconfirmation gate.
-        const creating = input.phase === "fsd-creating";
-        const retained = creating && parentFile?.batchId === null && parentFile.retainedEpoch === state.epochs.fsd;
-        const parentEffective = inherited && (effective.has(parentBatchId) || retained ||
-          creating && !input.invalidated.has(parentBatchId));
+        const retained = checkingFsd && parentFile?.batchId === null && parentFile.retainedEpoch === state.epochs.fsd;
+        let parentEffective = inherited && (effective.has(parentBatchId) || retained ||
+          checkingFsd && !input.invalidated.has(parentBatchId));
+        if (ordinaryFsd && inherited && valid && root !== undefined &&
+            (reopenedFsd || parentFile?.batchId === null)) {
+          const position = orderByBatch.get(parentBatchId)!;
+          const superseded = input.accepted.slice(position + 1).some((laterBatch) =>
+            laterBatch.validation.stage === "fsd" && layerBatchOwnsSource(laterBatch, parent.id, "fsd"));
+          parentEffective = false;
+          if (!superseded) {
+            if (original === undefined) {
+              const { readLayerSource, layerFileDesignFingerprint } = await import("../versioning/version-manager.js");
+              const saved = await readLayerSource({ project: input.view.project, version: state.version, source: file.source },
+                input.captured ?? input.view);
+              if (!saved.ok) return saved;
+              if (layerFileDesignFingerprint(saved.data, file.file) !== file.designFingerprint) {
+                return malformed(file.file, target, "Saved source differs from its accepted file design");
+              }
+              original = saved.data;
+            }
+            parentEffective = unchangedFsdParentBinding(original, input.view, parent.id, root, target, source);
+          }
+        }
         if (valid && !parentEffective) awaited = "parent responsibility " + parent.id + " in batch " + parentBatchId;
         valid &&= parentEffective;
       }
@@ -757,6 +781,42 @@ function acceptedLayerImpactIssues(input: {
     const accepted = effectiveSources.get(key);
     return accepted !== undefined && later(accepted, order) ? [] : [issue];
   }) };
+}
+
+function unchangedFsdParentBinding(saved: Specs.Snapshot, current: IndexedView, parent: Protocol.ChunkId,
+  childRoot: Protocol.ChunkId, target: Protocol.ChunkId, upstream: Protocol.ChunkId): boolean {
+  if (saved.graphSchema !== current.graph.graphSchema) return false;
+  const sameChunk = (id: Protocol.ChunkId): boolean => {
+    const original = saved.chunks.find((chunk) => chunk.id === id);
+    const observed = current.graph.nodes.find((node) => node.id === id);
+    const indexed = current.index.chunks.find((chunk) => chunk.id === id);
+    return original !== undefined && observed !== undefined && indexed !== undefined &&
+      original.file === observed.file && original.layer === observed.layer && original.role === observed.role &&
+      original.containingChunk === observed.containingChunk && indexed.file === observed.file &&
+      original.source.sha256 === indexed.range.sha256;
+  };
+  if (![parent, target, upstream].every(sameChunk) || !saved.edges.some(({ src, dst, rel }) =>
+    rel === "decomposes" && src === parent && dst === childRoot)) return false;
+
+  const owners = new Set([parent, target]);
+  const sorted = (rows: unknown[][]): string => JSON.stringify(rows.map((row) => JSON.stringify(row)).sort(compare));
+  const bindings = (graph: Pick<Graph, "edges" | "dependencyUses" | "interfaceExports">) => {
+    const edges = graph.edges.filter(({ src, dst, rel }) => rel === "depends_on" ? owners.has(src) :
+      (rel === "decomposes" || rel === "derives") && owners.has(dst));
+    const uses = graph.dependencyUses.filter(({ consumer }) => owners.has(consumer));
+    const symbols = new Set(uses.flatMap(({ boundaryProvider, symbols }) =>
+      symbols.map((symbol) => JSON.stringify([boundaryProvider, symbol]))));
+    const exports = graph.interfaceExports.filter(({ boundary, symbol }) => symbols.has(JSON.stringify([boundary, symbol])));
+    return [
+      sorted(edges.map(({ rel, src, dst }) => [rel, src, dst])),
+      sorted(uses.map(({ consumer, provider, boundaryConsumer, boundaryProvider, symbols }) =>
+        [consumer, provider, boundaryConsumer, boundaryProvider, [...symbols].sort(compare)])),
+      sorted(exports.map(({ boundary, symbol, definition, implementation, contractSha256, projectPublic }) =>
+        [boundary, symbol, definition, implementation, contractSha256, projectPublic === true])),
+    ];
+  };
+  const observed = bindings(current.graph);
+  return bindings(saved).every((rows, i) => rows === observed[i]);
 }
 
 function sameAcceptedOrigin(left: LayerAcceptedSource, right: LayerAcceptedSource): boolean {
@@ -1256,7 +1316,7 @@ async function generationConfirmationIssues(input: IndexedGenerationLayerInput, 
       }
     }
     if (head.business.migration !== undefined) continue;
-    const inherited = acceptedLayerImpactIssues({ snapshot: head.graph, index: head.index, state, stage: layer,
+    const inherited = await acceptedLayerImpactIssues({ view: head, state, stage: layer,
       accepted: input.accepted, committed: input.committed, invalidated: input.invalidated, phase: input.phase,
       targets: new Set(members.map(({ id }) => id)) });
     if (!inherited.ok) return inherited;
@@ -1381,6 +1441,18 @@ async function completeLayerReport(input: {
   return { ok: true, data: { ...report.data, review } };
 }
 
+function hasRetainedLayerConfirmation(stage: Protocol.Layer, phase: VersionMeta["phase"], state: LayerWorkingState): boolean {
+  const upper = stage === "fsd" && phase === "prd-confirm" ? "prd" : stage === "tdd" && phase === "fsd-confirm" ? "fsd" : undefined;
+  if (upper === undefined) return false;
+  const records = state.confirmations ?? [];
+  const layers = records.map((record) => record.layer);
+  const previous = layers.lastIndexOf(stage);
+  const latestUpper = layers.lastIndexOf(upper);
+  // Empty confirmations can share a revision. The recorded order establishes the reconfirmation.
+  return previous >= 0 && latestUpper > previous && layers.indexOf(upper) < previous &&
+    !records[previous]!.invalidated && !records[latestUpper]!.invalidated && state.acceptedFiles.some(({ layer }) => layer === stage);
+}
+
 /** Read-only layer governance shared by design confirmation and generation admission. */
 export async function evaluateLayerGovernance(
   input: LayerGovernanceInput,
@@ -1447,7 +1519,11 @@ export async function evaluateLayerGovernance(
   const invalidated = new Set(lifecycle.invalidatedBatchIds);
   const graphSchema = "semantic" in head.data ? head.data.semantic.graphSchema : head.data.graph.graphSchema;
   const direct = graphSchema === "ait-specgraph/2";
-  if (direct && request.stage === "tdd" && !request.pendingAllowed && request.required.length > 0 && phase !== "tdd-creating") {
+  const reconfirmingRetainedLayer = direct && metadata.data.merged_at === null && captured?.recordedAt !== undefined &&
+    captured.working != null && captured.current.semantic.migration === undefined &&
+    hasRetainedLayerConfirmation(request.stage, phase, working.data.state);
+  const checkingOpenLayer = phase === `${request.stage}-creating` || reconfirmingRetainedLayer;
+  if (direct && request.stage === "tdd" && !request.pendingAllowed && request.required.length > 0 && !checkingOpenLayer) {
     const observation: Protocol.Result<IndexedView> = "semantic" in head.data
       ? await scopeCapturedLayer(head.data, [], [])
       : { ok: true, data: head.data };
@@ -1455,7 +1531,7 @@ export async function evaluateLayerGovernance(
     return evaluateIndexedGenerationLayer({ request, head: observation.data, state: working.data.state,
       accepted, committed: committed.data, invalidated, phase });
   }
-  const layerBatches = (phase === `${request.stage}-creating` ? accepted : committed.data)
+  const layerBatches = (checkingOpenLayer ? accepted : committed.data)
     .filter((batch) => batch.validation.stage === request.stage && !invalidated.has(batch.id));
   const sourceTargets = direct ? [] : request.required;
   let current: Protocol.Result<IndexedView>;
@@ -1484,8 +1560,9 @@ export async function evaluateLayerGovernance(
   const impactPending = pending.filter(({ code }) => code === "IMPACT_PENDING");
   const sourceIssues: Protocol.Issue[] = [];
   if (facts.migration === undefined) {
-    const inherited = acceptedLayerImpactIssues({ snapshot: graph, index: current.data.index, state: working.data.state,
-      stage: request.stage, accepted, committed: committed.data, invalidated, phase });
+    const inherited = await acceptedLayerImpactIssues({ view: current.data, state: working.data.state,
+      ...(captured === undefined ? {} : { captured: captured.current }),
+      stage: request.stage, accepted, committed: committed.data, invalidated, phase, reconfirmingRetainedLayer });
     if (!inherited.ok) return inherited;
     sourceIssues.push(...inherited.data);
   }

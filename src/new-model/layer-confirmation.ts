@@ -68,6 +68,30 @@ export interface LayerConfirmationOperations {
   commitLayerWrites<T>(writes: Foundation.WriteSet[], result: T): Protocol.AsyncResult<T>;
 }
 
+function canReconfirmRetainedLayer(
+  layer: Protocol.Layer,
+  { header, current, working }: LayerCommandContext,
+  phaseForConfirm: LayerConfirmationOperations["phaseForConfirm"],
+): boolean {
+  const upper = layer === "fsd" ? "prd" : layer === "tdd" ? "fsd" : undefined;
+  if (upper === undefined || header.merged || header.phase !== phaseForConfirm(upper) ||
+      current.semantic.projection !== "indexed/1" || current.semantic.graphSchema !== "ait-specgraph/2" ||
+      current.semantic.migration !== undefined || working === null || working.state.version !== header.version) {
+    return false;
+  }
+  const { confirmations = [], acceptedFiles } = working.state;
+  const confirmedLayers = confirmations.map((record) => record.layer);
+  const previousIndex = confirmedLayers.lastIndexOf(layer);
+  const upperIndex = confirmedLayers.lastIndexOf(upper);
+  const previous = confirmations[previousIndex];
+  const upperConfirmation = confirmations[upperIndex];
+  // Confirmation order is recorded even when an empty confirmation shares the same revision.
+  return previous !== undefined && !previous.invalidated && upperConfirmation !== undefined &&
+    !upperConfirmation.invalidated && upperIndex > previousIndex &&
+    confirmedLayers.indexOf(upper) < previousIndex &&
+    acceptedFiles.some((entry) => entry.layer === layer);
+}
+
 export async function confirmLayer(
   input: ConfirmLayerInput,
   operations: LayerConfirmationOperations,
@@ -79,7 +103,8 @@ export async function confirmLayer(
   if (!context.ok) return context;
   const { header, current, working } = context.data;
   const { version, phase } = header;
-  if (phase !== operations.phaseForCreating(layer)) {
+  if (phase !== operations.phaseForCreating(layer) &&
+      !canReconfirmRetainedLayer(layer, context.data, operations.phaseForConfirm)) {
     return operations.lifecycleFailure("PHASE_NOT_OPEN", "Layer confirmation requires its open creating phase");
   }
   const profile = operations.requireNewProfile(current);

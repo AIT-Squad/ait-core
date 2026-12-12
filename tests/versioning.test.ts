@@ -11306,46 +11306,127 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
       await writeDesign({ kind: "prd", file: prdFile }, emptyGraph(), [], childOnlyRequest);
       await confirm("prd");
       await writeDesign(parentScope, emptyGraph(), [], childOnlyRequest);
-      const successor = await snapshot(next);
-      const leafDocument = successor.documents.find(({ file }) => file === leafFile)!;
-      const leafRange = leafDocument.chunks.find(({ id }) => id === leafTest)!;
-      const leafCriteria = successor.chunks.find(({ id }) => id === leafTest)!.content;
       const fsdInput = { project, layer: "fsd", request: childOnlyRequest } as const;
-      const leafDiscussion = data(await reviewLayer({ ...fsdInput, scope: leafScope }), "discuss the child-only TEST criterion");
-      expect(leafDiscussion.input.requiredDecisions).not.toContain(parentTest);
-      data(await applyLayerDecision({ ...fsdInput, contextToken: leafDiscussion.contextToken, changes: {
-        decisions: [{ id: leafTest, action: "modify", reason: fsdInput.request,
-          before: { file: leafFile, documentSha256: leafDocument.sha256, range: leafRange },
-          content: leafCriteria + "\n### 补充场景\n1. WHEN 空字符串作为阶段 THEN 验收 SHALL 核对仅返回 stage: 前缀。\n" }],
-        graph: emptyGraph(),
-      } }), "apply the leaf TEST criterion without a parent design change");
+      const reviseLeafCriterion = async (criterion: string) => {
+        const successor = await snapshot(next);
+        const leafDocument = successor.documents.find(({ file }) => file === leafFile)!;
+        const leafRange = leafDocument.chunks.find(({ id }) => id === leafTest)!;
+        const leafCriteria = successor.chunks.find(({ id }) => id === leafTest)!.content;
+        const discussion = data(await reviewLayer({ ...fsdInput, scope: leafScope }), "discuss the child-only TEST criterion");
+        expect(discussion.input.requiredDecisions).not.toContain(parentTest);
+        expect(discussion.input.items).toContainEqual(expect.objectContaining({
+          view: "current", content: expect.stringContaining(leafCriteria),
+        }));
+        const applied = data(await applyLayerDecision({ ...fsdInput, contextToken: discussion.contextToken, changes: {
+          decisions: [{ id: leafTest, action: "modify", reason: fsdInput.request,
+            before: { file: leafFile, documentSha256: leafDocument.sha256, range: leafRange },
+            content: leafCriteria + criterion }],
+          graph: emptyGraph(),
+        } }), "apply the leaf TEST criterion without a parent design change");
+        expect(applied.changed).toEqual([leafTest]);
+      };
+      await reviseLeafCriterion("\n### 补充场景\n1. WHEN 空字符串作为阶段 THEN 验收 SHALL 核对仅返回 stage: 前缀。\n");
       await confirm("fsd");
       await writeDesign(tddScope, emptyGraph(), [], childOnlyRequest);
+      const tddInput = { project, layer: "tdd", request: childOnlyRequest } as const;
+      const oldDiscussion = data(await reviewLayer({ ...tddInput, scope: tddScope }), "read an active TDD discussion before rework");
+      await confirm("tdd");
+      const beforeReopen = await snapshot(next);
+      const unchangedArtifacts = artifacts.filter(({ id }) => id !== leafTest);
+      const readActiveReuses = async (label: string) => {
+        const stored = data(await Generation.readGenerationRecords({ project, version: next }), label);
+        const reuses = stored.reuses.filter(({ active }) => active);
+        expect(reuses.map(({ target }) => target).sort()).toEqual(unchangedArtifacts.map(({ target }) => target).sort());
+        expect(stored.receipts).toEqual([]);
+        return reuses;
+      };
+      const initialReuses = await readActiveReuses("read the successor's first reuse from the merged parent");
+      const parentHash = hash(fs.readFileSync(path.join(root, parentPath)));
+      const expectReuse = (reuse: Generation.ArtifactReuseRecord, artifact: (typeof artifacts)[number],
+        sourceVersion: string, sourceDesign: string) => {
+        const { id: owner, file: ownerFile, target } = artifact;
+        const bytes = fs.readFileSync(path.join(root, target));
+        expect(bytes).toEqual(Buffer.from(artifact.bytes));
+        const artifactSha256 = hash(bytes);
+        expect(reuse).toMatchObject({ owner, ownerFile, target, version: next.id, sourcePath: target,
+          beforeSha256: artifactSha256, artifactSha256, source: { version: sourceVersion, owner, ownerFile, target,
+            designFingerprint: sourceDesign, artifactFingerprint: artifactSha256 } });
+        if (artifact.id === implementation) expect(reuse).toHaveProperty("tdd", tddFile);
+        else {
+          expect(reuse).not.toHaveProperty("tdd");
+          expect(reuse.source).not.toHaveProperty("tdd");
+        }
+      };
+      for (const artifact of unchangedArtifacts) {
+        const reuse = initialReuses.find(({ target }) => target === artifact.target)!;
+        const original = current.generation?.receipts.find(({ target }) => target === artifact.target);
+        const source = current.generation?.ledger.records.find(({ id }) => id === original?.id);
+        if (source === undefined) throw new Error("Missing the merged receipt for " + artifact.target);
+        expectReuse(reuse, artifact, VERSION, source.manifest.fingerprint);
+      }
+      const renewedReuses = async (prior: typeof initialReuses) => {
+        const renewed = await readActiveReuses("read requalified reuse from the same working version");
+        for (const artifact of unchangedArtifacts) {
+          const previous = prior.find(({ target }) => target === artifact.target)!;
+          const reuse = renewed.find(({ target }) => target === artifact.target)!;
+          expect(reuse.id).not.toBe(previous.id);
+          expectReuse(reuse, artifact, next.id, previous.designFingerprint);
+        }
+        return renewed;
+      };
+      const prepareLeaf = () => prepareGeneration({ project, version: next.id, owner: leafTest });
+      const oldDelivery = data(await prepareLeaf(), "prepare the leaf TEST before rework");
+      if (oldDelivery.mode !== "prepare") throw new Error("Expected a signed leaf TEST delivery");
+      const registerOldLeaf = () => completeGeneration({ project, generationToken: oldDelivery.delivery.token, changedFiles: [leafPath] });
+      expect(await executeOperation(root, "fsd.revert", {})).toMatchObject({ version: next.id, phase: "fsd-creating" });
+      const reopened = tree(root);
+      expect(await reviewLayer({ ...tddInput, scope: tddScope })).toMatchObject({ ok: false, code: "PHASE_NOT_OPEN" });
+      expect(await confirmLayer({ project, layer: "tdd" })).toMatchObject({ ok: false, code: "PHASE_NOT_OPEN" });
+      expect(await registerOldLeaf()).toMatchObject({ ok: false, code: "TDD_NOT_CONFIRMED" });
+      expect(await confirmVersion({ project, version: next.id, accepted: true })).toMatchObject({ ok: false, code: "PHASE_NOT_OPEN" });
+      expect(tree(root)).toEqual(reopened);
+
+      await confirm("fsd");
+      expect(await applyLayerDecision({ ...tddInput, contextToken: oldDiscussion.contextToken,
+        changes: { decisions: [], graph: emptyGraph() } })).toMatchObject({ ok: false, code: "CONTEXT_TOKEN_STALE" });
+      await confirm("tdd");
+      expect(await registerOldLeaf()).toMatchObject({ ok: false, code: "STALE_INPUT" });
+      expect(await snapshot(next)).toEqual(beforeReopen);
+      const reconfirmedReuses = await renewedReuses(initialReuses);
+
+      expect(await executeOperation(root, "fsd.revert", {})).toMatchObject({ version: next.id, phase: "fsd-creating" });
+      const revisedCriterion = "2. WHEN 阶段名称含前导空格 THEN 验收 SHALL 核对输出原样保留该空格。\n";
+      await reviseLeafCriterion("\n" + revisedCriterion);
+      await confirm("fsd");
       await confirm("tdd");
       expect((await versionStatus(next.id)).by_action).toEqual({ modify: 1 });
       const nextGraph = await snapshot(next);
       expect(nextGraph.documents.find(({ file }) => file === parentFile)?.content)
         .toBe(activeGraph.documents.find(({ file }) => file === parentFile)?.content);
       expect(nextGraph.artifacts).toEqual(activeGraph.artifacts);
+      expect(nextGraph.documents.filter(({ file }) => file !== leafFile))
+        .toEqual(beforeReopen.documents.filter(({ file }) => file !== leafFile));
       await expectNoGeneration(async () => {
         expect(await prepareParent("baseline")).toMatchObject({ ok: false, code: "PHASE_NOT_OPEN" });
         expect(await prepareParent(VERSION)).toMatchObject({ ok: false, code: "PHASE_NOT_OPEN" });
         expect(await registerPriorParent()).toMatchObject({ ok: false, code: "STALE_INPUT" });
       });
-      const inheritedEvidence = data(await Generation.readGenerationRecords({ project, version: next }), "direct TEST reuse after layer confirmation");
-      const parentHash = hash(fs.readFileSync(path.join(root, parentPath)));
-      const parentReuse = inheritedEvidence.reuses.find(({ target, active }) => target === parentPath && active);
-      expect(parentReuse).toMatchObject({ owner: parentTest, ownerFile: parentFile, version: next.id,
-        sourcePath: parentPath, beforeSha256: parentHash, artifactSha256: parentHash,
-        source: { version: VERSION, owner: parentTest, ownerFile: parentFile, target: parentPath, artifactFingerprint: parentHash } });
-      expect(parentReuse).not.toHaveProperty("tdd");
-      expect(inheritedEvidence.reuses.some(({ target, active }) => target === leafPath && active)).toBe(false);
-      expect(inheritedEvidence.receipts).toEqual([]);
-      const leafDelivery = data(await prepareGeneration({ project, version: next.id, owner: leafTest }), "prepare the changed leaf TEST");
+      await renewedReuses(reconfirmedReuses);
+      const runsBeforeMissingReceipt = runEvents();
+      expect(await confirmVersion({ project, version: next.id, accepted: true })).toMatchObject({
+        ok: false, code: "GENERATION_INVALID", details: { effect: "none", issues: expect.arrayContaining([
+          expect.objectContaining({ file: leafPath, chunk: leafTest }),
+        ]) },
+      });
+      expect(runEvents()).toEqual(runsBeforeMissingReceipt);
+      const leafDelivery = data(await prepareLeaf(), "prepare the changed leaf TEST");
       if (leafDelivery.mode !== "prepare") throw new Error("Expected the direct leaf TEST delivery");
       expect(leafDelivery.delivery.record).toMatchObject({ owner: leafTest, ownerFile: leafFile, target: leafPath });
       expect(leafDelivery.delivery.record).not.toHaveProperty("tdd");
-      const updatedLeaf = trackedTest("leaf", leafChecks + " assert.equal(format(''), 'stage:');");
+      if (leafDelivery.delivery.output !== "memory") throw new Error("Expected the current leaf TEST sources in memory");
+      expect(leafDelivery.delivery.content).toContain(revisedCriterion.trim());
+      const updatedLeaf = trackedTest("leaf", leafChecks + " assert.equal(format(''), 'stage:');" +
+        " assert.equal(format(' working'), 'stage: working');");
       fs.writeFileSync(path.join(root, leafPath), updatedLeaf);
       const generatedLeaf = data(await completeGeneration({ project, generationToken: leafDelivery.delivery.token,
         changedFiles: [leafPath] }), "register only the changed direct TEST file");

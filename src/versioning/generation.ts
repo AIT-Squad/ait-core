@@ -75,6 +75,7 @@ import {
   readVersionHeader,
   readVersionSnapshot,
   versionMetadataLayout,
+  type LayerAcceptedFile,
   type LayerConfirmationIdentity,
   type LayerWorkingCapture,
   type VersionHeader,
@@ -653,7 +654,7 @@ async function confirmedModuleEdges(input: {
 async function confirmedModuleCoverageMatches(input: {
   mutation: GenerationDesign;
   source: Specs.Snapshot;
-  retention?: { batchId: string; revision: Specs.SemanticRevision };
+  retention?: LayerAcceptedFile;
   working: LayerWorkingCapture;
   committed: ReadonlySet<string>;
   file: Protocol.SpecFile;
@@ -666,7 +667,8 @@ async function confirmedModuleCoverageMatches(input: {
   const { semantic: current, history } = mutation;
   const { project, version } = current;
   if (current.graphSchema !== "ait-specgraph/2" || source.graphSchema !== current.graphSchema ||
-      version.kind !== "version" || history === null) return success(false);
+      version.kind !== "version") return success(false);
+  const batches = history?.batches ?? [];
   const original = source.testCoverage.find((row) => row.test === owner);
   const actual = current.testCoverage.find((row) => row.test === owner);
   if (original?.kind !== "module" || actual?.kind !== "module" ||
@@ -681,7 +683,9 @@ async function confirmedModuleCoverageMatches(input: {
   if (confirmation === undefined) return success(false);
   const confirmations = await readLayerConfirmations({ project, version: version.id, layer: "fsd", projection: "identities" }, observation);
   if (!confirmations.ok) return confirmations;
-  if (!confirmations.data.some((record) => record.id === confirmation.id)) return success(false);
+  if (!confirmations.data.some((record) => record.id === confirmation.id && record.afterRevision === confirmation.afterRevision)) {
+    return success(false);
+  }
   const readGraphAt = (revision: Specs.SemanticRevision, files: Protocol.SpecFile[]) => readVersionChangeSource({
     project, version: version.id, current: indexed ?? current, history, revision, projection: "graph", files,
   });
@@ -696,19 +700,38 @@ async function confirmedModuleCoverageMatches(input: {
     confirmedCoverage = moduleCoverage(confirmed.data);
     if (canonical(confirmedCoverage) !== canonical([original])) return success(false);
   } else {
+    if (retention.retainedEpoch === undefined || retention.retainedEpoch >= working.state.epochs.fsd ||
+        retention.confirmationIds?.some((id) => working.state.confirmations?.some((record) => record.id === id && record.invalidated))) {
+      return success(false);
+    }
+    const reference = retention.source.selection;
+    if (reference === undefined) {
+      if (canonical(retention.source) !== canonical(working.state.base)) return success(false);
+      start = 0;
+    } else {
+      if (reference.file !== file || reference.graphSchema !== "ait-specgraph/2") return success(false);
+      const anchor = batches.findIndex(({ id, candidateSemanticRevision, validation }) =>
+        retention.source.path === `project-docs/.meta/changes/${id}.yaml` && reference.sourceRevision === candidateSemanticRevision &&
+        validation.pendingAllowed && (validation.stage === "prd" || validation.stage === "fsd" || validation.stage === "tdd"));
+      if (anchor < 0) return success(false);
+      start = anchor + 1;
+    }
+    // An empty reconfirmation can have the same exclusive boundary as the accepted source.
+    if (start > confirmation.afterIndex) return success(false);
+    if (current.migration !== undefined) {
+      const checkedBatches = new Set(confirmations.data.flatMap((record) => record.batchIds));
+      if (!batches.slice(start, confirmation.afterIndex).some((batch) =>
+        batch.validation.stage === "fsd" && committed.has(batch.id) && checkedBatches.has(batch.id))) return success(false);
+    }
+    const members = new Set(source.chunks.filter((chunk) => chunk.file === file).map((chunk) => chunk.id));
+    if (batches.slice(start).some(({ changes }) => rewritesFileDesign(changes, file, members))) return success(false);
+
     const confirmed = await readVersionChangeSource({
       project, version: version.id, current: indexed ?? current, history, revision: confirmation.afterRevision, files: [file],
     });
     if (!confirmed.ok) return confirmed;
     confirmedGraph = confirmed.data;
     confirmedCoverage = moduleCoverage(confirmed.data);
-    const retainedIndex = history.batches.findIndex((batch) =>
-      batch.id === retention.batchId && batch.candidateSemanticRevision === retention.revision);
-    if (retainedIndex === -1 || retainedIndex + 1 >= confirmation.afterIndex) return success(false);
-    start = retainedIndex + 1;
-    const checkedBatches = new Set(confirmations.data.flatMap((record) => record.batchIds));
-    if (!history.batches.slice(start, confirmation.afterIndex).some((batch) =>
-      batch.validation.stage === "fsd" && committed.has(batch.id) && checkedBatches.has(batch.id))) return success(false);
     const confirmedDesign = fileDesign({ ...current, ...confirmed.data }, file);
     const confirmedModule = confirmedCoverage[0];
     if (confirmedDesign.documents.length !== 1 ||
@@ -726,7 +749,7 @@ async function confirmedModuleCoverageMatches(input: {
   const historical = invalidated.size === 0 ? success<LayerConfirmationIdentity[]>([])
     : await readLayerConfirmations({ project, version: version.id, layer: "tdd", projection: "identities" }, observation);
   if (!historical.ok) return historical;
-  const edges = await confirmedModuleEdges({ original, actual, currentEdges: current.edges, file, batches: history.batches,
+  const edges = await confirmedModuleEdges({ original, actual, currentEdges: current.edges, file, batches,
     committed, historicalBirths: historicalUnitBirths(historical.data, invalidated), start,
     confirmation: { ...confirmation, coverage: confirmedCoverage }, readGraphAt });
   if (!edges.ok) return edges;
@@ -735,6 +758,16 @@ async function confirmedModuleCoverageMatches(input: {
   const fileEdges = (edges: Specs.Edge[]) => edges.filter((edge) => ids.has(edge.src) || ids.has(edge.dst))
     .map(canonical).sort();
   return success(canonical(fileEdges(edges.data)) === canonical(fileEdges(confirmedGraph.edges)));
+}
+
+function rewritesFileDesign({ decisions, graph }: Specs.ChangeSet, file: Protocol.SpecFile,
+  members: ReadonlySet<Protocol.ChunkId>): boolean {
+  return decisions.some((decision) => decision.action !== "keep" && (members.has(decision.id) ||
+    decision.action !== "add" && decision.before.file === file ||
+    (decision.action === "add" || decision.action === "modify") && decision.placement?.file === file)) ||
+    graph.nodes.set.some((node) => node.file === file || members.has(node.id)) || graph.nodes.remove.some((id) => members.has(id)) ||
+    graph.artifactBindings.set.some((binding) => members.has(binding.owner)) ||
+    graph.artifactBindings.removeOwners.some((id) => members.has(id));
 }
 
 function verifyFileDecisions(
@@ -751,15 +784,11 @@ function verifyFileDecisions(
   if (impacts.length !== 0) return blockedGate(`TDD has unresolved current impacts: ${tdd}`, impacts);
   const unconfirmed = history?.batches.find((batch) => {
     if (committed.has(batch.id) || invalidated.has(batch.id)) return false;
-    const { decisions, graph } = batch.changes;
+    const { graph } = batch.changes;
     const affectsDetails = (edge: Specs.Edge) => edge.rel === "details" && ids.has(edge.dst);
-    return decisions.some((decision) => decision.action !== "keep" && (ids.has(decision.id) ||
-      decision.action !== "add" && decision.before.file === tdd ||
-      (decision.action === "add" || decision.action === "modify") && decision.placement?.file === tdd)) ||
-      graph.nodes.set.some((node) => node.file === tdd || ids.has(node.id)) || graph.nodes.remove.some((id) => ids.has(id)) ||
+    return rewritesFileDesign(batch.changes, tdd, ids) ||
       graph.add.some(affectsDetails) || graph.remove.some(affectsDetails) ||
-      graph.artifactBindings.set.some((binding) => binding.tdd === tdd || ids.has(binding.owner)) ||
-      graph.artifactBindings.removeOwners.some((id) => ids.has(id)) ||
+      graph.artifactBindings.set.some((binding) => binding.tdd === tdd) ||
       graph.testCoverage.set.some((coverage) => ids.has(coverage.test)) ||
       graph.testCoverage.removeTests.some((id) => ids.has(id));
   });
@@ -789,10 +818,8 @@ async function verifyCurrentTddFile(input: {
   const layer = tdd.startsWith("fsd/") ? "fsd" : "tdd";
   const registered = working.state.acceptedFiles.find((entry) => entry.file === tdd && entry.layer === layer);
   const staleRetention = registered?.batchId === null && registered.retainedEpoch !== working.state.epochs[layer];
-  const retention = staleRetention && layer === "fsd" && owner !== undefined &&
-    mutation.semantic.graphSchema === "ait-specgraph/2" && registered.source.selection?.graphSchema === "ait-specgraph/2"
-    ? { batchId: path.posix.basename(registered.source.path, ".yaml"), revision: registered.source.selection.sourceRevision }
-    : undefined;
+  const retention = staleRetention && layer === "fsd" && owner !== undefined && mutation.semantic.graphSchema === "ait-specgraph/2"
+    ? registered : undefined;
   // Later ordinary writes advance a shared epoch. The owning file can still match its effective confirmation.
   const carried = staleRetention && layer === "tdd" && mutation.semantic.graphSchema === "ait-specgraph/2"
     ? await sameConfirmedFile(mutation, working, tdd, indexed) : success(false);
