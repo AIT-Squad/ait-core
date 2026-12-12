@@ -103,6 +103,8 @@ import * as SnapshotReads from "../src/specgraph/snapshot.js";
 
 import { confirmVersion, openVersion, readLayerConfirmations, readLayerWorkingState, readMigrationPreflight, readVersionHeader, VersionManager } from "../src/versioning/version-manager.js";
 
+import * as VersionReads from "../src/versioning/version-manager.js";
+
 import { initializeProject } from "../src/init/init-manager.js";
 
 import { writeRepositories } from "../src/init/repository-config.js";
@@ -352,9 +354,13 @@ async function withoutGenerationSpecReads<T>(project: Protocol.ProjectContext, r
   try {
     const result = await read();
     const files = [
-      ...boundary.readCounts.keys(), ...whole.mock.calls.map(([file]) => file), ...ranges.mock.calls.map(([file]) => file),
-    ].flatMap(file => typeof file === "string" && path.isAbsolute(file)
-      ? [path.relative(project.cwd, file).split(path.sep).join("/")] : []);
+      ...[...boundary.readCounts].flatMap(([file, count]) => Array<string>(count).fill(file)),
+      ...whole.mock.calls.map(([file]) => file), ...ranges.mock.calls.map(([file]) => file),
+    ].flatMap(file => {
+      const absolute = file instanceof URL ? fileURLToPath(file) : file;
+      return typeof absolute === "string" && path.isAbsolute(absolute)
+        ? [path.relative(project.cwd, absolute).split(path.sep).join("/")] : [];
+    });
     expect(files.filter(file => /(?:^|\/)(?:prd|fsd|tdd)\/[^/]+\.md$/i.test(file))).toEqual([]);
     expect(bundle).not.toHaveBeenCalled();
     expect(materialize).not.toHaveBeenCalled();
@@ -592,7 +598,9 @@ function emptyGenerationChanges(): Specs.ChangeSet {
 const managedGenerationEntrypoint = { nodePath: process.execPath,
   binPath: fileURLToPath(new URL("../dist/src/bin.js", import.meta.url)) };
 
-type GenerationBootstrapFile = { path: string; content: string; mode: number };
+type GenerationBootstrapFile = Readonly<{ path: string; content: string; mode: number }>;
+
+let sharedGenerationBootstrap: readonly GenerationBootstrapFile[] | undefined;
 
 /** Capture the paths emitted by init before any project configuration or version exists. */
 function captureGenerationBootstrap(cwd: string, created: readonly string[]): readonly GenerationBootstrapFile[] {
@@ -609,25 +617,21 @@ function captureGenerationBootstrap(cwd: string, created: readonly string[]): re
 }
 
 async function initializeManagedGeneration(graph: "historical" | "direct",
-  configure?: (workspace: E3Workspace) => void, sharedBootstrap?: {
-    files?: readonly GenerationBootstrapFile[];
-  }): Promise<E3Workspace> {
+  configure?: (workspace: E3Workspace) => void): Promise<E3Workspace> {
   const cwd = fs.mkdtempSync(path.join(temporaryRoot, "ait-orchestration-managed-generation-"));
   trackDirectory(cwd);
   const docs = path.join(cwd, "project-docs");
   const project = { cwd, docsRoot: path.join(docs, "docs"), metaRoot: path.join(docs, ".meta") };
-  if (sharedBootstrap?.files === undefined) {
+  if (sharedGenerationBootstrap === undefined) {
     const initialized = e3Data(await initializeProject({ cwd, entrypoint: managedGenerationEntrypoint }),
       "initialize the managed source fixture");
-    if (sharedBootstrap !== undefined) {
-      sharedBootstrap.files = captureGenerationBootstrap(cwd, initialized.created.map(file =>
-        path.isAbsolute(file) ? path.relative(cwd, file) : file));
-    }
+    sharedGenerationBootstrap = captureGenerationBootstrap(cwd, initialized.created.map(file =>
+      path.isAbsolute(file) ? path.relative(cwd, file) : file));
   } else {
     for (const directory of ["prd", "fsd", "tdd"]) fs.mkdirSync(path.join(project.docsRoot, directory), { recursive: true });
     fs.mkdirSync(path.join(project.metaRoot, "versions"), { recursive: true });
     // Write isolated files, including the initialized documentation Git metadata.
-    for (const { path: relative, content, mode } of sharedBootstrap.files) {
+    for (const { path: relative, content, mode } of sharedGenerationBootstrap) {
       const file = path.join(cwd, relative);
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(file, Buffer.from(content, "base64"), { mode });
@@ -1201,11 +1205,24 @@ describe("unit_generation_receipts | v043_shared_generation_sources", () => {
     const reader = vi.spyOn(ChunkParsing, "createChunkReader");
     const parser = vi.spyOn(ChunkParsing, "parseSpecDocument");
     const configuration = vi.spyOn(ConfigurationReads, "readConfiguration");
+    const ledger = vi.spyOn(Evidence, "readRecords");
+    const artifact = vi.spyOn(ArtifactReads, "inspectRawArtifactFact");
     const readSnapshot = vi.spyOn(SnapshotReads, "readMutationSnapshot");
     const context = vi.spyOn(CodegenContext, "buildGenerationContext");
     const materialize = vi.spyOn(SourceSelection, "materializeSources");
     const input = { project: workspace.project, version: snapshot.version, observed: { snapshot } };
+    const expectRealReads = () => {
+      expect(ledger.mock.calls.filter(([request]) => request.kind === "generation")).toEqual([
+        [{ project: workspace.project, version: E3_VERSION, kind: "generation" }],
+      ]);
+      expect(artifact.mock.calls).toHaveLength(specs.length);
+      for (const { target } of specs) {
+        expect(artifact.mock.calls.filter(([project, file]) => project.cwd === workspace.root && file === target))
+          .toEqual([[workspace.project, target]]);
+      }
+    };
     const records = e3Data(await readGenerationRecords(input), "shared observed receipt read");
+    expectRealReads();
     expect(records.check).toMatchObject({ passed: true, issues: [] });
     expect(records.receipts.map((receipt) => receipt.id).sort()).toEqual(receiptIds);
     expect(records.receipts.every((receipt) => receipt.active)).toBe(true);
@@ -1223,9 +1240,12 @@ describe("unit_generation_receipts | v043_shared_generation_sources", () => {
     expect(parsed).toMatchObject({ ok: true, data: { document: { content: fsd.content, sha256: fsd.sha256 } } });
     expect(records.ledger.records.some((record) => record.manifest.sources.some((source) =>
       source.id === provider && source.projection === "public-interface"))).toBe(true);
+    ledger.mockClear();
+    artifact.mockClear();
     const ordinary = e3Data(await readGenerationRecords({ project: workspace.project,
       version: snapshot.version }), "same records without observed input");
     expect(ordinary).toEqual(records);
+    expectRealReads();
     expect(resolver).toHaveBeenCalledTimes(2);
     expect(reader).toHaveBeenCalledTimes(2);
     expect(configuration).toHaveBeenCalledTimes(2);
@@ -1531,7 +1551,6 @@ describe("unit_generation_receipts | indexed migration retirement", () => {
 });
 
 describe("unit_generation_receipts | direct module TEST reuse", () => {
-  const sharedBootstrap: { files?: readonly GenerationBootstrapFile[] } = {};
   const checkDirectModuleReuse = async (scenario: "reviewed-sources" | "leaf-interface" | "named-clause" | "projection-generation" | "root-publication" | "root-contract-format" | "tdd-reopen" | "same-version-tdd-reopen" | "checkout-handoff" | "unit-execution" | "legacy-group-coverage" | "fsd-reopen") => {
     const verifyLeafInterface = scenario === "leaf-interface";
     const projectionGeneration = scenario === "projection-generation";
@@ -1608,7 +1627,7 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
         ].join("\n"));
         fs.writeFileSync(path.join(root, fallbackDefault), "export default {};\n");
       }
-    } : undefined, sharedBootstrap);
+    } : undefined);
     const { project } = workspace;
     const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
     if (checkoutHandoff) {
@@ -2793,7 +2812,24 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       await confirmGenerationLayer(project, "tdd");
       expect((await selectedProvider(true, successor, successorDesign)).map(({ text }) => text).sort())
         .toEqual((await selectedProvider(true, E3_WORKING, issuedDesign)).map(({ text }) => text).sort());
-      const full = e3Data(await readGenerationRecords({ project, version: successor }), "verify the successor's full generation sources");
+      const readSuccessorRecords = async () => {
+        const ledger = vi.spyOn(Evidence, "readRecords");
+        const historicalSources = vi.spyOn(VersionReads, "readFinalAcceptanceSources");
+        try {
+          const records = e3Data(await readGenerationRecords({ project, version: successor }),
+            "verify the successor's full generation sources");
+          expect(ledger.mock.calls.filter(([request]) => request.kind === "generation")
+            .map(([request]) => [request.project.cwd, request.version])).toEqual([
+            [project.cwd, successor.id], [project.cwd, E3_VERSION],
+          ]);
+          expect(historicalSources.mock.calls).toEqual([[{ project, version: E3_VERSION }]]);
+          return records;
+        } finally {
+          historicalSources.mockRestore();
+          ledger.mockRestore();
+        }
+      };
+      const full = await readSuccessorRecords();
       expect(full.check).toMatchObject({ passed: true, issues: [] });
       expect(full.reuses.find(({ owner }) => owner === parentTest)).toMatchObject({ target: parentTarget,
         source: { version: E3_VERSION, owner: parentTest, restoredScopedDesign: expect.stringMatching(/^[a-f0-9]{64}$/u) } });
@@ -2817,6 +2853,12 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
         expect(drifted.check).toMatchObject({ passed: false, issues: expect.arrayContaining([
           expect.objectContaining({ code: "GENERATION_ARTIFACT_CHANGED", file: leafTarget, chunk: leafTest }),
         ]) });
+        const currentDrift = await readSuccessorRecords();
+        expect(currentDrift.check).toMatchObject({ passed: false, issues: expect.arrayContaining([
+          expect.objectContaining({ code: "GENERATION_ARTIFACT_CHANGED", file: leafTarget }),
+        ]) });
+        expect(currentDrift.check.issues.some(({ file }) => file === parentFile || file === parentTarget)).toBe(false);
+        expect(currentDrift.ledger).toEqual(full.ledger);
       } finally {
         fs.writeFileSync(moduleFile, originalBytes);
       }

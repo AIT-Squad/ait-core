@@ -2169,7 +2169,7 @@ function artifactFor(delivery){
 }
 function runCommand(run){const owners={quality_root:rootTest,quality_leaf:leafTest,unit_greeting:leafTest,unit_obsolete:leafTest,module_root:rootTest,module_leaf:leafTest,module_root_independent:rootTest};assert.equal(run.test_tdd_root,owners[run.id],'Every required run selects its real test artifact');const target=targets[run.test_tdd_root];assert.ok(target);return '"'+process.execPath+'" --test --test-name-pattern="^'+run.id+'$" "'+target+'"';}
 const host={
-  async propose(context,intent){assert.ok(context.context_token);assert.ok(context.evolution);const result=host.readGraph===undefined?await createCoreApi().graph.export({version:context.version,includePendingOrigins:true}):await host.readGraph(context.version);assert.equal(result.ok,true,JSON.stringify(result));return draft(context,result.data,intent);},
+  propose(context,intent,actualGraph){assert.ok(context.context_token);assert.ok(context.evolution);return draft(context,actualGraph,intent);},
   async modules(){return [{id:root,parent:prd},{id:leaf,parentSplit:root+':engine',childRootId:leaf}];},
   async tdds(){const tasks=[{id:rootTest,parent:root+':TEST'},{id:leafTest,parent:leaf+':TEST'},{id:greet,parent:leaf+':greeting'},{id:obsolete,parent:leaf+':obsolete'}];return [...tasks,{id:rootTest,parent:root+':TEST'},{id:leafTest,parent:leaf+':TEST'}];},
   async review(context){return reviewFixtureInterfaces(context);},
@@ -2196,7 +2196,7 @@ const call=async(method,input)=>{
   return api[group][name](input);
 };
 const ok=async(method,input)=>unwrap(await call(method,input));
-host.readGraph=version=>call('graph.export',{version,includePendingOrigins:true});
+const readProposalGraph=version=>ok('graph.export',{version,includePendingOrigins:true});
 function tree(directory){
   const output={};if(!fs.existsSync(directory))return output;
   function walk(current){for(const entry of fs.readdirSync(current,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))){
@@ -2296,18 +2296,21 @@ function git(directory,args){const result=spawnSync('git',['--no-optional-locks'
 const heads=()=>[process.cwd(),path.resolve('project-docs')].map(directory=>git(directory,['rev-parse','HEAD']));
 async function write(layer,task,request,scope='normal',unchangedTargets){
   const decomposing=task.parentSplit!==undefined,method=decomposing?'fsd.decompose':layer+'.create';
-  const version=(await ok('session.get')).active_version;
-  const intent=layer==='tdd'?selectedTddInput(task,await ok('graph.export',{version,includePendingOrigins:true})):
+  const session=layer==='tdd'?await ok('session.get'):null;
+  const selectionGraph=session===null?null:await readProposalGraph(session.active_version);
+  const intent=layer==='tdd'?selectedTddInput(task,selectionGraph):
     decomposing?{parentSplit:task.parentSplit,childRootId:task.childRootId}:{id:task.id,...(task.parent===undefined?{}:{parent:task.parent}),...(task.file===undefined?{}:{file:task.file})};
   const analysis={protocol:'spec-evolution/1',kind:'analyze',...(layer==='prd'?{userRequest:request}:{})};
   const analysisStart=performance.now();
   const context=await ok(method,{...intent,evolution:analysis});
   const analysisMs=performance.now()-analysisStart;
+  const {version}=context;
+  if(session!==null)assert.equal(version,session.active_version);
   assert.equal(context.mode,'discussion-context');assert.equal(context.evolution.original_request,request);
   if(scope==='provider-review'||scope==='replace-dependency')measurements.discussions.push({version,scope,analysisMs,
     sourceItems:context.evolution.sources.length,publicSourceContentBytes:context.evolution.sources.reduce((bytes,source)=>bytes+Buffer.byteLength(source.content),0),
     reporterRssBytes:process.memoryUsage().rss});
-  let proposal=await host.propose(context,intent);
+  let proposal=host.propose(context,intent,selectionGraph??await readProposalGraph(version));
   const apply=proposal=>({ ...intent,contextToken:context.context_token,evolution:{...analysis,kind:'apply',...proposal} });
   if(scope==='sparse-first'){
     assert.deepEqual(proposal.decisions.map(item=>[item.id,item.action]),[[prd+':greeting','modify'],[prd+':suffix','add']]);
@@ -6793,8 +6796,8 @@ function graphFacts(graph){
 }
 function canonicalFact(value){if(Array.isArray(value))return '['+value.map(canonicalFact).join(',')+']';if(value!==null&&typeof value==='object')return '{'+Object.keys(value).sort().map(key=>JSON.stringify(key)+':'+canonicalFact(value[key])).join(',')+'}';return JSON.stringify(value);}
 function canonicalCoverage(value){return canonicalFact({...value,test_tdd_roots:[...value.test_tdd_roots].sort(),subjects:[...value.subjects].sort(),child_tests:[...value.child_tests].sort(),unit_targets:[...value.unit_targets].sort(),runs:[...value.runs].sort((a,b)=>a.id.localeCompare(b.id))});}
-function draft(context,actualGraph){
-  const c=context.evolution,f=c.scope.file,delta=graph(),wanted=[],actual=graphFacts(actualGraph),wantedFacts=new Map();
+function draft(context,actual){
+  const c=context.evolution,f=c.scope.file,delta=graph(),wanted=[],wantedFacts=new Map();
   const originalById=new Map(c.required_decisions.map(({id,before_hash})=>[id,before_hash]));
   const put=(id,content,parent,role)=>{wanted.push({id,content});wantedFacts.set(id,node(id,f,c.scope.layer,parent,role));};
   const exists=id=>actual.facts.has(id);
@@ -6924,7 +6927,7 @@ function artifactFor(delivery){
 }
 function runCommand(run){const owners={quality_root:rootTest,quality_leaf:leafTest,unit_greeting:leafTest,unit_obsolete:leafTest,module_root:rootTest,module_leaf:leafTest,module_root_independent:rootTest};assert.equal(run.test_tdd_root,owners[run.id],'Every required run selects its real test artifact');const target=targets[run.test_tdd_root];assert.ok(target);return '"'+process.execPath+'" "'+target+'" "'+run.id+'"';}
 const host={
-  async propose(context){assert.ok(context.context_token);assert.ok(context.evolution);const result=host.readGraph===undefined?await createCoreApi().graph.export({version:context.version,includePendingOrigins:true}):await host.readGraph(context.version);assert.equal(result.ok,true,JSON.stringify(result));return draft(context,result.data);},
+  propose(context,actual){assert.ok(context.context_token);assert.ok(context.evolution);return draft(context,actual);},
   async modules(){return [{id:root,parent:prd},{id:leaf,parentSplit:root+':engine',childRootId:leaf}];},
   async tdds(){return [{id:rootTest,parent:root+':TEST'},{id:leafTest,parent:leaf+':TEST'},{id:greet,parent:leaf+':greeting'},{id:obsolete,parent:leaf+':obsolete'}];},
   async review(context){return {protocol:'interface-review/1',mutationId:nextReviewId(),requestFingerprint:context.request_fingerprint,reviewer:{kind:'model',identity:'actual-docs-consumer'},items:context.targets.map(target=>{const source=context.sources.find(item=>item.chunk_id===target.target_chunk);assert.ok(source);const api=/export function\s+([A-Za-z0-9_]+)/.exec(source.content)?.[1];assert.ok(api);const sourceLines=source.content.split('\n'),line=sourceLines.findIndex(value=>value.includes('export function'))+1;assert.ok(line>0);const anchor={sourceId:source.source_id,startLine:line,endLine:Math.min(line+1,sourceLines.length)};return {targetChunk:target.target_chunk,sourceFingerprint:target.source_fingerprint,checks:target.criteria.map(criterion=>({criterion,verdict:'supported',rationale:'实际接口定义必填字符串、长度边界、结果及稳定失败，宿主逐项核对消费。',anchors:[anchor]})),scenarios:target.required_scenario_kinds.map((kind,index)=>({id:kind+'_'+index,kind,api,inputJson:JSON.stringify(kind==='invalid_input'?42:'Ada'),expectedResultJson:JSON.stringify(kind==='invalid_input'?{settled:'rejected',error:{code:'USAGE_ERROR'}}:api==='oldGreeting'?'old Ada':round===1?'Hello, Ada!':'Welcome, Ada!'),continuation:'等待实际结果；参数错误后使用有效名称另行调用。',basis:[anchor]}))};})};},
@@ -6972,7 +6975,6 @@ async function call(method,input){
 }
 const good=result=>{assert.equal(result.ok,true,JSON.stringify(result));return result.data;};
 const run=async(method,input)=>good(await call(method,input));
-host.readGraph=version=>call('graph.export',{version,includePendingOrigins:true});
 const observations={graphs:[],discussions:[],deliveries:[],attempts:[],storage:[]};
 function collectFiles(directory){
   const files=new Map();
@@ -7178,7 +7180,8 @@ async function write(layer,task,userRequest,{replaceDependency=false}={}){
     assertPath(afterSwap,replacement);
     return result;
   }
-  const proposal=await host.propose(context);
+  const beforeGraph=graphFacts(await run('graph.export',{version:context.version,includePendingOrigins:true}));
+  const proposal=host.propose(context,beforeGraph);
   const actions=proposal.decisions.map(({id,action})=>({id,action}));
   if(layer==='prd'&&round===1){
     assert.deepEqual(actions,[...prdChunks(round).keys()].map(id=>({id,action:'add'})));
@@ -7186,7 +7189,7 @@ async function write(layer,task,userRequest,{replaceDependency=false}={}){
   if(layer==='prd'&&round>1){
     assert.deepEqual(actions,round===2?[{id:prd+':greeting',action:'modify'},{id:prd+':suffix',action:'add'}]:[]);
     if(configuration.version==='v0.2'){
-      const before=await run('version.inspect',{version:context.version}),beforeGraph=graphFacts(good(await host.readGraph(context.version)));
+      const before=await run('version.inspect',{version:context.version});
       const id=prd+':obsolete',outside=leaf+':obsolete';
       assert.equal(beforeGraph.facts.get(outside)?.layer,'fsd');
       const old={id,before_hash:source.required_decisions.find(item=>item.id===id).before_hash,reason:'Exercise a rejected ordinary change alongside real work'};
@@ -7205,7 +7208,7 @@ async function write(layer,task,userRequest,{replaceDependency=false}={}){
       const after=await run(method,{...intent,evolution:{protocol:'spec-evolution/1',kind:'analyze',...request}});
       assert.deepEqual(after.evolution,source,'Rejected mixed submissions leave the exact full current analysis unchanged');
       assert.deepEqual(await run('version.inspect',{version:context.version}),before);
-      assert.deepEqual(graphFacts(good(await host.readGraph(context.version))),beforeGraph);
+      assert.deepEqual(graphFacts(await run('graph.export',{version:context.version,includePendingOrigins:true})),beforeGraph);
     }
   }
   const result=good(await apply(proposal));
@@ -7221,26 +7224,29 @@ async function write(layer,task,userRequest,{replaceDependency=false}={}){
   return result;
 }
 async function reviewCurrentTestPending(layer,version,userRequest){
-  const initial=await run('version.inspect',{version});assert.ok(initial.evolution,'Read actual evolution pending, not a fixed retry list');
-  const files=new Map(initial.evolution.pending.filter(item=>item.layer===layer).map(item=>[item.file,item]));
+  let inspection=await run('version.inspect',{version});
+  assert.ok(inspection.evolution,'Read actual evolution pending, not a fixed retry list');
+  const files=new Map(inspection.evolution.pending.filter(item=>item.layer===layer).map(item=>[item.file,item]));
   const reviewed=[];
   for(const pending of files.values()){
-    const latest=await run('version.inspect',{version});if(!latest.evolution.pending.some(item=>item.layer===layer&&item.file===pending.file))continue;
+    if(!inspection.evolution.pending.some(item=>item.layer===layer&&item.file===pending.file))continue;
     const beforeGraph=await run('graph.export',{version,includePendingOrigins:true}),beforeFacts=graphFacts(beforeGraph);
     const rootFact=beforeFacts.facts.get(pending.root_id);assert.ok(rootFact&&rootFact.file===pending.file&&rootFact.role==='root'&&rootFact.layer===layer,'Pending-only sources need their explicit origin task');
     const intent={id:pending.root_id,file:pending.file},context=await run(layer+'.create',{...intent,evolution:{protocol:'spec-evolution/1',kind:'analyze'}});
     assert.equal(context.evolution.original_request,userRequest);
-    const proposal=await host.propose(context);assert.deepEqual(proposal.decisions,[],'Fresh TEST review accepts the current whole-file design with an empty delta');
+    assert.equal(context.version,version);
+    const proposal=host.propose(context,beforeFacts);assert.deepEqual(proposal.decisions,[],'Fresh TEST review accepts the current whole-file design with an empty delta');
     assert.equal(canonicalFact(proposal.graph),canonicalFact(graph()),'Fresh TEST review does not invent new graph design');
     const originalCurrent=context.evolution.sources.filter(item=>item.view==='current'&&item.state==='active'&&item.file===pending.file).map(item=>({id:item.id,hash:item.hash,content:item.content,projection:item.projection}));
     await run(layer+'.create',{...intent,contextToken:context.context_token,evolution:{protocol:'spec-evolution/1',kind:'apply',...proposal}});
     const afterGraph=await run('graph.export',{version,includePendingOrigins:true});assert.deepEqual(graphFacts(afterGraph),beforeFacts,'Empty-delta review preserves complete semantic graph');
     const afterContext=await run(layer+'.create',{...intent,evolution:{protocol:'spec-evolution/1',kind:'analyze'}});
     assert.deepEqual(afterContext.evolution.sources.filter(item=>item.view==='current'&&item.state==='active'&&item.file===pending.file).map(item=>({id:item.id,hash:item.hash,content:item.content,projection:item.projection})),originalCurrent,'Empty-delta review preserves complete current raw source');
+    inspection=await run('version.inspect',{version});
     reviewed.push({id:pending.root_id,file:pending.file});
   }
-  const final=await run('version.inspect',{version});assert.equal(final.evolution.pending.filter(item=>item.layer===layer).length,0,'A finite pass cannot hide new unresolved design work');
-  assert.equal((final.pending_origins??[]).filter(item=>item.layer===layer).length,0,'All original sources in this layer must be explicitly decided');
+  assert.equal(inspection.evolution.pending.filter(item=>item.layer===layer).length,0,'A finite pass cannot hide new unresolved design work');
+  assert.equal((inspection.pending_origins??[]).filter(item=>item.layer===layer).length,0,'All original sources in this layer must be explicitly decided');
   return reviewed;
 }
 host.acceptance=async(required,version)=>{assert.ok(required.required_runs.length>0);return {command:'node --test',plan:{protocol:'spec-evolution/1',version,runs:required.required_runs.map(item=>({id:item.id,testChunkId:item.test_chunk,command:runCommand(item),after:item.id==='module_root_independent'?required.required_runs.filter(run=>run.id!==item.id).map(run=>run.id):[],timeoutMs:20000}))}};};

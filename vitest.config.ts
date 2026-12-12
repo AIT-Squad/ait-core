@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { basename, isAbsolute, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { File, Suite, VitestRunner } from "@vitest/runner";
-import { defineConfig } from "vitest/config";
+import type { UserConfigFnPromise } from "vitest/config";
 import type { VitestTestRunner } from "vitest/runners";
 
 interface CorpusCase {
@@ -210,7 +210,7 @@ export function createCorpusRunner(
 	};
 }
 
-export default defineConfig(async () => {
+const configureVitest: UserConfigFnPromise = async () => {
 	const cli = await readVitestCLI();
 	const testRoot = resolve(cli?.options.dir || cli?.options.root || process.cwd());
 
@@ -257,4 +257,6 @@ export default defineConfig(async () => {
 			...(isSingleFileRun(cli, testRoot) && { fileParallelism: false, minWorkers: 1, maxWorkers: 1 }),
 		},
 	};
-});
+};
+
+export default configureVitest;

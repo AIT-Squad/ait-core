@@ -3810,6 +3810,17 @@ describe("unit_source_resolver | direct TEST owner sources", () => {
     const full = expectOk(buildDiscussionInput(request), "assemble the complete discussion with the selected TEST");
     expect(full.requiredDecisions).toEqual([root]);
 
+    const views = { before: before.snapshot, current: current.snapshot };
+    const discussion = { profile: "design-discussion" as const, target: scope.file, scope, includeChunks: [test], prdChanges: [] };
+    const generation = { profile: "generation" as const, target: scope.file, owner: test, prdChanges: [] };
+    const expectedDiscussion = expectOk(resolveSources({ ...views, ...discussion }), "independently resolve the qualified aliases");
+    const expectedGeneration = expectOk(resolveSources({ ...views, ...generation }), "independently resolve the module TEST");
+    const resolver = expectOk(createSourceResolver(views), "reuse both fixed views for alias selection");
+    const firstDiscussion = expectOk(resolver.resolve(discussion), "resolve the qualified aliases through the shared resolver");
+    expect(firstDiscussion).toEqual(expectedDiscussion);
+    expect(expectOk(resolver.resolve(generation), "resolve the module TEST after discussion")).toEqual(expectedGeneration);
+    expect(expectOk(resolver.resolve(discussion), "repeat discussion after module generation")).toEqual(expectedDiscussion);
+
     for (const [view, fixture] of [["before", before], ["current", current]] as const) {
       const { snapshot, aliasOwners, alpha, reportType, detailType, reportFile, shadowInternal } = fixture;
       const [actualOwner, sameNameOwner] = aliasOwners;
@@ -3830,6 +3841,11 @@ describe("unit_source_resolver | direct TEST owner sources", () => {
       const items = full.items.filter((item) => item.view === view);
       expect(items).toContainEqual(expect.objectContaining({ projection: "public-interface",
         source: snapshot.chunks.find(({ id }) => id === SIGNATURE_METHODS)!.source, content: alpha }));
+      const sharedItems = firstDiscussion.items.filter((item) => item.view === view);
+      expect(sharedItems.filter(({ source, text }) => source.chunk === SIGNATURE_METHODS && text === alpha))
+        .toEqual([expect.objectContaining({ projection: "public-interface",
+          source: snapshot.chunks.find(({ id }) => id === SIGNATURE_METHODS)!.source })]);
+      expect(sharedItems.some(({ source }) => [actualOwner!.file, sameNameOwner!.file].includes(source.file))).toBe(false);
       for (const [id, content] of [[SIGNATURE_REPORT_TYPE, reportType], [SIGNATURE_DETAIL_TYPE, detailType]] as const) {
         expect(items.filter(({ source }) => source.chunk === id)).toEqual([expect.objectContaining({
           source: snapshot.chunks.find((chunk) => chunk.id === id)!.source,
@@ -4819,6 +4835,50 @@ describe("unit_source_resolver | direct TEST owner sources", () => {
     const request = { profile: "generation" as const, target: CONSUMER_TDD_FILE, owner: CONSUMER_TDD, prdChanges: fixture.prdChanges };
     const selectionInput = { mode: "generation-selection" as const, view, target: request.target,
       owner: request.owner, prdChanges: prdIdentities };
+
+    const views = { current: fixture.current, before: fixture.before };
+    const requests = [
+      request,
+      { ...request, owner: DIRECT_UNIT_TEST },
+      { ...request, owner: DIRECT_MODULE_TEST },
+      { ...request, target: fixture.leaf.document.file, owner: DIRECT_MODULE_TEST },
+    ];
+    const independent = requests.map((selection) => resolveSources({ ...views, ...selection }));
+    const fullResolver = expectOk(createSourceResolver(views), "bind the fixed direct graph views");
+    const shared = requests.map((selection) => fullResolver.resolve(selection));
+    expect(shared).toEqual(independent);
+
+    const ordinary = expectOk(shared[0]!, "resolve the ordinary owner through shared views");
+    const unitTest = expectOk(shared[1]!, "resolve the unit TEST in the same TDD");
+    for (const bundle of [ordinary, unitTest]) {
+      expectFullSelectedTdd(bundle, fixture.current, CONSUMER_TDD_FILE);
+      expectPrdChunkSources(bundle, fixture.before, "before", [DIRECT_REQUIREMENT]);
+      expectPrdChunkSources(bundle, fixture.current, "current", [DIRECT_REQUIREMENT, DIRECT_ADDED]);
+    }
+    expect(unitTest.items.find(({ source, view }) => view === "current" && source.file === CONSUMER_TDD_FILE)?.roles).toContain("test");
+    expect(ordinary.items.find(({ source, view }) => view === "current" && source.file === CONSUMER_TDD_FILE)?.roles).not.toContain("test");
+    const rejected = expectFailure(shared[2]!, "reject the module TEST owner on the ordinary TDD file");
+    expect(rejected.code).toBe("USAGE_ERROR");
+    expect(rejected.details?.issues[0]).toMatchObject({ file: CONSUMER_TDD_FILE, chunk: DIRECT_MODULE_TEST, field: "input.owner" });
+    const moduleTest = expectOk(shared[3]!, "resolve the same owner on its correct module file");
+    expect(moduleTest.items.some(({ source }) => source.file === CONSUMER_TDD_FILE)).toBe(false);
+
+    ordinary.items[0]!.source.sha256 = ZERO_SHA256;
+    ordinary.items.reverse();
+    ordinary.edges.length = 0;
+    rejected.details!.issues[0]!.message = "caller-edited issue";
+    expect(requests.map((selection) => fullResolver.resolve(selection))).toEqual(independent);
+
+    const changed = directContextFixture("Changed body with its own valid revision.\n");
+    for (const viewName of ["current", "before"] as const) {
+      expect(changed[viewName].revision).not.toBe(views[viewName].revision);
+      const staleView = { ...changed[viewName], revision: views[viewName].revision };
+      const invalidViews = { ...views, [viewName]: staleView };
+      const rejectedView = expectFailure(resolveSources({ ...invalidViews, ...request }), "reject independent source with a mismatched revision");
+      expect(rejectedView.code).toBe("SOURCE_INVALID");
+      expect(rejectedView.details?.issues[0]).toMatchObject({ field: "input." + viewName + ".revision" });
+      expect(createSourceResolver(invalidViews)).toEqual(rejectedView);
+    }
     const parser = vi.spyOn(chunkReaders, "parseSpecDocument");
     let selection: GenerationReadSelection;
     try {

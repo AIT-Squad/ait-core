@@ -73,7 +73,9 @@ describe("unit_vitest_config", () => {
       fs.mkdirSync(resolve(sampleProject, "tests"));
       fs.writeFileSync(resolve(sampleProject, sampleFile), `
         describe("ordinary sample suite", () => {
-          it("collects a sample case", () => {});
+          it("collects a sample case", () => {
+            expect(globalThis[Symbol.for("ait-vitest-worker-module-probe")]).toBe(true);
+          });
         });
         describe(${JSON.stringify(corpusGroup)}, () => {
           it(${JSON.stringify(sameName)}, () => {});
@@ -120,7 +122,27 @@ describe("unit_vitest_config", () => {
       const crossRootArgs = [...configArgs, "--root", sampleProject];
       const multiFileArgs = [sampleFile, corpusFile, ...crossRootArgs];
       expect(names(await listTests(multiFileArgs, sampleEnv))).toEqual(expected);
-      expect(names(await passedTests(multiFileArgs, sampleEnv))).toEqual(expected);
+      // Only ordinary workers are guarded. The Vitest CLI still loads the configured project normally.
+      const toolchainGuard = Buffer.from(String.raw`
+        export function load(url, context, nextLoad) {
+          if (/\/node_modules\/(?:vitest\/dist\/config\.[cm]?js|(?:vite|esbuild|rollup)\/)/.test(url)) {
+            throw new Error("Ordinary worker loaded config tooling: " + url);
+          }
+          return nextLoad(url, context);
+        }
+      `).toString("base64");
+      const workerProbe = Buffer.from(`
+        import { register } from "node:module";
+        if (process.env.TINYPOOL_WORKER_ID && !process.argv[1]?.endsWith("vitest.mjs")) {
+          register("data:text/javascript;base64,${toolchainGuard}");
+          globalThis[Symbol.for("ait-vitest-worker-module-probe")] = true;
+        }
+      `).toString("base64");
+      const guardedEnv = {
+        ...sampleEnv,
+        NODE_OPTIONS: [process.env.NODE_OPTIONS, `--import=data:text/javascript;base64,${workerProbe}`].filter(Boolean).join(" "),
+      };
+      expect(names(await passedTests([...multiFileArgs, "--pool=forks"], guardedEnv))).toEqual(expected);
 
       const ordinarySelection = [sampleFile, "-t", corpusGroup, ...crossRootArgs];
       expect(names(await listTests(ordinarySelection, withoutCorpusInput))).toEqual([sameNameCase]);

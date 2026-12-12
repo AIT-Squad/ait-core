@@ -18,11 +18,15 @@ import {
   readContractOccurrences,
   readNamedContractSections,
   type ChunkReader,
+  type ContractOccurrence,
+  type ContractMarkdownSection,
+  type NamedContractSection,
 } from "../doc-model/chunk-parser.js";
+import { normalizePath } from "../foundation/paths.js";
 import type { Scope } from "../new-model/codegen.js";
 import type * as Protocol from "../protocol/types.js";
 import { namedContractTypeAlias, resolveArtifact } from "../specgraph/model.js";
-import { artifactOwnerKind, directArtifactFacts } from "../specgraph/model-queries.js";
+import { artifactOwnerKind, directArtifactFacts, verifyContinuationOwnership } from "../specgraph/model-queries.js";
 import {
   queryConfirmedImpact,
   type ConfirmedImpactBatch,
@@ -220,10 +224,10 @@ function retainModelInputInterval(intervals: ModelInputInterval[], { start, end 
   intervals.splice(first, next - first, { start, end });
 }
 
-function modelInputLines(plan: ModelInputPlan, text: string): (ModelInputInterval & { text: string })[] {
+function modelInputLines(plan: ModelInputPlan, text: string, analysis: ContractAnalysis): (ModelInputInterval & { text: string })[] {
   const { content } = plan;
   const lines: (ModelInputInterval & { text: string })[] = [];
-  const contracts = readNamedContractSections(text);
+  const contracts = analysis.of(text).namedSections();
   if (!contracts.ok) throw new TypeError(contracts.error);
   const sections = contracts.data.map(({ startByte, endByte }) => ({ startByte, endByte,
     sha256: sha256(content.subarray(startByte, endByte)) }));
@@ -280,6 +284,7 @@ function modelInputShareNote(source: ModelInputPlan, start: number, length: numb
 
 /** Construct the model text and keep ordered, byte-exact provenance for each source. */
 export function buildModelInput<Role extends string>(input: readonly ModelInputSource<Role>[]): ModelInput<Role> {
+  const analysis = new ContractAnalysis();
   const plans = input.map((source, index): ModelInputPlan => {
     if (source.text !== null && hasUnpairedSurrogate(source.text)) {
       throw new TypeError("Model source " + source.id + " is not valid UTF-8 text.");
@@ -311,7 +316,7 @@ export function buildModelInput<Role extends string>(input: readonly ModelInputS
     }
     addMapValue(bySource[view], id, plan);
     addMapValue(completeText, text, { plan, start: 0, end: plan.content.length });
-    const read = readContractOccurrences(text, { includeSections: true });
+    const read = analysis.of(text).occurrences();
     if (!read.ok) throw new TypeError(read.error);
     const contractRanges = new Set<string>();
     const spans: ModelInputInterval[] = [];
@@ -357,7 +362,7 @@ export function buildModelInput<Role extends string>(input: readonly ModelInputS
   }
   const lineCache = new Map<ModelInputPlan, ReturnType<typeof modelInputLines>>();
   const linesOf = (plan: ModelInputPlan): ReturnType<typeof modelInputLines> => {
-    const lines = lineCache.get(plan) ?? modelInputLines(plan, input[plan.index]!.text!);
+    const lines = lineCache.get(plan) ?? modelInputLines(plan, input[plan.index]!.text!, analysis);
     lineCache.set(plan, lines);
     return lines;
   };
@@ -531,6 +536,7 @@ type MutableItem = Omit<Item, "origins" | "roles"> & {
 
 interface SnapshotIndex {
   originalModuleEvidence?: true;
+  artifactContinuation?: Protocol.Result<null>;
   correction?: {
     binding: Specs.ArtifactBinding;
     batch: Specs.ChangeBatch;
@@ -540,6 +546,7 @@ interface SnapshotIndex {
     files: ReadonlyMap<Protocol.SpecFile, Protocol.Sha256>;
     ranges: ReadonlyMap<Protocol.ChunkId, Specs.ChunkRange>;
     sections: ReadonlyMap<Protocol.ChunkId, string>;
+    history?: Specs.ChangeHistory | null;
     migrationPrd?: MigrationPrdMaterial;
     material?: string;
   };
@@ -559,6 +566,7 @@ interface SnapshotIndex {
   parsedDocuments: Map<Protocol.SpecFile, Protocol.Result<Specs.ParsedSpecDocument>>;
   interfaces: Map<Protocol.ChunkId, Protocol.Result<Specs.InterfaceText>>;
   chunkReader?: Protocol.Result<ChunkReader>;
+  signatureFacts?: { usesByConsumer: Map<Protocol.ChunkId, DependencyUse[]>; exportsByBoundary: Map<Protocol.ChunkId, InterfaceExport[]> };
 }
 
 interface SourceViews {
@@ -1479,7 +1487,8 @@ function indexedSourceView(view: SourceView, input: IndexedView,
     sections: [...sectionOrigins].sort(([left], [right]) => compareText(left, right)),
     ...(migrationOrigins.size === 0 ? {} : { migrationPrdSections: [...migrationOrigins].sort(([left], [right]) => compareText(left, right)) }),
   });
-  return success({ ...index.data, indexed: { files, ranges, sections: text, migrationPrd, ...(material === undefined ? {} : { material }) } });
+  return success({ ...index.data, indexed: { files, ranges, sections: text, migrationPrd, history: captured.history,
+    ...(material === undefined ? {} : { material }) } });
 }
 
 function indexEdges(
@@ -1853,7 +1862,7 @@ class SourceCollector {
   constructor(readonly selection?: { files: Set<Protocol.SpecFile>; chunks: Map<Protocol.ChunkId, Protocol.SpecFile> },
     private readonly selectionView: SourceView = "current", readonly signatureClosure = selection === undefined,
     readonly historicalContractLayout = false, readonly scopedContracts = !historicalContractLayout,
-    readonly originalScopedContracts = false) {}
+    readonly originalScopedContracts = false, readonly analysis = new ContractAnalysis()) {}
 
   selectChunk(index: SnapshotIndex, id: Protocol.ChunkId): Protocol.Result<null> {
     const chunk = index.chunks.get(id);
@@ -1989,7 +1998,7 @@ class SourceCollector {
     }
     const projected = fullChunk(index, id);
     if (!projected.ok) return projected;
-    const narrowed = ancestorScope === undefined ? success(undefined) : scopedAncestor(index, projected.data, ancestorScope);
+    const narrowed = ancestorScope === undefined ? success(undefined) : scopedAncestor(index, projected.data, ancestorScope, this.analysis);
     if (!narrowed.ok) return narrowed;
     this.add(index.view, projected.data.source, "content", [], narrowed.data?.text ?? projected.data.content, origins, roles, narrowed.data?.ranges);
     return success(null);
@@ -2245,7 +2254,9 @@ const CONTRACT_TYPE_ROWS = /^(?:完整声明|完整类型声明|接口声明|类
 const CONTRACT_ARGUMENT_ROWS = /^(?:输入|参数|调用条件|(?:input|parameters?|arguments?)\b)/iu;
 const CONTRACT_RESULT_ROWS = /(?:返回|结果|成功|失败|行为|副作用|\b(?:returns?|results?|outputs?|success|errors?|behavio[u]?r)\b)/iu;
 
-function* contractProseLines(text: string, mode: "declarations" | "prose" | "historical" = "prose"): Iterable<string> {
+type ContractProseMode = "declarations" | "prose" | "historical";
+
+function* contractProseLines(text: string, mode: ContractProseMode): Iterable<string> {
   const headings: { level: number; title: string }[] = [];
   let fence: { marker: string; width: number; declaration: boolean } | undefined;
   for (const line of text.split(/\r\n|\n|\r/)) {
@@ -2336,9 +2347,7 @@ function declarationLines(lines: readonly string[], symbol: string): string[] {
 }
 
 /** Select declaration text from the public clause, without including descriptions and example rows. */
-function namedClauseDeclarations(clause: string, symbol: string, historical = false): string[] {
-  const body = clause.replace(/^[^\r\n]*(?:\r\n|\n|\r|$)/, "");
-  const lines = [...contractProseLines(body, historical ? "historical" : "declarations")];
+function namedClauseDeclarations(body: string, lines: readonly string[], symbol: string, historical: boolean): string[] {
   if (historical && contractDeclaresSymbol(lines, symbol)) return [body];
   const declarations = historical ? [] : declarationLines(lines, symbol);
   const syntax = contractDeclarationSyntax(symbol);
@@ -2378,50 +2387,190 @@ function namedClauseDeclarations(clause: string, symbol: string, historical = fa
   return declarations;
 }
 
-function namedClauseDeclaresSymbol(clause: string, symbol: string, historical: boolean): boolean {
-  return namedClauseDeclarations(clause, symbol, historical).length > 0;
+function remembered<Key, Value>(entries: Map<Key, Value>, key: Key, read: () => Value): Value {
+  const cached = entries.get(key);
+  if (cached !== undefined) return cached;
+  const value = read();
+  entries.set(key, value);
+  return value;
+}
+
+/** Reuse text analysis while source identities, roles and selection stay request-local. */
+class ContractAnalysis {
+  private readonly texts = new Map<string, ContractText>();
+  private readonly references = new Map<readonly string[], string>();
+
+  of(text: string): ContractText {
+    return remembered(this.texts, text, () => new ContractText(text, this));
+  }
+
+  signature(declarations: readonly string[]): ContractText {
+    return this.of(remembered(this.references, declarations, () => signatureReferences(declarations)));
+  }
+}
+
+interface ContractSpans {
+  byName: Map<string, NamedContractSection[]>;
+  byPrimaryName: Map<string, NamedContractSection[]>;
+  declarations: Map<string, NamedContractSection[]>;
+}
+
+class ContractText {
+  private named?: Protocol.Result<NamedContractSection[]>;
+  private found?: Protocol.Result<(ContractOccurrence | ContractMarkdownSection)[]>;
+  private byShortName?: Map<string, string[]>;
+  private bytes?: Buffer;
+  private readonly matches = new Map<string, boolean>();
+  private readonly proseLines = new Map<ContractProseMode, readonly string[]>();
+  private readonly declarations = new Map<string, readonly string[]>();
+  private readonly modernClauses = new Map<string, readonly string[]>();
+  private readonly historicalClauses = new Map<string, readonly string[]>();
+  private readonly clauseMatches = new Map<string, NamedContractSection[]>();
+  private scopeSpans?: Protocol.Result<ContractSpans>;
+  private readonly declaredMatches = new Map<string, boolean>();
+  private readonly historicalMatches = new Map<string, boolean>();
+  private rowReferences?: readonly string[];
+  private aliases?: readonly string[];
+
+  constructor(readonly text: string, private readonly analysis: ContractAnalysis) {}
+
+  namedSections(): Protocol.Result<NamedContractSection[]> {
+    return this.named ??= readNamedContractSections(this.text);
+  }
+
+  occurrences(): Protocol.Result<(ContractOccurrence | ContractMarkdownSection)[]> {
+    return this.found ??= readContractOccurrences(this.text, { includeSections: true });
+  }
+
+  namedMatches(symbol: string): Protocol.Result<NamedContractSection[]> {
+    const sections = this.namedSections();
+    return sections.ok ? success(remembered(this.clauseMatches, symbol,
+      () => sections.data.filter((section) => contractTitleMatches(section.symbol, symbol)))) : sections;
+  }
+
+  occurrenceRanges(symbol: string): Protocol.Result<NamedContractSection[]> {
+    const spans = this.scopedSpans();
+    return spans.ok ? success(spans.data.declarations.get(symbol) ?? []) : spans;
+  }
+
+  scopedSpans(): Protocol.Result<ContractSpans> {
+    if (this.scopeSpans !== undefined) return this.scopeSpans;
+    const sections = this.namedSections();
+    if (!sections.ok) return this.scopeSpans = sections;
+    const parsed = this.occurrences();
+    if (!parsed.ok) return this.scopeSpans = parsed;
+    const byName = new Map<string, NamedContractSection[]>();
+    const byPrimaryName = new Map<string, NamedContractSection[]>();
+    const declarations = new Map<string, NamedContractSection[]>();
+    for (const entry of sections.data) {
+      const name = contractIdentity(entry.symbol);
+      addMapValue(byName, name, entry);
+      addMapValue(byPrimaryName, name, entry);
+    }
+    for (const entry of parsed.data) {
+      if (entry.kind === "section") continue;
+      const name = contractIdentity(entry.symbol);
+      addMapValue(byPrimaryName, name, entry);
+      for (const key of new Set([name, ...entry.aliases.map(contractIdentity)])) {
+        addMapValue(byName, key, entry);
+        addMapValue(declarations, key, entry);
+      }
+    }
+    return this.scopeSpans = success({ byName, byPrimaryName, declarations });
+  }
+
+  buffer(): Buffer {
+    return this.bytes ??= Buffer.from(this.text, "utf8");
+  }
+
+  contains(symbol: string): boolean {
+    return remembered(this.matches, symbol, () => contractSymbolPresent(this.text, symbol));
+  }
+
+  qualified(shortName: string): readonly string[] {
+    if (this.byShortName === undefined) {
+      this.byShortName = new Map();
+      for (const [name] of this.text.matchAll(/[$_\p{ID_Start}][$_\p{ID_Continue}]*(?:\.[$_\p{ID_Start}][$_\p{ID_Continue}]*)+/gu)) {
+        addMapValue(this.byShortName, name.slice(name.lastIndexOf(".") + 1), name);
+      }
+    }
+    return this.byShortName.get(shortName) ?? [];
+  }
+
+  prose(mode: ContractProseMode): readonly string[] {
+    return remembered(this.proseLines, mode, () => [...contractProseLines(this.text, mode)]);
+  }
+
+  declares(symbol: string, historical: boolean): boolean {
+    const matches = historical ? this.historicalMatches : this.declaredMatches;
+    return remembered(matches, symbol, () => contractDeclaresSymbol(this.prose(historical ? "historical" : "prose"), symbol));
+  }
+
+  declarationLines(symbol: string): readonly string[] {
+    return remembered(this.declarations, symbol, () => declarationLines(this.prose("declarations"), symbol));
+  }
+
+  namedDeclarations(symbol: string, historical: boolean): readonly string[] {
+    const clauses = historical ? this.historicalClauses : this.modernClauses;
+    return remembered(clauses, symbol, () => {
+      const body = this.analysis.of(this.text.replace(/^[^\r\n]*(?:\r\n|\n|\r|$)/, ""));
+      return namedClauseDeclarations(body.text, body.prose(historical ? "historical" : "declarations"), symbol, historical);
+    });
+  }
+
+  tableRowReferences(): readonly string[] {
+    return this.rowReferences ??= this.text.split(/\r\n|\n|\r/u).flatMap((line) => {
+      const row = contractTableCells(line);
+      return row === undefined ? [] : row.slice(1).flatMap((cell) => [...cell.matchAll(/`([^`]+)`/gu)].map((match) => match[1]!));
+    });
+  }
+
+  moduleAliases(): readonly string[] {
+    return this.aliases ??= this.prose("prose").map(contractTableCells).flatMap((row) => {
+      if (row === undefined || !/^(?:入口取得与运行环境|入口|类型(?:说明)?|source|module)$/iu.test(contractTableLabel(row[0]!))) return [];
+      return [...row[1]!.matchAll(/`src\/([\w/\-]+)\.(?:tsx?|jsx?)`/gu)].map(([, path]) => path!.replace(/[/-]/g, "_"));
+    });
+  }
 }
 
 function compatibleBoundaryDeclaration(projected: Exclude<Specs.InterfaceText, { state: "missing" }> | undefined,
-  record: InterfaceExport, hash: Protocol.Sha256 | undefined, historical: boolean): boolean {
-  const declaration = testedBoundaryDeclaresSymbol(projected, record, hash, historical);
+  record: InterfaceExport, hash: Protocol.Sha256 | undefined, historical: boolean, analysis: ContractAnalysis): boolean {
+  const declaration = testedBoundaryDeclaresSymbol(projected, record, hash, historical, analysis);
   return declaration.ok && declaration.data;
 }
 
 function testedBoundaryDeclaresSymbol(projected: Exclude<Specs.InterfaceText, { state: "missing" }> | undefined,
-  record: InterfaceExport, hash: Protocol.Sha256 | undefined, historical: boolean): Protocol.Result<boolean> {
+  record: InterfaceExport, hash: Protocol.Sha256 | undefined, historical: boolean, analysis: ContractAnalysis): Protocol.Result<boolean> {
   if (projected?.state !== "present" || (historical && record.contractSha256 !== hash)) return success(false);
-  const clause = namedContractSelection(projected, record.symbol);
+  const clause = namedContractSelection(analysis, projected, record.symbol);
   if (!clause.ok) return clause;
   if (record.contractSha256 !== hash && (clause.data === undefined || record.contractSha256 !== sha256(clause.data.text))) {
     return success(false);
   }
   return success(clause.data === undefined
-    ? contractDeclaresSymbol(contractProseLines(projected.content, historical ? "historical" : "prose"), record.symbol)
-    : namedClauseDeclaresSymbol(clause.data.text, record.symbol, historical));
+    ? analysis.of(projected.content).declares(record.symbol, historical)
+    : analysis.of(clause.data.text).namedDeclarations(record.symbol, historical).length > 0);
 }
 
-function namedContractSelection(projected: PresentInterface, symbol: string, allowOccurrences = false):
+function namedContractSelection(analysis: ContractAnalysis, projected: PresentInterface, symbol: string, allowOccurrences = false):
   Protocol.Result<OriginalSelection | undefined> {
-  const sections = readNamedContractSections(projected.content);
+  const text = analysis.of(projected.content);
+  const sections = text.namedMatches(symbol);
   if (!sections.ok) return sections;
-  const matches = sections.data.filter((section) => contractTitleMatches(section.symbol, symbol));
+  const matches = sections.data;
   if (matches.length > 1) {
     return failure("SOURCE_INVALID", `Public contract ${symbol} has more than one clause in its owning chunk.`, {
       chunk: projected.source.chunk, file: projected.source.file, field: "interfaceExports.symbol",
     });
   }
   const match = matches[0];
-  const bytes = Buffer.from(projected.content, "utf8");
-  if (match !== undefined) return readSourceRanges(bytes, [[match.startByte, match.endByte]], projected.source);
+  if (match !== undefined) return readSourceRanges(text.buffer(), [[match.startByte, match.endByte]], projected.source);
   if (!allowOccurrences) return success(undefined);
-  const parsed = readContractOccurrences(projected.content);
-  if (!parsed.ok) return parsed;
-  const registered = contractIdentity(symbol);
-  const occurrences = parsed.data.filter((occurrence) => [occurrence.symbol, ...occurrence.aliases]
-    .some((name) => contractIdentity(name) === registered));
+  const occurrences = text.occurrenceRanges(contractIdentity(symbol));
+  if (!occurrences.ok) return occurrences;
   const ranges: ModelInputInterval[] = [];
-  for (const occurrence of occurrences) retainModelInputInterval(ranges, { start: occurrence.startByte, end: occurrence.endByte });
+  for (const occurrence of occurrences.data) retainModelInputInterval(ranges, { start: occurrence.startByte, end: occurrence.endByte });
+  const bytes = text.buffer();
   return ranges.length === 0 ? success(undefined) : readSourceRanges(bytes, ranges.map(({ start, end }) => [start, end]), projected.source);
 }
 
@@ -2437,13 +2586,11 @@ function contractIdentity(symbol: string): string {
 }
 
 /** Keep common prose and complete selected contracts, with all original line endings. */
-function scopedContractRanges(content: string, registered: ReadonlySet<string>,
+function scopedContractRanges(content: ContractText, registered: ReadonlySet<string>,
   selected: ReadonlySet<string>): Protocol.Result<OriginalRange[] | undefined> {
-  const sections = readNamedContractSections(content);
-  if (!sections.ok) return sections;
-  const declarations = readContractOccurrences(content);
-  if (!declarations.ok) return declarations;
-  const occurrences = [...sections.data.map((section) => ({ ...section, aliases: [] as string[] })), ...declarations.data];
+  const parsed = content.scopedSpans();
+  if (!parsed.ok) return parsed;
+  const { byName, byPrimaryName } = parsed.data;
   const shortNames = new Map<string, number>();
   for (const symbol of registered) {
     const short = contractIdentity(symbol).split(".").at(-1)!;
@@ -2451,11 +2598,11 @@ function scopedContractRanges(content: string, registered: ReadonlySet<string>,
   }
   const named = [...registered].map((symbol) => {
     const identity = contractIdentity(symbol);
-    const matching = occurrences.filter((occurrence) => [occurrence.symbol, ...occurrence.aliases].some((name) => contractIdentity(name) === identity));
+    const matching = byName.get(identity) ?? [];
     // Bare declarations often use the implementation name from the qualified contract.
     const short = identity.split(".").at(-1)!;
     const unambiguous = shortNames.get(short) === 1;
-    const spans = matching.length !== 0 || !unambiguous ? matching : occurrences.filter((occurrence) => contractIdentity(occurrence.symbol) === short);
+    const spans = matching.length !== 0 || !unambiguous ? matching : byPrimaryName.get(short) ?? [];
     return { symbol, spans };
   });
   const included = named.filter(({ symbol }) => selected.has(symbol)).flatMap(({ spans }) => spans);
@@ -2469,7 +2616,7 @@ function scopedContractRanges(content: string, registered: ReadonlySet<string>,
     if (cursor < startByte) ranges.push([cursor, startByte]);
     cursor = Math.max(cursor, endByte);
   }
-  const end = Buffer.byteLength(content, "utf8");
+  const end = content.buffer().length;
   if (cursor < end) ranges.push([cursor, end]);
   return success(ranges);
 }
@@ -2504,7 +2651,7 @@ function implementingContractResponsibility(index: SnapshotIndex, record: Interf
 }
 
 function scopedAncestor(index: SnapshotIndex, chunk: Specs.ChunkText,
-  closure: Closure): Protocol.Result<OriginalSelection | undefined> {
+  closure: Closure, analysis: ContractAnalysis): Protocol.Result<OriginalSelection | undefined> {
   const boundary = chunk.source.chunk;
   const records = index.snapshot.interfaceExports.filter((entry) => entry.boundary === boundary);
   // A contract assigned to an actual descendant or used by a separate consumer can
@@ -2526,14 +2673,15 @@ function scopedAncestor(index: SnapshotIndex, chunk: Specs.ChunkText,
       file: chunk.source.file, chunk: boundary, field: index.view + ".interfaceExports.symbol",
     });
   }
-  const ranges = scopedContractRanges(section.data.content, registered, selected);
+  const ranges = scopedContractRanges(analysis.of(section.data.content), registered, selected);
   if (!ranges.ok) return ranges;
   if (ranges.data === undefined) return success(undefined);
-  const headings = readContractOccurrences(chunk.content, { includeSections: true });
+  const text = analysis.of(chunk.content);
+  const headings = text.occurrences();
   if (!headings.ok) return headings;
   const heading = headings.data.find((entry) => entry.kind === "section" && entry.title === "对外接口" && entry.level === 3);
   if (heading === undefined) return success(undefined);
-  const bytes = Buffer.from(chunk.content, "utf8");
+  const bytes = text.buffer();
   const headingLine = /^[^\r\n]*(?:\r\n|\r|\n)/u.exec(bytes.toString("utf8", heading.startByte, heading.endByte));
   if (headingLine === null) return success(undefined);
   const start = heading.startByte + Buffer.byteLength(headingLine[0], "utf8");
@@ -2575,30 +2723,28 @@ function signatureReferences(declarations: readonly string[]): string {
 
 function contractReferenceText(input: ContractRequest, projection: PresentInterface, symbol: string,
   clause: string | undefined): readonly string[] {
-  if (clause === undefined) return declarationLines([...contractProseLines(projection.content, "declarations")], symbol);
+  const { analysis } = input.collector;
+  if (clause === undefined) return analysis.of(projection.content).declarationLines(symbol);
+  const text = analysis.of(clause);
   if (!input.scopeSymbols || !clause.trimStart().startsWith("|")) {
-    const named = namedClauseDeclarations(clause, symbol);
+    const named = text.namedDeclarations(symbol, false);
     if (!input.scopeSymbols || input.collector.originalScopedContracts || named.length > 0) return named;
-    return declarationLines([...contractProseLines(clause, "declarations")], symbol);
+    return text.declarationLines(symbol);
   }
   // readContractOccurrences already matched the complete declaration row and its explicit alias.
-  return clause.split(/\r\n|\n|\r/u).flatMap((line) => {
-    const row = contractTableCells(line);
-    return row === undefined ? [] : row.slice(1).flatMap((cell) => [...cell.matchAll(/`([^`]+)`/gu)].map((match) => match[1]!));
-  });
+  return text.tableRowReferences();
 }
 
 function scopedContractReferences(index: SnapshotIndex, collector: SourceCollector, exports: readonly InterfaceExport[], provider: Protocol.ChunkId,
-  symbol: string, references: string): boolean {
+  symbol: string, references: ContractText): boolean {
   const name = symbol.split("<", 1)[0]!;
   const short = name.split(".").at(-1)!;
-  const named = contractSymbolPresent(references, name) || contractSymbolPresent(references, short);
+  const named = references.contains(name) || references.contains(short);
   const original = collector.originalScopedContracts;
   if (named && (original || collector.aliasFiles === undefined)) return true;
   const isModuleAlias = (name: string): boolean => name.split(".", 1)[0]!.includes("_");
-  const qualified = [...references.matchAll(/[$_\p{ID_Start}][$_\p{ID_Continue}]*(?:\.[$_\p{ID_Start}][$_\p{ID_Continue}]*)+/gu)]
-    .map(([name]) => name)
-    .filter((name) => name.endsWith(`.${short}`) && (!original || isModuleAlias(name)));
+  const names = references.qualified(short);
+  const qualified = original ? names.filter(isModuleAlias) : names;
   if (qualified.length === 0) return named;
   const record = exports.find((entry) => entry.symbol === symbol);
   const owner = record?.definition ?? provider;
@@ -2628,15 +2774,11 @@ function scopedContractReferences(index: SnapshotIndex, collector: SourceCollect
   // Read only its actual owner, and accept the name only if the declaration binds it.
   const projection = captureContractInterface(index, collector, owner);
   if (!projection.ok || projection.data?.state !== "present") return false;
-  const clause = namedContractSelection(projection.data, symbol);
+  const clause = namedContractSelection(collector.analysis, projection.data, symbol);
   if (!clause.ok || clause.data === undefined) return false;
   // The formal clauses state the actual package-internal module behind a public identity.
   // Compare its qualified spelling so unrelated namespaces sharing a short name cannot bind.
-  const aliases = [...contractProseLines(clause.data.text)].map(contractTableCells).flatMap((row) => {
-    if (row === undefined || !/^(?:入口取得与运行环境|入口|类型(?:说明)?|source|module)$/iu.test(contractTableLabel(row[0]!))) return [];
-    return [...row[1]!.matchAll(/`src\/([\w/\-]+)\.(?:tsx?|jsx?)`/gu)].map(([, path]) => path!.replace(/[/-]/g, "_"));
-  });
-  return aliases.some(matches);
+  return collector.analysis.of(clause.data.text).moduleAliases().some(matches);
 }
 /** Find the nearest ancestor publishing the definition owned directly by a recorded provider. */
 function directProviderPublications(index: SnapshotIndex, byBoundary: ReadonlyMap<Protocol.ChunkId, readonly InterfaceExport[]>,
@@ -2661,20 +2803,26 @@ function directProviderPublications(index: SnapshotIndex, byBoundary: ReadonlyMa
   return [];
 }
 /** Follow registered bindings only after the consuming declaration was read. */
+function signatureFacts(index: SnapshotIndex): NonNullable<SnapshotIndex["signatureFacts"]> {
+  if (index.signatureFacts !== undefined) return index.signatureFacts;
+  const usesByConsumer = new Map<Protocol.ChunkId, DependencyUse[]>();
+  for (const use of index.snapshot.dependencyUses) addMapValue(usesByConsumer, use.consumer, use);
+  const exportsByBoundary = new Map<Protocol.ChunkId, InterfaceExport[]>();
+  for (const record of index.snapshot.interfaceExports) addMapValue(exportsByBoundary, record.boundary, record);
+  return index.signatureFacts = { usesByConsumer, exportsByBoundary };
+}
+
 function collectSignatureTypes(input: ContractRequest, declarations: readonly ContractDeclaration[]): Protocol.Result<null> {
   const { index, collector, state, origins } = input;
   if (declarations.length === 0) return success(null);
   const original = collector.originalScopedContracts;
   const nodes = index.navigation?.nodes ?? index.chunks;
-  const usesByConsumer = new Map<Protocol.ChunkId, DependencyUse[]>();
-  for (const use of index.snapshot.dependencyUses) addMapValue(usesByConsumer, use.consumer, use);
-  const exportsByBoundary = new Map<Protocol.ChunkId, InterfaceExport[]>();
-  for (const record of index.snapshot.interfaceExports) addMapValue(exportsByBoundary, record.boundary, record);
+  const { usesByConsumer, exportsByBoundary } = signatureFacts(index);
   const queue = [...declarations];
   const visited = new Set<string>();
   for (let i = 0; i < queue.length; i += 1) {
     const { owner, text, publication } = queue[i]!;
-    const references = signatureReferences(text);
+    const references = collector.analysis.signature(text);
     const bindings = new Map<string, { boundary: Protocol.ChunkId; symbol: string; use?: DependencyUse }>();
     for (const use of usesByConsumer.get(owner) ?? []) {
       const exports = exportsByBoundary.get(use.boundaryProvider) ?? [];
@@ -2762,7 +2910,7 @@ function collectSignatureTypes(input: ContractRequest, declarations: readonly Co
           file: definition.file, chunk: definition.id, field: `${index.view}.interfaceExports.definition`,
         });
       }
-      const clause = namedContractSelection(projected.data, symbol, input.scopeSymbols === true);
+      const clause = namedContractSelection(collector.analysis, projected.data, symbol, input.scopeSymbols === true);
       if (!clause.ok) return clause;
       const declared = contractReferenceText(input, projected.data, symbol, clause.data?.text);
       if (declared.length === 0 || ((directProvider || input.projectPublic) && clause.data === undefined)) {
@@ -2840,12 +2988,12 @@ function interfaceWithTypes(input: ContractRequest): Protocol.Result<boolean> {
     const atBoundary = definition.id === boundary;
     const onTestedModule = input.publicModule !== undefined && isInternalModuleDefinition(index, definition.id, input.publicModule);
     const testedBoundary = !input.projectPublic && onTestedModule
-      ? testedBoundaryDeclaresSymbol(projected, record, contractHash, historical) : success(false);
+      ? testedBoundaryDeclaresSymbol(projected, record, contractHash, historical, collector.analysis) : success(false);
     if (!testedBoundary.ok) return testedBoundary;
     const boundaryIsDefinition = atBoundary || testedBoundary.data;
     const includeBoundaryClause = boundaryIsDefinition || (!historical && (input.scopeSymbols || (!input.projectPublic && input.publicModule !== undefined)));
     const boundaryClause = projected?.state === "present" && includeBoundaryClause
-      ? namedContractSelection(projected, record.symbol, input.scopeSymbols === true) : success(undefined);
+      ? namedContractSelection(collector.analysis, projected, record.symbol, input.scopeSymbols === true) : success(undefined);
     if (!boundaryClause.ok) return boundaryClause;
     if (boundaryClause.data !== undefined) boundaryClauses.set(canonical(boundaryClause.data.ranges), boundaryClause.data);
     if (projected?.state === "present") {
@@ -2859,7 +3007,7 @@ function interfaceWithTypes(input: ContractRequest): Protocol.Result<boolean> {
       }
     }
     if (input.projectPublic || boundaryIsDefinition) {
-      if (projected?.state === "present" && !contractSymbolPresent(projected.content, record.symbol)) {
+      if (projected?.state === "present" && !collector.analysis.of(projected.content).contains(record.symbol)) {
         return failure("SOURCE_INVALID", `Exported symbol ${record.symbol} is absent from ${boundary}'s public contract.`, {
           chunk: boundary, file: projected.source.file,
         });
@@ -2891,19 +3039,19 @@ function interfaceWithTypes(input: ContractRequest): Protocol.Result<boolean> {
     if (!source.ok) return source;
     if (source.data === undefined) continue;
     if (source.data.state !== "present") {
-      if (source.data.state === "missing" && input.publicModule === undefined && compatibleBoundaryDeclaration(projected, record, contractHash, historical)) continue;
+      if (source.data.state === "missing" && input.publicModule === undefined && compatibleBoundaryDeclaration(projected, record, contractHash, historical, collector.analysis)) continue;
       return failure("INTERFACE_MISSING", `Exported symbol ${record.symbol} has no public definition.`, {
         file: definition.file, chunk: definition.id,
       });
     }
-    const clause = namedContractSelection(source.data, record.symbol, input.scopeSymbols === true);
+    const clause = namedContractSelection(collector.analysis, source.data, record.symbol, input.scopeSymbols === true);
     if (!clause.ok) return clause;
     const requiresDeclaration = input.projectPublic || onTestedModule;
     const hasDeclaration = clause.data === undefined
-      ? !requiresDeclaration && contractSymbolPresent(source.data.content, record.symbol)
-      : !requiresDeclaration || namedClauseDeclaresSymbol(clause.data.text, record.symbol, historical);
+      ? !requiresDeclaration && collector.analysis.of(source.data.content).contains(record.symbol)
+      : !requiresDeclaration || collector.analysis.of(clause.data.text).namedDeclarations(record.symbol, historical).length > 0;
     if (!hasDeclaration) {
-      if (input.publicModule === undefined && compatibleBoundaryDeclaration(projected, record, contractHash, historical)) continue;
+      if (input.publicModule === undefined && compatibleBoundaryDeclaration(projected, record, contractHash, historical, collector.analysis)) continue;
       return failure("SOURCE_INVALID", `Exported symbol ${record.symbol} is absent from its owning chunk's public interface.`, {
         file: definition.file, chunk: definition.id,
       });
@@ -2924,7 +3072,7 @@ function interfaceWithTypes(input: ContractRequest): Protocol.Result<boolean> {
   }
   if (projected?.state === "present" && symbols !== undefined) {
     for (const symbol of symbols) {
-      if (exposed.has(symbol) || contractSymbolPresent(projected.content, symbol)) continue;
+      if (exposed.has(symbol) || collector.analysis.of(projected.content).contains(symbol)) continue;
       return failure("DEPENDENCY_INVALID", `Dependency symbol ${symbol} is not exposed by ${boundary}.`, {
         chunk: boundary, file: projected.source.file, field: `${index.view}.dependencyUses.symbols`,
       });
@@ -2934,7 +3082,7 @@ function interfaceWithTypes(input: ContractRequest): Protocol.Result<boolean> {
     const boundaryRoles: SourceRole[] = boundaryDefinesType ? [...roles, "type"] : roles;
     if (!historical && projected.state === "present" && input.scopeSymbols && symbols !== undefined) {
       const registered = new Set(index.snapshot.interfaceExports.filter((record) => record.boundary === boundary).map(({ symbol }) => symbol));
-      const ranges = scopedContractRanges(projected.content, registered, symbols);
+      const ranges = scopedContractRanges(collector.analysis.of(projected.content), registered, symbols);
       if (!ranges.ok) return ranges;
       if (ranges.data === undefined) collector.addInterface(index, projected, origins, boundaryRoles);
       else {
@@ -3420,6 +3568,40 @@ function indexedArtifactBinding(index: SnapshotIndex, owner: Specs.Chunk): Proto
   return success(binding);
 }
 
+/** The full view was checked at entry; retain the public graph query diagnostics. */
+function directSnapshotGenerationArtifact(index: SnapshotIndex, target: Protocol.SpecFile, ownerId?: Protocol.ChunkId):
+  Protocol.Result<{ owner: Specs.Chunk; binding: Specs.ArtifactBinding }> {
+  if (index.snapshot.continuation !== undefined) {
+    index.artifactContinuation ??= verifyContinuationOwnership(index.snapshot);
+    if (!index.artifactContinuation.ok) return index.artifactContinuation;
+  }
+  let owner: Specs.Chunk;
+  if (ownerId === undefined) {
+    const path = normalizePath({ scope: { root: index.snapshot.project.cwd }, path: target });
+    if (!/^tdd\/.+\.md$/.test(target) || !path.ok || path.data.relative !== target) {
+      return failure("USAGE_ERROR", "tdd must be a canonical TDD SpecFile.", { field: "input.tdd" });
+    }
+    const members = index.chunksByFile.get(target) ?? [];
+    const roots = members.filter((member) => artifactOwnerKind(member) === "tdd-root");
+    if (roots.length !== 1) {
+      return failure(members.length === 0 ? "SOURCE_MISSING" : "TARGET_NOT_UNIQUE", `Cannot find one TDD root for ${target}.`, { file: target });
+    }
+    owner = roots[0]!;
+  } else {
+    const selected = index.chunks.get(ownerId);
+    if (selected === undefined) {
+      return failure("SOURCE_MISSING", `Artifact owner ${ownerId} is not present in the active snapshot.`, { chunk: ownerId });
+    }
+    owner = selected;
+  }
+  const facts = directArtifactFacts(index.snapshot, owner);
+  if (!facts.ok) return facts;
+  if (owner.file !== target) {
+    return failure("USAGE_ERROR", "Generation owner does not belong to target.", { file: target, chunk: owner.id, field: "input.owner" });
+  }
+  return success({ owner, binding: facts.data.binding });
+}
+
 function generationOwner(index: SnapshotIndex, target: Protocol.SpecFile, owner?: Protocol.ChunkId): Protocol.Result<Specs.Chunk> {
   if (owner === undefined && specLayer(target) !== "tdd") {
     return failure("USAGE_ERROR", "An FSD generation target requires its TEST owner.", { file: target, field: "input.owner" });
@@ -3433,6 +3615,10 @@ function generationOwner(index: SnapshotIndex, target: Protocol.SpecFile, owner?
     if (selected.data.file !== target) return failure("SOURCE_INVALID", "Generation owner does not belong to target.", { file: target, chunk: selected.data.id });
     const binding = indexedArtifactBinding(index, selected.data);
     return binding.ok ? success(selected.data) : binding;
+  }
+  if (isDirectGraph(index.snapshot)) {
+    const selected = directSnapshotGenerationArtifact(index, target, owner);
+    return selected.ok ? success(selected.data.owner) : selected;
   }
   const resolved = resolveArtifact(owner === undefined
     ? { snapshot: index.snapshot, tdd: target }
@@ -4790,7 +4976,7 @@ export function verifySelectedGenerationSources(input: GenerationSelectionInput 
     return failure("USAGE_ERROR", "An old correction source requires a delete request and its own before selection.");
   }
   const before = input.correctionBefore !== undefined ? correctedTestBeforeIndex({ current: current.data,
-    history: input.selected.view.history, before: input.correctionBefore, target: input.target, owner: input.owner, selectionOnly: false })
+    history: current.data.indexed?.history ?? null, before: input.correctionBefore, target: input.target, owner: input.owner, selectionOnly: false })
     : input.beforeSelected !== undefined ? selectedGenerationIndex("before", input.beforeSelected)
     : input.artifactAction === "delete" ? retiringGenerationBefore(current.data, input.target, input.owner, false) : success(null);
   if (!before.ok) return before;
@@ -4922,6 +5108,14 @@ interface SnapshotSourceInput extends SourceResolverOptions {
   before?: Specs.Snapshot;
 }
 
+function captureCorrection(input: CorrectedTestBefore | undefined): Protocol.Result<CorrectedTestBefore | undefined> {
+  try {
+    return success(structuredClone(input));
+  } catch {
+    return failure("SOURCE_INVALID", "Selected correction sources must have ordinary transferable values.", { field: "input.correctionBefore" });
+  }
+}
+
 export function createSourceResolver(input: SnapshotSourceInput): Protocol.Result<SourceResolver>;
 export function createSourceResolver(input: SelectedSourceInput): Protocol.Result<SourceResolver>;
 export function createSourceResolver(input: SnapshotSourceInput | SelectedSourceInput): Protocol.Result<SourceResolver> {
@@ -4932,8 +5126,8 @@ export function createSourceResolver(input: SnapshotSourceInput | SelectedSource
   if (!record.ok) return record;
   const validated = validateSourceResolverOptions(record.data);
   if (!validated.ok) return validated;
-  const { selected, beforeSelected, correctionBefore, signatureClosure, scopedContracts } = input as SelectedSourceInput;
-  if (beforeSelected !== undefined && correctionBefore !== undefined) {
+  const { selected, beforeSelected, correctionBefore: suppliedCorrection, signatureClosure, scopedContracts } = input as SelectedSourceInput;
+  if (beforeSelected !== undefined && suppliedCorrection !== undefined) {
     return failure("USAGE_ERROR", "Select one original source for generation.");
   }
   const current = selectedGenerationIndex("current", selected);
@@ -4943,6 +5137,9 @@ export function createSourceResolver(input: SnapshotSourceInput | SelectedSource
   if (before.data !== null && !sameProject(current.data.snapshot, before.data.snapshot)) {
     return failure("SOURCE_INVALID", "Selected before and current sources belong to different projects.", { field: "input.beforeSelected.view.project" });
   }
+  const hasCorrection = suppliedCorrection !== undefined;
+  const correction = captureCorrection(suppliedCorrection);
+  const analysis = new ContractAnalysis();
   return success({ resolve(request: SourcesRequest) {
     const options = ownRecord(request, ["profile", "target", "owner", "prdChanges"], ["artifactAction"]);
     if (!options.ok) return options;
@@ -4950,16 +5147,18 @@ export function createSourceResolver(input: SnapshotSourceInput | SelectedSource
         typeof request.target !== "string" || !isCanonicalSpecFile(request.target) || !Array.isArray(request.prdChanges)) {
       return failure("USAGE_ERROR", "Selected source resolution requires generation and its exact owner.", { field: "input.owner" });
     }
-    if (correctionBefore !== undefined && request.artifactAction !== "delete") {
+    if (hasCorrection && request.artifactAction !== "delete") {
       return failure("USAGE_ERROR", "An old correction source requires a delete request.");
     }
+    if (!correction.ok) return structuredClone(correction);
+    const correctionBefore = correction.data;
     const original = correctionBefore !== undefined ? correctedTestBeforeIndex({ current: current.data,
-      history: selected.view.history, before: correctionBefore, target: request.target, owner: request.owner, selectionOnly: false })
+      history: current.data.indexed?.history ?? null, before: correctionBefore, target: request.target, owner: request.owner, selectionOnly: false })
       : request.artifactAction === "delete" && before.data === null
         ? retiringGenerationBefore(current.data, request.target, request.owner, false) : before;
     if (!original.ok) return original;
     const historical = signatureClosure === false || request.artifactAction === "delete";
-    const collector = new SourceCollector(undefined, "current", !historical, historical, !historical && scopedContracts !== false);
+    const collector = new SourceCollector(undefined, "current", !historical, historical, !historical && scopedContracts !== false, false, analysis);
     const resolved = resolveSourcesWithIndexes({ ...request, current: current.data.snapshot },
       { current: current.data, before: original.data, migration: null }, collector);
     return resolved.ok ? resolved : structuredClone(resolved);
@@ -4999,6 +5198,7 @@ function sourceResolverForViews(input: SnapshotSourceInput,
     : buildIndex("before", views.data.before);
   if (!before.ok) return before;
   const indexes: SourceIndexes = { current: current.data, migration: migration.data, before: before.data };
+  const analysis = new ContractAnalysis();
   return success({
     resolve(request: SourcesRequest) {
       const options = ownRecord(request, ["profile", "target"], ["scope", "artifactAction", "includeChunks", "discussionTargets", "owner", "prdChanges", "navigation"]);
@@ -5008,7 +5208,7 @@ function sourceResolverForViews(input: SnapshotSourceInput,
         return failure("USAGE_ERROR", "Historical scoped evidence requires an ordinary generation request.");
       }
       const historical = signatureClosure === false || options.data.artifactAction === "delete";
-      const collector = new SourceCollector(undefined, "current", !historical, historical, !historical && scopedContracts !== false, originalScope);
+      const collector = new SourceCollector(undefined, "current", !historical, historical, !historical && scopedContracts !== false, originalScope, analysis);
       // Each caller owns its result while these indexes stay reusable.
       return structuredClone(resolveSourcesWithIndexes({
         ...options.data,
@@ -5148,7 +5348,7 @@ function resolveGenerationReadSelection(input: GenerationReadInput, material?: S
 }
 
 function resolveSourcesWithIndexes(input: ResolveInput & SourcesRequest, indexes?: SourceIndexes,
-  collector = new SourceCollector(undefined, "current", input.artifactAction !== "delete", input.artifactAction === "delete")): Protocol.Result<Bundle> {
+  collector = new SourceCollector(undefined, "current", input?.artifactAction !== "delete", input?.artifactAction === "delete")): Protocol.Result<Bundle> {
   const record = ownRecord(
     input,
     ["current", "profile", "target"],
@@ -5377,11 +5577,12 @@ function resolveSourcesWithIndexes(input: ResolveInput & SourcesRequest, indexes
       }
       if (currentTarget.data.length !== 0 && (owner === undefined ||
         current.data.snapshot.artifacts.some((binding) => binding.owner === owner))) {
-        const active = current.data.indexed === undefined
-          ? resolveArtifact(owner === undefined ? { snapshot: current.data.snapshot, tdd: target } : { snapshot: current.data.snapshot, owner })
-          : indexedGenerationBinding(current.data, target, owner);
+        const active = current.data.indexed !== undefined ? indexedGenerationBinding(current.data, target, owner)
+          : isDirectGraph(current.data.snapshot) ? directSnapshotGenerationArtifact(current.data, target, owner)
+            : resolveArtifact(owner === undefined ? { snapshot: current.data.snapshot, tdd: target } : { snapshot: current.data.snapshot, owner });
         if (!active.ok) return active;
-        if (active.data.owner !== retiring.data.binding.owner || active.data.target === retiring.data.binding.target) {
+        const binding = "binding" in active.data ? active.data.binding : active.data;
+        if (binding.owner !== retiring.data.binding.owner || binding.target === retiring.data.binding.target) {
           return failure("SOURCE_INVALID", `Active TDD ${target} does not have a distinct successor artifact binding.`, {
             file: target,
             field: "input.current.artifacts",
