@@ -89,7 +89,7 @@ import * as ImpactQueries from "../src/specgraph/queries.js";
 
 import { confirmVersion, openVersion, readMigrationPreflight, VersionManager } from "../src/versioning/version-manager.js";
 import { initializeProject } from "../src/init/init-manager.js";
-import { configureAcceptance } from "../src/evidence/acceptance.js";
+import { configureAcceptance, readAcceptanceView } from "../src/evidence/acceptance.js";
 import { completeGeneration, prepareGeneration } from "../src/versioning/generation.js";
 import { writeRepositories } from "../src/init/repository-config.js";
 import { mergeVersion, versionMerge } from "../src/versioning/merge-engine.js";
@@ -1483,11 +1483,19 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
     const zero = { id: "direct_module_zero", group: "zero", name: "preserves zero", input: 0, expected: 0 };
     const unassignedGroup = "unselected";
     const unassignedCase = "doubles a positive value";
+    const discoveryConfig = "vitest.config.cjs";
+    const discoveryPath = path.join(cwd, discoveryConfig);
+    const discoveryBytes = "module.exports = { includeExtra: false };\n";
+    fs.writeFileSync(discoveryPath, discoveryBytes, "utf8");
     const moduleRuns = [range, zero];
     const groups = Object.fromEntries(moduleRuns.map(({ group, name, input, expected }) => [group, [{ name, input, expected }]]));
     const moduleProgram = (cases = groups, options: { format?: "groups"; reportedFile?: string } = {}) => [
       "const tests = " + JSON.stringify(cases) + ";",
       "const [, , option, group] = process.argv;",
+      "const config = process.argv[process.argv.indexOf('--config') + 1];",
+      "const { includeExtra } = require(require('node:path').resolve(config));",
+      "if (includeExtra) tests[" + JSON.stringify(unassignedGroup) + "] = "
+        + JSON.stringify([{ name: unassignedCase, input: 2, expected: 4 }]) + ";",
       "if (option === '--list') {",
       options.format === "groups"
         ? "  const listing = { groups: Object.entries(tests).map(([id, cases]) => ({ id, cases: cases.map(({ name }) => name) })) };"
@@ -1593,8 +1601,8 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
     const runner = {
       protocol: "ait-test-runner/1" as const,
       file: ["node", "{file}"],
-      group: ["node", "{file}", "--group", "{group}"],
-      list: ["node", "{file}", "--list"],
+      group: ["node", "{file}", "--group", "{group}", "--config", discoveryConfig],
+      list: ["node", "{file}", "--list", "--config", discoveryConfig],
       timeoutMs: 20_000,
     };
     publicData(await client.acceptance.set({ runner }), "configure the fixture's shared TEST runner");
@@ -1690,19 +1698,28 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
     expect(await client.generation.registerReceipt({ generationToken: moduleDelivery.generation_token }))
       .toMatchObject({ ok: false, code: "GENERATION_TOKEN_STALE" });
 
-    for (const [program, message, issueCount] of [
-      [moduleProgram({ [range.group]: groups[range.group]! }), `missing or empty: ${zero.group}`, 1],
-      [moduleProgram({ ...groups, [zero.group]: [] }, { format: "groups" }), `missing or empty: ${zero.group}`, 1],
+    const unassignedMessage = `unassigned regular cases: ${JSON.stringify(`${unassignedGroup} > ${unassignedCase}`)}`;
+    for (const [program, message, runs] of [
+      [moduleProgram({ [range.group]: groups[range.group]! }), `missing or empty: ${zero.group}`, [zero]],
+      [moduleProgram({ ...groups, [zero.group]: [] }, { format: "groups" }), `missing or empty: ${zero.group}`, [zero]],
       [moduleProgram({ ...groups, [unassignedGroup]: [{ name: unassignedCase, input: 2, expected: 4 }] }),
-        `unassigned regular cases: ${JSON.stringify(`${unassignedGroup} > ${unassignedCase}`)}`, moduleRuns.length],
-      [moduleProgram(groups, { reportedFile: unit.target }), "a case from a different file", 2],
+        unassignedMessage, moduleRuns],
+      [moduleProgram(groups, { reportedFile: unit.target }), "a case from a different file", moduleRuns],
     ] as const) {
       fs.writeFileSync(modulePath, program, "utf8");
       const rejection = await client.generation.registerReceipt({ generationToken: replacement.generation_token });
       expect(rejection).toMatchObject({ ok: false, code: "GENERATION_INVALID", details: { effect: "none",
-        issues: Array.from({ length: issueCount }, () => ({ code: "GENERATION_INVALID", chunk_id: moduleTest.owner,
+        issues: runs.map(() => ({ code: "GENERATION_INVALID", chunk_id: moduleTest.owner,
           file: moduleTest.target, message: expect.stringContaining(message) })),
       } });
+      if (message === unassignedMessage) {
+        const located = await completeGeneration({ project, generationToken: replacement.generation_token,
+          changedFiles: [moduleTest.target] });
+        expect(located).toMatchObject({ ok: false, code: "GENERATION_INVALID", details: { effect: "none",
+          issues: runs.map(({ id }) => ({ code: "GENERATION_INVALID", chunk: moduleTest.owner, field: id,
+            file: moduleTest.target, message: expect.stringContaining(message) })),
+        } });
+      }
       const afterRejected = await readHistory();
       expect(afterRejected.deliveries).toEqual(pendingModule.deliveries);
       expect(afterRejected.receipts).toEqual(pendingModule.receipts);
@@ -1716,6 +1733,28 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
     expect(signed.receipts.filter(({ owner, active }) => owner !== moduleTest.owner && active))
       .toEqual(pendingModule.receipts.filter(({ active }) => active));
     expect(signed.reuses).toEqual(pendingModule.reuses);
+    const signedModule = signed.receipts.find(({ owner, active }) => owner === moduleTest.owner && active)!;
+    const signedSources = signed.ledger.records.find(({ id }) => id === signedModule.id)?.manifest.sources;
+    expect(signedSources).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "graph", id: "generation-test-entrypoints", state: "loaded",
+        sha256: expect.stringMatching(/^[a-f0-9]{64}$/) }),
+      expect.objectContaining({ kind: "graph", id: "generation-test-cases", state: "loaded",
+        sha256: expect.stringMatching(/^[a-f0-9]{64}$/) }),
+    ]));
+    expect(await client.generation.verifyReceipts({ version: version.id })).toMatchObject({ ok: true, data: { passed: true, findings: [] } });
+
+    fs.writeFileSync(discoveryPath, "module.exports = { includeExtra: true };\n", "utf8");
+    try {
+      expect(fs.readFileSync(modulePath, "utf8")).toBe(moduleTest.result);
+      const current = publicData(await client.generation.verifyReceipts({ version: version.id }), "verify against the changed discovery configuration");
+      expect(current.findings.length).toBeGreaterThan(0);
+      expect(current.findings.every(({ owner_chunk_id, target_file }) =>
+        owner_chunk_id === moduleTest.owner && target_file === moduleTest.target)).toBe(true);
+      expect(current.findings).toContainEqual(expect.objectContaining({ ...moduleIdentity, code: "GENERATION_SPEC_CHANGED" }));
+      expect(await readHistory()).toEqual(signed);
+    } finally {
+      fs.writeFileSync(discoveryPath, discoveryBytes, "utf8");
+    }
     expect(await client.generation.verifyReceipts({ version: version.id })).toMatchObject({ ok: true, data: { passed: true, findings: [] } });
 
     const pendingUnit = await client.delivery.prepare({ ownerChunkId: unit.owner });
@@ -3383,8 +3422,10 @@ describe("module_generation_orchestration_tests | explicit graph conversion", ()
     fsd.graph.interfaceExports.set = [{ boundary: scopes.impl.parent, symbol: "doubleValue",
       definition: scopes.impl.parent, implementation: scopes.impl.parent, projectPublic: true }];
     fsd.graph.artifactBindings.set = [{ owner: moduleTest, target: tests.target }];
+    const conversionGroup = "public-double";
     const moduleCoverage: Specs.TestCoverage = { test: moduleTest, kind: "module", subjects: [scopes.impl.parent],
-      childTests: [], unitTargets: [], testTdds: [], requiredRuns: [{ id: "conversion_module", scenario: null }] };
+      childTests: [], unitTargets: [], testTdds: [], requiredRuns: [{ id: "conversion_module", scenario: null,
+        execution: { select: { group: conversionGroup } } }] };
     fsd.graph.testCoverage.set = [moduleCoverage];
     const rootDiscussion = await submit("fsd", scopes.fsd, { ...fsd, migration: dispositions("fsd") });
     const topPrd = rootDiscussion.input.items.find(({ view, source, projection }) =>
@@ -3426,7 +3467,7 @@ describe("module_generation_orchestration_tests | explicit graph conversion", ()
     tdd.graph.add = [{ src: scopes.impl.parent, dst: implementation.id, rel: "details" }];
     tdd.graph.artifactBindings.set = [{ owner: implementation.id, target: implementation.target }, { owner: implTest, target: unitTarget }];
     tdd.graph.testCoverage.set = [{ ...moduleCoverage, unitTargets: [implTest] },
-      { test: implTest, kind: "unit", subjects: [implementation.id], testTdds: [], childTests: [], unitTargets: [], requiredRuns: [{ id: "conversion_unit", scenario: null }] }];
+      { test: implTest, kind: "unit", subjects: [implementation.id], testTdds: [], childTests: [], unitTargets: [], requiredRuns: [{ id: "conversion_unit", scenario: null, execution: { select: "file" } }] }];
     const tddDispositions = dispositions("tdd");
     tddDispositions.artifacts = migration.artifacts.filter(({ owner }) => owner !== null).map(({ path: target, sha256: before_sha256 }) => ({
       source_path: target, before_sha256, action: "regenerate", target_owner_chunk: target === implementation.target ? implementation.id : moduleTest,
@@ -3499,6 +3540,9 @@ describe("module_generation_orchestration_tests | explicit graph conversion", ()
     });
     expect(e3Image(workspace)).toEqual(beforePartial);
 
+    e3Data(await configureAcceptance({ project, runner: { protocol: "ait-test-runner/1", file: ["node", "{file}"],
+      group: ["node", "{file}", "--group", "{group}"], list: ["node", "{file}", "--list"], timeoutMs: 20_000 } }),
+    "configure the existing converted TEST runs by their actual file and group");
     const convertedModule = e3Data(await prepareGeneration({ project, version, owner: moduleTest, contentMode: "model" }),
       "prepare the independent converted module TEST");
     if (convertedModule.mode !== "prepare" || convertedModule.delivery.output !== "memory") throw new Error("Expected the converted module TEST delivery");
@@ -3520,10 +3564,26 @@ describe("module_generation_orchestration_tests | explicit graph conversion", ()
     expect(convertedUnit.delivery.content).toContain(revised);
     expect(convertedUnit.delivery.content).not.toMatch(/"file":"prd\//);
 
-    const assertModule = "const assert = require('node:assert/strict');\n"
-      + "const { doubleValue } = require('../src/conversion-value.cjs');\n"
-      + "assert.equal(doubleValue(21), 42);\n"
-      + "assert.throws(() => doubleValue('invalid'), TypeError);\n";
+    const listingsPath = path.join(boundary.homeRoot, "conversion-listings.txt");
+    const listings = () => fs.existsSync(listingsPath) ? fs.readFileSync(listingsPath, "utf8").trim().split("\n") : [];
+    const assertModule = [
+      "const assert = require('node:assert/strict');",
+      "const [, , option, group] = process.argv;",
+      "if (option === '--list') {",
+      "  const relative = require('node:path').relative(process.cwd(), __filename).replaceAll('\\\\', '/');",
+      "  require('node:fs').appendFileSync(" + JSON.stringify(listingsPath) + ", relative + '\\n');",
+      "  process.stdout.write(JSON.stringify(" + JSON.stringify([
+        { name: conversionGroup + " > doubles a number", file: tests.target },
+        { name: conversionGroup + " > rejects invalid input", file: tests.target },
+      ]) + "));",
+      "} else {",
+      "  assert.equal(group, " + JSON.stringify(conversionGroup) + ");",
+      "  const { doubleValue } = require('../src/conversion-value.cjs');",
+      "  assert.equal(doubleValue(21), 42);",
+      "  assert.throws(() => doubleValue('invalid'), TypeError);",
+      "}",
+      "",
+    ].join("\n");
     const assertUnit = "const assert = require('node:assert/strict');\n"
       + "const value = require('../src/conversion-value.cjs');\n"
       + "assert.equal(value(21), 42);\n";
@@ -3547,12 +3607,9 @@ describe("module_generation_orchestration_tests | explicit graph conversion", ()
     const deliveryProof = proof(convertedModule.delivery.record.id);
     expect(deliveryProof).toHaveLength(1);
     expect(proof(signedModule!.id)).toEqual(deliveryProof);
-    const convertedPlan = e3Data(await configureAcceptance({ project, command: "Run the two converted TEST files", publicPlan: {
-      protocol: "spec-evolution/1", version, runs: [
-        { id: "conversion_unit", testChunkId: implTest, command: `"${process.execPath}" "${path.join(cwd, unitTarget)}"`, after: [], timeoutMs: 20_000 },
-        { id: "conversion_module", testChunkId: moduleTest, command: `"${process.execPath}" "${path.join(cwd, tests.target)}"`, after: [], timeoutMs: 20_000 },
-      ],
-    } }), "configure independent converted TEST runs");
+    const listingCalls = [tests.target];
+    expect(listings()).toEqual(listingCalls);
+    const convertedPlan = e3Data(await readAcceptanceView({ project, version }), "read the two independent converted TEST runs");
     expect(convertedPlan.plan?.after).toEqual([
       { run: "conversion_unit", prerequisites: [] },
       { run: "conversion_module", prerequisites: ["conversion_unit"] },
@@ -3586,6 +3643,14 @@ describe("module_generation_orchestration_tests | explicit graph conversion", ()
       owner: moduleTest, ownerFile: scopes.fsd.file, target: tests.target, artifactSha256: sha256(assertModule),
       source: expect.objectContaining({ version, owner: moduleTest, ownerFile: scopes.fsd.file, target: tests.target }),
     })]);
+    const successorModule = reused.reuses.find(({ owner, active }) => owner === moduleTest && active)!;
+    const groupProof = (records: typeof signed, id: string) => records.ledger.records.find(record => record.id === id)?.manifest.sources
+      .filter(({ id }) => id === "generation-test-entrypoints" || id === "generation-test-cases")
+      .map(({ id, sha256 }) => ({ id, sha256 }));
+    const signedProof = groupProof(signed, signedModule!.id);
+    expect(signedProof).toHaveLength(2);
+    expect(groupProof(reused, successorModule.id)).toEqual(signedProof);
+    expect(listings()).toEqual(listingCalls);
     expect(e3Data(await readVersionArtifacts({ project, version: successor }), "read successor originals").entries).toEqual([]);
     expect(e3Data(await readGenerationRecords({ project, version: converted.version, mode: "historical" }),
       "reread the actual receipt after successor reuse").ledger.records).toEqual(signed.ledger.records);

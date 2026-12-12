@@ -184,8 +184,8 @@ function expectSame(before: Snapshot, after: Snapshot): void {
   expect([...after.keys()].sort()).toEqual([...before.keys()].sort());
   expectPreserved(before, after);
 }
-function baseline(cwd: string): Snapshot {
-  return new Map([...managed(cwd)].filter(([file]) => file.startsWith("docs/") ||
+function baseline(files: Snapshot): Snapshot {
+  return new Map([...files].filter(([file]) => file.startsWith("docs/") ||
     [".meta/chunks-index.yaml", ".meta/specgraph.yaml"].includes(file)));
 }
 function caseDir(): string { return fs.mkdtempSync(path.join(suiteDir, "case-")); }
@@ -1613,8 +1613,12 @@ function baselineHasNoVersionFields(cwd: string): void {
 }
 async function secondIteration(first: Feature, history: Snapshot, real: boolean): Promise<void> {
   const { cwd, prd } = first;
-  const stable = baseline(cwd);
-  const check = (): void => { expectSame(stable, baseline(cwd)); expectPreserved(history, managed(cwd)); };
+  const stable = baseline(managed(cwd));
+  const check = (): void => {
+    const current = managed(cwd);
+    expectSame(stable, baseline(current));
+    expectPreserved(history, current);
+  };
   const version = first.version.replace(/\.0$/, ".1");
   const feature: Feature = { ...first, version, entry: "wrapper" };
   await ok(cwd, ["version", "create", version], "wrapper"); check();
@@ -1750,7 +1754,7 @@ async function takeover(sourceDocs: string, label: string, real = false): Promis
       for (const change of meta.changes ?? []) historical.add(`.meta/changes/${change}.yaml`);
     }
     const oldHistory = new Map([...copied].filter(([file]) => historical.has(file) || merged.some((meta) => file.startsWith(`versions/${meta.version}/`))));
-    const originalBaseline = baseline(cwd);
+    const originalBaseline = baseline(copied);
     await refreshInstalledWrapper(cwd);
     const statusArgs = ["version", "status", merged.at(-1)!.version as string];
     expect(await command(cwd, statusArgs)).toEqual(await command(cwd, statusArgs, "wrapper"));
@@ -1761,8 +1765,9 @@ async function takeover(sourceDocs: string, label: string, real = false): Promis
       await ok(cwd, ["version", "revert", session.active_version as string, "--confirm"], "wrapper");
       console.info(`[system-contracts] cancelled copied active ${String(session.active_version)} through version revert; no claim of cross-implementation continuation of an active version`);
     }
-    expectSame(originalBaseline, baseline(cwd));
-    expectPreserved(oldHistory, managed(cwd));
+    const beforeFeature = managed(cwd);
+    expectSame(originalBaseline, baseline(beforeFeature));
+    expectPreserved(oldHistory, beforeFeature);
     const anchors = await historicalAnchors(cwd, merged);
     await prepareAcceptance(cwd, originalCwd);
     expect(await ok(cwd, ["specgraph", "validate-new-model"], "wrapper"), `${label}: historical invariant violation`).toMatchObject({ passed: true, violations: [] });
@@ -1776,7 +1781,7 @@ async function takeover(sourceDocs: string, label: string, real = false): Promis
     const confirmed = await ok(cwd, ["version", "confirm", feature.version], "wrapper");
     expectAccepted(cwd, confirmed);
     expect(confirmed).toMatchObject({ passed: true, generation_receipts: { enforcement: "block", passed: true, findings: [] } });
-    expectSame(originalBaseline, baseline(cwd));
+    expectSame(originalBaseline, baseline(managed(cwd)));
     const currentGraph = await coreOk(cwd, "graph.export", { version: feature.version });
     const declaredFiles = new Set<string>([`${feature.prd}:system_contract`, `${feature.fsd}:system_contract`, CHILD_FSD, TDD].map((id) => {
       const matches = (currentGraph.specs as Data[]).filter((node) => node.chunk_id === id);
@@ -1786,8 +1791,9 @@ async function takeover(sourceDocs: string, label: string, real = false): Promis
     const mergedResult = await ok(cwd, ["version", "merge", feature.version], "wrapper");
     expect(mergedResult.merged_chunks).toContain(TDD);
     expect(yaml(metaFile(cwd, feature.version))).toMatchObject({ phase: "merged" });
-    expectPreserved(oldHistory, managed(cwd));
-    const after = baseline(cwd);
+    const mergedFiles = managed(cwd);
+    expectPreserved(oldHistory, mergedFiles);
+    const after = baseline(mergedFiles);
     const changed = [...new Set([...originalBaseline.keys(), ...after.keys()])].filter((file) =>
       file.startsWith("docs/") && !originalBaseline.get(file)?.equals(after.get(file) ?? Buffer.alloc(0)));
     expect(new Set(changed)).toEqual(declaredFiles);
@@ -5564,9 +5570,13 @@ async function executeReviewedRealCorpus(corpus: ReviewedRealCorpus, inputBase: 
           expect(record.refs?.[reference!], `${corpus.id}: reviewed ${name} tag ${reference}`).toBe(oid);
         }
       }
-      for (const commit of record.commits) {
-        expect(commit).toMatch(/^[0-9a-f]{40,64}$/);
-        await checked("git", ["cat-file", "-e", `${commit}^{commit}`], root);
+      const commits: string[] = record.commits;
+      for (const objectId of commits) expect(objectId).toMatch(/^[0-9a-f]{40,64}$/);
+      const queries = commits.map(objectId => `${objectId}^{commit}`).join("\n") + "\n";
+      const objects = (await checked("git", ["cat-file", "--batch-check=%(objecttype)"], root, queries)).trimEnd().split(/\r?\n/u);
+      expect(objects, `${corpus.id}: ${name} reviewed commit count`).toHaveLength(commits.length);
+      for (const [index, objectId] of commits.entries()) {
+        expect(objects[index], `${corpus.id}: ${name} reviewed commit ${objectId}`).toBe("commit");
       }
       for (const [reference, oid] of Object.entries(record.refs ?? {})) {
         expect(reference).toMatch(/^refs\/(?:tags|heads)\//); expect(oid).toMatch(/^[0-9a-f]{40,64}$/);

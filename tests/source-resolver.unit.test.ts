@@ -3987,6 +3987,81 @@ describe("unit_source_resolver | direct TEST owner sources", () => {
     for (const excluded of privateText) expect(text).not.toContain(excluded);
   });
 
+  it("reconstructs issued scoped contracts independently of current cross-definition selection", async () => {
+    const fixtureForHistory = (damage?: "scalar payload") => {
+      const fixture = signatureTypeClosureFixture(damage, { localPublication: "registered", artifactQualifiedResult: "report" });
+      const { snapshot, detailEdge } = fixture;
+      // Publish the type at the same boundary as the result, with a different defining responsibility.
+      return { ...fixture, snapshot: rehashSnapshot({ ...snapshot,
+        edges: snapshot.edges.filter(({ src, dst, rel }) => src !== detailEdge.src || dst !== detailEdge.dst || rel !== detailEdge.rel),
+        dependencyUses: snapshot.dependencyUses.filter(({ consumer, provider }) => consumer !== SIGNATURE_REPORT_TYPE || provider !== SIGNATURE_DETAIL),
+      }) };
+    };
+    const issued = fixtureForHistory();
+    const { snapshot, alpha, beta, methodInterface, reportType, detailType, reportEdge, shadowEdge } = issued;
+    const request = { profile: "generation" as const, target: SIGNATURE_MODULE_FILE, owner: SIGNATURE_MODULE_TEST, prdChanges: [] };
+    const ordinary = expectOk(createSourceResolver({ current: snapshot }), "capture current scoped sources");
+    const current = expectOk(ordinary.resolve(request), "resolve the current scope before historical reading");
+    const originalResolver = expectOk(discussionSources.historicalScopedEvidenceResolver(snapshot), "capture the original scoped sources");
+    const original = expectOk(originalResolver.resolve(request), "resolve the issued scope from the exact snapshot");
+    const reportSource = (input: Specs.Snapshot) => input.chunks.find(({ id }) => id === SIGNATURE_REPORT_TYPE)!.source;
+    const reportItems = (bundle: SelectedSourceBundle) => bundle.items.filter(({ source }) => source.chunk === SIGNATURE_REPORT_TYPE);
+    const detail = snapshot.chunks.find(({ id }) => id === SIGNATURE_DETAIL)!;
+    const methodSource = snapshot.chunks.find(({ id }) => id === SIGNATURE_METHODS)!.source;
+    for (const bundle of [original, current]) {
+      const methods = bundle.items.filter(({ source }) => source.chunk === SIGNATURE_METHODS);
+      expect(methods.map(({ text }) => text).sort()).toEqual([alpha, beta].sort());
+      for (const item of methods) {
+        expect(item).toMatchObject({ source: methodSource, roles: ["dependency", "test"], projection: "public-interface" });
+        const start = item.text === alpha ? 0 : Buffer.byteLength(alpha, "utf8");
+        expectOriginalSelection(item, methodInterface, [[start, start + Buffer.byteLength(item.text, "utf8")]]);
+      }
+      expect(reportItems(bundle)).toEqual([expect.objectContaining({ view: "current", source: reportSource(snapshot),
+        projection: "public-interface", text: reportType, roles: ["type", "test"] })]);
+      expect(reportItems(bundle)[0]).not.toHaveProperty("ranges");
+      expect(bundle.edges).toContainEqual({ view: "current", edge: reportEdge });
+      expect(bundle.edges).not.toContainEqual({ view: "current", edge: shadowEdge });
+      expect(bundle.items.some(({ source }) => source.chunk === SIGNATURE_SHADOW ||
+        issued.aliasOwners.some(({ file }) => file === source.file))).toBe(false);
+    }
+    expect(original.items.filter(({ source }) => source.chunk === detail.id)).toEqual([]);
+    expect(current.items.filter(({ source }) => source.chunk === detail.id)).toEqual([expect.objectContaining({
+      view: "current", source: detail.source, projection: "public-interface", text: detailType, roles: ["type", "test"],
+    })]);
+    expect(current.items.filter(({ source }) => source.chunk !== detail.id)).toEqual(original.items);
+    expect(current.edges).toEqual(original.edges);
+    expect(current.fingerprint).not.toBe(original.fingerprint);
+
+    const { result, reads } = await readSignatureTypeSources(snapshot, request.target, request.owner);
+    const { selected } = expectOk(result, "read the current scope after historical reading");
+    expect(reads.flatMap(({ files }) => files)).toEqual([]);
+    expect(reads.flatMap(({ chunks }) => chunks).sort()).toEqual([SIGNATURE_MODULE, SIGNATURE_MODULE_TEST, SIGNATURE_API,
+      SIGNATURE_METHODS, SIGNATURE_REPORT, SIGNATURE_REPORT_TYPE, SIGNATURE_DETAIL].sort());
+    const indexed = expectOk(expectOk(createSourceResolver({ selected }), "capture current indexed sources").resolve(request),
+      "resolve the current indexed scope");
+    expect(indexed.items).toEqual(current.items);
+    expect(indexed.edges).toEqual(current.edges);
+    expect(expectOk(ordinary.resolve(request), "repeat ordinary selection after historical reading")).toEqual(current);
+
+    const changed = fixtureForHistory("scalar payload");
+    const reconstruct = (source: Specs.Snapshot) =>
+      expectOk(discussionSources.historicalScopedEvidenceResolver(source), "capture the selected revision").resolve(request);
+    const revised = expectOk(reconstruct(changed.snapshot), "reconstruct using the actual revised declaration");
+    expect(reportItems(revised)).toEqual([expect.objectContaining({ source: reportSource(changed.snapshot), text: changed.reportType })]);
+    expect(reportSource(changed.snapshot).sha256).not.toBe(reportSource(snapshot).sha256);
+    expect(revised.fingerprint).not.toBe(original.fingerprint);
+    expect(expectOk(materializeSources({ bundle: revised }), "materialize revised evidence").content).not.toContain(reportType);
+    const staleDigest = rehashSnapshot({ ...changed.snapshot, interfaceExports: changed.snapshot.interfaceExports.map((record) =>
+      record.boundary === SIGNATURE_REPORT && record.symbol === "Report.Result"
+        ? { ...record, contractSha256: sha256(reportType) } : record),
+    });
+    expect(expectFailure(reconstruct(staleDigest), "reject the old contract digest on a different actual declaration"))
+      .toMatchObject({ code: "SOURCE_INVALID", details: { issues: [expect.objectContaining({
+        file: issued.reportFile, chunk: SIGNATURE_REPORT_TYPE, field: "current.interfaceExports.contractSha256",
+      })] } });
+    expect(expectOk(originalResolver.resolve(request), "repeat reconstruction on the original snapshot")).toEqual(original);
+  });
+
   it.each([
     { damage: "missing nested export", code: "SOURCE_MISSING", chunk: SIGNATURE_DETAIL, field: "current.interfaceExports.symbol" },
     { damage: "stale nested declaration", code: "SOURCE_INVALID", chunk: SIGNATURE_DETAIL_TYPE,

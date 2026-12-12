@@ -1,127 +1,260 @@
 import { statSync } from "node:fs";
-import { basename, relative, resolve, sep } from "node:path";
+import { createRequire } from "node:module";
+import { basename, isAbsolute, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { File, Suite, VitestRunner } from "@vitest/runner";
 import { defineConfig } from "vitest/config";
-import { BaseSequencer, parseCLI, type WorkspaceSpec } from "vitest/node";
-import { shuffle } from "vitest/utils";
+import type { VitestTestRunner } from "vitest/runners";
 
-const realCorpusCases = [
-	{ file: "system-contracts.test.ts", selector: "module_root_real_corpus_migration", input: "AIT_REAL_CORPUS_INPUTS" },
-	{ file: "system-contracts.test.ts", selector: "module_root_python_takeover", input: "AIT_REAL_CORPUS_INPUTS" },
-	{ file: "system-contracts.test.ts", selector: "module_root_core_takeover", input: "AIT_REAL_CORPUS_INPUTS" },
-	{ file: "system-contracts.test.ts", selector: "module_root_f4_retained_corpus", input: "AIT_F4_INPUT" },
+interface CorpusCase {
+	file: string;
+	selector: string;
+	input: string;
+	suites: readonly string[];
+	test?: string | RegExp;
+}
+
+const systemContracts = "tests/system-contracts.test.ts";
+const realCorpusCases: readonly CorpusCase[] = [
+	...[
+		["module_root_real_corpus_migration", "AIT_REAL_CORPUS_INPUTS"],
+		["module_root_python_takeover", "AIT_REAL_CORPUS_INPUTS"],
+		["module_root_core_takeover", "AIT_REAL_CORPUS_INPUTS"],
+		["module_root_f4_retained_corpus", "AIT_F4_INPUT"],
+	].map(([selector, input]) => ({ file: systemContracts, selector: selector!, input: input!, suites: [selector!] })),
 	{
-		file: "system-contracts.test.ts",
+		file: systemContracts,
 		selector: "validates the supplied continuation manifest",
 		input: "AIT_REAL_CORPUS_CONTINUATION",
-		name: "quality_system_contract_tests \\| v030_continuation_inputs validates the supplied continuation manifest",
+		suites: ["quality_system_contract_tests | v030_continuation_inputs"],
+		test: "validates the supplied continuation manifest, retained history, inventory and reviewed keep inputs without launching the corpus",
 	},
 	{
-		file: "system-contracts.test.ts",
+		file: systemContracts,
 		selector: "continues the real Python corpus",
 		input: "AIT_CORPUS_DIRS",
-		name: "legacy Python-project takeover continues the real Python corpus",
+		suites: ["legacy Python-project takeover"],
+		test: /^continues the real Python corpus .+ without rewriting its original or historical data$/s,
 	},
-	{ file: "doc-model.test.ts", selector: "真实语料", input: "AIT_CORPUS_DIRS" },
 	{
-		file: "indexing.test.ts",
+		file: "tests/doc-model.test.ts", selector: "真实语料", input: "AIT_CORPUS_DIRS", suites: ["真实语料"],
+	},
+	{
+		file: "tests/indexing.test.ts",
 		selector: "固定项目与显式历史语料",
 		input: "AIT_CORPUS_DIRS",
-		name: "module_specgraph_store_indexing_tests \\| 固定项目与显式历史语料 (?:reads every version index from the original corpus: |rebuilds the complete baseline in a bounded corpus copy: )(?!fixed ordinary project(?:\\s|$))",
+		suites: ["module_specgraph_store_indexing_tests | 固定项目与显式历史语料"],
+		test: /^(?:reads every version index from the original corpus: |rebuilds the complete baseline in a bounded corpus copy: )(?!fixed ordinary project$).+$/s,
 	},
 	{
-		file: "init.test.ts",
+		file: "tests/init.test.ts",
 		selector: "真实语料的只读结构",
 		input: "AIT_CORPUS_DIRS",
-		name: "module_init_init_tests \\| 真实语料的只读结构",
+		suites: ["module_init_init_tests | 真实语料的只读结构"],
 	},
-	{ file: "init.test.ts", selector: "真实语料的只读结构与历史接手", input: "AIT_CORPUS_DIRS" },
-	{ file: "specgraph.test.ts", selector: "显式 legacy-v019 历史图语料", input: "AIT_CORPUS_DIRS" },
-	{ file: "versioning.test.ts", selector: "接管 Python 仓库", input: "AIT_CORPUS_DIRS" },
+	{
+		file: "tests/init.test.ts",
+		selector: "真实语料的只读结构与历史接手",
+		input: "AIT_CORPUS_DIRS",
+		suites: ["真实语料的只读结构与历史接手"],
+	},
+	{
+		file: "tests/specgraph.test.ts",
+		selector: "显式 legacy-v019 历史图语料",
+		input: "AIT_CORPUS_DIRS",
+		suites: ["legacy-v019 compatibility | preserved graph-model and query protections", "显式 legacy-v019 历史图语料"],
+	},
+	{
+		file: "tests/versioning.test.ts", selector: "接管 Python 仓库", input: "AIT_CORPUS_DIRS", suites: ["接管 Python 仓库"],
+	},
 ];
+
+const corpusInputs = [...new Set(realCorpusCases.map(({ input }) => input))];
+
+function slash(path: string): string {
+	return path.replaceAll("\\", "/");
+}
 
 function escapePattern(value: string): string {
 	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function readVitestCLI() {
+async function readVitestCLI() {
 	const [, entry, ...args] = process.argv;
 	if (!entry || !["vitest", "vitest.mjs"].includes(basename(entry))) return;
 
-	// A leading positional marker keeps the command visible after CLI parsing.
+	// The leading marker keeps the command among the parsed positionals.
+	const { parseCLI } = await import("vitest/node");
 	const { filter: [, first, ...remaining], options } = parseCLI(["vitest", ".", ...args]);
-	const command = first === "run" || first === "list" || first === "watch" || first === "dev" ? first : undefined;
+	const command = first && ["run", "list", "watch", "dev", "bench", "related"].includes(first) ? first : undefined;
 	const files = command ? remaining : first ? [first, ...remaining] : [];
 	return { command, files, options };
 }
 
-const cli = readVitestCLI();
+type VitestCLI = Awaited<ReturnType<typeof readVitestCLI>>;
 
-function isSingleFileRun(): boolean {
-	if (!cli) return false;
-	const { command, files, options } = cli;
-	if (command ? command !== "run" : !options.run) return false;
-	const [file, ...others] = files;
+function isSingleFileRun(cli: VitestCLI, testRoot: string): boolean {
+	if (!cli || cli.options.watch || (cli.command ? cli.command !== "run" : !cli.options.run)) return false;
+	const [file, ...others] = cli.files;
 	if (others.length !== 0 || !file?.endsWith(".test.ts")) return false;
 
-	const selected = resolve(file.replaceAll("\\", "/"));
-	const root = resolve(options.dir || options.root || process.cwd());
-	const testPath = relative(root, selected);
-	return testPath.startsWith(`tests${sep}`) && statSync(selected, { throwIfNoEntry: false })?.isFile() === true;
+	const selected = resolve(slash(file));
+	const testPath = slash(relative(testRoot, selected));
+	return testPath.startsWith("tests/") && statSync(selected, { throwIfNoEntry: false })?.isFile() === true;
 }
 
-const nameFilter = cli?.options.testNamePattern;
-const fileFilters = cli?.files.map((value) => value.replaceAll("\\", "/").replace(/^\.\//, "")) ?? [];
-const selectedCases = realCorpusCases.filter(({ file, selector }) => {
+function selectsCorpusCase(rule: CorpusCase, nameFilter: string | RegExp | undefined): boolean {
 	if (typeof nameFilter !== "string") return false;
-	const path = `tests/${file}`;
-	if (fileFilters.length && !fileFilters.some((value) => path.includes(value) || value.endsWith(`/${path}`))) return false;
-	const escaped = escapePattern(selector);
-	return nameFilter === escaped || nameFilter === `^${escaped}` || nameFilter === `(?:^|\\s)${escaped}(?=\\s|$)`;
-});
+	const fullName = [...rule.suites, ...(typeof rule.test === "string" ? [rule.test] : [])].join(" ");
+	const selectors = rule.test && typeof rule.test !== "string" ? [rule.selector] : [rule.selector, fullName];
+	return selectors.some((selector) => {
+		const escaped = escapePattern(selector);
+		return nameFilter === escaped || nameFilter === `^${escaped}` || nameFilter === `(?:^|\\s)${escaped}(?=\\s|$)`;
+	});
+}
 
-for (const { selector, input } of selectedCases) {
-	const value = process.env[input] ?? "";
-	const hasInput = input === "AIT_CORPUS_DIRS" ? value.split(";").some((item) => item.trim()) : Boolean(value.trim());
-	if (cli?.command !== "list" && !hasInput) {
-		throw new Error(`Set ${input} to run the ${selector} external corpus tests`);
+function fileMatchesCLI(cli: NonNullable<VitestCLI>, testRoot: string, file: string): boolean {
+	if (!cli.files.length || cli.command === "related") return true;
+	const absolute = slash(resolve(testRoot, file));
+	return cli.files.some((rawFilter) => {
+		const filter = slash(rawFilter);
+		const relativeFilter = slash(relative(testRoot, filter));
+		return (isAbsolute(filter) && absolute.startsWith(filter)) || file.toLocaleLowerCase().includes(filter.toLocaleLowerCase()) ||
+			(Boolean(relativeFilter) && file.toLocaleLowerCase().includes(relativeFilter.toLocaleLowerCase()));
+	});
+}
+
+function hasCorpusInput(input: string, value = ""): boolean {
+	return input === "AIT_CORPUS_DIRS" ? value.split(";").some((item) => item.trim()) : Boolean(value.trim());
+}
+
+function requireCorpusInput(rule: CorpusCase, value: string | undefined): void {
+	if (!hasCorpusInput(rule.input, value)) {
+		throw new Error(`Set ${rule.input} to run the ${rule.selector} external corpus tests (${rule.file})`);
 	}
 }
 
-const defaultScope = new RegExp(`^(?!(?:${realCorpusCases
-	.filter((test) => !selectedCases.includes(test))
-	.map(({ selector, name }) => name ?? `${escapePattern(selector)}(?:\\s|$)`)
-	.join("|")}))`);
-
-const activeInputs = new Set(selectedCases.map(({ input }) => input));
-const inputs = new Set(realCorpusCases.map(({ input }) => input));
-const env = Object.fromEntries([...inputs]
-	.filter((input) => !activeInputs.has(input) && process.env[input] !== undefined)
-	.map((input) => [input, ""]));
-const shuffleOption = cli?.options.sequence?.shuffle;
-const shuffleFiles = typeof shuffleOption === "object" ? shuffleOption.files : shuffleOption;
-const defaultSeed = Date.now();
-
-class CorpusSequencer extends BaseSequencer {
-	override sort(files: WorkspaceSpec[]): Promise<WorkspaceSpec[]> {
-		// Vitest gives -t precedence over its config. Preserve that filter inside the project discovery scope.
-		const override = this.ctx.configOverride;
-		const pattern = override.testNamePattern;
-		if (pattern && !pattern.source.startsWith(defaultScope.source)) {
-			override.testNamePattern = new RegExp(`${defaultScope.source}(?=[\\s\\S]*(?:${pattern.source}))`, pattern.flags);
+function excludeCorpusTests(suite: Suite, rules: readonly CorpusCase[], depth = 0, skip = false): void {
+	if (!rules.length && !skip) return;
+	skip ||= rules.some((rule) => rule.suites.length === depth && rule.test === undefined);
+	for (const task of suite.tasks) {
+		if (task.type === "suite") {
+			excludeCorpusTests(task, rules.filter((rule) => rule.suites[depth] === task.name), depth + 1, skip);
+		} else if (skip || rules.some(({ suites, test }) => suites.length === depth &&
+			(typeof test === "string" ? test === task.name : test?.test(task.name)))) {
+			task.mode = "skip";
 		}
-		if (shuffleFiles) return Promise.resolve(shuffle(files, this.ctx.config.sequence.seed ?? defaultSeed));
-		return super.sort(files);
+	}
+	if (skip || (suite.mode === "run" && suite.tasks.length && suite.tasks.every((task) => task.mode !== "run"))) {
+		suite.mode = "skip";
 	}
 }
 
-export default defineConfig({
-	test: {
-		include: ["tests/**/*.test.ts"],
-		environment: "node",
-		env,
-		testNamePattern: defaultScope,
-		sequence: { sequencer: CorpusSequencer },
-		// Vitest applies fileParallelism when resolving both global and pool-specific worker counts.
-		...(isSingleFileRun() && { fileParallelism: false, minWorkers: 1, maxWorkers: 1 }),
-	},
+type CollectedHook = NonNullable<VitestRunner["onCollected"]>;
+
+export function createCorpusRunner(
+	BaseRunner: typeof VitestTestRunner,
+	dir: string | undefined,
+	selected: readonly number[],
+	listing: boolean,
+) {
+	return class CorpusTestRunner extends BaseRunner {
+		private readonly inputValues = new Map(corpusInputs.map((input) => [input, process.env[input]]));
+		private reportCollected: CollectedHook | undefined;
+
+		private matchesFile(rule: CorpusCase, file: File): boolean {
+			return slash(relative(dir ?? this.config.root, file.filepath)) === rule.file;
+		}
+
+		override onCollectStart(file: File): void {
+			super.onCollectStart(file);
+			const activeInputs = new Set<string>();
+			for (const index of selected) {
+				const rule = realCorpusCases[index]!;
+				if (!this.matchesFile(rule, file)) continue;
+				if (!listing) requireCorpusInput(rule, this.inputValues.get(rule.input));
+				activeInputs.add(rule.input);
+			}
+			for (const [input, value] of this.inputValues) {
+				if (value !== undefined) process.env[input] = activeInputs.has(input) ? value : "";
+			}
+		}
+
+		get onCollected(): CollectedHook | undefined {
+			return this.reportCollected;
+		}
+
+		set onCollected(report: CollectedHook | undefined) {
+			// Vitest installs its worker reporting hook on this property. Scope the collected tree before it is reported.
+			this.reportCollected = report && ((files) => {
+				for (const file of files) {
+					excludeCorpusTests(file, realCorpusCases.filter((rule, index) =>
+						!selected.includes(index) && this.matchesFile(rule, file)));
+				}
+				if (listing) this.restoreInputs();
+				return report(files);
+			});
+		}
+
+		override onAfterRunFiles(): void {
+			super.onAfterRunFiles();
+			this.restoreInputs();
+		}
+
+		private restoreInputs(): void {
+			for (const [input, value] of this.inputValues) {
+				if (value === undefined) delete process.env[input];
+				else process.env[input] = value;
+			}
+		}
+	};
+}
+
+export default defineConfig(async () => {
+	const cli = await readVitestCLI();
+	const testRoot = resolve(cli?.options.dir || cli?.options.root || process.cwd());
+
+	const selectedCases = realCorpusCases.map((rule, index) =>
+		selectsCorpusCase(rule, cli?.options.testNamePattern) ? index : -1).filter((index) => index >= 0);
+	const listing = cli?.command === "list";
+
+	if (cli && !listing && !cli.options.exclude && !cli.options.changed && !cli.options.related && cli.command !== "related") {
+		for (const index of selectedCases) {
+			const rule = realCorpusCases[index]!;
+			if (fileMatchesCLI(cli, testRoot, rule.file) && statSync(resolve(testRoot, rule.file), { throwIfNoEntry: false })?.isFile()) {
+				requireCorpusInput(rule, process.env[rule.input]);
+			}
+		}
+	}
+
+	const configFile = slash(fileURLToPath(import.meta.url));
+	const vitestRunnerFile = slash(createRequire(import.meta.url).resolve("vitest/runners"));
+	const runnerFile = `${configFile}.corpus-runner.js`;
+	const runnerId = "\0ait-corpus-runner";
+	const runnerDir = cli?.options.dir === undefined ? undefined : testRoot;
+	const useCorpusRunner = cli?.command !== "bench";
+
+	return {
+		plugins: useCorpusRunner ? [{
+			name: "ait-corpus-runner",
+			resolveId(id: string) {
+				if (id === runnerFile || id === `/@fs/${runnerFile}`) return runnerId;
+			},
+			load(id: string) {
+				if (id !== runnerId) return;
+				return `
+					import { VitestTestRunner } from ${JSON.stringify(`/@fs/${vitestRunnerFile}`)};
+					import { createCorpusRunner } from ${JSON.stringify(`/@fs/${configFile}`)};
+					export default createCorpusRunner(VitestTestRunner, ${JSON.stringify(runnerDir)}, ${JSON.stringify(selectedCases)}, ${listing});
+				`;
+			},
+		}] : [],
+		test: {
+			include: ["tests/**/*.test.ts"],
+			environment: "node",
+			...(useCorpusRunner && { runner: runnerFile }),
+			// Vitest applies fileParallelism when resolving both global and pool-specific worker counts.
+			...(isSingleFileRun(cli, testRoot) && { fileParallelism: false, minWorkers: 1, maxWorkers: 1 }),
+		},
+	};
 });

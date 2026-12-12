@@ -1852,7 +1852,8 @@ function itemKey(
 class SourceCollector {
   constructor(readonly selection?: { files: Set<Protocol.SpecFile>; chunks: Map<Protocol.ChunkId, Protocol.SpecFile> },
     private readonly selectionView: SourceView = "current", readonly signatureClosure = selection === undefined,
-    readonly historicalContractLayout = false, readonly scopedContracts = !historicalContractLayout) {}
+    readonly historicalContractLayout = false, readonly scopedContracts = !historicalContractLayout,
+    readonly originalScopedContracts = false) {}
 
   selectChunk(index: SnapshotIndex, id: Protocol.ChunkId): Protocol.Result<null> {
     const chunk = index.chunks.get(id);
@@ -2572,13 +2573,13 @@ function signatureReferences(declarations: readonly string[]): string {
     .join("\n");
 }
 
-function contractReferenceText(projection: PresentInterface, symbol: string, clause: string | undefined,
-  allowOccurrences = false): readonly string[] {
+function contractReferenceText(input: ContractRequest, projection: PresentInterface, symbol: string,
+  clause: string | undefined): readonly string[] {
   if (clause === undefined) return declarationLines([...contractProseLines(projection.content, "declarations")], symbol);
-  if (!allowOccurrences) return namedClauseDeclarations(clause, symbol);
-  if (!clause.trimStart().startsWith("|")) {
+  if (!input.scopeSymbols || !clause.trimStart().startsWith("|")) {
     const named = namedClauseDeclarations(clause, symbol);
-    return named.length > 0 ? named : declarationLines([...contractProseLines(clause, "declarations")], symbol);
+    if (!input.scopeSymbols || input.collector.originalScopedContracts || named.length > 0) return named;
+    return declarationLines([...contractProseLines(clause, "declarations")], symbol);
   }
   // readContractOccurrences already matched the complete declaration row and its explicit alias.
   return clause.split(/\r\n|\n|\r/u).flatMap((line) => {
@@ -2592,10 +2593,12 @@ function scopedContractReferences(index: SnapshotIndex, collector: SourceCollect
   const name = symbol.split("<", 1)[0]!;
   const short = name.split(".").at(-1)!;
   const named = contractSymbolPresent(references, name) || contractSymbolPresent(references, short);
-  if (named && collector.aliasFiles === undefined) return true;
+  const original = collector.originalScopedContracts;
+  if (named && (original || collector.aliasFiles === undefined)) return true;
+  const isModuleAlias = (name: string): boolean => name.split(".", 1)[0]!.includes("_");
   const qualified = [...references.matchAll(/[$_\p{ID_Start}][$_\p{ID_Continue}]*(?:\.[$_\p{ID_Start}][$_\p{ID_Continue}]*)+/gu)]
     .map(([name]) => name)
-    .filter((name) => name.endsWith(`.${short}`));
+    .filter((name) => name.endsWith(`.${short}`) && (!original || isModuleAlias(name)));
   if (qualified.length === 0) return named;
   const record = exports.find((entry) => entry.symbol === symbol);
   const owner = record?.definition ?? provider;
@@ -2611,15 +2614,16 @@ function scopedContractReferences(index: SnapshotIndex, collector: SourceCollect
     if (!implementations.has(owner)) continue;
     const node = nodes.get(owner);
     const module = /^src\/([\w/\-]+)\.(?:tsx?|jsx?)$/u.exec(target)?.[1];
-    if (module === undefined || node?.layer !== "tdd" || node.role !== "root") continue;
+    const ordinaryOwner = node?.layer === "tdd" && node.role === "root";
+    if (module === undefined || (!original && !ordinaryOwner)) continue;
     hasArtifactOwner = true;
     if (!matches(module.replace(/[/-]/g, "_"))) continue;
     matched = true;
-    collector.aliasFiles?.add(node.file);
+    if (ordinaryOwner) collector.aliasFiles?.add(node.file);
   }
   if (matched || named) return true;
   // A different registered owner with the same short name needs no body read.
-  if (hasArtifactOwner || !qualified.some((name) => name.split(".", 1)[0]!.includes("_")) || !index.chunks.has(owner)) return false;
+  if (!index.chunks.has(owner) || (!original && (hasArtifactOwner || !qualified.some(isModuleAlias)))) return false;
   // An explicitly registered symbol with this qualified spelling may be an alias.
   // Read only its actual owner, and accept the name only if the declaration binds it.
   const projection = captureContractInterface(index, collector, owner);
@@ -2660,6 +2664,7 @@ function directProviderPublications(index: SnapshotIndex, byBoundary: ReadonlyMa
 function collectSignatureTypes(input: ContractRequest, declarations: readonly ContractDeclaration[]): Protocol.Result<null> {
   const { index, collector, state, origins } = input;
   if (declarations.length === 0) return success(null);
+  const original = collector.originalScopedContracts;
   const nodes = index.navigation?.nodes ?? index.chunks;
   const usesByConsumer = new Map<Protocol.ChunkId, DependencyUse[]>();
   for (const use of index.snapshot.dependencyUses) addMapValue(usesByConsumer, use.consumer, use);
@@ -2674,7 +2679,7 @@ function collectSignatureTypes(input: ContractRequest, declarations: readonly Co
     for (const use of usesByConsumer.get(owner) ?? []) {
       const exports = exportsByBoundary.get(use.boundaryProvider) ?? [];
       for (const symbol of use.symbols) {
-        const publications = use.provider === use.boundaryProvider && !exports.some((record) => record.symbol === symbol)
+        const publications = !original && use.provider === use.boundaryProvider && !exports.some((record) => record.symbol === symbol)
           ? directProviderPublications(index, exportsByBoundary, use.provider, symbol).filter((record) => record.definition === use.provider)
           : exports;
         if (!scopedContractReferences(index, collector, publications, use.provider, symbol, references)) continue;
@@ -2690,11 +2695,18 @@ function collectSignatureTypes(input: ContractRequest, declarations: readonly Co
       }
     }
     const publications = exportsByBoundary.get(publication.boundary) ?? [];
-    // The boundary can publish types defined elsewhere. Use them only when no explicit binding matched.
+    // The original rule supplements exports from the same declaration owner and checks for conflicting bindings.
     for (const record of publications) {
-      if (record.symbol === publication.symbol || bindings.has(record.symbol) ||
-          !scopedContractReferences(index, collector, publications, record.definition, record.symbol, references)) continue;
-      bindings.set(record.symbol, { boundary: record.boundary, symbol: record.symbol });
+      if (record.symbol === publication.symbol) continue;
+      const previous = bindings.get(record.symbol);
+      if (original ? record.definition !== owner : previous !== undefined) continue;
+      if (!scopedContractReferences(index, collector, publications, record.definition, record.symbol, references)) continue;
+      if (previous !== undefined && previous.boundary !== record.boundary) {
+        return failure("DEPENDENCY_INVALID", `Public type ${record.symbol} has conflicting providers.`, {
+          file: nodes.get(owner)!.file, chunk: owner, field: `${index.view}.dependencyUses.symbols`,
+        });
+      }
+      if (previous === undefined) bindings.set(record.symbol, { boundary: record.boundary, symbol: record.symbol });
     }
     for (const { boundary: providerBoundary, use, symbol } of bindings.values()) {
       const exports = exportsByBoundary.get(providerBoundary) ?? [];
@@ -2752,7 +2764,7 @@ function collectSignatureTypes(input: ContractRequest, declarations: readonly Co
       }
       const clause = namedContractSelection(projected.data, symbol, input.scopeSymbols === true);
       if (!clause.ok) return clause;
-      const declared = contractReferenceText(projected.data, symbol, clause.data?.text, input.scopeSymbols);
+      const declared = contractReferenceText(input, projected.data, symbol, clause.data?.text);
       if (declared.length === 0 || ((directProvider || input.projectPublic) && clause.data === undefined)) {
         return failure("SOURCE_INVALID", `Public type ${symbol} is absent from its owning declaration.`, {
           file: definition.file, chunk: definition.id, field: `${index.view}.interfaceExports.symbol`,
@@ -2855,7 +2867,7 @@ function interfaceWithTypes(input: ContractRequest): Protocol.Result<boolean> {
     }
     if (boundaryIsDefinition) {
       if (followSignatures && projected?.state === "present") {
-        const text = contractReferenceText(projected, record.symbol, boundaryClause.data?.text, input.scopeSymbols);
+        const text = contractReferenceText(input, projected, record.symbol, boundaryClause.data?.text);
         const requiresDeclaration = input.projectPublic || (input.publicModule !== undefined && boundaryClause.data !== undefined);
         if ((input.projectPublic && boundaryClause.data === undefined) || (requiresDeclaration && text.length === 0)) {
           return failure("SOURCE_INVALID", `Public contract ${record.symbol} has no declaration at its boundary.`, {
@@ -2907,7 +2919,7 @@ function interfaceWithTypes(input: ContractRequest): Protocol.Result<boolean> {
     else picked.clauses.set(canonical(clause.data.ranges), clause.data);
     definitions.set(definition.id, picked);
     if (followSignatures) {
-      declarations.push({ owner: definition.id, publication: record, text: contractReferenceText(source.data, record.symbol, clause.data?.text, input.scopeSymbols) });
+      declarations.push({ owner: definition.id, publication: record, text: contractReferenceText(input, source.data, record.symbol, clause.data?.text) });
     }
   }
   if (projected?.state === "present" && symbols !== undefined) {
@@ -4914,7 +4926,7 @@ export function createSourceResolver(input: SnapshotSourceInput): Protocol.Resul
 export function createSourceResolver(input: SelectedSourceInput): Protocol.Result<SourceResolver>;
 export function createSourceResolver(input: SnapshotSourceInput | SelectedSourceInput): Protocol.Result<SourceResolver> {
   if (input === null || typeof input !== "object" || !Object.hasOwn(input, "selected")) {
-    return sourceResolverForViews(input as SnapshotSourceInput, false);
+    return sourceResolverForViews(input as SnapshotSourceInput);
   }
   const record = ownRecord(input, ["selected"], ["beforeSelected", "correctionBefore", ...SOURCE_RESOLVER_OPTIONS]);
   if (!record.ok) return record;
@@ -4956,11 +4968,16 @@ export function createSourceResolver(input: SnapshotSourceInput | SelectedSource
 
 /** Reconstruct the original inputs solely to validate a recorded module TEST receipt. */
 export function historicalModuleEvidenceResolver(snapshot: Specs.Snapshot): Protocol.Result<SourceResolver> {
-  return sourceResolverForViews({ current: snapshot, scopedContracts: false }, true);
+  return sourceResolverForViews({ current: snapshot, scopedContracts: false }, "module");
+}
+
+/** Reconstruct the original scoped inputs solely to validate recorded generation evidence. */
+export function historicalScopedEvidenceResolver(snapshot: Specs.Snapshot): Protocol.Result<SourceResolver> {
+  return sourceResolverForViews({ current: snapshot }, "scoped");
 }
 
 function sourceResolverForViews(input: SnapshotSourceInput,
-  originalModuleEvidence: boolean): Protocol.Result<SourceResolver> {
+  originalEvidence?: "module" | "scoped"): Protocol.Result<SourceResolver> {
   const record = ownRecord(input, ["current"], ["before", ...SOURCE_RESOLVER_OPTIONS]);
   if (!record.ok) return record;
   const validated = validateSourceResolverOptions(record.data);
@@ -4970,7 +4987,11 @@ function sourceResolverForViews(input: SnapshotSourceInput,
   if (!views.ok) return views;
   const current = buildIndex("current", views.data.current);
   if (!current.ok) return current;
-  if (originalModuleEvidence) current.data.originalModuleEvidence = true;
+  const originalScope = originalEvidence === "scoped";
+  if (originalScope && !isDirectGraph(current.data.snapshot)) {
+    return failure("SOURCE_INVALID", "Historical scoped evidence requires a direct TEST graph.", { field: "input.current.graphSchema" });
+  }
+  if (originalEvidence === "module") current.data.originalModuleEvidence = true;
   const migration = migrationSourceIndex(views.data.current);
   if (!migration.ok) return migration;
   const before = views.data.before === null
@@ -4982,8 +5003,12 @@ function sourceResolverForViews(input: SnapshotSourceInput,
     resolve(request: SourcesRequest) {
       const options = ownRecord(request, ["profile", "target"], ["scope", "artifactAction", "includeChunks", "discussionTargets", "owner", "prdChanges", "navigation"]);
       if (!options.ok) return options;
+      if (originalScope && (options.data.profile !== "generation" ||
+        (options.data.artifactAction !== undefined && options.data.artifactAction !== "write"))) {
+        return failure("USAGE_ERROR", "Historical scoped evidence requires an ordinary generation request.");
+      }
       const historical = signatureClosure === false || options.data.artifactAction === "delete";
-      const collector = new SourceCollector(undefined, "current", !historical, historical, !historical && scopedContracts !== false);
+      const collector = new SourceCollector(undefined, "current", !historical, historical, !historical && scopedContracts !== false, originalScope);
       // Each caller owns its result while these indexes stay reusable.
       return structuredClone(resolveSourcesWithIndexes({
         ...options.data,

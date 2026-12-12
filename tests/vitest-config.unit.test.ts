@@ -14,23 +14,50 @@ const testFile = "tests/vitest-config.unit.test.ts";
 const discoveryCase = "discovers every actual test path while excluding copied builds and migration work";
 const workerConfigCase = "keeps the existing worker configuration for multi-file, unfiltered, directory, pattern, and watch runs";
 const execFileAsync = promisify(execFile);
+const cliTimeout = 60_000;
+const corpusFile = "tests/system-contracts.test.ts";
+const corpusGroup = "module_root_f4_retained_corpus";
+const withoutCorpusInput = { ...process.env, AIT_F4_INPUT: "" };
+const withCorpusInput = { ...process.env, AIT_F4_INPUT: "package.json" };
+
+function relativePath(directory: string, file: string): string {
+  return relative(directory, file).replaceAll("\\", "/");
+}
+
+function invokeVitest(command: "list" | "run", args: string[], env = process.env, cwd = root) {
+  return execFileAsync(process.execPath, [
+    runner, command, ...args, "--reporter=json", "--maxWorkers=1", "--minWorkers=1",
+  ], { cwd, env, encoding: "utf8", timeout: cliTimeout, windowsHide: true });
+}
 
 async function listTests(args: string[], env = process.env, cwd = root): Promise<Array<{ file: string; name?: string }>> {
-  const { stdout } = await execFileAsync(process.execPath, [
-    runner, "list", ...args, "--reporter=json", "--json", "--maxWorkers=1", "--minWorkers=1",
-  ], { cwd, env, encoding: "utf8", timeout: 15_000, windowsHide: true });
+  const { stdout } = await invokeVitest("list", [...args, "--json"], env, cwd);
   return JSON.parse(stdout);
+}
+
+async function passedTests(args: string[], env = process.env): Promise<Array<{ file: string; name: string }>> {
+  const { stdout } = await invokeVitest("run", args, env);
+  const report: {
+    success: boolean;
+    testResults: Array<{
+      name: string;
+      assertionResults: Array<{ ancestorTitles: string[]; title: string; status: string }>;
+    }>;
+  } = JSON.parse(stdout);
+  expect(report.success).toBe(true);
+  return report.testResults.flatMap(({ name: file, assertionResults }) => assertionResults
+    .filter(({ status }) => status === "passed")
+    .map(({ ancestorTitles, title }) => ({ file, name: [...ancestorTitles, title].join(" > ") })));
 }
 
 describe("unit_vitest_config", () => {
   it(discoveryCase, async () => {
     const source = fs.readFileSync(new URL("../vitest.config.ts", import.meta.url), "utf8");
     expect(source).not.toMatch(/setupFiles|globalSetup|mock\(|credential|USERPROFILE/);
-    const relativePath = (file: string) => relative(root, file).replaceAll("\\", "/");
     const expectedFiles = fs.readdirSync(new URL("./", import.meta.url), { recursive: true, withFileTypes: true })
       .filter((entry) => entry.isFile() && entry.name.endsWith(".test.ts"))
-      .map((entry) => relativePath(resolve(entry.parentPath, entry.name)));
-    const listedFiles = (await listTests(["--filesOnly"])).map(({ file }) => relativePath(file));
+      .map((entry) => relativePath(root, resolve(entry.parentPath, entry.name)));
+    const listedFiles = (await listTests(["--filesOnly"])).map(({ file }) => relativePath(root, file));
     expect(listedFiles.sort()).toEqual(expectedFiles.sort());
     expect(listedFiles).toEqual(expect.arrayContaining([
       testFile, "tests/distribution.test.ts", "tests/public-api.test.ts", "tests/api-documentation.test.ts",
@@ -38,24 +65,71 @@ describe("unit_vitest_config", () => {
 
     const sampleProject = fs.mkdtempSync(resolve(tmpdir(), "ait-vitest-discovery-"));
     try {
-      const sampleFile = resolve(sampleProject, "tests/ordinary.test.ts");
+      const sampleFile = "tests/ordinary.test.ts";
+      const sameName = "runs a suite with the same name in another file";
+      const nearName = `${corpusGroup}_ordinary`;
+      const sharedSuite = "quality_system_contract_tests | v030_continuation_inputs";
+      const sharedSpecialty = "validates the supplied continuation manifest, retained history, inventory and reviewed keep inputs without launching the corpus";
       fs.mkdirSync(resolve(sampleProject, "tests"));
-      fs.writeFileSync(sampleFile, `
+      fs.writeFileSync(resolve(sampleProject, sampleFile), `
         describe("ordinary sample suite", () => {
           it("collects a sample case", () => {});
         });
+        describe(${JSON.stringify(corpusGroup)}, () => {
+          it(${JSON.stringify(sameName)}, () => {});
+        });
       `);
-      const sampleTests = await listTests(["--config", configFile, "--globals"], process.env, sampleProject);
-      expect(sampleTests.map(({ file, name }) => ({ file: relative(sampleProject, file).replaceAll("\\", "/"), name })))
-        .toEqual([{ file: "tests/ordinary.test.ts", name: "ordinary sample suite > collects a sample case" }]);
+      fs.writeFileSync(resolve(sampleProject, corpusFile), `
+        describe(${JSON.stringify(corpusGroup)}, () => {
+          it("PRD reopen and discard", () => {
+            throw new Error("The retained corpus specialty ran during ordinary discovery");
+          });
+        });
+        describe(${JSON.stringify(nearName)}, () => {
+          it("PRD reopen and discard", () => {});
+        });
+        describe(${JSON.stringify(sharedSuite)}, () => {
+          it(${JSON.stringify(sharedSpecialty)}, () => {
+            throw new Error("The continuation specialty ran during ordinary discovery");
+          });
+          it("validates built-in continuation inputs", () => {});
+        });
+        describe("ordinary continuation suite", () => {
+          it(${JSON.stringify(sharedSpecialty)}, () => {});
+        });
+      `);
+      for (const dir of ["tmp", "dist", "migration-records"]) {
+        fs.mkdirSync(resolve(sampleProject, dir));
+        fs.writeFileSync(resolve(sampleProject, dir, "copied.test.ts"), `it("stays outside test discovery", () => {});`);
+      }
+
+      const sampleEnv = { ...withCorpusInput, AIT_REAL_CORPUS_CONTINUATION: "package.json" };
+      const names = (rows: Array<{ file: string; name?: string }>) => rows
+        .map(({ file, name }) => `${relativePath(sampleProject, file)} > ${name}`).sort();
+      const sameNameCase = `${sampleFile} > ${corpusGroup} > ${sameName}`;
+      const expected = [
+        sameNameCase,
+        `${sampleFile} > ordinary sample suite > collects a sample case`,
+        `${corpusFile} > ${nearName} > PRD reopen and discard`,
+        `${corpusFile} > ${sharedSuite} > validates built-in continuation inputs`,
+        `${corpusFile} > ordinary continuation suite > ${sharedSpecialty}`,
+      ].sort();
+      const configArgs = ["--config", configFile, "--globals"];
+      expect(names(await listTests(configArgs, sampleEnv, sampleProject))).toEqual(expected);
+
+      const crossRootArgs = [...configArgs, "--root", sampleProject];
+      const multiFileArgs = [sampleFile, corpusFile, ...crossRootArgs];
+      expect(names(await listTests(multiFileArgs, sampleEnv))).toEqual(expected);
+      expect(names(await passedTests(multiFileArgs, sampleEnv))).toEqual(expected);
+
+      const ordinarySelection = [sampleFile, "-t", corpusGroup, ...crossRootArgs];
+      expect(names(await listTests(ordinarySelection, withoutCorpusInput))).toEqual([sameNameCase]);
+      expect(names(await passedTests(ordinarySelection, withoutCorpusInput))).toEqual([sameNameCase]);
     } finally {
       fs.rmSync(sampleProject, { recursive: true, force: true });
     }
 
-    const corpusFile = "tests/system-contracts.test.ts";
-    const corpusGroup = "module_root_f4_retained_corpus";
     // A nonempty input registers the specialist cases during collection without executing them.
-    const withCorpusInput = { ...process.env, AIT_F4_INPUT: "package.json" };
     const ordinary = await listTests([corpusFile], withCorpusInput);
     const ordinaryNames = ordinary.map(({ name }) => name);
     expect(ordinaryNames.some((name) => name?.endsWith(
@@ -67,15 +141,12 @@ describe("unit_vitest_config", () => {
     const selectedNames = selected.map(({ name }) => name);
     expect(selectedNames).toContain(corpusGroup + " > PRD reopen and discard");
     expect(selectedNames.every((name) => name?.startsWith(corpusGroup + " > "))).toBe(true);
-    await expect(execFileAsync(process.execPath, [
-      runner, "run", corpusFile, "-t", corpusGroup, "--reporter=json", "--maxWorkers=1", "--minWorkers=1",
-    ], { cwd: root, env: { ...process.env, AIT_F4_INPUT: "" }, encoding: "utf8", timeout: 15_000, windowsHide: true }))
-      .rejects.toMatchObject({
-        code: 1,
-        stdout: "",
-        stderr: expect.stringContaining("Set AIT_F4_INPUT to run the " + corpusGroup + " external corpus tests"),
-      });
-  }, 45_000);
+    await expect(invokeVitest("run", [corpusFile, "-t", corpusGroup], withoutCorpusInput)).rejects.toMatchObject({
+      code: 1,
+      stdout: "",
+      stderr: expect.stringContaining(`Set AIT_F4_INPUT to run the ${corpusGroup} external corpus tests (${corpusFile})`),
+    });
+  }, 9 * cliTimeout + 30_000);
 
   it("uses one worker slot for a real single-file run with report, filter, and worker options", async () => {
     // Record allocated fork slots, including idle workers the selected test would never see.
@@ -95,12 +166,12 @@ describe("unit_vitest_config", () => {
       runner, "run", testFile,
       "-t", `${workerConfigCase}|tests/distribution.test.ts`,
       "--reporter=json", "--pool=forks", "--minWorkers=3", "--maxWorkers=3",
-    ], { cwd: root, encoding: "utf8", timeout: 15_000, windowsHide: true });
+    ], { cwd: root, encoding: "utf8", timeout: cliTimeout, windowsHide: true });
 
     const slots = new Set(Array.from(stderr.matchAll(/^worker-slot=(\d+)$/gm), ([, slot]) => slot));
     expect([...slots]).toEqual(["1"]);
     expect(JSON.parse(stdout)).toMatchObject({ success: true, numPassedTests: 1 });
-  }, 20_000);
+  }, 75_000);
 
   it(workerConfigCase, async () => {
     const invocations = [
@@ -124,5 +195,5 @@ describe("unit_vitest_config", () => {
     } finally {
       process.argv = originalArgv;
     }
-  });
+  }, 30_000);
 });
