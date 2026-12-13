@@ -969,6 +969,238 @@ export function readContractOccurrences(content: string, options?: { includeSect
   return { ok: true, data: results };
 }
 
+export interface ContractSummaryRow extends NamedContractSection {
+  body: string;
+}
+
+const SUMMARY_IDENTITY_COLUMN = /^(?:(?:具体\s*)?(?:api|接口)(?:\s*(?:身份|标识|名|名称|调用名))?|调用(?:身份|名|名称|接口)|(?:specific |concrete )?(?:apis?|interfaces?|callable)(?: (?:identity|name|symbol))?|call (?:identity|name)|symbol)$/iu;
+const SUMMARY_ARGUMENTS = /^(?:参数|调用参数|输入(?:参数)?|parameters?|arguments?|inputs?)$/iu;
+const SUMMARY_DEFAULTS = /^(?:缺省(?:值|行为|语义)?|默认(?:值|行为|语义)?|defaults?(?: values?| behavior| semantics?)?)$/iu;
+const SUMMARY_ARGUMENT_CONDITIONS = /^(?:条件|调用条件|限制|约束|格式|constraints?|conditions?|requirements?|valid values)$/iu;
+const SUMMARY_RESULTS = /^(?:返回(?:值|结果)?|结果|输出|returns?(?: values?)?|results?|outputs?|outcomes?)$/iu;
+const SUMMARY_EFFECTS = /^(?:副作用|效果|行为|effects?|side[ -]effects?|behaviou?r)$/iu;
+const SUMMARY_RESULT_CONDITIONS = /^(?:前置(?:条件)?|前提(?:条件)?|条件|(?:失败|错误)(?:条件|处理)?|preconditions?|prerequisites?|conditions?|errors?|failures?)$/iu;
+const SUMMARY_EXAMPLE_LABEL = /^(?:(?:(?:调用|使用|测试|验收|典型|拒绝|最小)\s*)?(?:示例|样例|例子|反例)(?=$|[ \t:：、（(与和及])|(?:(?:calling|usage|api|test|acceptance|negative|failure|rejection|worked) )?(?:examples?|samples?|counterexamples?)(?=$|[ \t:(-])|(?:negative|rejection|failure) test cases?(?=$|[ \t:(-]))/iu;
+const SUMMARY_LOCAL_LABEL = /^(?:本地调用(?:选择|约束|约定)?|调用方(?:自用|自己的|本地)(?:的)?(?:调用|参数)?(?:选择|约束|约定)|(?:本模块|本层|本职责|本实现)的(?:调用|参数)(?:选择|约束|约定)|(?:local|consumer(?:-local)?|caller(?:-local)?) (?:call[ -]site |invocation |parameter |argument )?(?:choices?|constraints?|usage|calls?))(?=$|[ \t:：、（(。-])/iu;
+const SUMMARY_PLACEHOLDER = /^(?:[-–—…]+|\.{2,}|tbd|todo|待定|待补充|待填写|同上|ditto|same as above)$/iu;
+const SUMMARY_CALL_NAME = new RegExp(`^${QUALIFIED_CONTRACT_NAME}$`, "u");
+
+/** Unwrap a whole label without removing formatting from the contract body. */
+function summaryLabel(value: string): string {
+  const text = value.trim();
+  const span = text.startsWith("`") ? contractCodeSpans(text)[0] : undefined;
+  return (span?.start === 0 && span.end === text.length ? span.text : contractLabel(text))
+    .replace(/[ \t]+/gu, " ");
+}
+
+function summaryColumnTerms(label: string): string[] {
+  return label.split(/\s*[,，、/／&]\s*(?:(?:and|with)\s+)?|\s+(?:and|with)\s+|\s*(?:以及|及其|及|与|和)\s*/iu);
+}
+
+interface SummaryColumns {
+  identity: number;
+  parameters: number;
+  results: number;
+  count: number;
+}
+
+function summaryColumns(header: ContractTableRow, alignment: ContractTableRow): SummaryColumns | null {
+  if (header.cells.length !== alignment.cells.length
+    || !alignment.cells.every(({ text }) => /^:?-{3,}:?$/.test(text))) return null;
+
+  const identity: number[] = [];
+  const parameters: number[] = [];
+  const results: number[] = [];
+  for (const [index, { text }] of header.cells.entries()) {
+    const label = summaryLabel(text);
+    const terms = summaryColumnTerms(label);
+    if (SUMMARY_IDENTITY_COLUMN.test(label)) identity.push(index);
+    if (terms.some((term) => SUMMARY_ARGUMENTS.test(term)) && terms.some((term) => SUMMARY_DEFAULTS.test(term))
+      && terms.every((term) => SUMMARY_ARGUMENTS.test(term) || SUMMARY_DEFAULTS.test(term)
+        || SUMMARY_ARGUMENT_CONDITIONS.test(term))) parameters.push(index);
+    if (terms.some((term) => SUMMARY_RESULTS.test(term)) && terms.some((term) => SUMMARY_EFFECTS.test(term))
+      && terms.every((term) => SUMMARY_RESULTS.test(term) || SUMMARY_EFFECTS.test(term)
+        || SUMMARY_RESULT_CONDITIONS.test(term))) results.push(index);
+  }
+  if (identity.length !== 1 || parameters.length !== 1 || results.length !== 1) return null;
+  return { identity: identity[0]!, parameters: parameters[0]!, results: results[0]!, count: header.cells.length };
+}
+
+function summarySymbols(value: string): string[] {
+  const symbols = summaryLabel(value).split(/[/／,，、]/u).map(summaryLabel);
+  return symbols.every((symbol) => SUMMARY_CALL_NAME.test(symbol)) ? symbols : [];
+}
+
+function isSummaryExampleOrLocal(value: string): boolean {
+  const label = summaryLabel(value.trim().replace(/[:：]\s*$/u, ""));
+  return EXAMPLE_LABEL.test(label) || SUMMARY_EXAMPLE_LABEL.test(label) || SUMMARY_LOCAL_LABEL.test(label);
+}
+
+function startsWithLocalArgumentChoice(clause: string): boolean {
+  const chineseCaller = /^(?:(?:本|当前)(?:模块|层|职责|实现|文件|处|调用(?:方|点)?)|(?:此|该)?调用点|我们)/u.exec(clause);
+  if (chineseCaller !== null) {
+    const action = clause.slice(chineseCaller[0].length).trimStart()
+      .replace(/^在(?:这里|(?:本次|这次|当前)(?:调用)?(?:时)?)\s*/u, "")
+      .replace(/^(?:(?:只|仅|固定|总是|统一|明确|不|会|将|默认)\s*)+/u, "")
+      .replace(/^向.+?(?=传|提交|提供(?!方|者))/u, "");
+    return /^(?:传(?:入|递|给)?|提交|提供|选用|选择|采用|使用|调用|读取|取|省略)(?!者|方|点)/u.test(action);
+  }
+
+  const englishCaller = /^(?:(?:this|our|the local|the current) (?:module|layer|implementation|caller|consumer|wrapper|call(?:[ -]site)?)|we|for this call(?:[ -]site)?)\s+/iu.exec(clause);
+  if (englishCaller === null) return false;
+  const action = clause.slice(englishCaller[0].length)
+    .replace(/^(?:(?:only|always|locally|explicitly|will|just) )+/iu, "");
+  return /^(?:pass(?:es)?|suppl(?:y|ies)|choos(?:e|es)|selects?|uses?|calls?|reads?|omits?)\b/iu.test(action);
+}
+
+function isOnlyLocalSummaryArguments(value: string): boolean {
+  // Keep punctuation in Markdown code spans from splitting prose clauses.
+  const prose: string[] = [];
+  let start = 0;
+  for (const span of contractCodeSpans(value)) {
+    prose.push(value.slice(start, span.start), "\uFFFC");
+    start = span.end;
+  }
+  prose.push(value.slice(start));
+
+  // Retain mixed rows when a separate clause also states an API requirement.
+  const clauses = prose.join("")
+    .replace(/\b(for this call(?:[ -]site)?),\s*/giu, "$1 ")
+    .split(/[，,。；;！!？?（(）)]|\.(?=\s|$)|但(?:是)?|\s+(?:but|whereas)\s+/iu)
+    .map((clause) => clause.trim()).filter(Boolean);
+  return clauses.length > 0 && clauses.every(startsWithLocalArgumentChoice);
+}
+
+function appendSummaryRows(output: ContractSummaryRow[], table: ContractTableRow[]): void {
+  const [header, alignment] = table;
+  if (header === undefined || alignment === undefined) return;
+  const columns = summaryColumns(header, alignment);
+  if (columns === null) return;
+
+  for (const { cells, line } of table.slice(2)) {
+    if (cells.length !== columns.count) continue;
+    const parameters = cells[columns.parameters]!.text;
+    const results = cells[columns.results]!.text;
+    const argumentLabel = summaryLabel(parameters);
+    const resultLabel = summaryLabel(results);
+    if (argumentLabel === "" || resultLabel === "" || SUMMARY_PLACEHOLDER.test(argumentLabel)
+      || SUMMARY_PLACEHOLDER.test(resultLabel) || isOnlyLocalSummaryArguments(argumentLabel)
+      || isSummaryExampleOrLocal(parameters) || isSummaryExampleOrLocal(results)) continue;
+
+    const symbols = summarySymbols(cells[columns.identity]!.text);
+    if (symbols.length === 0) continue;
+    const additional = cells.filter((_, index) => index !== columns.identity
+      && index !== columns.parameters && index !== columns.results).map(({ text }) => text);
+    const body = [parameters, results, ...additional].join("\n");
+    for (const symbol of symbols) {
+      output.push({ symbol, body, startByte: line.startByte, endByte: line.endByte });
+    }
+  }
+}
+
+interface SummaryCommentState {
+  open: boolean;
+}
+
+/** Remove Markdown comments from recognition while retaining the original line range. */
+function summaryLineText(text: string, comment: SummaryCommentState): string {
+  if (comment.open) {
+    if (text.includes("-->")) comment.open = false;
+    return "";
+  }
+  let opening = text.indexOf("<!--");
+  if (opening < 0) return text;
+  if (/^ {0,3}<!--/u.test(text)) {
+    comment.open = !text.includes("-->");
+    return "";
+  }
+
+  let start = 0;
+
+  const spans = contractCodeSpans(text);
+  let spanIndex = 0;
+  let kept = "";
+  while (opening >= 0) {
+    while (spans[spanIndex] !== undefined && spans[spanIndex]!.end <= opening) spanIndex += 1;
+    const span = spans[spanIndex];
+    if (isMarkdownEscaped(text, opening) || (span !== undefined && span.start < opening)) {
+      opening = text.indexOf("<!--", opening + 4);
+      continue;
+    }
+    const end = text.indexOf("-->", opening + 4);
+    kept += text.slice(start, opening);
+    if (end < 0) {
+      comment.open = true;
+      return kept;
+    }
+    start = end + 3;
+    opening = text.indexOf("<!--", start);
+  }
+  return kept + text.slice(start);
+}
+
+/** Read call-summary rows for specification ownership checks. */
+export function readContractSummaryRows(content: string): Protocol.Result<ContractSummaryRow[]> {
+  if (typeof content !== "string") {
+    return parserFailure("USAGE_ERROR", "Contract content must be a string.", { field: "content" });
+  }
+  const invalidSurrogate = findUnpairedSurrogate(content);
+  if (invalidSurrogate !== null) {
+    return parserFailure("SPEC_INVALID", "Contract content contains an unpaired UTF-16 surrogate.", {
+      field: "content", line: invalidSurrogate.line, issueCode: "SPEC_UTF8_INVALID",
+    });
+  }
+
+  const output: ContractSummaryRow[] = [];
+  const markdown: MarkdownScanState = { fence: null };
+  const comment: SummaryCommentState = { open: false };
+  const scopes: { level: number; excluded: boolean }[] = [];
+  let captionExcluded = false;
+  let table: ContractTableRow[] = [];
+
+  function finishTable(): void {
+    if (table.length === 0) return;
+    if (!captionExcluded) appendSummaryRows(output, table);
+    table = [];
+    captionExcluded = false;
+  }
+
+  for (const line of scanRawMarkdownLines(content)) {
+    // Multiline comments are screened before they can open a fence or heading.
+    const classification = comment.open ? null : classifyMarkdownLine(line.text, markdown);
+    if (classification !== null && !classification.active) {
+      finishTable();
+      captionExcluded = false;
+      continue;
+    }
+    const id = comment.open ? null : parseIdComment(line.text);
+    const text = summaryLineText(line.text, comment);
+    const heading = text === line.text ? classification?.heading : parseMarkdownHeading(text);
+    const boundary = heading?.level ?? (id !== null && isLegalChunkId(id) ? 0 : undefined);
+    if (boundary !== undefined) {
+      finishTable();
+      captionExcluded = false;
+      while (scopes.at(-1) !== undefined && scopes.at(-1)!.level >= boundary) scopes.pop();
+      if (heading != null) {
+        const excluded = scopes.at(-1)?.excluded === true
+          || (!heading.title.startsWith("`") && isSummaryExampleOrLocal(heading.title));
+        scopes.push({ level: heading.level, excluded });
+      }
+      continue;
+    }
+    if (scopes.at(-1)?.excluded === true) continue;
+
+    const cells = contractTableCells(text);
+    if (cells !== null) {
+      table.push({ cells, line });
+    } else {
+      finishTable();
+      if (text.trim() !== "") captionExcluded = isSummaryExampleOrLocal(text);
+    }
+  }
+  finishTable();
+  return { ok: true, data: output };
+}
 function sameVersionRef(left: Protocol.VersionRef, right: Protocol.VersionRef): boolean {
   return left.kind === right.kind
     && (left.kind === "baseline" || left.id === (right as { kind: "version"; id: string }).id);

@@ -4415,9 +4415,19 @@ describe("module_specgraph_model_doc_model_tests | direct TEST owners", () => {
     expect(before).toEqual(snapshotBefore);
   });
 
-  it("delivers the edited provider contract with the existing downstream design and rejects redeclaring it there", () => {
-    const baseline = makeDirectGraphSnapshot();
+  it("delivers the edited provider contract and rejects foreign declarations in the downstream contract table", async ({ onTestFinished }) => {
+    const cwd = mkdtempSync(join(tmpdir(), "ait-doc-model-contract-"));
+    onTestFinished(() => rmSync(cwd, { recursive: true, force: true }));
+    const project = { cwd, docsRoot: join(cwd, "project-docs", "docs"), metaRoot: join(cwd, "project-docs", ".meta") };
+    const version = { kind: "version", id: "v0.1" } as const;
+    const baseline = makeDirectGraphSnapshot(makeCompleteSnapshot(project, version));
     const before = makeMaterializedMutation(baseline);
+    seedStorage(cwd, before.storage);
+    mkdirSync(project.docsRoot, { recursive: true });
+    const versions = join(project.metaRoot, "versions");
+    mkdirSync(versions, { recursive: true });
+    writeFileSync(join(versions, `${version.id}.yaml`), dumpModel({ version: version.id, created_at: ISO, phase: "tdd-creating" }), "utf8");
+
     const provider = "[FSD]-product:storage";
     const consumer = `${MODEL_ROOT}:legacy_helper`;
     const previous = expectOk(readChunk({ snapshot: baseline, chunk: provider, projection: "full" }), "read the provider owner");
@@ -4431,6 +4441,8 @@ describe("module_specgraph_model_doc_model_tests | direct TEST owners", () => {
       validation: validationFor(baseline, "fsd", false, [provider]),
     }), "accept the contract change at the provider");
     expect(proposal.report).toMatchObject({ passed: true, issues: [] });
+    expectOk(await commitWriteSet({ writeSet: proposal.writes }), "save the provider's contract change");
+    const savedProvider = expectOk(await readSpecSnapshot({ project, version }), "read the saved provider change");
     const current = proposal.after.semantic;
     const immutable = cloneFixture(proposal.after);
     const context = expectOk(resolveSources({ before: baseline, current, profile: "design-discussion", target: MODEL_TDD, prdChanges: [],
@@ -4438,6 +4450,8 @@ describe("module_specgraph_model_doc_model_tests | direct TEST owners", () => {
     }), "read downstream discussion after the upstream edit");
     const contract = expectOk(readChunk({ snapshot: current, chunk: provider, projection: "public-interface" }), "read revised provider section");
     expect(contract).toMatchObject({ state: "present", content: expect.stringContaining("An unknown key returns null.") });
+    expect(expectOk(readChunk({ snapshot: savedProvider, chunk: provider, projection: "public-interface" }), "read the saved provider section"))
+      .toEqual(contract);
     expect(context.items).toEqual(expect.arrayContaining([
       expect.objectContaining({ view: "before", projection: "public-interface", source: previous.source,
         text: expect.stringContaining(oldSignature), roles: expect.arrayContaining(["dependency"]) }),
@@ -4456,13 +4470,53 @@ describe("module_specgraph_model_doc_model_tests | direct TEST owners", () => {
       .toMatchObject({ code: "MUTATION_CONFLICT", details: { effect: "none", issues: [expect.objectContaining({
         file: MODEL_TDD, chunk: consumer, field: "changes.decisions.content",
       })] } });
+
+    const table = (...rows: string[]) => [
+      "", "### Calls", "", "| API identity | Parameters and defaults | Results and side effects |",
+      "| --- | --- | --- |", ...rows, "",
+    ].join("\n");
+    const ownRow = "| `ModelReport` | `record` is required; no default. | Returns a formatted record without writing. |";
+    const foreignRow = "| `StorageApi` | `key` is optional and defaults to the current record. | Returns a string and writes an audit entry. |";
+    const mixedTable = table(ownRow, foreignRow);
+    const consumerStartLine = current.chunks.find(({ id }) => id === consumer)!.startLine;
+    const conflictLine = consumerStartLine + (currentDesign.content + mixedTable).split("\n").indexOf(foreignRow);
+    const consumerPath = safeDiskPath(cwd, `${before.storage.layout.view.documentsRoot}/${MODEL_TDD}`);
+    const consumerBytes = readFileSync(consumerPath);
+    const conflict = expectFailure(tryDesign(mixedTable), "reject the foreign row after the independent contract");
+    expect(conflict).toMatchObject({ code: "MUTATION_CONFLICT", details: { effect: "none", issues: [expect.objectContaining({
+      file: MODEL_TDD, chunk: consumer, field: "changes.decisions.content", line: conflictLine,
+    })] } });
+    expect(conflict.error).toContain("StorageApi");
+    expect(conflict.error).toContain(provider);
+    expect(readFileSync(consumerPath)).toEqual(consumerBytes);
+    const afterRejection = expectOk(await readSpecSnapshot({ project, version }), "read the project after rejecting the contract table");
+    expect(afterRejection).toEqual(savedProvider);
+    expect(expectOk(readChunk({ snapshot: afterRejection, chunk: provider, projection: "public-interface" }), "read the unchanged provider"))
+      .toEqual(contract);
     expect(proposal.after).toEqual(immutable);
-    const local = expectOk(tryDesign("\nWhen StorageApi returns null, preserve the original lookup key for diagnostics.\n"), "accept a local calling rule");
+
+    const localRow = "| `StorageApi` | This call site passes the original lookup key. | Retain that key locally when the result is null. |";
+    const localBody = "\nWhen StorageApi returns null, preserve the original lookup key for diagnostics.\n" + table(localRow);
+    const local = expectOk(tryDesign(localBody), "accept the local calling rule in the same table format");
     expect(local.report).toMatchObject({ passed: true, issues: [] });
+    expect(local.touched).toEqual([consumer]);
     expect(local.after.semantic.interfaceExports).toEqual(current.interfaceExports);
     expect(local.after.semantic.dependencyUses).toEqual(current.dependencyUses);
     expect(expectOk(readChunk({ snapshot: local.after.semantic, chunk: provider, projection: "public-interface" }), "provider after consumer change"))
       .toEqual(contract);
+    expectOk(await commitWriteSet({ writeSet: local.writes }), "save the consumer's local calling rule");
+    const savedLocal = expectOk(await readSpecSnapshot({ project, version }), "read the saved consumer change");
+    expect(expectOk(readChunk({ snapshot: savedLocal, chunk: consumer, projection: "full" }), "read the saved local rule").content)
+      .toBe(currentDesign.content + localBody);
+    const discussion = expectOk(resolveSources({ before: baseline, current: savedLocal, profile: "design-discussion", target: MODEL_TDD, prdChanges: [],
+      scope: { kind: "tdd", file: MODEL_TDD, parent: "[FSD]-product-model:worker" },
+    }), "resolve discussion after saving the local calling rule");
+    expect(discussion.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ view: "current", projection: "public-interface", source: contract.source,
+        text: expect.stringContaining(newClause.trimEnd()), roles: expect.arrayContaining(["dependency"]) }),
+      expect.objectContaining({ view: "current", projection: "document", source: expect.objectContaining({ file: MODEL_TDD }),
+        text: expect.stringContaining(localRow) }),
+    ]));
   });
 
   it("uses only the captured snapshots and distinguishes structural validity from interface review", () => {

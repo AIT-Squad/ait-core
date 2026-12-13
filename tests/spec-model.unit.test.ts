@@ -3460,6 +3460,19 @@ describe("unit_spec_model | contract ownership in current proposals", () => {
     "",
   ].join("\n");
 
+  const lookupSymbol = "core.lookup.find";
+  const lookupSuffix = "lookup.find";
+  const callSummary = (...rows: string[]): string => [
+    "### 调用规约汇总",
+    "| 调用名 | 参数与缺省 | 结果与副作用 |",
+    "| --- | --- | --- |",
+    ...rows,
+    "",
+  ].join("\n");
+  const lookupRow = "| `lookup.find` | `key` 必填，`mode` 默认为 exact。 | 返回匹配项，未找到时报告 SOURCE_MISSING，无写入。 |";
+  const loadRow = "| `core.storage.load` | `key` 必填，无默认键。 | 返回存储值，读取无写入。 |";
+  const localRow = "| `core.model.measure` | `sample` 必填。 | 返回本模块的测量值。 |";
+
   function chunkContent(snapshot: Specs.Snapshot, id: string): string {
     return expectOk(readChunk({ snapshot, chunk: id, projection: "full" }), `read ${id}`).content;
   }
@@ -3554,6 +3567,132 @@ describe("unit_spec_model | contract ownership in current proposals", () => {
       expect(result).not.toHaveProperty("data");
     }
   }
+
+  function summaryFixture(symbols: string[], inherited?: { id: string; table: string }) {
+    const declarations = symbols.map((name) => callContract.replaceAll(callSymbol, name)).join("\n");
+    const { parent: seed } = inheritedFixture(declarations, at(symbols, 0, "summary fixture symbol"));
+    let parent = replaceChunkRaw(seed, consumer, chunkContent(seed, consumer)
+      .replace("### Historical interface copy\n" + declarations, ""));
+    if (inherited !== undefined) {
+      parent = replaceChunkRaw(parent, inherited.id, chunkContent(parent, inherited.id) + "\n" + inherited.table);
+    }
+    const contractSha256 = contractDigest(parent, providerBoundary);
+    return workingFixture(rehashSnapshot({ ...parent,
+      interfaceExports: [...symbols].sort().map((name) => ({ ...owner, symbol: name, contractSha256 })),
+      dependencyUses: parent.dependencyUses.map((use) => ({ ...use, symbols: [...symbols].sort() })),
+    }));
+  }
+
+  function expectSummaryConflict(fixture: ReturnType<typeof summaryFixture>, changes: Specs.ChangeSet,
+    stage: "fsd" | "tdd", file: string, id: string, content: string, row: string,
+    identity: string, label: string, submittedIdentity = identity) {
+    const original = fixture.working.chunks.find((chunk) => chunk.id === id);
+    const rowOffset = content.lastIndexOf(row);
+    if (original === undefined || rowOffset < 0) throw new Error(`Missing conflict row for ${label}`);
+    const line = original.startLine + content.slice(0, rowOffset).split("\n").length - 1;
+    const results = proposeBoth(fixture, changes, stage, [file]);
+    expectRejected(results, file, id, label, identity);
+    const name = identity === submittedIdentity ? identity : `${identity} (declared as ${submittedIdentity})`;
+    const message = `Contract ${name} belongs to provider ${providerDefinition} (boundary ${providerBoundary}); chunk ${id} at line ${line}`;
+    for (const result of [results.indexedResult, results.fullResult]) {
+      const failure = expectFailure<docModelSchemas.IndexedProposal | Specs.Proposal>(result, label);
+      expect(failure.error).toContain(message);
+      expect(failure.details?.issues).toContainEqual(expect.objectContaining({
+        line, message: expect.stringContaining(message),
+      }));
+    }
+  }
+
+  it.each([
+    { stage: "fsd", file: boundaryFile, id: consumerBoundary },
+    { stage: "tdd", file: MODEL_TDD, id: consumer },
+  ] as const)("locates added, revised and duplicated summary clauses in $stage proposals", ({ stage, file, id }) => {
+    const symbols = [lookupSymbol, callSymbol];
+    const inherited = summaryFixture(symbols, { id, table: callSummary(lookupRow, localRow) });
+    const body = chunkContent(inherited.working, id);
+    expect(body).toContain(lookupRow);
+    const revisedParameters = lookupRow.replace("默认为 exact", "默认为 prefix");
+    const revisedResult = lookupRow.replace("返回匹配项", "返回匹配项的总数");
+    const revisedError = lookupRow.replace("SOURCE_MISSING", "READ_FAILED");
+    const cases = [
+      { label: "add a second foreign call", row: loadRow, content: body + loadRow + "\n",
+        identity: callSymbol, submittedIdentity: callSymbol },
+      ...[
+        { label: "modify inherited defaults", row: revisedParameters },
+        { label: "modify inherited result", row: revisedResult },
+        { label: "modify inherited error", row: revisedError },
+      ].map(({ label, row }) => ({ label, row, content: body.replace(lookupRow, row),
+        identity: lookupSymbol, submittedIdentity: lookupSuffix })),
+      { label: "copy a row a second time", row: lookupRow, content: body + lookupRow + "\n",
+        identity: lookupSymbol, submittedIdentity: lookupSuffix },
+    ];
+    for (const { label, row, content, identity, submittedIdentity } of cases) {
+      expectSummaryConflict(inherited, modifyChunkChange(inherited.working, id, content),
+        stage, file, id, content, row, identity, label, submittedIdentity);
+    }
+
+    const content = body.replace(lookupRow, revisedError);
+    const withoutUse = modifyChunkChange(inherited.working, id, content);
+    withoutUse.graph.remove.push({ src: consumerBoundary, dst: providerBoundary, rel: "depends_on" });
+    withoutUse.graph.dependencyUses.remove = inherited.working.dependencyUses.flatMap(({ consumer: user, provider, symbols }) =>
+      symbols.map((symbol) => ({ consumer: user, provider, symbol })));
+    expectSummaryConflict(inherited, withoutUse, stage, file, id, content, revisedError, lookupSymbol,
+      "remove the underlying edge and use in the same batch", lookupSuffix);
+  });
+
+  it("prefers an exact summary identity over a suffix in the same dependency scope", () => {
+    const fixture = summaryFixture([lookupSymbol, lookupSuffix]);
+    const content = chunkContent(fixture.working, consumer) + "\n" + callSummary(localRow, lookupRow);
+    expectSummaryConflict(fixture, modifyChunkChange(fixture.working, consumer, content), "tdd", MODEL_TDD,
+      consumer, content, lookupRow, lookupSuffix, "resolve the exact registered identity");
+  });
+
+  it.each(["ambiguous suffix", "independent same name", "unrelated provider"] as const)(
+    "accepts a summary row with an %s", (kind) => {
+      const seed = summaryFixture(kind === "ambiguous suffix" ? [lookupSymbol, "other.lookup.find"] : [lookupSymbol]);
+      const fixture = kind === "unrelated provider" ? workingFixture(rehashSnapshot({ ...seed.parent,
+        edges: seed.parent.edges.filter(({ rel }) => rel !== "depends_on"), dependencyUses: [],
+      })) : seed;
+      const row = kind === "independent same name" ? lookupRow.replace(lookupSuffix, "local.lookup.find") : lookupRow;
+      const content = chunkContent(fixture.working, consumer) + "\n" + callSummary(localRow, row);
+      const after = expectAccepted(proposeBoth(fixture, modifyChunkChange(fixture.working, consumer, content), "tdd", [MODEL_TDD]),
+        { [consumer]: content }, kind);
+      expect(after.interfaceExports).toEqual(fixture.working.interfaceExports);
+      expect(after.dependencyUses).toEqual(fixture.working.dependencyUses);
+    },
+  );
+
+  it("inherits unchanged summary rows, accepts neighbor edits and allows removing a copy or choosing local arguments", () => {
+    const table = callSummary(lookupRow, localRow);
+    const fixture = summaryFixture([lookupSymbol, callSymbol], { id: consumer, table });
+    const body = chunkContent(fixture.working, consumer);
+    const locallyChosen = "| `lookup.find` | 本模块固定传入 `mode: exact`。 | 用于读取当前模型项。 |";
+    const revisedLocalRow = localRow.replace("测量值", "区间统计");
+    for (const [label, content] of [
+      ["inherit both rows while editing local prose", body.replace(table, "补充本地调用说明。\n\n" + table)],
+      ["edit the unrelated neighbor", body.replace(localRow, revisedLocalRow)],
+      ["edit outside cell content", body.replace(lookupRow, lookupRow.replaceAll(" | ", "   |   "))
+        .replace(localRow, revisedLocalRow)],
+      ["remove the inherited copy", body.replace(lookupRow + "\n", "")],
+      ["describe only this caller’s argument choice", body.replace(lookupRow, locallyChosen)],
+    ] as const) {
+      const changes = modifyChunkChange(fixture.working, consumer, content);
+      const after = expectAccepted(proposeBoth(fixture, changes, "tdd", [MODEL_TDD]), { [consumer]: content }, label);
+      expect(after.interfaceExports).toEqual(fixture.working.interfaceExports);
+      expect(after.dependencyUses).toEqual(fixture.working.dependencyUses);
+    }
+  });
+
+  it("allows the true definition to revise its own summary clause", () => {
+    const fixture = summaryFixture([lookupSymbol, callSymbol], { id: providerDefinition, table: callSummary(lookupRow, loadRow) });
+    const original = chunkContent(fixture.working, providerDefinition);
+    const revised = original.replace(lookupRow, lookupRow.replace("默认为 exact", "默认为 prefix"));
+    const changes = modifyChunkChange(fixture.working, providerDefinition, revised);
+    const after = expectAccepted(proposeBoth(fixture, changes, "fsd", [providerFile]),
+      { [providerDefinition]: revised }, "the real definition revises its summary");
+    expect(after.interfaceExports).toEqual(fixture.working.interfaceExports);
+    expect(after.dependencyUses).toEqual(fixture.working.dependencyUses);
+  });
 
   const commandProvider = "[FSD]-product-model:worker";
   const commandProviderFile = "fsd/[FSD]-product-model.md";
@@ -3806,6 +3945,7 @@ ${legacyCopy}`, reason: "copy the complete provider contract into a new consumer
 
   it.each([
     { label: "no matching declaration", replacement: "" },
+    { label: "only a call summary row", replacement: callSummary("| `StorageApi` | `key` 必填。 | 返回存储值，无写入。 |") },
     { label: "only an internal example", replacement: "### Example\n" + legacyCopy },
   ])("rejects a public exposure whose registered definition has $label", ({ replacement }) => {
     const seed = inheritedFixture();

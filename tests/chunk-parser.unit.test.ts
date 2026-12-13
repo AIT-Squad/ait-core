@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
-  createChunkReader, parseSpecDocument, readChunk, readContractOccurrences, readNamedContractSections,
+  createChunkReader, parseSpecDocument, readChunk, readContractOccurrences, readContractSummaryRows, readNamedContractSections,
 } from "../src/doc-model/chunk-parser.js";
 import { BaselineIndexSchema, hashSnapshot, SpecGraphSchema, type Specs } from "../src/doc-model/schemas.js";
 import { saveModel } from "../src/foundation/yaml.js";
@@ -409,6 +409,140 @@ describe("unit_chunk_parser | spec-evolution/1 原字节与接口投影", () => 
     expect(expectOk(readContractOccurrences(content), "read current declaration in frozen Markdown")).toEqual([
       { symbol: "codegen verify", kind: "command", aliases: [], startByte: 96, endByte: 154 },
     ]);
+  });
+
+  it.each([
+    { label: "LF", newline: "\n" },
+    { label: "CRLF", newline: "\r\n" },
+  ])("$label 调用规约按行保留限定名、正文和原始 UTF-8 范围", ({ newline }) => {
+    const prefix = [
+      "### 调用规约",
+      "多接口共享参数，保留中文和多字节字符 🧪。",
+      "",
+      "| 具体 API | 参数与缺省语义 | 结果、前置及副作用 |",
+      "| :--- | ---: | :---: |",
+      "",
+    ].join(newline);
+    const sharedParameters = '接收 `mode: "快" | "慢"`，省略时取 `"快"`。';
+    const sharedResults = "返回计数 \\| 命中说明，不修改目录。";
+    const sharedRow = '| `目录.读取` / `Lookup.find`, `Lookup.byId`、`Lookup.byName`'
+      + ` |  ${sharedParameters}  | ${sharedResults} |  `;
+    const betweenRows = [
+      "",
+      "",
+      "Return values and side effects | Callable name | Arguments and default semantics",
+      "---: | :---: | :---",
+      "",
+    ].join(newline);
+    const singleParameters = "接收 `key`，省略时取空串。";
+    const singleResults = "仅在命中时返回缓存值；读取不修改缓存。";
+    const singleRow = `${singleResults}  | \`Cache.lookup\` |  ${singleParameters}  `;
+    const markdown = prefix + sharedRow + betweenRows + singleRow;
+    const bytes = Buffer.from(markdown, "utf8");
+    const rows = expectOk(readContractSummaryRows(markdown), "read call-summary rows");
+    const sharedStart = Buffer.byteLength(prefix, "utf8");
+    const singleStart = Buffer.byteLength(prefix + sharedRow + betweenRows, "utf8");
+
+    expect(rows).toEqual([
+      ...["目录.读取", "Lookup.find", "Lookup.byId", "Lookup.byName"].map((symbol) => ({
+        symbol,
+        body: `${sharedParameters}\n${sharedResults}`,
+        startByte: sharedStart,
+        endByte: sharedStart + Buffer.byteLength(sharedRow + newline, "utf8"),
+      })),
+      {
+        symbol: "Cache.lookup",
+        body: `${singleParameters}\n${singleResults}`,
+        startByte: singleStart,
+        endByte: bytes.length,
+      },
+    ]);
+    expect(rows.map(({ startByte, endByte }) => bytes.subarray(startByte, endByte).toString("utf8")))
+      .toEqual([sharedRow + newline, sharedRow + newline, sharedRow + newline, sharedRow + newline, singleRow]);
+  });
+
+  it("忽略缺项、无关表、代码、注释、引文、示例和测试反例", () => {
+    const columns = "| 具体 API | 参数与缺省语义 | 结果、前置及副作用 |";
+    const alignment = "| --- | --- | --- |";
+    const complete = [columns, alignment, "| `Lookup.find` | 接收 `key`，省略取默认项。 | 返回查询结果，无写入。 |"];
+    const excluded = [
+      { label: "缺结果单元格", lines: [columns, alignment, "| `Lookup.find` | 接收 `key`，省略取默认项。 |"] },
+      { label: "缺参数正文", lines: [columns, alignment, "| `Lookup.find` | 待补充 | 返回查询结果，无写入。 |"] },
+      { label: "无关表头", lines: ["| 具体 API | 参数与缺省语义 | 备注 |", ...complete.slice(1)] },
+      { label: "对齐行不合法", lines: [columns, "| --- | broken | --- |", complete[2]!] },
+      { label: "普通调用", lines: [columns, alignment, "| `Lookup.find(key)` | 接收 `key`，省略取默认项。 | 返回查询结果，无写入。 |"] },
+      { label: "调用示例下的子节", lines: ["## 调用示例", "### 最小请求", ...complete] },
+      { label: "测试反例说明", lines: ["测试反例：", "", ...complete] },
+      { label: "代码围栏内的表", lines: ["````markdown", "```", ...complete, "````"] },
+      { label: "缩进代码内的表", lines: complete.map((line) => `    ${line}`) },
+      { label: "注释内的表", lines: ["<!--", ...complete, "-->"] },
+      { label: "参数只在注释中", lines: [columns, alignment, "| `Lookup.find` | <!-- 接收 `key`。 --> | 返回查询结果，无写入。 |"] },
+      { label: "引文内的表", lines: complete.map((line) => `> ${line}`) },
+    ];
+    for (const { label, lines } of excluded) {
+      expect(expectOk(readContractSummaryRows(lines.join("\n")), label), label).toEqual([]);
+    }
+  });
+
+  it("只描述调用方自己的传参和返回消费时不产生规约行", () => {
+    const markdown = [
+      "| 具体 API | 参数与缺省语义 | 结果、前置及副作用 |",
+      "| --- | --- | --- |",
+      "| `Lookup.find` | 本模块只传入 `key`。 | 本模块读取命中项。 |",
+      "| `Lookup.scan` | 本调用方只向提供方传入 `limit=1`。 | 本调用方仅取返回的第一项。 |",
+    ].join("\n");
+    expect(expectOk(readContractSummaryRows(markdown), "caller-local selection only")).toEqual([]);
+
+    const parameters = "本调用方只向提供方传入 `limit=1`；所有调用方必须传入 `limit`，无缺省值。";
+    const results = "返回至多 `limit` 条记录，无写入。";
+    const mixedRow = `| \`Lookup.scan\` | ${parameters} | ${results} |`;
+    const prefix = markdown + "\n";
+    const expanded = prefix + mixedRow;
+    expect(expectOk(readContractSummaryRows(expanded), "caller selection alongside an API requirement")).toEqual([{
+      symbol: "Lookup.scan",
+      body: `${parameters}\n${results}`,
+      startByte: Buffer.byteLength(prefix, "utf8"),
+      endByte: Buffer.byteLength(expanded, "utf8"),
+    }]);
+  });
+
+  it("调用规约只增加归属证据，原有声明与章节选源保留原语义", () => {
+    const original = [
+      "### 对外接口",
+      "#### `Lookup.find`",
+      "`Lookup.find(input: FindInput): FindResult`",
+      "### 调用规约",
+      "",
+    ].join("\n");
+    const expanded = original + [
+      "| 具体 API | 参数与缺省语义 | 结果、前置及副作用 |",
+      "| --- | --- | --- |",
+      "| `Lookup.find` / `Lookup.scan` | 参数 `key` 可选，缺省取空串。 | 返回结果及计数，无写入。 |",
+    ].join("\n");
+    const expectedDeclarations = expectOk(readContractOccurrences(original), "original declarations");
+    expect(expectedDeclarations).toMatchObject([{ kind: "signature", symbol: "Lookup.find" }]);
+    expect(expectOk(readContractOccurrences(expanded), "declarations with summary")).toEqual(expectedDeclarations);
+    const expectedNamedSections = expectOk(readNamedContractSections(original), "original named sections");
+    expect(expectedNamedSections).toMatchObject([{ symbol: "Lookup.find" }]);
+    expect(expectOk(readNamedContractSections(expanded), "named sections with summary")).toEqual(expectedNamedSections);
+    const expectedSections = expectOk(readContractOccurrences(original, { includeSections: true }), "original section selection");
+    expect(expectOk(readContractOccurrences(expanded, { includeSections: true }), "section selection with summary"))
+      .toEqual(expectedSections.map((selection) => selection.kind === "section" && selection.title === "调用规约"
+        ? { ...selection, endByte: Buffer.byteLength(expanded, "utf8") }
+        : selection));
+    expect(expectOk(readContractSummaryRows(expanded), "separate ownership rows").map(({ symbol }) => symbol))
+      .toEqual(["Lookup.find", "Lookup.scan"]);
+  });
+
+  it("调用规约读取沿用普通输入和 UTF-8 错误定位", () => {
+    const missingText = expectFailure(readContractSummaryRows(null as unknown as string), "invalid summary input");
+    expect(missingText).toMatchObject({ code: "USAGE_ERROR", details: { effect: "none", issues: [
+      expect.objectContaining({ field: "content" }),
+    ] } });
+    const malformed = expectFailure(readContractSummaryRows("标题 Ω\r\n错误：\ud800"), "invalid summary UTF-8");
+    expect(malformed).toMatchObject({ code: "SPEC_INVALID", details: { effect: "none", issues: [
+      expect.objectContaining({ code: "SPEC_UTF8_INVALID", field: "content", line: 2 }),
+    ] } });
   });
 
   it.each([

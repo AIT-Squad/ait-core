@@ -1,7 +1,13 @@
 import { fingerprint } from "../foundation/hash.js";
 import { normalizePath } from "../foundation/io.js";
 import { decodeRecord } from "../foundation/yaml.js";
-import { parseSpecDocument, readChunk, readContractOccurrences, readNamedContractSections } from "../doc-model/chunk-parser.js";
+import {
+  parseSpecDocument,
+  readChunk,
+  readContractOccurrences,
+  readContractSummaryRows,
+  readNamedContractSections,
+} from "../doc-model/chunk-parser.js";
 import {
   SpecsChangeBatchSchema,
   SpecsChangeSetSchema,
@@ -1902,6 +1908,7 @@ function matchingContractOwners(declaration: LocatedContract, owners: readonly C
 }
 
 function definitionSources(declaration: LocatedContract, former: ContractProviders, current: ContractProviders): Protocol.ChunkId[] {
+  if (declaration.kind === "summary-row") return [];
   if (matchingContractOwners(declaration, current.registered).length > 0 ||
       matchingContractOwners(declaration, former.registered).length > 0) return [];
   if (declaration.kind === "command") return [...current.publicSections.keys(), ...former.publicSections.keys()];
@@ -1911,11 +1918,20 @@ function definitionSources(declaration: LocatedContract, former: ContractProvide
   return [...current.definitions.keys(), ...former.definitions.keys()];
 }
 
+function contractOwnershipOccurrences(content: string): Protocol.Result<LocatedContract[]> {
+  const declared = declaredContracts(content);
+  if (!declared.ok) return declared;
+  const rows = readContractSummaryRows(content);
+  if (!rows.ok) return rows;
+  return success([...declared.data, ...rows.data.map((row) => ({ ...row, kind: "summary-row" }))]
+    .sort((left, right) => left.startByte - right.startByte));
+}
+
 function novelContracts(previous: string, current: string): Protocol.Result<LocatedContract[]> {
   if (previous === current) return success([]);
-  const before = declaredContracts(previous);
+  const before = contractOwnershipOccurrences(previous);
   if (!before.ok) return before;
-  const after = declaredContracts(current);
+  const after = contractOwnershipOccurrences(current);
   if (!after.ok) return after;
   const key = (contract: LocatedContract): string => JSON.stringify([
     contract.kind, contractIdentities(contract).sort(compareText), contract.body,
@@ -2077,6 +2093,37 @@ function aliasedContractOwners(
   return success(matchingContractOwners(declaration, identified));
 }
 
+const QUALIFIED_CONTRACT_NAME = new RegExp(`^${CONTRACT_PATH}$`, "u");
+
+function summaryContractOwner(symbol: string, owners: readonly ContractOwner[]): ContractOwner | undefined {
+  const exact = new Map<string, ContractOwner>();
+  const suffix = new Map<string, ContractOwner>();
+  for (const owner of owners) {
+    const identity = contractName(owner.symbol);
+    if (!QUALIFIED_CONTRACT_NAME.test(identity)) continue;
+    const key = JSON.stringify([owner.symbol, owner.definition]);
+    if (identity === symbol) exact.set(key, owner);
+    else if (identity.endsWith(`.${symbol}`)) suffix.set(key, owner);
+  }
+  const matches = exact.size > 0 ? exact : suffix;
+  return matches.size === 1 ? matches.values().next().value : undefined;
+}
+
+function contractOwnershipConflict(
+  candidate: ContractSource,
+  declaration: LocatedContract,
+  foreign: ContractOwner,
+): Protocol.Result<never> {
+  const { file, chunk } = candidate.source;
+  const prefix = Buffer.from(candidate.content, "utf8").subarray(0, declaration.startByte).toString("utf8");
+  const line = candidate.startLine + (prefix.match(/\n/g)?.length ?? 0);
+  const name = foreign.symbol === declaration.symbol ? foreign.symbol : `${foreign.symbol} (declared as ${declaration.symbol})`;
+  const location = declaration.kind === "summary-row" ? `${chunk} at line ${line}` : chunk;
+  return failure("MUTATION_CONFLICT", `Contract ${name} belongs to provider ${foreign.definition} (boundary ${foreign.boundary}); chunk ${location} cannot independently declare or revise it.`, {
+    file, chunk, line, field: "changes.decisions.content",
+  });
+}
+
 /** Validate only newly introduced or revised declarations of graph-owned contracts. */
 function checkContractOwnership(input: {
   before: ContractOwnershipGraph;
@@ -2105,6 +2152,14 @@ function checkContractOwnership(input: {
     const declarations = novelContracts(previous, candidate.content);
     if (!declarations.ok) return declarations;
     for (const declaration of declarations.data) {
+      if (declaration.kind === "summary-row") {
+        // A simultaneous graph change cannot hide a provider from the previous scope.
+        const foreign = summaryContractOwner(declaration.symbol, [...former.registered, ...current.registered]);
+        if (foreign !== undefined && foreign.definition !== node.id) {
+          return contractOwnershipConflict(candidate, declaration, foreign);
+        }
+        continue;
+      }
       let prior = matchingContractOwners(declaration, former.registered);
       let matched = matchingContractOwners(declaration, current.registered);
       if (definitionSources(declaration, former, current).length > 0) {
@@ -2136,11 +2191,7 @@ function checkContractOwnership(input: {
       const definitions = new Set(owners.map((owner) => owner.definition));
       const shortName = declaration.kind !== "command" && !contractName(declaration.symbol).includes(".");
       if (definitions.has(node.id) || definitions.size === 0 || (shortName && definitions.size !== 1)) continue;
-      const foreign = owners[0]!;
-      const prefix = Buffer.from(candidate.content, "utf8").subarray(0, declaration.startByte).toString("utf8");
-      const line = candidate.startLine + (prefix.match(/\n/g)?.length ?? 0);
-      const name = foreign.symbol === declaration.symbol ? foreign.symbol : `${foreign.symbol} (declared as ${declaration.symbol})`;
-      return failure("MUTATION_CONFLICT", `Contract ${name} belongs to provider ${foreign.definition} (boundary ${foreign.boundary}); chunk ${node.id} cannot independently declare or revise it.`, { ...location, line });
+      return contractOwnershipConflict(candidate, declaration, owners[0]!);
     }
   }
   return success(null);
