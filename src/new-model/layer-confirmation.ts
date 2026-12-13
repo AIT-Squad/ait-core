@@ -18,12 +18,15 @@ import {
   prepareFinalConfirmation,
   prepareVersionProgress,
   readLayerConfirmations,
+  readLayerWorkingState,
   readVersionChangeSource,
   saveFinalConfirmation,
+  withLayerSourceReads,
   type ConfirmedVersionResult,
   type ConfirmVersionInput,
   type FinalConfirmation,
   type FinalConfirmationRecord,
+  type LayerSourceRef,
   type LayerWorkingState,
 } from "../versioning/version-manager.js";
 import { evaluateLayerGovernance } from "./governance.js";
@@ -156,11 +159,11 @@ export async function confirmLayer(
     project, version, before: current, working: snapshot, layer, expectedPhase: phase,
     nextPhase: operations.phaseForConfirm(layer), commit: "pending",
   });
-  // Reopened TDD changes need current per-chunk acceptance before artifact reuse is planned.
-  const reopenedTdd = layer === "tdd" && current.semantic.projection === "indexed/1" &&
-    current.semantic.migration === undefined && working.state.confirmations?.some((record) => record.layer === "tdd");
-  const reopenedProgress = reopenedTdd ? await prepareProgress(current) : undefined;
-  if (reopenedProgress?.ok === false) return reopenedProgress;
+  // Ordinary indexed reuse adds evidence without changing the snapshot used for progress.
+  const ordinaryIndexedTdd = layer === "tdd" && current.semantic.projection === "indexed/1" &&
+    current.semantic.migration === undefined;
+  const preparedProgress = ordinaryIndexedTdd ? await prepareProgress(current) : undefined;
+  if (preparedProgress?.ok === false) return preparedProgress;
 
   let after = current;
   const reuseWrites: Foundation.WriteSet[] = [];
@@ -179,7 +182,7 @@ export async function confirmLayer(
     reuseWrites.push(state.data.writes, reuse.data.writes);
   }
 
-  const progress = reopenedProgress ?? await prepareProgress(after);
+  const progress = preparedProgress ?? await prepareProgress(after);
   if (!progress.ok) return progress;
   return operations.commitLayerWrites([...reuseWrites, review.writes, progress.data.writes], {
     version,
@@ -193,7 +196,15 @@ export async function confirmLayer(
 }
 
 /** Confirmed design and retained change sources are checked against the caller's actual index. */
-export async function checkIndexedFinalLayerConfirmations(
+export function checkIndexedFinalLayerConfirmations(
+  view: IndexedView,
+  state: LayerWorkingState,
+  meta: VersionMeta,
+): Protocol.AsyncResult<null> {
+  return withLayerSourceReads(() => checkFinalLayerConfirmations(view, state, meta));
+}
+
+async function checkFinalLayerConfirmations(
   view: IndexedView,
   state: LayerWorkingState,
   meta: VersionMeta,
@@ -212,6 +223,14 @@ export async function checkIndexedFinalLayerConfirmations(
   const documents = new Set(index.documents.map(({ file }) => file));
   const hashes = new Map(index.chunks.map(({ id, range }) => [id, range.sha256]));
   const artifacts = new Map(graph.artifacts.map(({ owner, target }) => [owner, target]));
+  const retainedHashes = new Map<Protocol.ProjectPath, Protocol.Sha256>();
+  const retainedPaths = new Set(state.acceptedFiles.flatMap(({ source }) =>
+    source.selection === undefined ? [] : [source.path]));
+  const batchPositions = new Map(history?.batches.map(({ id }, index) => [id, index]));
+  type ConfirmationRecord = NonNullable<LayerWorkingState["confirmations"]>[number];
+  let sourceConfirmations: Map<Protocol.Sha256, ConfirmationRecord> | undefined;
+  const futureSources = new Set<Protocol.ProjectPath>();
+  let deferred: LayerSourceRef[] = [];
 
   for (const layer of ["prd", "fsd", "tdd"] as const) {
     const latest = latestByLayer.get(layer);
@@ -226,6 +245,44 @@ export async function checkIndexedFinalLayerConfirmations(
     if (!recorded.data.some(({ id, afterRevision }) => id === latest.id && afterRevision === latest.afterRevision)) {
       return finalLayerFailure("CONFIRMATION_REQUIRED", "A layer has no effective confirmed design", { field: layer });
     }
+    if (retainedPaths.size > 0 && sourceConfirmations === undefined) {
+      // The identity reader already opened this lifecycle in the same read scope.
+      const source = await readLayerWorkingState({ project, version: version.id }, view);
+      if (!source.ok) return source;
+      sourceConfirmations = new Map((source.data?.state.confirmations ?? []).filter(({ invalidated }) => !invalidated)
+        .map((record) => [record.id, record]));
+      for (const record of sourceConfirmations.values()) {
+        const latestSource = latestByLayer.get(record.layer);
+        if (latestSource === undefined || latestSource.invalidated) continue;
+        for (const { id } of record.changes) {
+          const path = actualChangePath(id);
+          if (retainedPaths.has(path)) futureSources.add(path);
+        }
+      }
+    }
+    for (const identity of recorded.data) {
+      const record = sourceConfirmations?.get(identity.id);
+      if (record === undefined || record.layer !== identity.layer || record.beforeRevision !== identity.beforeRevision ||
+          record.afterRevision !== identity.afterRevision) continue;
+      const intervalChanges = record.changes.filter(({ id }) => (batchPositions.get(id) ?? -1) >= record.beforeIndex);
+      if (identity.batchIds.length !== intervalChanges.length ||
+          identity.batchIds.some((id, index) => id !== intervalChanges[index]?.id)) continue;
+      // Identities verify the SHA of every named change, including carried changes before the interval.
+      for (const change of record.changes) {
+        const path = actualChangePath(change.id);
+        if (futureSources.delete(path)) retainedHashes.set(path, change.sha256);
+      }
+    }
+    const stillDeferred: LayerSourceRef[] = [];
+    for (const source of deferred) {
+      if (futureSources.has(source.path)) {
+        stillDeferred.push(source);
+        continue;
+      }
+      const result = await checkRetainedSource(project, source, retainedHashes);
+      if (!result.ok) return result;
+    }
+    deferred = stillDeferred;
 
     const nodes = graph.nodes.filter((node) => node.layer === layer);
     const files = new Set(nodes.map(({ file }) => file));
@@ -234,19 +291,17 @@ export async function checkIndexedFinalLayerConfirmations(
     if (!effectiveLayers.has(layer) && (state.originalRequest === null || retained.length === 0)) {
       return finalLayerFailure("CONFIRMATION_REQUIRED", "A layer has no effective confirmed design", { field: layer });
     }
-    for (const { source } of retained) {
+    for (const { file, source } of retained) {
       if (source.selection === undefined) continue;
-      const raw = await readBytes({ scope: { root: project.cwd }, path: source.path });
-      if (!raw.ok) return raw;
-      if (raw.data.state === "absent") {
-        return finalLayerFailure("SOURCE_MISSING", "Actual specification change record is missing", { file: source.path });
+      if (source.selection.file !== file) {
+        return finalLayerFailure("SOURCE_INVALID", "Retained source belongs to a different accepted file", { file });
       }
-      if (raw.data.state === "unreadable") {
-        return finalLayerFailure("READ_FAILED", raw.data.issue.message, { file: source.path });
+      if (futureSources.has(source.path)) {
+        deferred.push(source);
+        continue;
       }
-      if (raw.data.sha256 !== source.sha256) {
-        return finalLayerFailure("SOURCE_INVALID", "Accepted decision reference differs from its actual change record", { file: source.path });
-      }
+      const result = await checkRetainedSource(project, source, retainedHashes);
+      if (!result.ok) return result;
     }
     if (nodes.length === 0 || latest.afterRevision === view.revision) continue;
 
@@ -264,6 +319,38 @@ export async function checkIndexedFinalLayerConfirmations(
         field: layer, file: node.file, chunk: node.id,
       });
     }
+  }
+  for (const source of deferred) {
+    const result = await checkRetainedSource(project, source, retainedHashes);
+    if (!result.ok) return result;
+  }
+  return { ok: true, data: null };
+}
+
+function actualChangePath(id: string): Protocol.ProjectPath {
+  return `project-docs/.meta/changes/${id}.yaml`;
+}
+
+async function checkRetainedSource(
+  project: Protocol.ProjectContext,
+  source: LayerSourceRef,
+  hashes: Map<Protocol.ProjectPath, Protocol.Sha256>,
+): Protocol.AsyncResult<null> {
+  let sha256 = hashes.get(source.path);
+  if (sha256 === undefined) {
+    const raw = await readBytes({ scope: { root: project.cwd }, path: source.path });
+    if (!raw.ok) return raw;
+    if (raw.data.state === "absent") {
+      return finalLayerFailure("SOURCE_MISSING", "Actual specification change record is missing", { file: source.path });
+    }
+    if (raw.data.state === "unreadable") {
+      return finalLayerFailure("READ_FAILED", raw.data.issue.message, { file: source.path });
+    }
+    sha256 = raw.data.sha256;
+    hashes.set(source.path, sha256);
+  }
+  if (sha256 !== source.sha256) {
+    return finalLayerFailure("SOURCE_INVALID", "Accepted decision reference differs from its actual change record", { file: source.path });
   }
   return { ok: true, data: null };
 }

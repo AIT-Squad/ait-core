@@ -1247,6 +1247,21 @@ describe("unit_layer_discussion", () => {
       action: "modify", before_hash: changed.source.sha256, content: corrected.replace(V048_PARENT_CLAUSE, V048_CHILD_DEVIATION),
     }])).rejects.toMatchObject({ code: "CONTEXT_TOKEN_STALE", details: { effect: "none" } });
     expect(treeSnapshot(fixture.root)).toEqual(afterWrite);
+
+    const beforeReopen = await v048Analyze(fixture, "fsd.create", V048_FSD_SCOPE);
+    await executeOperation(project.cwd, "prd.revert", {});
+    const reopenedTree = treeSnapshot(fixture.root);
+    await expect(v048Apply(fixture, "fsd.create", V048_FSD_SCOPE, beforeReopen, []))
+      .rejects.toMatchObject({ code: "PHASE_NOT_OPEN" });
+    expect(treeSnapshot(fixture.root)).toEqual(reopenedTree);
+    const reconsideredPrd = await v048Analyze(fixture, "prd.create", V048_PRD_SCOPE);
+    expect(await v048Apply(fixture, "prd.create", V048_PRD_SCOPE, reconsideredPrd, [])).toMatchObject({ chunks: [] });
+    expect(await executeOperation(project.cwd, "prd.confirm", {})).toMatchObject({ phase: "prd-confirm", confirmed_batches: [] });
+    expect((await v028Current(fixture)).semantic.documents).toEqual(after.documents);
+    const reconfirmedTree = treeSnapshot(fixture.root);
+    await expect(v048Apply(fixture, "fsd.create", V048_FSD_SCOPE, beforeReopen, []))
+      .rejects.toMatchObject({ code: "CONTEXT_TOKEN_STALE", details: { effect: "none" } });
+    expect(treeSnapshot(fixture.root)).toEqual(reconfirmedTree);
   });
 
   it("resolves inherited and accepted TDD sources using the provider and declaration from each view", { timeout: 120_000 }, async () => {
@@ -1274,11 +1289,13 @@ describe("unit_layer_discussion", () => {
     );
     const receiptResponsibility = opening.chunks.find(({ id }) => id === E2_FSD_RESPONSIBILITY)!;
     const archiveResponsibility = opening.chunks.find(({ id }) => id === E2_ARCHIVE_PROVIDER)!;
+    const auditResponsibility = opening.chunks.find(({ id }) => id === audit)!;
     const fsd = await v048Analyze(fixture, "fsd.create", V048_FSD_SCOPE);
     expect(await v048Apply(fixture, "fsd.create", V048_FSD_SCOPE, fsd, [
       v048Modify(fsd, receiptResponsibility.id, receiptResponsibility.content.replace(V048_CHILD_DEVIATION,
         "从归档接口读取实际回执，再应用原有回退条件。")),
       v048Modify(fsd, archiveResponsibility.id, archiveResponsibility.content.trimEnd() + "\n" + receiptProviderContract("archive") + "\n"),
+      v048Modify(fsd, auditResponsibility.id, auditResponsibility.content.replace("统计已记录的事件。", "只统计已记录的事件，空清单计数为零。")),
     ], remap)).toMatchObject({ mode: "written", file: E2_FSD_FILE });
     await confirmReceiptProviderFsd(project);
     const current = (await v028Current(fixture)).semantic;
@@ -1337,13 +1354,34 @@ describe("unit_layer_discussion", () => {
     e25ExpectDiscussionSource(explicit, "current", current, auditDesign);
     expect(explicit.input.requiredDecisions).toEqual(first.input.requiredDecisions);
 
-    expect((await c21DecideFile({ fixture, layer: "tdd", scope, append: { [receipt]: "按归档契约保留实际回执。" } })).applied.changed)
+    const reviewTdd = async (targetScope: SpecScope) => e2Data(await reviewLayer({ project, request, layer: "tdd", scope: targetScope }),
+      "review " + targetScope.file);
+    const submitTdd = (discussion: Discussion, decisions: Specs.Decision[] = []) => applyLayerDecision({
+      project, request, layer: "tdd", contextToken: discussion.contextToken, changes: { graph: emptyGraph(), decisions },
+    });
+    const appendTdd = (discussion: Discussion, snapshot: Specs.Snapshot, id: string, clause: string) => {
+      const original = snapshot.chunks.find((chunk) => chunk.id === id)!;
+      return submitTdd(discussion, e2SparseDecisions({ discussion, snapshot, modifications: {
+        [id]: original.content.trimEnd() + "\n\n" + clause + "\n",
+      } }));
+    };
+    const expectReady = (discussion: Discussion, file: string, id: string, source: string) => {
+      expect(discussion.input.requiredDecisions).toContain(id);
+      expect(discussion.input.targetStates).toContainEqual(expect.objectContaining({ id, file, state: "ready", blocked_by: [],
+        sources: expect.arrayContaining([expect.objectContaining({ source_id: source })]),
+      }));
+    };
+    const auditDiscussion = await reviewTdd(auditScope);
+    expectReady(first, scope.file, receipt, E2_FSD_RESPONSIBILITY);
+    expectReady(auditDiscussion, auditScope.file, auditDesign, audit);
+    expect(e2Data(await appendTdd(first, current, receipt, "按归档契约保留实际回执。"), "accept the receipt design").changed)
       .toEqual([receipt]);
     const accepted = (await v028Current(fixture)).semantic;
+    expect(accepted.revision).not.toBe(current.revision);
     const receiptAcceptance = (await e25Working(fixture)).acceptedFiles.find(({ file }) => file === scope.file);
     expect(receiptAcceptance).toMatchObject({ layer: "tdd", source: { path: expect.stringMatching(/^project-docs\/\.meta\/changes\//) } });
-    expect((await c21DecideFile({ fixture, layer: "tdd", scope: auditScope, append: { [auditDesign]: "独立审计新增已记录事件的计数说明。" } })).applied.changed)
-      .toEqual([auditDesign]);
+    expect(e2Data(await appendTdd(auditDiscussion, current, auditDesign, "独立审计新增已记录事件的计数说明。"),
+      "accept the audit design using its original discussion").changed).toEqual([auditDesign]);
     const latest = (await v028Current(fixture)).semantic;
     expect((await e25Working(fixture)).acceptedFiles.find(({ file }) => file === scope.file)).toEqual(receiptAcceptance);
 
@@ -1356,6 +1394,49 @@ describe("unit_layer_discussion", () => {
     expectContract(historical, "current", latest, E2_ARCHIVE_DESIGN, E2_ARCHIVE_RECEIPT);
     e25ExpectDiscussionSource(historical, "before", accepted, receipt);
     e25ExpectDiscussionSource(historical, "current", latest, auditDesign);
+
+    const receiptTest = receipt + ":TEST", auditTest = auditDesign + ":TEST";
+    const receiptTestDiscussion = await reviewTdd(scope);
+    const auditTestDiscussion = await reviewTdd(auditScope);
+    expectReady(receiptTestDiscussion, scope.file, receiptTest, receipt);
+    expectReady(auditTestDiscussion, auditScope.file, auditTest, auditDesign);
+    const pendingForBoth = async () => (await c21Impacts(fixture)).filter(({ file }) => file === scope.file || file === auditScope.file);
+    const testPending = await pendingForBoth();
+    expect(new Set(testPending.map(({ chunk }) => chunk))).toEqual(new Set([receiptTest, auditTest]));
+    const preTestAcceptance = await v028Current(fixture);
+    expect(e2Data(await submitTdd(receiptTestDiscussion), "accept the receipt test design without a text change"))
+      .toMatchObject({ changed: [], retained: [] });
+    const afterEmpty = await v028Current(fixture);
+    expect(afterEmpty.semantic.documents).toEqual(preTestAcceptance.semantic.documents);
+    expect(afterEmpty.history?.batches).toEqual(preTestAcceptance.history?.batches);
+    expect(await pendingForBoth()).toEqual(testPending.filter(({ chunk }) => chunk === auditTest));
+    const retainedReceiptTest = (await e25Working(fixture)).acceptedFiles.find(({ file }) => file === scope.file);
+    expect(retainedReceiptTest).toMatchObject({ layer: "tdd", batchId: null });
+    expect(e2Data(await appendTdd(auditTestDiscussion, latest, auditTest, "验证空清单的审计计数为零。"),
+      "accept the audit test design using its original discussion")).toMatchObject({ changed: [auditTest], retained: [] });
+    expect(await pendingForBoth()).toEqual([]);
+    expect((await e25Working(fixture)).acceptedFiles.find(({ file }) => file === scope.file)).toEqual(retainedReceiptTest);
+
+    const expectStale = async (discussion: Discussion) => {
+      const stable = treeSnapshot(fixture.root), pending = await c21Impacts(fixture);
+      expect(e2Failure(await submitTdd(discussion), "CONTEXT_TOKEN_STALE").details?.effect).toBe("none");
+      expect(treeSnapshot(fixture.root)).toEqual(stable);
+      expect(await c21Impacts(fixture)).toEqual(pending);
+    };
+    await expectStale(receiptTestDiscussion);
+    await expectStale(auditTestDiscussion);
+
+    const beforeProviderChange = await reviewTdd(scope);
+    const archiveScope = { kind: "tdd", file: E2_ARCHIVE_FILE, parent: E2_ARCHIVE_PROVIDER } as const;
+    const archiveDiscussion = await reviewTdd(archiveScope);
+    const baselineArchive = latest.chunks.find(({ id }) => id === E2_ARCHIVE_DESIGN)!;
+    const changedContract = 'export type ArchiveReceipt = "archive" | "recovered";';
+    expect(e2Data(await submitTdd(archiveDiscussion, e2SparseDecisions({ discussion: archiveDiscussion, snapshot: latest,
+      modifications: { [E2_ARCHIVE_DESIGN]: baselineArchive.content.replace(E2_ARCHIVE_RECEIPT, changedContract) },
+    })), "change the actual provider contract").changed).toEqual([E2_ARCHIVE_DESIGN]);
+    const changedProvider = (await v028Current(fixture)).semantic;
+    expect(changedProvider.chunks.find(({ id }) => id === E2_ARCHIVE_DESIGN)?.content).toContain(changedContract);
+    await expectStale(beforeProviderChange);
   });
 
   it("resolves inherited and accepted contracts in top-level and recursive FSD discussions", { timeout: 120_000 }, async () => {
@@ -1417,6 +1498,8 @@ describe("unit_layer_discussion", () => {
     const topOpening = await discuss(C21_ROOT_SCOPE);
     expectProvider(topOpening, "before", inherited, "audit");
     expectProvider(topOpening, "current", inherited, "audit");
+    const childBeforeParentChange = await discuss(C21_CHILD_SCOPE);
+    expect(childBeforeParentChange.input.requiredDecisions).toContain(E2_CHILD_RESPONSIBILITY);
     const remap = v048Graph();
     remap.remove.push(dependency(audit));
     remap.add.push(dependency(E2_ARCHIVE_PROVIDER));
@@ -1436,6 +1519,12 @@ describe("unit_layer_discussion", () => {
     ], remap)).toMatchObject({ mode: "written", file: E2_FSD_FILE });
     const next = (await v028Current(fixture)).semantic;
     expect((await e25Working(fixture)).acceptedFiles.map(({ file }) => file)).not.toContain(E2_CHILD_FSD_FILE);
+    const afterParentChange = treeSnapshot(fixture.root), pendingAfterParentChange = await c21Impacts(fixture);
+    expect(e2Failure(await applyLayerDecision({ project, request, layer: "fsd", contextToken: childBeforeParentChange.contextToken,
+      changes: { graph: emptyGraph(), decisions: [] },
+    }), "CONTEXT_TOKEN_STALE").details?.effect).toBe("none");
+    expect(treeSnapshot(fixture.root)).toEqual(afterParentChange);
+    expect(await c21Impacts(fixture)).toEqual(pendingAfterParentChange);
 
     const topAccepted = await discuss(C21_ROOT_SCOPE);
     expectProvider(topAccepted, "before", next, "archive");

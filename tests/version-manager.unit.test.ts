@@ -6,6 +6,7 @@ import {
   it,
   vi,
 } from "vitest";
+import { AsyncResource } from "node:async_hooks";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
@@ -66,6 +67,8 @@ import {
   readLayerConfirmations,
   readLayerLifecycleState as readHistoricalLayerLifecycleState,
   readLayerWorkingState,
+  readLayerRound,
+  withLayerSourceReads,
   planLayerWorkingState,
   readLayerSemanticObservation,
   prepareLayerSource,
@@ -1975,28 +1978,61 @@ describe("unit_version_manager | current lifecycle and ordinary state", () => {
       const observation = e4Data(await readMutationSnapshot({ project, version, scope: { files: [], ids: [] } }),
         "read indexed source identities");
       const input = { project, version: version.id, source: accepted.source };
-      const complete = e4Data(await readLayerSource(input, observation), "read the whole registered source");
-      const selected = e4Data(await readLayerSource({ ...input, designFile: e3IMPL_FILE }, observation), "read the registered TDD alone");
-      expect(complete.documents.map(({ file }) => file)).toContain(e3FSD_FILE);
-      expect(selected.documents).toEqual(complete.documents.filter(({ file }) => file === e3IMPL_FILE));
-      expect(selected.chunks).toEqual(complete.chunks.filter(({ file }) => file === e3IMPL_FILE));
-      expect(selected.edges).toEqual([{ src: e3FSD_RESP, dst: e3IMPL_ROOT, rel: "details" }]);
-      expect(selected.artifacts).toHaveLength(2);
-      expect(selected.artifacts).toEqual(complete.artifacts.filter(({ owner }) => owner === e3IMPL_ROOT || owner === e3IMPL_TEST));
-      expect(selected.testCoverage).toEqual([expect.objectContaining({ test: e3IMPL_TEST, kind: "unit", subjects: [e3IMPL_ROOT] })]);
-      expect(selected.testCoverage).toEqual(complete.testCoverage.filter(({ test }) => test === e3IMPL_TEST));
-      expect(complete.revision).toBe(accepted.source.revision);
-      expect(selected.revision).not.toBe(complete.revision);
+      await withLayerSourceReads(async () => {
+        const complete = e4Data(await readLayerSource(input, observation), "read the whole registered source");
+        const selected = e4Data(await readLayerSource({ ...input, designFile: e3IMPL_FILE }, observation), "read the registered TDD alone");
+        expect(complete.documents.map(({ file }) => file)).toContain(e3FSD_FILE);
+        expect(selected.documents).toEqual(complete.documents.filter(({ file }) => file === e3IMPL_FILE));
+        expect(selected.chunks).toEqual(complete.chunks.filter(({ file }) => file === e3IMPL_FILE));
+        expect(selected.edges).toEqual([{ src: e3FSD_RESP, dst: e3IMPL_ROOT, rel: "details" }]);
+        expect(selected.artifacts).toHaveLength(2);
+        expect(selected.artifacts).toEqual(complete.artifacts.filter(({ owner }) => owner === e3IMPL_ROOT || owner === e3IMPL_TEST));
+        expect(selected.testCoverage).toEqual([expect.objectContaining({ test: e3IMPL_TEST, kind: "unit", subjects: [e3IMPL_ROOT] })]);
+        expect(selected.testCoverage).toEqual(complete.testCoverage.filter(({ test }) => test === e3IMPL_TEST));
+        expect(complete.revision).toBe(accepted.source.revision);
+        expect(selected.revision).not.toBe(complete.revision);
 
-      const before = treeDigest(base);
-      for (const invalid of [
-        { ...input, designFile: e3TEST_FILE },
-        { ...input, designFile: e3IMPL_FILE, source: { ...input.source, sha256: "0".repeat(64) } },
-      ]) {
-        expect(await readLayerSource(invalid, observation)).toMatchObject({ ok: false, code: "SOURCE_INVALID",
-          details: { effect: "none", issues: [expect.objectContaining({ file: invalid.designFile })] } });
-      }
-      expectSameDigest(before, treeDigest(base));
+        const before = treeDigest(base);
+        for (const invalid of [
+          { ...input, designFile: e3TEST_FILE },
+          { ...input, designFile: e3IMPL_FILE, source: { ...input.source, sha256: "0".repeat(64) } },
+        ]) {
+          expect(await readLayerSource(invalid, observation)).toMatchObject({ ok: false, code: "SOURCE_INVALID",
+            details: { effect: "none", issues: [expect.objectContaining({ file: invalid.designFile })] } });
+        }
+        expectSameDigest(before, treeDigest(base));
+        expect(e4Data(await readLayerSource({ ...input, designFile: e3IMPL_FILE }, observation),
+          "the valid file remains readable after rejected selections")).toEqual(selected);
+
+        const fsdInput = { project, version: version.id, layer: "fsd" as const };
+        const batch = observation.history?.batches.find(({ validation }) => validation.stage === "fsd");
+        if (batch === undefined) throw new Error("Expected the actual FSD change in this version");
+        const change = path.join(project.metaRoot, "changes", batch.id + ".yaml");
+        const reads = vi.spyOn(e4MutableFs.promises, "readFile");
+        const opens = vi.spyOn(e4MutableFs.promises, "open");
+        try {
+          const [graph] = e4Data(await readLayerConfirmations({ ...fsdInput, projection: "graph" }, observation, true),
+            "read the confirmed FSD graph for TDD");
+          if (graph === undefined) throw new Error("Expected the effective FSD confirmation");
+          expect(graph.batchIds).toEqual([batch.id]);
+          expect([...reads.mock.calls, ...opens.mock.calls].some(([file]) => typeof file === "string" && file.endsWith(".md")))
+            .toBe(false);
+          const [body] = e4Data(await readLayerConfirmations({ ...fsdInput,
+            sources: [{ confirmationId: graph.id, sourceIds: [e3FSD_RESP] }],
+          }, observation), "read the original confirmed responsibility");
+          const [responsibility] = body?.after.chunks ?? [];
+          if (body === undefined || responsibility === undefined) throw new Error("Expected the selected FSD responsibility");
+          expect(body).toMatchObject({ id: graph.id, batchIds: graph.batchIds,
+            beforeRevision: graph.beforeRevision, afterRevision: graph.afterRevision });
+          const { content, ...source } = responsibility;
+          expect(content).toContain("export function generateValue(input: string): Promise<string>;");
+          expect(graph.after.chunks.find(({ id }) => id === e3FSD_RESP)).toEqual(source);
+          expect(reads.mock.calls.filter(([file]) => file === change)).toHaveLength(1);
+        } finally {
+          opens.mockRestore();
+          reads.mockRestore();
+        }
+      });
 
       const selection = { project, version: version.id };
       const root = { cwd: base, root: path.dirname(project.docsRoot), docs: project.docsRoot, meta: project.metaRoot };
@@ -3059,6 +3095,24 @@ describe("unit_version_manager | actual TEST and final binding", () => {
       for (const file of artifactPaths) {
         expect(e3GitBytes(base, ["show", hostCommit + ":" + file])).toEqual(fs.readFileSync(path.join(base, file)));
       }
+      const savedFsd = confirmedState.state.confirmations?.find(({ layer }) => layer === "fsd");
+      if (savedFsd === undefined) throw new Error("The original FSD confirmation was not recorded");
+      const beforeHistory = managedSnapshot(root);
+      await withLayerSourceReads(async () => {
+        const input = { ...selection, layer: "fsd" as const };
+        const identities = e4Data(await readLayerConfirmations({ ...input, projection: "identities" }),
+          "read the merged version's original FSD confirmation");
+        const graphs = e4Data(await readLayerConfirmations({ ...input, projection: "graph" }, undefined, true),
+          "read the merged version's original FSD graph for TDD");
+        expect(identities).toEqual([expect.objectContaining({ id: savedFsd.id,
+          batchIds: savedFsd.changes.map(({ id }) => id), beforeRevision: savedFsd.beforeRevision,
+          afterRevision: savedFsd.afterRevision })]);
+        expect(graphs).toEqual(identities.map(identity => expect.objectContaining(identity)));
+        const expectedSource = full.semantic.chunks.find(({ id }) => id === e3FSD_RESP)?.source;
+        expect(expectedSource).toBeDefined();
+        expect(graphs[0]?.after.chunks.find(({ id }) => id === e3FSD_RESP)?.source).toEqual(expectedSource);
+      });
+      expectManagedUnchanged(root, beforeHistory);
       const historical = e4Data(await E4Acceptance.readAcceptanceView({ ...selection, mode: "historical" }), "actual merged TEST history");
       expect(historical.evidence).toEqual(rechecked.acceptance.evidence);
       expect(historical.plan).toEqual({ ...plan, reusableEvidenceIds: [] });
@@ -3510,7 +3564,8 @@ describe("unit_version_manager | actual TEST and final binding", () => {
           { confirmationId: upstream.id, source: e3FSD_RESP, target: e3IMPL_ROOT },
           { confirmationId: upstream.id, source: e3FSD_RESP, target: e3IMPL_TEST },
         ]) });
-      expect(working.state.acceptedFiles.find(({ file }) => file === e3TEST_FILE)).toMatchObject({
+      const acceptedTest = working.state.acceptedFiles.find(({ file }) => file === e3TEST_FILE);
+      expect(acceptedTest).toMatchObject({
         batchId: null, retainedEpoch: working.state.epochs.tdd,
         source: { selection: { sourceRevision: added.candidateSemanticRevision } },
         confirmationSources: expect.arrayContaining([{ confirmationId: upstream.id, source: e3FSD_RESP, target: e3TEST_ROOT }]),
@@ -3533,6 +3588,128 @@ describe("unit_version_manager | actual TEST and final binding", () => {
       const current = await snapshot();
       expect(confirmed.revision).toBe(current.revision);
       const retained = e4Data(await readLayerSource({ project, version: e3VERSION, source: accepted.source }), "real accepted implementation source");
+      if (accepted.source.selection === undefined || acceptedTest?.source.selection === undefined) {
+        throw new Error("Expected both TDDs to retain their real file selections");
+      }
+      const readInputs = { project, version: e3VERSION };
+      const changePath = path.join(project.cwd, accepted.source.path);
+      const layerFile = "project-docs/.meta/spec-lifecycle/" + e3VERSION + ".json";
+      const layerPath = path.join(project.cwd, layerFile);
+      const layerBytes = fs.readFileSync(layerPath);
+      const changeBytes = fs.readFileSync(changePath);
+      const beforeReads = managedSnapshot(fixture.root);
+      expect(accepted.source.path).toBe(acceptedTest.source.path);
+      expect(accepted.source.sha256).toBe(e3Sha256(changeBytes));
+      expect(acceptedTest.source.sha256).toBe(accepted.source.sha256);
+      expect([accepted.source.selection.file, acceptedTest.source.selection.file]).toEqual([e3IMPL_FILE, e3TEST_FILE]);
+
+      const yaml = await import("../src/foundation/yaml.js");
+      const reads = vi.spyOn(e4MutableFs.promises, "readFile");
+      const decodes = vi.spyOn(yaml, "decodeRecord");
+      const expectRead = (file: string, original: Buffer, count: number) => {
+        expect(reads.mock.calls.filter(([name]) => typeof name === "string" && path.resolve(name) === file), file)
+          .toHaveLength(count);
+        expect(decodes.mock.calls.filter(([{ bytes }]) => original.equals(Buffer.from(bytes))), file)
+          .toHaveLength(count);
+      };
+      const readImplementation = () => readLayerSource({ ...readInputs, source: accepted.source }, current, "current");
+      const readTest = () => readLayerSource({ ...readInputs, source: acceptedTest.source }, current);
+      try {
+        const scopedTest = await withLayerSourceReads(async () => {
+          const [workingResult, round, observation, confirmation] = await Promise.all([
+            readLayerWorkingState(readInputs),
+            readLayerRound({ ...readInputs, project: { ...project } }),
+            readLayerSemanticObservation({ ...readInputs, snapshot: current.semantic }),
+            readLayerConfirmations({ ...readInputs, layer: "tdd", projection: "identities" }, current),
+          ]);
+          const capture = e4Data(workingResult, "read the lifecycle shared by both TDD sources");
+          if (capture === null) throw new Error("Expected the current lifecycle for both selections");
+          expect(capture.state.acceptedFiles).toEqual(working.state.acceptedFiles);
+          capture.state.epochs.tdd++;
+          capture.before[0] = 0;
+          expect(e4Data(await readLayerWorkingState(readInputs), "a returned capture cannot change other reads"))
+            .toMatchObject({ state: { epochs: working.state.epochs }, before: new Uint8Array(layerBytes) });
+          expect(e4Data(round, "read the shared round")).toEqual({
+            instanceId: working.state.instanceId, tddEpoch: working.state.epochs.tdd,
+          });
+          expect(e4Data(observation, "read the shared semantic observation")).toEqual({
+            semantic: current.semantic, history: current.history,
+          });
+          expect(e4Data(confirmation, "read the confirmation of the shared change")[0]).toEqual(identity);
+          const [implementationSource, testSource] = await Promise.all([readImplementation(), readTest()]);
+          expect(e4Data(implementationSource, "read the implementation selection")).toEqual(retained);
+          const tests = e4Data(testSource, "read the independent TEST selection from the same change");
+          expect(tests.revision).toBe(acceptedTest.source.revision);
+          expect(tests.documents.find(({ file }) => file === e3TEST_FILE))
+            .toEqual(current.semantic.documents.find(({ file }) => file === e3TEST_FILE));
+          expect(tests.chunks.filter(({ file }) => file === e3TEST_FILE))
+            .toEqual(current.semantic.chunks.filter(({ file }) => file === e3TEST_FILE));
+          const selection = accepted.source.selection!;
+          const wrongSelection = { ...accepted.source, selection: { ...selection, testChunks: [...selection.testChunks, "[TDD]-unknown:TEST"] } };
+          expect(await readLayerSource({ ...readInputs, source: wrongSelection }, current)).toMatchObject({
+            ok: false, code: "SOURCE_INVALID", details: { effect: "none", issues: [expect.objectContaining({ file: e3IMPL_FILE })] },
+          });
+          expect(e4Data(await readImplementation(), "a rejected selection does not invalidate a valid source")).toEqual(retained);
+          return tests;
+        });
+        expectRead(layerPath, layerBytes, 1);
+        expectRead(changePath, changeBytes, 1);
+
+        const [independentImplementation, independentTest] = await Promise.all([
+          withLayerSourceReads(readImplementation), withLayerSourceReads(readTest),
+        ]);
+        expect(e4Data(independentImplementation, "the independent current scope rereads the originals")).toEqual(retained);
+        expect(e4Data(independentTest, "the independent historical scope rereads the originals")).toEqual(scopedTest);
+        expectRead(layerPath, layerBytes, 3);
+        expectRead(changePath, changeBytes, 3);
+        expectManagedUnchanged(fixture.root, beforeReads);
+
+        reads.mockClear();
+        decodes.mockClear();
+        const storedLayer = JSON.parse(layerBytes.toString("utf8")) as typeof working.state;
+        const badLayer = Buffer.from(JSON.stringify({ ...storedLayer, version: "v9.9" }) + "\n");
+        fs.writeFileSync(layerPath, badLayer);
+        await withLayerSourceReads(async () => {
+          const failed = { ok: false, code: "SOURCE_INVALID", details: { effect: "none", issues: [expect.objectContaining({ file: layerFile })] } };
+          expect(await readLayerRound(readInputs)).toMatchObject(failed);
+          expect(await readImplementation()).toMatchObject(failed);
+        });
+        expectRead(layerPath, badLayer, 1);
+        expectRead(changePath, changeBytes, 0);
+        expect(fs.readFileSync(layerPath)).toEqual(badLayer);
+        fs.writeFileSync(layerPath, layerBytes);
+
+        reads.mockClear();
+        decodes.mockClear();
+        const changedBytes = Buffer.concat([changeBytes, Buffer.from("\n")]);
+        fs.writeFileSync(changePath, changedBytes);
+        const failure = new Error("stop the failed read scope");
+        let readAfterFailure: typeof readImplementation | undefined;
+        await expect(withLayerSourceReads(async () => {
+          const failed = { ok: false, code: "SOURCE_INVALID", details: { effect: "none",
+            issues: [expect.objectContaining({ file: accepted.source.path })] } };
+          expect(await readImplementation()).toMatchObject(failed);
+          expect(await readTest()).toMatchObject(failed);
+          readAfterFailure = AsyncResource.bind(readImplementation);
+          throw failure;
+        })).rejects.toBe(failure);
+        expectRead(layerPath, layerBytes, 1);
+        expectRead(changePath, changedBytes, 1);
+        expect(fs.readFileSync(changePath)).toEqual(changedBytes);
+        fs.writeFileSync(changePath, changeBytes);
+
+        reads.mockClear();
+        decodes.mockClear();
+        expect(e4Data(await readAfterFailure!(), "a callback from a failed scope reads the restored originals")).toEqual(retained);
+        expectRead(layerPath, layerBytes, 1);
+        expectRead(changePath, changeBytes, 1);
+      } finally {
+        decodes.mockRestore();
+        reads.mockRestore();
+        fs.writeFileSync(layerPath, layerBytes);
+        fs.writeFileSync(changePath, changeBytes);
+      }
+      expectManagedUnchanged(fixture.root, beforeReads);
       const implementation = readOwner(current, e3IMPL_ROOT);
       expect(retained.chunks.find(({ id }) => id === e3IMPL_ROOT)).toEqual(implementation);
       for (const note of implementationDetails) expect(implementation.content).toContain(note);

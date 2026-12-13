@@ -14,10 +14,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { executeOperation } from "../src/api/operations.js";
 import type { Decision, EvolutionDiscussionResult, GraphChanges } from "../src/api/types.js";
-import type { Specs } from "../src/doc-model/schemas.js";
+import { VersionMetaSchema, type Specs } from "../src/doc-model/schemas.js";
 import { readRecords } from "../src/evidence/registry.js";
 import * as EvidenceRegistry from "../src/evidence/registry.js";
 import { commitWriteSet } from "../src/foundation/io.js";
+import { decodeRecord } from "../src/foundation/yaml.js";
 import type { ProjectRoot } from "../src/foundation/root.js";
 import { confirmLayer, readLayerCommandContext, reopenLayer } from "../src/new-model/model-manager.js";
 import type * as Protocol from "../src/protocol/types.js";
@@ -28,7 +29,8 @@ import * as Acceptance from "../src/evidence/acceptance.js";
 import { writeLocalConfig } from "../src/foundation/config.js";
 import * as RepositoryHistory from "../src/init/repository-history.js";
 import * as Governance from "../src/new-model/governance.js";
-import { confirmLayer as confirmLayerWithOperations, confirmVersion, type LayerConfirmationOperations } from "../src/new-model/layer-confirmation.js";
+import { checkIndexedFinalLayerConfirmations, confirmLayer as confirmLayerWithOperations, confirmVersion, type LayerConfirmationOperations } from "../src/new-model/layer-confirmation.js";
+import * as Transactions from "../src/transactions/mutations.js";
 import * as GenerationReceipts from "../src/orchestration/generation-receipts.js";
 import { completeGeneration, prepareGeneration } from "../src/versioning/generation.js";
 import * as VersionRecords from "../src/versioning/version-manager.js";
@@ -1084,7 +1086,7 @@ async function generateConfirmationArtifact(fixture: E2Fixture, owner: string, t
   expect(completed).toMatchObject({ mode: "result", receipt: { artifactSha256: e2Sha256(content) } });
 }
 
-async function confirmFsdWithReviewedDesign(fixture: E2Fixture) {
+async function confirmFsdWithReviewedDesign(fixture: E2Fixture, retainChild = false) {
   const { project } = fixture;
   await openFsd(fixture, true);
   // Creating the child attached its prerequisite to the parent's own TEST coverage.
@@ -1093,12 +1095,114 @@ async function confirmFsdWithReviewedDesign(fixture: E2Fixture) {
   expect(await v048Apply(fixture, "fsd.create", V048_FSD_SCOPE, parent, [])).toMatchObject({
     mode: "written", file: E2_FSD_FILE,
   });
+  if (retainChild) {
+    const child = await v048Analyze(fixture, "fsd.decompose", V048_CHILD_SCOPE);
+    expect(await v048Apply(fixture, "fsd.decompose", V048_CHILD_SCOPE, child, [])).toMatchObject({
+      mode: "written", file: E2_CHILD_FSD_FILE,
+    });
+  }
   const accepted = (await working(fixture)).acceptedFiles.find(({ file }) => file === E2_FSD_FILE);
   if (accepted === undefined) throw new Error("Missing the accepted root module design");
   const source = e2Data(await readLayerSource({ ...fixtureInput(fixture), source: accepted.source }), "read accepted root TEST source");
   expect(source.testCoverage.find(({ test }) => test === E2_FSD_TEST)).toMatchObject({ childTests: [E2_CHILD_TEST] });
   const { context } = await e2ReviewContext(fixture);
   e2Data(await confirmLayer({ project, layer: "fsd", review: e4BirthReview(context) }), "confirm the reviewed FSD");
+}
+
+async function confirmTddWithObservedProgress(fixture: E2Fixture, expectedPhase: "tdd-creating" | "fsd-confirm") {
+  const { project, version } = fixture;
+  const progress = vi.spyOn(VersionRecords, "prepareVersionProgress");
+  const reuse = vi.spyOn(GenerationReceipts, "planArtifactReuses");
+  const commit = vi.spyOn(Transactions, "applyFileSets");
+  try {
+    const result = await confirmLayer({ project, layer: "tdd" });
+    if (!result.ok) {
+      expect(reuse).not.toHaveBeenCalled();
+      expect(commit).not.toHaveBeenCalled();
+      return result;
+    }
+    expect(progress).toHaveBeenCalledTimes(1);
+    expect(reuse).toHaveBeenCalledTimes(1);
+    expect(commit).toHaveBeenCalledTimes(1);
+    const [request] = progress.mock.calls[0]!;
+    expect(request).toMatchObject({ project, version, expectedPhase, nextPhase: "tdd-confirm", layer: "tdd", commit: "pending" });
+    expect(request.working).toBe(request.before);
+    const [reuseRequest] = reuse.mock.calls[0]!;
+    expect(reuseRequest.snapshot).toBe(request.before.semantic);
+    const preparation: Awaited<ReturnType<typeof VersionRecords.prepareVersionProgress>> = await progress.mock.results[0]!.value;
+    const proposal = e2Data(preparation, "read the original progress proposal");
+    expect(commit.mock.calls[0]![0].fileSets).toContain(proposal.writes);
+    expect(result.data).toMatchObject({ phase: proposal.phase, confirmedChunks: proposal.committed, confirmedBatchIds: proposal.changes });
+    const order = [progress, reuse, commit].map((spy) => spy.mock.invocationCallOrder[0]!);
+    expect(order).toEqual([...order].sort((left, right) => left - right));
+    return result;
+  } finally {
+    commit.mockRestore();
+    reuse.mockRestore();
+    progress.mockRestore();
+  }
+}
+
+async function rejectTddWithoutAcceptedSource(fixture: E2Fixture, source: Protocol.ProjectPath,
+  expectedPhase: "tdd-creating" | "fsd-confirm") {
+  const sourcePath = path.join(fixture.project.cwd, source);
+  const sourceBytes = fs.readFileSync(sourcePath);
+  fs.unlinkSync(sourcePath);
+  try {
+    const beforeFailure = treeSnapshot(fixture.root);
+    expect(e2Failure(await confirmTddWithObservedProgress(fixture, expectedPhase), "SOURCE_MISSING").details).toMatchObject({
+      effect: "none", issues: expect.arrayContaining([expect.objectContaining({ code: "SOURCE_MISSING", file: source })]),
+    });
+    expect(treeSnapshot(fixture.root)).toEqual(beforeFailure);
+  } finally {
+    fs.writeFileSync(sourcePath, sourceBytes);
+  }
+}
+
+async function expectSharedRetainedConfirmationSource(fixture: E2Fixture) {
+  const { project, version } = fixture;
+  const state = await working(fixture);
+  const retained = state.acceptedFiles.filter(({ file }) => file === E2_FSD_FILE || file === E2_CHILD_FSD_FILE);
+  expect(retained.map(({ file }) => file).sort()).toEqual([E2_FSD_FILE, E2_CHILD_FSD_FILE].sort());
+  for (const { file, source, retainedEpoch } of retained) {
+    expect(source.selection?.file).toBe(file);
+    expect(retainedEpoch).toBe(state.epochs.fsd);
+  }
+  const [first, second] = retained;
+  if (first === undefined || second === undefined || second.source.selection === undefined) throw new Error("Missing retained FSD sources");
+  expect(second.source.path).toBe(first.source.path);
+  expect(second.source.sha256).toBe(first.source.sha256);
+  const original = path.join(project.cwd, first.source.path);
+  expect(e2Sha256(fs.readFileSync(original))).toBe(first.source.sha256);
+
+  const view = e2Data(await readMutationSnapshot({ project, version: { kind: "version", id: version },
+    scope: { ids: [], files: [] } }), "read the confirmed index");
+  const { projectPath } = e2Data(VersionRecords.versionMetadataLayout({ version }), "locate real version metadata");
+  const metadata = fs.readFileSync(path.join(project.cwd, projectPath));
+  const meta = VersionMetaSchema.parse(e2Data(decodeRecord({ format: "yaml", bytes: metadata }), "decode actual version metadata").value);
+  const lifecycle = path.join(project.metaRoot, "spec-lifecycle", version + ".json");
+  const read = vi.spyOn(fs.promises, "readFile");
+  const readCount = (source: string) => read.mock.calls.filter(([file]) => typeof file === "string" && path.relative(source, file) === "").length;
+  try {
+    expect(e2Data(await checkIndexedFinalLayerConfirmations(view, state, meta), "validate both retained selections")).toBeNull();
+    expect(readCount(original)).toBe(1);
+    expect(readCount(lifecycle)).toBe(1);
+
+    const badReferences = [
+      { source: { ...second.source, sha256: e2Sha256("incorrect retained source") }, file: second.source.path },
+      { source: { ...second.source, selection: { ...second.source.selection, file: first.file } }, file: second.file },
+    ];
+    for (const { source, file } of badReferences) {
+      read.mockClear();
+      const damaged = { ...state, acceptedFiles: state.acceptedFiles.map((entry) => entry === second ? { ...entry, source } : entry) };
+      const failure = e2Failure(await checkIndexedFinalLayerConfirmations(view, damaged, meta), "SOURCE_INVALID");
+      expect(failure.details).toMatchObject({ effect: "none", issues: [expect.objectContaining({ code: "SOURCE_INVALID", file })] });
+      expect(readCount(original)).toBe(1);
+      expect(readCount(lifecycle)).toBe(1);
+    }
+  } finally {
+    read.mockRestore();
+  }
 }
 
 async function prepareConfirmationArtifacts(fixture: E2Fixture) {
@@ -1420,9 +1524,15 @@ describe("unit_layer_confirmation", () => {
     const fixture = await openFixture();
     const input = fixtureInput(fixture);
     const { project } = input;
-    await confirmFsdWithReviewedDesign(fixture);
+    await confirmFsdWithReviewedDesign(fixture, true);
     await openTdd(fixture, { confirmationContracts: true });
-    const firstTdd = e2Data(await confirmLayer({ project, layer: "tdd" }), "confirm the original TDD");
+    const initialTdd = await observe(fixture);
+    const initialSource = initialTdd.working.acceptedFiles.find(({ file }) => file === E2_TDD_FILE)?.source.path;
+    if (initialSource === undefined) throw new Error("Missing the first accepted TDD source");
+    await rejectTddWithoutAcceptedSource(fixture, initialSource, "tdd-creating");
+    expect(await observe(fixture)).toEqual(initialTdd);
+    const firstTdd = e2Data(await confirmTddWithObservedProgress(fixture, "tdd-creating"), "confirm the original TDD");
+    await expectSharedRetainedConfirmationSource(fixture);
     const original = await observe(fixture);
     const [, originalFsd = [], originalTdd = []] = original.confirmed;
     const originalDesign = await v028Current(fixture);
@@ -1455,23 +1565,10 @@ describe("unit_layer_confirmation", () => {
     expect(e2Failure(await prepareGeneration(generation), "TDD_NOT_CONFIRMED").details?.effect).toBe("none");
     expect(await observe(fixture)).toEqual(beforeTdd);
 
-    const sourcePath = path.join(project.cwd, retainedTdd.source.path);
-    const sourceBytes = fs.readFileSync(sourcePath);
-    fs.unlinkSync(sourcePath);
-    const beforeFailure = treeSnapshot(fixture.root);
-    try {
-      expect(e2Failure(await confirmLayer({ project, layer: "tdd" }), "SOURCE_MISSING").details).toMatchObject({
-        effect: "none", issues: expect.arrayContaining([
-          expect.objectContaining({ code: "SOURCE_MISSING", file: retainedTdd.source.path }),
-        ]),
-      });
-      expect(treeSnapshot(fixture.root)).toEqual(beforeFailure);
-    } finally {
-      fs.writeFileSync(sourcePath, sourceBytes);
-    }
+    await rejectTddWithoutAcceptedSource(fixture, retainedTdd.source.path, "fsd-confirm");
     expect(await observe(fixture)).toEqual(beforeTdd);
 
-    expect(e2Data(await confirmLayer({ project, layer: "tdd" }), "directly reconfirm retained TDD")).toMatchObject({
+    expect(e2Data(await confirmTddWithObservedProgress(fixture, "fsd-confirm"), "directly reconfirm retained TDD")).toMatchObject({
       phase: "tdd-confirm", confirmedChunks: firstTdd.confirmedChunks, confirmedBatchIds: [retainedTdd.batchId],
     });
     const tdd = await identities(fixture, "tdd");
@@ -1549,6 +1646,19 @@ describe("unit_layer_confirmation", () => {
       expect(commit.mock.calls[0]![0]).toContain(proposal.writes);
       const order = [governance, progress, reuse, commit].map((spy) => spy.mock.invocationCallOrder[0]!);
       expect(order).toEqual([...order].sort((left, right) => left - right));
+
+      const error = "TDD confirmation has changes without current accepted design sources";
+      const blocked: Protocol.Failure = { ok: false, code: "IMPACT_UNRESOLVED", error, details: {
+        effect: "none", retryable: false, issues: [{ code: "IMPACT_UNRESOLVED", message: error, severity: "block",
+          file: E2_TDD_FILE, chunk: E2_TDD_ROOT, field: "confirmationSources" }],
+      } };
+      progress.mockClear().mockResolvedValueOnce(blocked);
+      reuse.mockClear();
+      commit.mockClear();
+      expect(await confirmLayerWithOperations({ project, layer: "tdd" }, operations)).toBe(blocked);
+      expect(progress).toHaveBeenCalledTimes(1);
+      expect(reuse).not.toHaveBeenCalled();
+      expect(commit).not.toHaveBeenCalled();
     } finally {
       governance.mockRestore();
       progress.mockRestore();

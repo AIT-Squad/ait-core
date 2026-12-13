@@ -1,4 +1,5 @@
 /** [TDD]-version_manager — version business state and explicit repository boundaries. */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
@@ -13,7 +14,8 @@ import { decodeRecord, dumpModel, loadModel, saveModel } from "../foundation/yam
 import { loadAcceptanceCommand, readConfiguration } from "../foundation/config.js";
 import { normalize } from "../foundation/hash.js";
 import { reportProgress, type ProgressStage } from "../foundation/progress.js";
-import { parseFile, parseText, parseSpecDocument, type Chunk, type ParsedFile } from "../doc-model/chunk-parser.js";
+import { parseFile, parseText, parseSpecDocument, readContractOccurrences, readNamedContractSections,
+  type Chunk, type ParsedFile } from "../doc-model/chunk-parser.js";
 import {
   BaselineIndexSchema, ChangeRecordSchema, VersionIndexSchema, VersionMetaSchema, SpecEvolutionVersionMetaSchema,
   encodeIndexedIndex, encodeRetiringRecord, projectIndexedDeltaBase, type Graph, type Index, type IndexedDeltaBase, type IndexedProposal, type IndexedView,
@@ -240,7 +242,7 @@ export interface LayerConfirmedSource extends LayerConfirmationIdentity {
 }
 
 type LayerConfirmationGraph = Omit<RetirementSource, "documents" | "chunks"> & {
-  chunks: Omit<Specs.Chunk, "content">[];
+  chunks: (Omit<Specs.Chunk, "content"> & { content?: string })[];
 };
 
 export interface LayerConfirmedGraph extends LayerConfirmationIdentity {
@@ -1894,28 +1896,78 @@ function layerPendingProjectionIdentity(project: Protocol.ProjectContext, before
   return lifecycleDomainHash("ait-layer-pending-projection/1", { project, before: sha256Bytes(before), state });
 }
 
+type LayerStateSource = Exclude<Foundation.FileState, { state: "loaded" }> |
+  ({ state: "loaded"; bytes: Uint8Array } & (
+    { kind: "inline"; value: LayerLifecycleState } | { kind: "current"; value: LayerWorkingState }));
+
+interface LayerSourceReads {
+  lifecycle: Map<string, Protocol.AsyncResult<LayerStateSource>>;
+  changes: Map<string, Protocol.AsyncResult<SavedLayerChange>>;
+}
+
+const layerSourceReadScope = new AsyncLocalStorage<{ reads: LayerSourceReads | undefined }>();
+
+/** Share source reads during one read-only query or reuse plan. */
+export async function withLayerSourceReads<T>(read: () => Promise<T>): Promise<T> {
+  const scope: { reads: LayerSourceReads | undefined } = { reads: { lifecycle: new Map(), changes: new Map() } };
+  try {
+    return await layerSourceReadScope.run(scope, read);
+  } finally {
+    scope.reads = undefined;
+  }
+}
+
+function readLayerSourceOnce<T>(
+  records: Map<string, Protocol.AsyncResult<T>> | undefined,
+  project: Protocol.ProjectContext, version: string, file: string, read: () => Protocol.AsyncResult<T>,
+): Protocol.AsyncResult<T> {
+  if (records === undefined) return read();
+  const key = JSON.stringify([path.resolve(project.cwd), path.resolve(project.docsRoot), path.resolve(project.metaRoot), version, file]);
+  const previous = records.get(key);
+  if (previous !== undefined) return previous;
+  const pending = read();
+  records.set(key, pending);
+  return pending;
+}
+
+async function loadLayerStateSource(project: Protocol.ProjectContext, version: string, file: string):
+Protocol.AsyncResult<LayerStateSource> {
+  const read = await readBytes({ scope: { root: project.cwd }, path: file }); if (!read.ok) return read;
+  if (read.data.state !== "loaded") return success(read.data);
+  const { bytes } = read.data;
+  const decoded = decodeRecord({ format: "json", bytes }); if (!decoded.ok) return decoded;
+  const { value } = decoded.data;
+  if (value !== null && typeof value === "object" && "schema" in value && value.schema === "ait-layer-lifecycle/2") {
+    const inline = decodeInlineLayerLifecycle(value, project, version, file);
+    return inline.ok ? success({ state: "loaded", kind: "inline", value: inline.data, bytes }) : inline;
+  }
+  const current = checkedLayerWorkingState(value, version);
+  return current.ok ? success({ state: "loaded", kind: "current", value: current.data, bytes }) : current;
+}
+
 type LayerStateRecord = { kind: "inline"; state: LayerLifecycleState; before: Uint8Array } |
   { kind: "current"; capture: LayerWorkingCapture; history: Specs.ChangeHistory | null };
 async function readLayerStateRecord(project: Protocol.ProjectContext, version: string, history?: Specs.ChangeHistory | null,
   indexed?: IndexedView, projection: "current" | "stored" = "current"):
 Protocol.AsyncResult<LayerStateRecord> {
-  const file = lifecyclePath(version), read = await readBytes({ scope: { root: project.cwd }, path: file }); if (!read.ok) return read;
-  if (read.data.state === "unreadable") return failure("READ_FAILED", read.data.issue.message, { file, issues: [read.data.issue] });
+  const file = lifecyclePath(version);
+  const records = layerSourceReadScope.getStore()?.reads?.lifecycle;
+  const read = await readLayerSourceOnce(records, project, version, file, () => loadLayerStateSource(project, version, file));
+  if (!read.ok) return records === undefined ? read : structuredClone(read);
+  if (read.data.state === "unreadable") return failure("READ_FAILED", read.data.issue.message, { file, issues: [{ ...read.data.issue }] });
   if (read.data.state === "absent") return failure("SOURCE_MISSING", "version has no current layer business state", { file });
-  const decoded = decodeRecord({ format: "json", bytes: read.data.bytes }); if (!decoded.ok) return decoded;
-  const value = decoded.data.value;
-  if (value !== null && typeof value === "object" && "schema" in value && value.schema === "ait-layer-lifecycle/2") {
-    const inline = decodeInlineLayerLifecycle(value, project, version, file);
-    return inline.ok ? success<LayerStateRecord>({ kind: "inline", state: inline.data, before: new Uint8Array(read.data.bytes) }) : inline;
+  if (read.data.kind === "inline") {
+    const state = records === undefined ? read.data.value : structuredClone(read.data.value);
+    return success({ kind: "inline", state, before: new Uint8Array(read.data.bytes) });
   }
-  const state = checkedLayerWorkingState(value, version); if (!state.ok) return state;
   const currentHistory = history === undefined ? await readLayerCurrentHistory(project, version) : success(history);
   if (!currentHistory.ok) return currentHistory;
-  const valid = checkLayerWorkingHistory(state.data, currentHistory.data); if (!valid.ok) return valid;
+  const valid = checkLayerWorkingHistory(read.data.value, currentHistory.data); if (!valid.ok) return valid;
+  const state = records === undefined ? read.data.value : structuredClone(read.data.value);
   const before = new Uint8Array(read.data.bytes);
   // The status reader only needs recorded confirmation boundaries.
-  if (projection === "stored") return success({ kind: "current", history: currentHistory.data, capture: { state: state.data, before } });
-  const pending = await projectLegacyFsdPending(project, state.data, currentHistory.data, indexed);
+  if (projection === "stored") return success({ kind: "current", history: currentHistory.data, capture: { state, before } });
+  const pending = await projectLegacyFsdPending(project, state, currentHistory.data, indexed);
   let projected = pending;
   const rebound = rebindReconfirmedTddSources(pending, currentHistory.data);
   if (rebound !== pending) {
@@ -1927,7 +1979,7 @@ Protocol.AsyncResult<LayerStateRecord> {
     }
   }
   const capture: LayerWorkingCapture = { state: projected, before };
-  if (projected !== state.data) {
+  if (projected !== state) {
     Object.defineProperty(capture, layerPendingProjection, { value: layerPendingProjectionIdentity(project, before, projected) });
   }
   return success<LayerStateRecord>({ kind: "current", history: currentHistory.data, capture });
@@ -2454,10 +2506,19 @@ Protocol.AsyncResult<{ source: LayerSourceRef | null; writes: Foundation.WriteSe
     writes: { scope: { root: input.project.cwd }, changes: [writeForBytes(file, { state: "absent" }, bytes)] } });
 }
 
+type SavedLayerChange = { before: SourceChange; after: SourceChange; bytes: Uint8Array; record: ChangeRecord };
+
 async function readSourceChange(project: Protocol.ProjectContext, version: string, batchId: string):
-Protocol.AsyncResult<{ before: SourceChange; after: SourceChange; bytes: Uint8Array; record: ChangeRecord }> {
+Protocol.AsyncResult<SavedLayerChange> {
   if (!/^chg-[0-9a-f]{64}$/.test(batchId)) return failure("SOURCE_INVALID", "Specification change identity is invalid");
   const file = "project-docs/.meta/changes/" + batchId + ".yaml";
+  const records = layerSourceReadScope.getStore()?.reads?.changes;
+  const read = await readLayerSourceOnce(records, project, version, file, () => loadSourceChange(project, version, batchId, file));
+  return read.ok || records === undefined ? read : structuredClone(read);
+}
+
+async function loadSourceChange(project: Protocol.ProjectContext, version: string, batchId: string, file: string):
+Protocol.AsyncResult<SavedLayerChange> {
   const raw = await readBytes({ scope: { root: project.cwd }, path: file }); if (!raw.ok) return raw;
   if (raw.data.state === "absent") return failure("SOURCE_MISSING", "Actual specification change record is missing", { file });
   if (raw.data.state === "unreadable") return failure("READ_FAILED", raw.data.issue.message, { file });
@@ -2651,6 +2712,7 @@ Protocol.AsyncResult<RetirementSource | LayerConfirmationGraph> {
   if (!sameProjectContext(current.project, project) || !sameVersionRef(current.version, { kind: "version", id: version })) {
     return failure("SOURCE_INVALID", "Change source observation belongs to another version");
   }
+  const sharedRows = layerSourceReadScope.getStore()?.reads !== undefined;
   const graphOnly = input.projection === "graph";
   const wanted = input.files === undefined ? null : new Set(input.files);
   let rows: Record<string, ChangeRows>;
@@ -2683,7 +2745,8 @@ Protocol.AsyncResult<RetirementSource | LayerConfirmationGraph> {
     found = change.data.before.beforeRevision === input.revision;
   }
   if (!found) return failure("SOURCE_MISSING", "Original specification revision has no actual version change record");
-  return graphOnly ? success(confirmationGraph(rows, wanted)) : materializeSourceRows(rows, current.version, wanted);
+  const result = graphOnly ? success(confirmationGraph(rows, wanted)) : materializeSourceRows(rows, current.version, wanted);
+  return sharedRows && result.ok ? success(structuredClone(result.data)) : result;
 }
 
 function materializeSourceRows(rows: Record<string, ChangeRows>, version: Protocol.VersionRef,
@@ -2715,7 +2778,6 @@ function materializeSourceRows(rows: Record<string, ChangeRows>, version: Protoc
 }
 
 type LayerChangeRows = Record<typeof sourceGroups[number], ChangeRows>;
-type SavedLayerChange = Extract<Awaited<ReturnType<typeof readSourceChange>>, { ok: true }>["data"];
 
 function emptyLayerChangeRows(): LayerChangeRows {
   return { documents: {}, chunks: {}, edges: {}, artifacts: {}, testCoverage: {}, interfaceExports: {}, dependencyUses: {} };
@@ -2902,6 +2964,114 @@ async function materializeConfirmationSelection(input: {
   return success({ before: old.data, after: next.data });
 }
 
+function changedSharedContractBoundaries(before: readonly Specs.Snapshot["interfaceExports"][number][],
+  after: readonly Specs.Snapshot["interfaceExports"][number][]): Map<Protocol.ChunkId, string[]> {
+  const groupByBoundary = (entries: typeof before) => {
+    const boundaries = new Map<Protocol.ChunkId, Map<string, Protocol.Sha256>>();
+    for (const { boundary, symbol, contractSha256 } of entries) {
+      const exports = boundaries.get(boundary) ?? new Map<string, Protocol.Sha256>();
+      exports.set(symbol, contractSha256);
+      boundaries.set(boundary, exports);
+    }
+    return boundaries;
+  };
+  const previous = groupByBoundary(before);
+  const changed = new Map<Protocol.ChunkId, string[]>();
+  for (const [boundary, current] of groupByBoundary(after)) {
+    const old = previous.get(boundary);
+    if (old === undefined || new Set(old.values()).size !== 1 || new Set(current.values()).size !== 1 ||
+        ![...current].some(([symbol, digest]) => old.has(symbol) && old.get(symbol) !== digest)) continue;
+    const symbols = [...new Set([...old.keys(), ...current.keys()])];
+    if (symbols.length > 1) changed.set(boundary, symbols);
+  }
+  return changed;
+}
+
+function confirmedContractSection(content: string, symbols: readonly string[]): { text: string; declarations: Map<string, string> } | undefined {
+  const sections = readContractOccurrences(content, { includeSections: true });
+  if (!sections.ok) return undefined;
+  const section = sections.data.find(part => part.kind === "section" && part.level === 3 && part.title === "对外接口");
+  if (section === undefined) return undefined;
+  const bytes = Buffer.from(content, "utf8").subarray(section.startByte, section.endByte);
+  const text = bytes.toString("utf8");
+  const named = readNamedContractSections(text);
+  const occurrences = readContractOccurrences(text);
+  if (!named.ok || !occurrences.ok) return undefined;
+  const normalizeSymbol = (symbol: string) => symbol.replace(/^ait(?:\.cmd|\.exe)?[ \t]+/iu, "").replace(/<[^<>]*>$/u, "");
+  const ranges = [...named.data.map(range => ({ ...range, aliases: [] as string[] })), ...occurrences.data];
+  const declarations = new Map<string, string>();
+  for (const symbol of symbols) {
+    const identity = normalizeSymbol(symbol);
+    let matches = ranges.filter(range => [range.symbol, ...range.aliases].some(name => normalizeSymbol(name) === identity));
+    if (matches.length === 0 && identity.includes(".")) {
+      matches = ranges.filter(range => normalizeSymbol(range.symbol) === identity.split(".").at(-1));
+    }
+    let end = -1;
+    const fragments: string[] = [];
+    for (const range of matches.sort((a, b) => a.startByte - b.startByte || b.endByte - a.endByte)) {
+      if (range.endByte <= end) continue;
+      fragments.push(bytes.toString("utf8", range.startByte, range.endByte).replace(/\r\n?/g, "\n").trim());
+      end = range.endByte;
+    }
+    if (fragments.length !== 0) declarations.set(symbol, fragments.join("\n"));
+  }
+  return { text, declarations };
+}
+
+/** Only narrow a shared digest if changed declarations are independent of the other exports. */
+function sharedContractNeedsBoundary(before: Map<string, string>, after: Map<string, string>, symbols: readonly string[]): boolean {
+  for (const symbol of symbols) {
+    if (before.get(symbol) === after.get(symbol)) continue;
+    const short = symbol.split("<", 1)[0]!.split(".").at(-1)!;
+    for (const [declared, text] of [...before, ...after]) {
+      if (declared === symbol) continue;
+      const identifiers = text.match(/[$_\p{ID_Start}][$_\p{ID_Continue}]*/gu);
+      if (identifiers?.includes(short)) return true;
+    }
+  }
+  return false;
+}
+
+/** Supply only authenticated public sections for graph-based ordinary TDD impact. */
+async function materializeSharedContractSections(
+  input: Parameters<typeof materializeConfirmationSelection>[0], historical: boolean,
+): Protocol.AsyncResult<{ before: LayerConfirmationGraph; after: LayerConfirmationGraph }> {
+  const { before, after } = input;
+  const boundaries = changedSharedContractBoundaries(before.graph.interfaceExports, after.graph.interfaceExports);
+  const prior = new Map(before.graph.chunks.map(chunk => [chunk.id, chunk]));
+  const selected = new Set(after.graph.chunks.filter(chunk => {
+    const previous = prior.get(chunk.id);
+    if (!boundaries.has(chunk.id) || chunk.layer !== "fsd" || previous === undefined ||
+        previous.source.sha256 === chunk.source.sha256) return false;
+    // Merged confirmations can narrow impact only with both original change rows.
+    return !historical || Object.hasOwn(before.documents, previous.file) && Object.hasOwn(after.documents, chunk.file);
+  }).map(({ id }) => id));
+  if (selected.size === 0) return success({ before: before.graph, after: after.graph });
+  const onlyBoundaries = ({ graph, documents }: SelectedConfirmationRows): SelectedConfirmationRows =>
+    ({ graph: { ...graph, chunks: graph.chunks.filter(({ id }) => selected.has(id)) }, documents });
+  const materialized = await materializeConfirmationSelection({ ...input, before: onlyBoundaries(before), after: onlyBoundaries(after) });
+  if (!materialized.ok) return materialized;
+  const old = new Map(materialized.data.before.chunks.map(({ id, content }) => [id, content]));
+  const previous = new Map<Protocol.ChunkId, string>();
+  const current = new Map<Protocol.ChunkId, string>();
+  for (const { id, content } of materialized.data.after.chunks) {
+    const symbols = boundaries.get(id)!;
+    const left = confirmedContractSection(old.get(id)!, symbols), right = confirmedContractSection(content, symbols);
+    // The graph query follows direct symbol uses. Keep its boundary-wide impact when
+    // another exported declaration may consume a changed type or other declaration.
+    if (left === undefined || right === undefined || sharedContractNeedsBoundary(left.declarations, right.declarations, symbols)) continue;
+    previous.set(id, left.text);
+    current.set(id, right.text);
+  }
+  const withSections = (graph: LayerConfirmationGraph, sections: ReadonlyMap<Protocol.ChunkId, string>): LayerConfirmationGraph => ({
+    ...graph, chunks: graph.chunks.map(chunk => {
+      const content = sections.get(chunk.id);
+      return content === undefined ? chunk : { ...chunk, content };
+    }),
+  });
+  return success({ before: withSections(before.graph, previous), after: withSections(after.graph, current) });
+}
+
 const confirmationSourceSelectionSchema = z.array(z.object({
   confirmationId: z.string().regex(SHA256_PATTERN),
   sourceIds: z.array(z.string().min(1)).min(1),
@@ -2932,6 +3102,7 @@ export async function readLayerConfirmations(input: ReadLayerConfirmationsInput 
   projection?: ReadLayerConfirmationProjection; sources?: LayerConfirmationSourceSelection[];
 }, observed?: LayerSourceObservation, recoverTddSources = false): Protocol.AsyncResult<LayerConfirmationIdentity[] | LayerConfirmedGraph[] | LayerConfirmedSource[]> {
   try {
+    const sharedRows = layerSourceReadScope.getStore()?.reads !== undefined;
     const fields = ["project", "version", "layer", ...(input?.projection === undefined ? [] : ["projection"]),
       ...(input?.sources === undefined ? [] : ["sources"])];
     if (!exactJson(input, fields) || !["prd", "fsd", "tdd"].includes(input.layer) ||
@@ -2996,7 +3167,8 @@ export async function readLayerConfirmations(input: ReadLayerConfirmationsInput 
       return read;
     };
     const selected: { record: LayerConfirmationRecord; identity: LayerConfirmationIdentity;
-      files: Set<Protocol.SpecFile>; projectionIds: Protocol.ChunkId[]; structuralFiles: Protocol.SpecFile[] }[] = [];
+      files: Set<Protocol.SpecFile>; projectionIds: Protocol.ChunkId[]; structuralFiles: Protocol.SpecFile[];
+      contractFiles: Set<Protocol.SpecFile> }[] = [];
     for (const record of records) {
       const rows = { before: emptyLayerChangeRows(), after: emptyLayerChangeRows() };
       const selectedBatches: Specs.ChangeBatch[] = [];
@@ -3044,7 +3216,19 @@ export async function readLayerConfirmations(input: ReadLayerConfirmationsInput 
         if (before?.file === after?.file) return [];
         return [before, after].flatMap(node => node?.role === "root" ? [node.file] : []);
       }) : [];
-      selected.push({ record, files, projectionIds, structuralFiles, identity: { id, layer, beforeRevision, afterRevision, changedChunks,
+      const contractFiles = new Set<Protocol.SpecFile>();
+      if (input.projection === "graph" && recoverTddSources && layer === "fsd") {
+        for (const [key, value] of Object.entries(rows.before.interfaceExports)) {
+          const before = value as Specs.Snapshot["interfaceExports"][number] | null;
+          const after = rows.after.interfaceExports[key] as Specs.Snapshot["interfaceExports"][number] | null | undefined;
+          if (before == null || after == null || before.contractSha256 === after.contractSha256) continue;
+          const old = rows.before.chunks[before.boundary] as Specs.Chunk | null | undefined;
+          const next = rows.after.chunks[after.boundary] as Specs.Chunk | null | undefined;
+          if (old?.file !== undefined) contractFiles.add(old.file);
+          if (next?.file !== undefined) contractFiles.add(next.file);
+        }
+      }
+      selected.push({ record, files, projectionIds, structuralFiles, contractFiles, identity: { id, layer, beforeRevision, afterRevision, changedChunks,
         batchIds: selectedBatches.map(batch => batch.id) } });
     }
     if (input.projection === "identities") return success(selected.map(({ identity }) => identity));
@@ -3096,7 +3280,7 @@ export async function readLayerConfirmations(input: ReadLayerConfirmationsInput 
     const graphOnly = input.projection === "graph";
     const selectedBodies = input.sources !== undefined;
     const omitDocuments = new Set<Protocol.SpecFile>();
-    for (const { record, identity, files, projectionIds, structuralFiles } of selected) {
+    for (const { record, identity, files, projectionIds, structuralFiles, contractFiles } of selected) {
       const ids = new Set([...projectionIds, ...structuralFiles.flatMap(file => currentMembers.get(file) ?? [])]);
       for (const id of ids) {
         const file = currentFile.get(id);
@@ -3115,6 +3299,9 @@ export async function readLayerConfirmations(input: ReadLayerConfirmationsInput 
         : "index" in current ? await readIndexedSourceDocuments(current, files) : success(current.documents);
       if (!documents.ok) return documents;
       const rows = selectedConfirmationRows(current, files, ids, documents.data);
+      const graphSchema = "index" in current ? current.graph.graphSchema : current.graphSchema;
+      const impactFiles = contractFiles.size > 0 && graphSchema === "ait-specgraph/2" &&
+        working.base.configurationRevision === undefined ? contractFiles : omitDocuments;
       const positions = [...new Set([...files, ...ids].flatMap(key => indexByScope.get(key) ?? []))]
         .filter(position => position >= record.beforeIndex).sort((left, right) => right - left);
       let afterGraph: LayerConfirmationGraph | undefined;
@@ -3122,19 +3309,31 @@ export async function readLayerConfirmations(input: ReadLayerConfirmationsInput 
       let afterSelection: SelectedConfirmationRows | undefined;
       for (const position of positions) {
         if (position < record.afterIndex && afterGraph === undefined && afterSource === undefined && afterSelection === undefined) {
-          if (graphOnly) afterGraph = confirmationGraph(rows);
-          else if (selectedBodies) afterSelection = { graph: confirmationGraph(rows), documents: { ...rows.documents } };
+          if (graphOnly && impactFiles === omitDocuments) afterGraph = confirmationGraph(rows);
+          else if (graphOnly || selectedBodies) afterSelection = { graph: confirmationGraph(rows), documents: { ...rows.documents } };
           else {
             const view = materializeSourceRows(rows, versionRef, files); if (!view.ok) return view;
             afterSource = view.data;
           }
         }
         const read = await load(batches[position]!); if (!read.ok) return read;
-        rewindLayerConfirmationRows(rows, read.data, graphOnly ? omitDocuments : files, ids);
+        if (graphOnly && afterSelection !== undefined) {
+          // The latest changed row below the boundary supplies the original after-body
+          // where no later change in the file supplied it during the rewind.
+          for (const [file, document] of Object.entries(read.data.after.rows.documents ?? {})) {
+            if (impactFiles.has(file) && document !== null && !Object.hasOwn(afterSelection.documents, file))
+              afterSelection.documents[file] = document;
+          }
+        }
+        rewindLayerConfirmationRows(rows, read.data, graphOnly ? impactFiles : files, ids);
       }
       if (graphOnly) {
         const before = confirmationGraph(rows);
-        graphs.push({ ...identity, before, after: afterGraph ?? before,
+        const projected = afterSelection === undefined ? success({ before, after: afterGraph ?? before })
+          : await materializeSharedContractSections({ project: project.data, version: versionRef, current,
+            before: { graph: before, documents: rows.documents }, after: afterSelection }, isMerged(metadata.data.meta));
+        if (!projected.ok) return projected;
+        graphs.push({ ...identity, ...projected.data,
           ...(record.invalidated ? { reconfirmedBySource: restoredFsd.get(record.id)! } : {}) });
       } else if (selectedBodies) {
         const before = { graph: confirmationGraph(rows), documents: rows.documents };
@@ -3147,7 +3346,8 @@ export async function readLayerConfirmations(input: ReadLayerConfirmationsInput 
         sources.push({ ...identity, before: before.data, after: afterSource ?? before.data });
       }
     }
-    return graphOnly ? success(graphs) : success(sources);
+    const result = graphOnly ? graphs : sources;
+    return success(sharedRows ? structuredClone(result) : result);
   } catch (error) { return caughtFailure(error, "cannot read layer confirmations"); }
 }
 
@@ -3624,16 +3824,13 @@ Protocol.AsyncResult<{ state: Omit<LayerLifecycleState, "base"> & {
 /** Read the working round without loading its fixed specification baseline. */
 async function readLayerRoundFacts(project: Protocol.ProjectContext, version: Protocol.VersionId):
 Protocol.AsyncResult<{ instanceId: string; tddEpoch: number; migration: boolean }> {
-  const file = lifecyclePath(version), bytes = await readBytes({ scope: { root: project.cwd }, path: file }); if (!bytes.ok) return bytes;
-  if (bytes.data.state === "absent") return failure("SOURCE_MISSING", "version working state is missing", { file });
-  if (bytes.data.state === "unreadable") return failure("READ_FAILED", bytes.data.issue.message, { file });
-  const decoded = decodeRecord({ format: "json", bytes: bytes.data.bytes }); if (!decoded.ok) return decoded;
-  const value = decoded.data.value;
-  const parsed = value !== null && typeof value === "object" && "schema" in value && value.schema === "ait-layer-lifecycle/2"
-    ? decodeInlineLayerLifecycle(value, project, version, file)
-    : checkedLayerWorkingState(value, version);
-  if (!parsed.ok) return parsed;
-  const state = parsed.data;
+  const file = lifecyclePath(version);
+  const records = layerSourceReadScope.getStore()?.reads?.lifecycle;
+  const read = await readLayerSourceOnce(records, project, version, file, () => loadLayerStateSource(project, version, file));
+  if (!read.ok) return records === undefined ? read : structuredClone(read);
+  if (read.data.state === "absent") return failure("SOURCE_MISSING", "version working state is missing", { file });
+  if (read.data.state === "unreadable") return failure("READ_FAILED", read.data.issue.message, { file });
+  const state = read.data.value;
   const migration = "semantic" in state.base ? state.base.semantic.migration !== undefined : state.base.configurationRevision !== undefined;
   return success({ instanceId: state.instanceId, tddEpoch: state.epochs.tdd, migration });
 }

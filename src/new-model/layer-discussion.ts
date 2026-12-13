@@ -274,10 +274,16 @@ function assembleLayerDiscussion(input: {
     ...(command.includeArtifactPaths.length === 0 ? {} : { includeArtifactPaths: command.includeArtifactPaths }),
     sourceBeforeRevision: before.referenceRevision, decisionMutationRevision: input.mutationRevision,
     inputBundleFingerprint: bundle.data.fingerprint,
-    ...(downstream === null ? {} : { downstream: downstream.binding }),
     ...(source === null ? {} : { origin: tokenOriginBinding(source) }) };
-  if (source === null && facts.projection === "indexed/1" && before.reference !== undefined) {
-    payload.indexedDiscussion = captureIndexedDiscussion(payload, facts, bundle.data, before.reference, downstream?.writableTargets);
+  const indexedReference = source === null && facts.projection === "indexed/1" ? before.reference : undefined;
+  if (downstream !== null) {
+    const { target, ...binding } = downstream.binding;
+    payload.downstream = indexedReference !== undefined && target !== undefined
+      ? { ...binding, target, pending: binding.pending.filter(({ file }) => file === command.scope.file) }
+      : binding;
+  }
+  if (indexedReference !== undefined) {
+    payload.indexedDiscussion = captureIndexedDiscussion(payload, facts, bundle.data, indexedReference, downstream?.writableTargets);
   }
   return lifecycleSuccess({ mode: "discussion", version: lifecycle.version,
     input: { ...bundle.data, revision: facts.revision,
