@@ -7109,8 +7109,9 @@ function committedVersionMetadata(cwd: string, commit: string, version: string):
   return success({ meta: parsed.data, bytes, metadataPath: layout.data.docsPath });
 }
 
-/** Read the document tags registered by final confirmation filenames in docs HEAD. */
-export async function readPublicationRefs(input: { project: Protocol.ProjectContext }): Protocol.AsyncResult<PublicationRefs> {
+/** Read the registrations in docs HEAD and their direct local tag targets. */
+export async function readPublicationSnapshot(input: { project: Protocol.ProjectContext }):
+Protocol.AsyncResult<{ refs: PublicationRefs; tagCommits: ReadonlyMap<string, string> }> {
   try {
     if (!plainBusinessData(input) || !exactJson(input, ["project"])) return failure("USAGE_ERROR", "publication references require only project");
     const project = finalSourceMust(validateProjectContext(input.project));
@@ -7121,29 +7122,50 @@ export async function readPublicationRefs(input: { project: Protocol.ProjectCont
     if (tree.error !== undefined || tree.status !== 0) return failure("GIT_FAILED", "cannot enumerate publication registrations from docs HEAD");
 
     const prefix = directory + "/";
-    const docsTags: string[] = [];
+    const registered = new Set<string>();
     for (const entry of tree.stdout.split("\0")) {
       const match = /^(?:100644|100755) blob [0-9a-f]+\t(.+)$/s.exec(entry);
       const file = match?.[1];
       if (file === undefined || !file.startsWith(prefix) || !file.endsWith(".json")) continue;
       const name = file.slice(prefix.length, -".json".length);
-      if (VERSION_ID_PATTERN.test(name)) docsTags.push(name);
+      if (VERSION_ID_PATTERN.test(name)) registered.add(name);
     }
-    docsTags.sort(compareStr);
+    const docsTags = [...registered].sort(compareStr);
+    const refs = { revision: lifecycleDomainHash("ait-publication-refs/1", { head, docsTags }), docsTags };
+    const tagCommits = new Map<string, string>();
+    if (docsTags.length === 0) return success({ refs, tagCommits });
 
-    for (const name of docsTags) {
-      const tag = "refs/tags/" + name;
-      const resolved = runGitSync(cwd, ["rev-parse", "--verify", tag + "^{commit}"]);
-      if (resolved.error !== undefined) return failure("GIT_FAILED", "cannot inspect registered publication tag");
-      if (resolved.status !== 0) return failure("SOURCE_MISSING", "registered publication tag is missing: " + tag);
-      const commit = resolved.stdout.trim();
-      if (!GIT_COMMIT_PATTERN.test(commit)) return failure("SOURCE_INVALID", "publication tag did not resolve to an exact commit");
-      const direct = runGitSync(cwd, ["rev-parse", "--verify", tag]);
-      if (direct.error !== undefined) return failure("GIT_FAILED", "cannot inspect original short tag object");
-      if (direct.status !== 0 || direct.stdout.trim() !== commit) return failure("SOURCE_INVALID", "version short tag is not the exact document commit");
+    const tagPrefix = "refs/tags/";
+    const registeredRefs = docsTags.map(name => tagPrefix + name);
+    const tags = runGitSync(cwd, ["for-each-ref", "--stdin", "--format=%(refname)%00%(objecttype)%00%(objectname)%00%(symref)"], {
+      input: registeredRefs.join("\n") + "\n",
+    });
+    if (tags.error !== undefined || tags.status !== 0) {
+      return failure("GIT_FAILED", "cannot inspect registered publication tags", { file: cwd });
     }
-    return success({ revision: lifecycleDomainHash("ait-publication-refs/1", { head, docsTags }), docsTags });
+    const targets = new Map<string, string[]>();
+    for (const line of tags.stdout.split(/\r?\n/)) {
+      const [ref = "", ...object] = line.split("\0");
+      if (ref.startsWith(tagPrefix) && registered.has(ref.slice(tagPrefix.length))) targets.set(ref, object);
+    }
+    for (const name of docsTags) {
+      const tag = tagPrefix + name;
+      const object = targets.get(tag);
+      if (object === undefined) return failure("SOURCE_MISSING", "registered publication tag is missing: " + tag, { file: tag });
+      const [type, commit, symref] = object;
+      if (object.length !== 3 || type !== "commit" || commit === undefined || !GIT_COMMIT_PATTERN.test(commit) || symref !== "") {
+        return failure("SOURCE_INVALID", "registered publication tag does not point directly to a commit: " + tag, { file: tag });
+      }
+      tagCommits.set(name, commit);
+    }
+    return success({ refs, tagCommits });
   } catch (error) { return finalSourceError(error, "cannot read publication references"); }
+}
+
+/** Read the document tags registered by final confirmation filenames in docs HEAD. */
+export async function readPublicationRefs(input: { project: Protocol.ProjectContext }): Protocol.AsyncResult<PublicationRefs> {
+  const snapshot = await readPublicationSnapshot(input);
+  return snapshot.ok ? success(snapshot.data.refs) : snapshot;
 }
 
 export async function backfillTags(input: { project: Protocol.ProjectContext }): Protocol.AsyncResult<BackfillRevertTagsResult> {

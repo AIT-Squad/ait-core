@@ -56,6 +56,7 @@ import {
   openVersion,
   readMigrationPreflight,
   readPublicationRefs,
+  readPublicationSnapshot,
   readVersionChangeSource,
   readVersionHistory,
   readVersionSnapshot,
@@ -2603,7 +2604,7 @@ describe("unit_version_manager | current lifecycle and ordinary state", () => {
     expect(e4Data(await readVersionSnapshot({ project, projection: "session" }), "current session after merge"))
       .toMatchObject({ version: null, phase: null, baselineEmpty: false, pendingOrigins: [] });
   });
-  it("reads publication tags only from final confirmation filenames committed to docs HEAD", async () => {
+  it("reads publication tags only from final confirmation filenames committed to docs HEAD", { timeout: T }, async () => {
     await withVersionWorkspace(async (base) => {
       const version = "v0.1";
       const docs = path.join(base, "project-docs");
@@ -2630,6 +2631,51 @@ describe("unit_version_manager | current lifecycle and ordinary state", () => {
       const registered = e4Data(await readPublicationRefs({ project }), "committed registration and short tag");
       expect(registered).toEqual({ docsTags: [version], revision: expect.stringMatching(/^[0-9a-f]{64}$/) });
       expect(registered.revision).not.toBe(unregistered.revision);
+
+      async function readWithGitTrace(label: string) {
+        const trace = path.join(base, label + ".jsonl");
+        const previousTrace = process.env.GIT_TRACE2_EVENT;
+        process.env.GIT_TRACE2_EVENT = trace.replaceAll("\\", "/");
+        const result = await readPublicationSnapshot({ project }).finally(() => {
+          if (previousTrace === undefined) delete process.env.GIT_TRACE2_EVENT;
+          else process.env.GIT_TRACE2_EVENT = previousTrace;
+        });
+        const snapshot = e4Data(result, label);
+        const events = fs.readFileSync(trace, "utf8").trimEnd().split(/\r?\n/u).map(line =>
+          JSON.parse(line) as { event: string; name?: string });
+        return { snapshot, commands: events.filter(event => event.event === "cmd_name").map(event => event.name) };
+      }
+
+      const single = await readWithGitTrace("single-registration");
+      expect(single.snapshot.refs).toEqual(registered);
+      expect(single.snapshot.tagCommits).toEqual(new Map([[version, registeredHead]]));
+      expect(single.commands.filter(command => command === "for-each-ref")).toEqual(["for-each-ref"]);
+
+      const shortRef = "refs/tags/" + version;
+      git(docs, ["tag", "--force", "--annotate", "--message", "Annotated publication tag", version, registeredHead]);
+      expect(await readPublicationRefs({ project })).toMatchObject({
+        ok: false, code: "SOURCE_INVALID", error: expect.stringContaining(shortRef),
+        details: { effect: "none", issues: [expect.objectContaining({ file: shortRef })] },
+      });
+      git(docs, ["tag", "--force", version, legacyHead]);
+      const corrected = e4Data(await readPublicationSnapshot({ project }), "corrected direct tag at the same HEAD");
+      expect(corrected.refs).toEqual(registered);
+      expect(corrected.tagCommits).toEqual(new Map([[version, legacyHead]]));
+
+      const additionalTags = Array.from({ length: 40 }, (_, index) => "v0." + (42 - index));
+      for (const tag of additionalTags) writeFile(docs, ".meta/spec-confirmations/" + tag + ".json", "{}\n");
+      const batchHead = gitCommitAll(docs, "Register 40 additional versions for publication");
+      const directTargets = additionalTags.map((tag, index) => [tag, index % 2 === 0 ? batchHead : legacyHead] as const);
+      e3GitBytes(docs, ["update-ref", "--stdin"], directTargets.map(([tag, commit]) =>
+        "create refs/tags/" + tag + " " + commit + "\n").join(""));
+
+      const bulk = await readWithGitTrace("41-registrations");
+      const expectedTags = [version, ...additionalTags].sort();
+      expect(bulk.snapshot.refs).toEqual({ docsTags: expectedTags, revision: expect.stringMatching(/^[0-9a-f]{64}$/) });
+      expect(bulk.snapshot.refs.revision).not.toBe(registered.revision);
+      expect(bulk.snapshot.tagCommits).toEqual(new Map<string, string>([[version, legacyHead], ...directTargets]));
+      expect(bulk.commands).toEqual(single.commands);
+      expect(e4Data(await readPublicationRefs({ project }), "independent publication reference query")).toEqual(bulk.snapshot.refs);
     });
   });
   it("reads historical version state and its review context from the shared ordinary project", async () => {

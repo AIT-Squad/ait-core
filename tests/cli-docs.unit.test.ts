@@ -1121,16 +1121,24 @@ describe("unit_cli_docs", () => {
     expect(documentedMethodRow(CLI_DOC, "version merge", "副作用/错误/重试")).toMatch(/有效.*docs_ref.*短标签.*CONFIRMATION_REQUIRED.*CONFIRMATION_STALE/u);
     const push = documentedMethodSection(CLI_DOC, "push");
     expect(push).toMatch(/version confirm[^。]*代码提交[^。]*绑定。[^。]*version merge[^。]*文档仓[^。]*短标签/u);
-    expect(push).toMatch(/宿主分支[^。]*推送成功或远端已同步[^。]*才[^。]*文档仓当前分支[^。]*已登记的版本标签/u);
-    expect(push).toMatch(/宿主分支推送失败[^。]*文档仓不执行/u);
+    expect(push).toMatch(/先将宿主仓当前代码分支推送到已配置的上游/u);
+    expect(push).toMatch(
+      /宿主分支推送成功或远端已同步[^。]*文档仓才[^。]*当前分支[^。]*同一次推送[^。]*全部已登记的版本短标签/u,
+    );
+    expect(push).toMatch(/正常双仓发布各执行一次推送/u);
+    expect(push).toMatch(/宿主分支推送失败或结果未知[^。]*文档仓不执行/u);
     expect(push).toMatch(/沿用[^。]*确认及合入结果[^。]*不重新检查[^。]*代码提交可达性/u);
     expect(documentedMethodRow(CLI_DOC, "push", "--dry-run")).toMatch(/仅根据本地引用[^。]*不联系远端[^。]*不推送/u);
     const prerequisite = documentedMethodRow(CLI_DOC, "push", "publication.codePrerequisite");
     expect(prerequisite).toMatch(/requiredCommits\s*(?:固定为|始终为)\s*\[\]/u);
     expect(prerequisite).toMatch(/推送成功或远端已同步[^。]*observedCommit[^。]*远端宿主分支的提交/u);
     const pushEffects = documentedMethodRow(CLI_DOC, "push", "副作用/错误/重试");
-    for (const status of ["partial", "unknown", "not-run"]) expect(pushEffects).toContain(status);
-    expect(pushEffects).toMatch(/部分失败[^。]*保留[^。]*已完成的远端推送/u);
+    expect(pushEffects).toMatch(
+      /publication\.repositories\[\]\.refs[^。]*分支和标签已推送、已同步、明确拒绝、结果未知（unknown）或未执行（not-run）/u,
+    );
+    expect(pushEffects).toMatch(/部分成功[^。]*partial[^。]*publication\.complete[^。]*false/u);
+    expect(pushEffects).toMatch(/保留已确认成功的引用[^。]*远端推送不回滚/u);
+    expect(pushEffects).toMatch(/分支已经同步[^。]*补齐远端缺失的已登记标签/u);
     expect(pushEffects).toMatch(/不(?:强推|force)/u);
     expect(documentedMethodRow(CLI_DOC, "baseline-summary", "成功data")).toMatch(/默认直接YAML.*无JSON信封/u);
     expect(text).toMatch(/认证准备是 stderr 的明确例外[^\n]*stdout 仍只包含最终单行结果信封/u);

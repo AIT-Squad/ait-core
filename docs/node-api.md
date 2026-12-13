@@ -340,8 +340,8 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 | --- | --- |
 | 调用签名 | `core.publish.push(input?: PushInput): R<PushReport>` |
 | 调用与缺省语义 | `dryRun?: boolean = false` |
-| 返回语义 | 实际发布先推宿主代码分支，成功或已同步后再推文档分支和已登记的版本标签。分别返回两仓状态。`dryRun:true` 只读取本地计划。 |
-| 错误、前置条件与副作用 | 各仓的当前分支使用已配置的上游。缺远端或上游时报告实际仓库及原因。未提交改动只作提示。推送问题在各仓 `status/detail` 中报告。不创建远端或上游，不强推，不回滚已成功的远端更新。 |
+| 返回语义 | 实际发布先推宿主代码分支。远端接受或报告已同步后，文档仓在一次推送中发送当前分支和全部已登记的版本标签。分别返回两仓状态，支持发布详情时也返回各目标引用的结果。`dryRun:true` 只读取本地计划。 |
+| 错误、前置条件与副作用 | 各仓的当前分支使用已配置的上游。缺远端或上游时报告实际仓库及原因。预览和实际发布均批量读取已登记的本地文档标签及其直接指向的提交。已登记的本地标签缺失或未直接指向提交时，预检在推送前报错。未提交改动只作提示。推送问题在各仓 `status/detail` 中报告。不创建远端或上游，不强推，不回滚已成功的远端更新。 |
 | Node 用法 | `await core.publish.push({dryRun:true})`；实际 ID/版本/令牌取本轮公开来源，先判断结果信封。 |
 | CLI 调用 | `ait push [--dry-run] [--git-username <account>]` |
 | CLI 与 Node 的既有差异 | CLI --git-username 进入认证选项，PushInput 只有 dryRun；--dry-run 不实际推送或触发认证。 |
@@ -362,10 +362,10 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 | spec-evolution/1调用补充 | 完整规约 |
 | --- | --- |
 | v1 能力 | 方法名和PushInput(dryRun默认false)保持；governance.getPolicy.capabilities.publication_details===1时data必有publication:PublicationResult。旧host/docs字段保留：内部not-run/partial/unknown映射旧status=failed，完整机器含义读取publication，不解析detail。 |
-| v1执行 | `dryRun:true` 只读取本地引用，不访问远端或触发认证。此时 `publication.dryRun=true`、`complete=false`、`codePrerequisite.state="unverified"`。实际发布先将代码当前分支推至已配置的上游。Git 返回推送成功或已同步后，依次推送文档当前分支及已登记的版本标签。代码分支推送失败或结果无法确认时，文档分支与标签均不执行。 |
+| v1执行 | `dryRun:true` 只读取本地引用，不访问远端或触发认证。此时 `publication.dryRun=true`、`complete=false`、`codePrerequisite.state="unverified"`。实际发布先将代码当前分支推至已配置的上游。Git 返回推送成功或已同步后，文档仓将当前分支与全部已登记的版本标签在一次推送中共同发送。未登记标签不在推送范围内。正常双仓发布每仓各推送一次。代码分支推送失败或结果无法确认时，文档仓不执行。 |
 | 代码绑定 | `version.confirm` 建立本版代码提交绑定，`version.merge` 核对绑定并生成文档提交和版本标签。预览和发布只使用各仓当前分支及已登记的版本标签，不重读本版或历版的 `code_result`，也不复查代码提交的可达性。 |
 | 代码分支结果 | `publication.codePrerequisite` 表示实际代码分支推送的结果。`verified` 表示推送成功或上游已同步，`observedCommit` 给出 Git 报告推送成功或已同步的代码分支提交。`failed` 阻止发布文档。`not-applicable` 只用于确实不适用的宿主 Git 仓。兼容字段 `requiredCommits` 始终为 `[]`。 |
-| v1失败 | 执行阶段用成功信封返回真实的逐仓及逐引用结果，发布不完整时 `publication.complete=false`。预检或输入错误用失败信封。宿主推送被拒绝时，文档仓标为 `not-run`，实际拒绝原因见宿主结果。文档分支或标签失败时，已推送与已同步的引用仍有效，尚未尝试的后续引用保持 `not-run`。修正原因后可再次调用同一方法，已同步的引用报告 `nothing`，已完成的远端更新不会撤销。CLI `ait push` 输出同一扩展数据。 |
+| v1失败 | 执行阶段用成功信封返回真实的逐仓及逐引用结果，发布不完整时 `publication.complete=false`。预检或输入错误用失败信封。代码分支推送失败或结果未知时，文档仓及其目标引用均为 `not-run`，原因见宿主结果。文档仓同批各目标的结果见 `publication.repositories[].refs`。`pushed` 表示已推送，`nothing` 表示已同步，`failed` 表示明确失败，`unknown` 表示结果无法确认。失败或未知的原因见相应引用的 `code` 和 `error`。同批既有已推送或已同步的引用，也有失败或结果未知的引用时，文档仓报告 `partial`。已成功的远端更新保留。修正原因后可再次调用同一方法，即使文档分支已同步也能补齐远端缺失的已登记标签。CLI `ait push` 输出同一扩展数据。 |
 
 | 扩展签名 | 接口状态 |
 | --- | --- |

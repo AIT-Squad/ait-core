@@ -15,7 +15,7 @@ import type * as Protocol from "../protocol/types.js";
 import type * as Git from "../git/types.js";
 import { resolveProjectRoot } from "../foundation/root.js";
 import { readRepositories, validateBranchName, validateRepositoryUrl } from "../init/repository-config.js";
-import { readPublicationRefs } from "./version-manager.js";
+import { readPublicationSnapshot } from "./version-manager.js";
 import { readSpecRoutingFact } from "../specgraph/snapshot.js";
 import {
   loadAcceptanceCommand,
@@ -444,8 +444,9 @@ async function verifyAbsentPublicationHost(project: Protocol.ProjectContext): Pr
   if (shared.code !== "REPOSITORIES_NOT_FOUND") return shared;
   return { ok: true, data: null };
 }
-async function planPublicationRepository(project: Protocol.ProjectContext, name: "host" | "docs",
-  tags: readonly string[]): Protocol.AsyncResult<PublicationRepositoryPlan> {
+async function planPublicationRepository(
+  project: Protocol.ProjectContext, name: "host" | "docs", tags: PublicationRepositoryPlan["refs"] = [],
+): Protocol.AsyncResult<PublicationRepositoryPlan> {
   const directory = name === "host" ? project.cwd : path.dirname(project.docsRoot);
   const root = await publicationGit(directory, ["rev-parse", "--show-toplevel"]); if (!root.ok) return root;
   if (root.data.exitCode !== 0 || root.data.signal !== null || root.data.failureKind !== "none") {
@@ -502,21 +503,28 @@ async function planPublicationRepository(project: Protocol.ProjectContext, name:
   if (commitsResult.data.exitCode !== 0 || commitsResult.data.failureKind !== "none")
     return publicationFailure("SOURCE_MISSING", "The configured upstream tracking ref is missing or unreadable; local publication difference is unknown");
   const commits = commitsResult.data.stdout.trim().split(/\r?\n/).filter(Boolean);
-  const refs: PublicationRepositoryPlan["refs"] = [{ kind: "branch", source: branch.data, destination: remoteRef, commit: head.data }];
-  for (const tag of tags) {
-    if (!/^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/.test(tag)) return publicationFailure("SOURCE_INVALID", "Publication tag is not an explicit metadata short version");
-    const full = "refs/tags/" + tag; const commit = await localPublicationGit(directory, ["rev-parse", "--verify", full + "^{commit}"]); if (!commit.ok) return commit;
-    const direct = await localPublicationGit(directory, ["rev-parse", "--verify", full]); if (!direct.ok) return direct;
-    // Registered short tags directly identify the committed document object.
-    if (direct.data !== commit.data) return publicationFailure("SOURCE_INVALID", "AIT publication tag must identify its exact committed document object");
-    refs.push({ kind: "tag", source: full, destination: full, commit: commit.data });
-  }
+  const refs: PublicationRepositoryPlan["refs"] = [
+    { kind: "branch", source: branch.data, destination: remoteRef, commit: head.data },
+    ...tags,
+  ];
   return { ok: true, data: { name, directory, applicable: true, head: head.data, localRef: branch.data,
     remoteName, remoteRef, remoteUrl, originalRemoteUrl, upstream: upstreamRef, dirty: status.data.length > 0, commits, refs } };
 }
-async function preparePublication(project: Protocol.ProjectContext, refs: PublicationRefs): Protocol.AsyncResult<PublicationPlan> {
-  const host = await planPublicationRepository(project, "host", []); if (!host.ok) return host;
-  const docs = await planPublicationRepository(project, "docs", refs.docsTags); if (!docs.ok) return docs;
+async function preparePublication(
+  project: Protocol.ProjectContext,
+  { refs, tagCommits }: { refs: PublicationRefs; tagCommits: ReadonlyMap<string, string> },
+): Protocol.AsyncResult<PublicationPlan> {
+  const host = await planPublicationRepository(project, "host");
+  if (!host.ok) return host;
+  const tags: PublicationRepositoryPlan["refs"] = [];
+  for (const tag of refs.docsTags) {
+    const commit = tagCommits.get(tag);
+    if (commit === undefined) return publicationFailure("SOURCE_MISSING", `Publication snapshot is missing the registered tag ${tag}`);
+    const ref = "refs/tags/" + tag;
+    tags.push({ kind: "tag", source: ref, destination: ref, commit });
+  }
+  const docs = await planPublicationRepository(project, "docs", tags);
+  if (!docs.ok) return docs;
   const body = { project, refs, remoteVerification: "required-at-execution" as const, repositories: [host.data, docs.data] };
   const fingerprint = publicationHash(body);
   return { ok: true, data: { id: "publication-" + fingerprint, ...body, fingerprint } };
@@ -537,9 +545,10 @@ export async function planPublication(input: { project: Protocol.ProjectContext;
     const root = resolveProjectRoot(input.project.cwd);
     if (path.resolve(input.project.docsRoot) !== root.docs || path.resolve(input.project.metaRoot) !== root.meta)
       return publicationFailure("INVALID_PATH", "Publication project context does not match its actual layout");
-    const actual = await readPublicationRefs({ project: input.project }); if (!actual.ok) return actual;
-    if (publicationCanonical(actual.data) !== publicationCanonical(input.refs)) return publicationFailure("STALE_INPUT", "Publication refs differ from the unique Lifecycle owner");
-    return await preparePublication(input.project, actual.data);
+    const snapshot = await readPublicationSnapshot({ project: input.project });
+    if (!snapshot.ok) return snapshot;
+    if (publicationCanonical(snapshot.data.refs) !== publicationCanonical(input.refs)) return publicationFailure("STALE_INPUT", "Publication refs differ from the unique Lifecycle owner");
+    return await preparePublication(input.project, snapshot.data);
   } catch (error) {
     if (error !== null && typeof error === "object" && "ok" in error && error.ok === false &&
       "code" in error && typeof error.code === "string" && "error" in error && typeof error.error === "string")
@@ -571,28 +580,73 @@ function publicationPushResponse(stdout: string, destination: string): { flag: s
   });
   return matches.length === 1 ? matches[0]! : null;
 }
-async function publishReference(repository: PublicationRepositoryPlan, ref: PublicationReferenceResult,
-  onCredential?: Git.CredentialHandler): Promise<void> {
-  ref.status = "unknown";
-  const pushed = await publicationGit(repository.directory, ["push", "--porcelain", "--no-follow-tags", "--", repository.remoteUrl!,
-    ref.expectedCommit + ":" + ref.destination], { url: repository.remoteUrl!, purpose: "write" }, onCredential);
-  if (!pushed.ok) {
-    ref.status = pushed.code === "GIT_FAILED" ? "unknown" : "failed";
-    ref.code = pushed.code; ref.error = pushed.error; return;
+function publicationBatchResponses(
+  stdout: string, refs: readonly PublicationReferenceResult[],
+): Map<string, { flag: string; summary: string } | null> {
+  const expectedCommits = new Map(refs.map((ref) => [ref.destination, ref.expectedCommit]));
+  const responses = new Map<string, { flag: string; summary: string } | null>();
+  // Preserve the leading space that identifies an ordinary fast-forward update.
+  for (const line of stdout.split(/\r?\n/)) {
+    const [flag, refspec, ...summaryParts] = line.split("\t");
+    if (refspec === undefined) continue;
+    const separator = refspec.lastIndexOf(":");
+    const destination = refspec.slice(separator + 1);
+    const expectedCommit = expectedCommits.get(destination);
+    if (expectedCommit === undefined) continue;
+    const summary = summaryParts.join("\t");
+    if (responses.has(destination) || separator < 0 || refspec.slice(0, separator) !== expectedCommit ||
+        flag === undefined || ![" ", "*", "=", "!"].includes(flag) || summary.trim() === "") {
+      responses.set(destination, null);
+    } else {
+      responses.set(destination, { flag, summary });
+    }
   }
-  const response = publicationPushResponse(pushed.data.stdout, ref.destination);
-  if (pushed.data.exitCode !== 0 || pushed.data.signal !== null || pushed.data.failureKind !== "none") {
-    ref.status = response?.flag === "!" || ["authentication", "permission"].includes(pushed.data.failureKind) ? "failed" : "unknown";
-    ref.code = pushed.data.failureKind === "authentication" ? "GIT_AUTH_REJECTED" :
-      pushed.data.failureKind === "permission" ? "GIT_REMOTE_ACCESS_DENIED" : "GIT_FAILED";
-    ref.error = pushed.data.stderr.trim() || response?.summary || "Git publication failed without a successful ref result";
+  return responses;
+}
+
+async function publishRepository(repository: PublicationRepositoryPlan, refs: PublicationReferenceResult[],
+  onCredential?: Git.CredentialHandler): Promise<void> {
+  for (const ref of refs) ref.status = "unknown";
+  const remoteUrl = repository.remoteUrl!;
+  const refspecs = refs.map((ref) => ref.expectedCommit + ":" + ref.destination);
+  const pushed = await publicationGit(repository.directory,
+    ["push", "--porcelain", "--no-follow-tags", "--", remoteUrl, ...refspecs],
+    { url: remoteUrl, purpose: "write" }, onCredential);
+  if (!pushed.ok) {
+    for (const ref of refs) {
+      ref.status = pushed.code === "GIT_FAILED" ? "unknown" : "failed";
+      ref.code = pushed.code;
+      ref.error = pushed.error;
+    }
     return;
   }
-  if (response === null || !["=", " ", "*"].includes(response.flag)) {
-    ref.code = "PUSH_REMOTE_UNVERIFIED"; ref.error = "Git did not report the expected non-force publication ref result"; return;
+
+  const { stdout, stderr, exitCode, signal, failureKind } = pushed.data;
+  const responses = publicationBatchResponses(stdout, refs);
+  const completed = exitCode === 0 && signal === null && failureKind === "none";
+  const accessDenied = failureKind === "authentication" || failureKind === "permission";
+  const failureCode = failureKind === "authentication" ? "GIT_AUTH_REJECTED" :
+    failureKind === "permission" ? "GIT_REMOTE_ACCESS_DENIED" : "GIT_FAILED";
+  const diagnostic = stderr.trim();
+  for (const ref of refs) {
+    const response = responses.get(ref.destination);
+    if (response?.flag === "!") {
+      ref.status = "failed";
+      ref.code = failureCode;
+      ref.error = diagnostic ? response.summary + "\n" + diagnostic : response.summary;
+    } else if (response) {
+      // A different ref can cause a nonzero exit after this ref succeeded.
+      ref.status = response.flag === "=" ? "nothing" : "pushed";
+      ref.observedCommit = ref.expectedCommit;
+    } else if (completed) {
+      ref.code = "PUSH_REMOTE_UNVERIFIED";
+      ref.error = "Git did not report the expected non-force publication ref result";
+    } else {
+      if (accessDenied && responses.size === 0) ref.status = "failed";
+      ref.code = failureCode;
+      ref.error = diagnostic || "Git publication failed without a successful ref result";
+    }
   }
-  ref.status = response.flag === "=" ? "nothing" : "pushed";
-  ref.observedCommit = ref.expectedCommit;
 }
 function finalizePublicationRepository(result: PublicationRepositoryResult): void {
   if (result.status === "not-applicable") return;
@@ -625,7 +679,7 @@ async function executePublicationPlan(plan: PublicationPlan, onCredential?: Git.
   try {
     if (host.applicable) {
       const branch = hostResult.refs[0]!;
-      await publishReference(host, branch, onCredential);
+      await publishRepository(host, hostResult.refs, onCredential);
       finalizePublicationRepository(hostResult);
       if (branch.observedCommit === null) {
         result.codePrerequisite.state = "failed"; result.codePrerequisite.code = "PUSH_PREREQUISITE_FAILED";
@@ -638,15 +692,7 @@ async function executePublicationPlan(plan: PublicationPlan, onCredential?: Git.
       result.codePrerequisite.state = "not-applicable"; result.codePrerequisite.verifiedAt = new Date().toISOString();
     }
     if (["verified", "not-applicable"].includes(result.codePrerequisite.state)) {
-      for (const ref of docsResult.refs) {
-        await publishReference(docs, ref, onCredential);
-        if (!["pushed", "nothing"].includes(ref.status)) {
-          for (const remaining of docsResult.refs) if (remaining.status === "not-run") {
-            remaining.code = "PUSH_PREREQUISITE_FAILED"; remaining.error = "An earlier document ref did not finish";
-          }
-          break;
-        }
-      }
+      await publishRepository(docs, docsResult.refs, onCredential);
     } else {
       for (const ref of docsResult.refs) {
         ref.code = "PUSH_PREREQUISITE_FAILED";
@@ -677,9 +723,9 @@ export async function push(root: ProjectRoot, opts?: { dryRun?: boolean }): Prom
   const routing = await readSpecRoutingFact({ project, version: { kind: "baseline" } });
   if (!routing.ok) throw Object.assign(new Error(routing.error), { code: routing.code, details: routing.details });
   if (routing.data.persistedProfile !== "spec-evolution/1") return legacyPush(root, project, opts);
-  const refs = await readPublicationRefs({ project });
-  if (!refs.ok) throw Object.assign(new Error(refs.error), { code: refs.code, details: refs.details });
-  const plan = await preparePublication(project, refs.data);
+  const snapshot = await readPublicationSnapshot({ project });
+  if (!snapshot.ok) throw Object.assign(new Error(snapshot.error), { code: snapshot.code, details: snapshot.details });
+  const plan = await preparePublication(project, snapshot.data);
   if (!plan.ok) throw Object.assign(new Error(plan.error), { code: plan.code, details: plan.details });
   const published = opts?.dryRun ? { ok: true as const, data: initialPublicationResult(plan.data, true) }
     : await executePublicationPlan(plan.data);

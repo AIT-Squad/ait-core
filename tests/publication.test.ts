@@ -3,11 +3,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type * as Protocol from "../src/protocol/types.js";
+import * as gitRunner from "../src/git/runner.js";
+import { resolveProjectRoot } from "../src/foundation/root.js";
 import { readPublicationRefs } from "../src/versioning/version-manager.js";
-import { planPublication, publishProject } from "../src/versioning/publish.js";
+import { planPublication, publishProject, push } from "../src/versioning/publish.js";
 import { createCoreApi, type ApiResult, type CoreApi, type CoreApiOptions } from "../src/index.js";
 import { commitAll, configureRepository, initializeRepository, publicationGit, writeFile } from "./fixtures/lifecycle.js";
 
@@ -148,6 +150,181 @@ async function withNewPublication<T>(
 }
 
 describe("unit_publish", () => {
+  it("publishes 41 registered tags in two pushes and reports partial or unverified batch results", { timeout: 180_000 }, async () => {
+    await withNewPublication(async (fixture) => {
+      const docs = path.dirname(fixture.project.docsRoot);
+      const branch = "refs/heads/main";
+      const tags = Array.from({ length: 41 }, (_, index) => "v0." + (index + 1)).sort();
+      const earlyTag = tags[0]!;
+      const register = (tag: string) => writeFile(docs, ".meta/spec-confirmations/" + tag + ".json", JSON.stringify({
+        schema: "ait-final-confirmation/1",
+        state: "confirmed",
+        request: { version: tag },
+        result: { binding: { docsAnchor: tag, hostCommit: null } },
+      }) + "\n");
+      register(earlyTag);
+      const earlyCommit = commitAll(docs, "first registered release without a host binding");
+      for (const tag of tags.slice(1)) register(tag);
+      const docsCommit = commitAll(docs, "remaining registered releases");
+      const tagRefs = tags.map((tag) => "refs/tags/" + tag);
+      const tagCommits = tags.map((tag) => tag === earlyTag ? earlyCommit : docsCommit);
+      publicationGit(docs, ["update-ref", "--stdin"], tagRefs.map((ref, index) =>
+        "create " + ref + " " + tagCommits[index]).join("\n") + "\n");
+      publicationGit(docs, ["tag", "v99.0"]);
+      writeFile(fixture.root, HOST_PATH, "host change for batch publication\n");
+      const hostCommit = commitAll(fixture.root, "host change for registered releases");
+      const root = resolveProjectRoot(fixture.root);
+      const hostUrl = publicationGit(fixture.root, ["remote", "get-url", "--push", "origin"]);
+      const docsUrl = publicationGit(docs, ["remote", "get-url", "--push", "origin"]);
+      const expectedRefs = [
+        { kind: "branch", source: branch, destination: branch, expectedCommit: docsCommit },
+        ...tagRefs.map((ref, index) => ({ kind: "tag", source: ref, destination: ref, expectedCommit: tagCommits[index]! })),
+      ];
+      const pushedRefs = expectedRefs.map((ref) => ({ ...ref, status: "pushed", observedCommit: ref.expectedCommit,
+        code: null, error: null }));
+      const docsBatchArgs = ["push", "--porcelain", "--no-follow-tags", "--", docsUrl,
+        ...expectedRefs.map((ref) => ref.expectedCommit + ":" + ref.destination)];
+
+      const executeGit = gitRunner.executeGit;
+      let hostAtDocsPush: string | undefined;
+      const executed = vi.spyOn(gitRunner, "executeGit").mockImplementation(async (input) => {
+        if (input.cwd === docs && input.command.args[0] === "push") {
+          hostAtDocsPush = publicationGit(fixture.hostRemote, ["rev-parse", branch]);
+        }
+        return executeGit(input);
+      });
+      const inspected = vi.spyOn(gitRunner, "runGitSync");
+      try {
+        const result = await push(root);
+        expect(executed.mock.calls.filter(([input]) => input.command.purpose !== "local")
+          .map(([{ cwd, command }]) => [cwd, command.purpose, command.remote, command.args])).toEqual([
+          [fixture.root, "write", hostUrl, ["push", "--porcelain", "--no-follow-tags", "--", hostUrl, hostCommit + ":" + branch]],
+          [docs, "write", docsUrl, docsBatchArgs],
+        ]);
+        expect(hostAtDocsPush).toBe(hostCommit);
+        const localReads = [
+          ...executed.mock.calls.filter(([{ command }]) => command.purpose === "local")
+            .map(([{ command }]) => [command.args, command.stdin] as const),
+          ...inspected.mock.calls.map(([, args, options]) => [args, options?.input] as const),
+        ];
+        const refReaders = new Set(["cat-file", "for-each-ref", "log", "rev-list", "rev-parse", "show", "show-ref", "tag"]);
+        const registeredNames = new Set([...tags, ...tagRefs]);
+        const mentionsRegisteredTag = (value: string) => value.split(/[\s:^~]+/u).some((ref) => registeredNames.has(ref));
+        const tagReads = localReads.filter(([args, input]) => args[0] === "ls-remote" ||
+          (refReaders.has(args[0] ?? "") && [...args, input ?? ""].some(mentionsRegisteredTag)));
+        expect(tagReads).toEqual([
+          [expect.arrayContaining(["for-each-ref", "--stdin"]), tagRefs.join("\n") + "\n"],
+        ]);
+        expect(result.publication).toMatchObject({ complete: true, dryRun: false,
+          codePrerequisite: { state: "verified", observedCommit: hostCommit, requiredCommits: [] },
+          repositories: [
+            { name: "host", status: "pushed", refs: [{ kind: "branch", source: branch, destination: branch,
+              status: "pushed", expectedCommit: hostCommit, observedCommit: hostCommit }] },
+            { name: "docs", status: "pushed", refs: pushedRefs },
+          ],
+        });
+        expect(publicationGit(fixture.hostRemote, ["rev-parse", branch])).toBe(hostCommit);
+        expect(publicationGit(fixture.docsRemote, ["rev-parse", branch])).toBe(docsCommit);
+        expect(publicationGit(fixture.docsRemote, ["for-each-ref", "--format=%(refname) %(objectname)", "refs/tags"]).split(/\r?\n/))
+          .toEqual(pushedRefs.slice(1).map((ref) => ref.destination + " " + ref.expectedCommit));
+      } finally {
+        inspected.mockRestore();
+        executed.mockRestore();
+      }
+
+      // A tag can be missing even while both branches are synchronized. An unrelated
+      // tag conflict in the same batch must neither undo its upload nor be overwritten.
+      const missing = pushedRefs[1]!;
+      const conflicting = pushedRefs.at(-1)!;
+      publicationGit(fixture.docsRemote, ["update-ref", "-d", missing.destination]);
+      publicationGit(fixture.docsRemote, ["update-ref", conflicting.destination, earlyCommit]);
+      const partial = await push(root);
+      expect(partial.publication).toMatchObject({ complete: false,
+        codePrerequisite: { state: "verified", observedCommit: hostCommit }, repositories: [
+          { name: "host", status: "nothing" },
+          { name: "docs", status: "partial", code: "GIT_FAILED", refs: pushedRefs.map((ref) => {
+            if (ref === missing) return ref;
+            if (ref === conflicting) return { ...ref, status: "failed", observedCommit: null,
+              code: "GIT_FAILED", error: expect.stringMatching(/\S/) };
+            return { ...ref, status: "nothing" };
+          }) },
+        ],
+      });
+      expect(publicationGit(fixture.docsRemote, ["rev-parse", missing.destination])).toBe(missing.expectedCommit);
+      expect(publicationGit(fixture.docsRemote, ["rev-parse", conflicting.destination])).toBe(earlyCommit);
+      publicationGit(fixture.docsRemote, ["update-ref", "-d", conflicting.destination]);
+
+      // Edit only three rows of a real successful Git response. Other rows still
+      // describe the actual remote, including the newly restored tag.
+      const omitted = pushedRefs[2]!;
+      const repeated = pushedRefs[3]!;
+      const wrongSource = pushedRefs[4]!;
+      const incomplete = vi.spyOn(gitRunner, "executeGit").mockImplementation(async (input) => {
+        const actual = await executeGit(input);
+        if (!actual.ok || input.cwd !== docs || input.command.args[0] !== "push") return actual;
+        expect(actual.data.exitCode).toBe(0);
+        const stdout = actual.data.stdout.split(/\r?\n/).reverse().flatMap((line) => {
+          const destination = line.split("\t")[1]?.split(":").at(-1);
+          if (destination === omitted.destination) return [];
+          if (destination === repeated.destination) return [line, line];
+          if (destination === wrongSource.destination) return [line.replace(wrongSource.expectedCommit, earlyCommit)];
+          return [line];
+        }).join("\n");
+        return { ok: true, data: { ...actual.data, stdout } };
+      });
+      try {
+        const unverified = await push(root);
+        expect(unverified.publication).toMatchObject({ complete: false, repositories: [
+          { name: "host", status: "nothing" },
+          { name: "docs", status: "partial", code: "PUSH_REMOTE_UNVERIFIED", refs: pushedRefs.map((ref) => {
+            if ([omitted, repeated, wrongSource].includes(ref)) return { ...ref, status: "unknown", observedCommit: null,
+              code: "PUSH_REMOTE_UNVERIFIED", error: expect.any(String) };
+            return { ...ref, status: ref === conflicting ? "pushed" : "nothing" };
+          }) },
+        ] });
+      } finally {
+        incomplete.mockRestore();
+      }
+      const retry = publicData(await publicationClient(fixture.root).publish.push(), "synchronized publication retry");
+      expect(retry.publication).toMatchObject({ complete: true, repositories: [
+        { name: "host", status: "nothing" },
+        { name: "docs", status: "nothing", refs: pushedRefs.map((ref) => ({ ...ref, status: "nothing" })) },
+      ] });
+      expect(publicationGit(fixture.docsRemote, ["rev-parse", conflicting.destination])).toBe(conflicting.expectedCommit);
+
+      // With no local host repository or shared association, only the missing tag changes remotely.
+      fs.renameSync(path.join(fixture.root, ".git"), path.join(fixture.root, "former-host.git"));
+      const hostDraft = Buffer.from("uncommitted host draft\n");
+      const docsDraft = Buffer.from("uncommitted release notes\n");
+      writeFile(fixture.root, HOST_PATH, hostDraft);
+      writeFile(docs, "release-note.txt", docsDraft);
+      publicationGit(fixture.docsRemote, ["update-ref", "-d", missing.destination, missing.expectedCommit]);
+      const docsOnlyGit = vi.spyOn(gitRunner, "executeGit");
+      try {
+        const docsOnly = await push(root);
+        expect(docsOnlyGit.mock.calls.filter(([{ command }]) => command.purpose !== "local")
+          .map(([{ cwd, command }]) => [cwd, command.purpose, command.remote, command.args])).toEqual([
+          [docs, "write", docsUrl, docsBatchArgs],
+        ]);
+        expect(docsOnly.publication).toMatchObject({ complete: true,
+          codePrerequisite: { state: "not-applicable", observedCommit: null, requiredCommits: [] },
+          repositories: [
+            { name: "host", status: "not-applicable", refs: [] },
+            { name: "docs", status: "pushed", dirty: true, refs: pushedRefs.map((ref) =>
+              ref === missing ? ref : { ...ref, status: "nothing" }) },
+          ],
+        });
+      } finally {
+        docsOnlyGit.mockRestore();
+      }
+      expect(publicationGit(fixture.hostRemote, ["rev-parse", branch])).toBe(hostCommit);
+      expect(publicationGit(fixture.docsRemote, ["rev-parse", branch])).toBe(docsCommit);
+      expect(publicationGit(fixture.docsRemote, ["rev-parse", missing.destination])).toBe(missing.expectedCommit);
+      expect(fs.readFileSync(path.join(fixture.root, HOST_PATH))).toEqual(hostDraft);
+      expect(fs.readFileSync(path.join(docs, "release-note.txt"))).toEqual(docsDraft);
+    });
+  });
+
   it.each(["remote", "upstream", "tracking"] as const)("rejects missing local %s evidence without inventing an empty publication difference", { timeout: 180_000 }, async (missing) => {
     await withNewPublication(async (fixture) => {
       const docs = path.dirname(fixture.project.docsRoot);

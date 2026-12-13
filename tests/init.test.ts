@@ -1555,17 +1555,25 @@ function preserveUserChanges(directory: string, label: string): () => void {
   };
 }
 
-function installPublicationHook(remote: string, events: string, label: "host" | "docs", rejectedRef?: string): string {
+function installPublicationHooks(remote: string, events: string, label: "host" | "docs", rejectedRef?: string): string {
   const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
   const hooks = path.join(remote, "hooks");
-  const hook = path.join(hooks, "update");
+  const receiveHook = path.join(hooks, "pre-receive");
+  const updateHook = path.join(hooks, "update");
   fs.mkdirSync(hooks, { recursive: true });
-  fs.writeFileSync(hook, "#!/bin/sh\nprintf '%s:%s\\n' " + quote(label) + ' "$1" >> ' +
-    quote(events.replaceAll("\\", "/")) + "\n" + (rejectedRef === undefined ? "" :
-      'if [ "$1" = ' + quote(rejectedRef) + " ]; then echo 'owned-publication-tag-rejected' >&2; exit 1; fi\n") + "exit 0\n");
-  fs.chmodSync(hook, 0o755);
+  fs.writeFileSync(receiveHook, [
+    "#!/bin/sh", "{", "  printf '%s' " + quote(label),
+    '  while read -r old new ref; do printf " %s" "$ref"; done',
+    "  printf '\\n'", "} >> " + quote(events.replaceAll("\\", "/")), "",
+  ].join("\n"));
+  fs.chmodSync(receiveHook, 0o755);
+  if (rejectedRef !== undefined) {
+    fs.writeFileSync(updateHook, "#!/bin/sh\n" +
+      'if [ "$1" = ' + quote(rejectedRef) + " ]; then echo 'owned-publication-tag-rejected' >&2; exit 1; fi\n");
+    fs.chmodSync(updateHook, 0o755);
+  }
   git(remote, ["config", "core.hooksPath", hooks]);
-  return hook;
+  return updateHook;
 }
 
 function initializedModuleInterface(): string {
@@ -1956,7 +1964,7 @@ describe("custom branches and restored version", () => {
     }, { hostBranch: "code-main", docsBranch: "docs-main" });
   });
 
-  it("publishes mixed version history in order, retries the registered tag, and continues the merged version in another local checkout", { timeout: 1_200_000 }, async () => {
+  it("publishes the docs branch and registered tags together, retries a rejected tag, and continues the merged version in another local checkout", { timeout: 1_200_000 }, async () => {
     await withNewPublication(async (fixture) => {
       const hostRemote = fixture.hostRemote;
       if (hostRemote === null) throw new Error("Bound publication requires the host remote");
@@ -1964,19 +1972,27 @@ describe("custom branches and restored version", () => {
       const managed = await buildManagedPublication(fixture);
       const client = managed.client;
 
-      // Import a historical document-only version record into this same Git history.
+      // Import a historical document-only release and its publication registration into the same history.
       const legacyVersion = "v0.1";
       const legacyTag = "ait/" + legacyVersion;
+      const legacyShortRef = "refs/tags/" + legacyVersion;
+      const managedTagRef = "refs/tags/" + managed.version;
       const legacyMetadataPath = ".meta/versions/" + legacyVersion + ".yaml";
+      const registration = ".meta/spec-confirmations/" + legacyVersion + ".json";
       const legacyMetadata = {
         version: legacyVersion, phase: "merged", created_at: "2026-01-01T00:00:00.000Z",
         merged_at: "2026-01-01T00:00:00.000Z", revert_anchor: { docs_ref: "refs/tags/" + legacyTag },
       };
       writeFile(docs, legacyMetadataPath, JSON.stringify(legacyMetadata) + "\n");
-      git(docs, ["add", "--", legacyMetadataPath]);
-      git(docs, ["commit", "--quiet", "-m", "import historical document-only version metadata", "--", legacyMetadataPath]);
+      writeFile(docs, registration, JSON.stringify({
+        schema: "ait-final-confirmation/1", state: "confirmed", request: { version: legacyVersion },
+        result: { binding: { docsAnchor: legacyVersion, hostCommit: null } },
+      }) + "\n");
+      git(docs, ["add", "--", legacyMetadataPath, registration]);
+      git(docs, ["commit", "--quiet", "-m", "import historical document-only release", "--", legacyMetadataPath, registration]);
       const legacyDocsCommit = git(docs, ["rev-parse", "HEAD"]);
       git(docs, ["tag", legacyTag, legacyDocsCommit]);
+      git(docs, ["tag", legacyVersion, legacyDocsCommit]);
 
       const expectedArtifacts = new Map<string, Buffer>();
       for (const { id, file, kind } of managed.owners) {
@@ -2074,8 +2090,15 @@ describe("custom branches and restored version", () => {
         { version: managed.version, phase: "merged", merged: true },
       ]);
       expect(JSON.parse(git(docs, ["show", docsCommit + ":" + legacyMetadataPath]))).toEqual(legacyMetadata);
-      const refs = data(await readPublicationRefs({ project: fixture.project }), "registered document tag from mixed history");
-      expect(refs).toEqual({ revision: expect.stringMatching(/^[0-9a-f]{64}$/u), docsTags: [managed.version] });
+      git(docs, ["tag", "v99.0", docsCommit]);
+      const registeredTags = [legacyVersion, managed.version];
+      const docsBranch = { kind: "branch", source: "refs/heads/main", destination: "refs/heads/main", expectedCommit: docsCommit };
+      const legacyTagResult = { kind: "tag", source: legacyShortRef, destination: legacyShortRef, expectedCommit: legacyDocsCommit };
+      const managedTagResult = { kind: "tag", source: managedTagRef, destination: managedTagRef, expectedCommit: docsCommit };
+      const docsNotRun = [docsBranch, legacyTagResult, managedTagResult]
+        .map((ref) => ({ ...ref, status: "not-run", observedCommit: null }));
+      const refs = data(await readPublicationRefs({ project: fixture.project }), "registered document tags from mixed history");
+      expect(refs).toEqual({ revision: expect.stringMatching(/^[0-9a-f]{64}$/u), docsTags: registeredTags });
       const semantic = data(await readMutationSnapshot({ project: fixture.project, version: { kind: "baseline" } }), "merged bound graph").semantic;
       expect(semantic.graphSchema).toBe("ait-specgraph/2");
       expect(semantic.chunks).toHaveLength(10);
@@ -2110,10 +2133,7 @@ describe("custom branches and restored version", () => {
         repositories: [
           { name: "host", status: "failed", refs: [{ kind: "branch", status: "failed", code: "GIT_FAILED",
             expectedCommit: orphanCommit, observedCommit: null, error: expect.stringMatching(/reject|fetch first|non.fast.forward/i) }] },
-          { name: "docs", status: "not-run", refs: [
-            { kind: "branch", status: "not-run", expectedCommit: docsCommit, observedCommit: null },
-            { kind: "tag", status: "not-run", expectedCommit: docsCommit, observedCommit: null },
-          ] },
+          { name: "docs", status: "not-run", refs: docsNotRun },
         ],
       });
       expect(git(hostRemote, ["rev-parse", "refs/heads/main"])).toBe(hostBeforePush);
@@ -2145,10 +2165,7 @@ describe("custom branches and restored version", () => {
         codePrerequisite: { state: "unverified", observedCommit: null, requiredCommits: [] },
         repositories: [
           { name: "host", status: "not-run", refs: [{ kind: "branch", status: "not-run", expectedCommit: codeCommit }] },
-          { name: "docs", status: "not-run", dirty: true, refs: [
-            { kind: "branch", status: "not-run", expectedCommit: docsCommit },
-            { kind: "tag", destination: "refs/tags/" + managed.version, status: "not-run", expectedCommit: docsCommit },
-          ] },
+          { name: "docs", status: "not-run", dirty: true, refs: docsNotRun },
         ],
       });
       expect(snapshotTree(fixture.root)).toEqual(beforePreview);
@@ -2161,10 +2178,7 @@ describe("custom branches and restored version", () => {
         complete: false, codePrerequisite: { state: "failed", observedCommit: null }, repositories: [
           { name: "host", status: "failed", refs: [{ kind: "branch", status: "unknown", expectedCommit: codeCommit,
             observedCommit: null, code: "GIT_FAILED", error: expect.stringMatching(/git repository|could not read|does not exist/i) }] },
-          { name: "docs", status: "not-run", refs: [
-            { kind: "branch", status: "not-run", expectedCommit: docsCommit, observedCommit: null },
-            { kind: "tag", status: "not-run", expectedCommit: docsCommit, observedCommit: null },
-          ] },
+          { name: "docs", status: "not-run", refs: docsNotRun },
         ],
       } });
       expect(git(hostRemote, ["rev-parse", "refs/heads/main"])).toBe(hostBeforePush);
@@ -2174,49 +2188,69 @@ describe("custom branches and restored version", () => {
 
       const checkHost = preserveUserChanges(fixture.root, "host publication");
       const events = path.join(fixture.home, "published-refs.txt");
-      installPublicationHook(hostRemote, events, "host");
-      const docsHook = installPublicationHook(fixture.docsRemote, events, "docs", "refs/tags/" + managed.version);
+      const receiveBatches = () => fs.readFileSync(events, "utf8").trim().split(/\r?\n/u).map((line) => {
+        const [repository, ...refs] = line.split(" ");
+        return [repository, ...refs.sort()];
+      });
+      const remoteTags = () => git(fixture.docsRemote, ["for-each-ref", "--format=%(refname) %(objectname)", "refs/tags"])
+        .split(/\r?\n/u).filter(Boolean);
+      installPublicationHooks(hostRemote, events, "host");
+      const docsUpdateHook = installPublicationHooks(fixture.docsRemote, events, "docs", legacyShortRef);
       const partial = publicData(await client.publish.push(), "ordered publication with actual tag rejection");
       if (partial.publication === undefined) throw new Error("Detailed publication result missing");
       expect(partial).toMatchObject({ host: { status: "pushed" }, docs: { status: "failed" } });
       expect(partial.publication).toMatchObject({ complete: false, codePrerequisite: { state: "verified", observedCommit: codeCommit }, repositories: [
         { name: "host", status: "pushed", refs: [{ status: "pushed", expectedCommit: codeCommit, observedCommit: codeCommit }] },
         { name: "docs", status: "partial", refs: [
-          { kind: "branch", status: "pushed", expectedCommit: docsCommit, observedCommit: docsCommit },
-          { kind: "tag", status: "failed", code: "GIT_FAILED", expectedCommit: docsCommit, observedCommit: null },
+          { ...docsBranch, status: "pushed", observedCommit: docsCommit },
+          { ...legacyTagResult, status: "failed", code: "GIT_FAILED", observedCommit: null },
+          { ...managedTagResult, status: "pushed", observedCommit: docsCommit },
         ] },
       ] });
-      expect(partial.publication.repositories[1]!.refs[1]!.error).toMatch(/owned-publication-tag-rejected|hook declined|reject/i);
+      expect(partial.publication.repositories[1]?.refs.find((ref) => ref.destination === legacyShortRef)?.error)
+        .toMatch(/owned-publication-tag-rejected|hook declined|reject/i);
       expect(git(hostRemote, ["rev-parse", "refs/heads/main"])).toBe(codeCommit);
       expect(git(fixture.docsRemote, ["rev-parse", "refs/heads/main"])).toBe(docsCommit);
-      expect(git(fixture.docsRemote, ["tag", "--list"])).toBe("");
-      expect(fs.readFileSync(events, "utf8").trim().split(/\r?\n/u)).toEqual([
-        "host:refs/heads/main", "docs:refs/heads/main", "docs:refs/tags/" + managed.version,
-      ]);
+      expect(remoteTags()).toEqual([managedTagRef + " " + docsCommit]);
+      const partialBatches = [
+        ["host", "refs/heads/main"],
+        ["docs", "refs/heads/main", legacyShortRef, managedTagRef],
+      ];
+      expect(receiveBatches()).toEqual(partialBatches);
       checkHost();
       checkDocs();
-      fs.unlinkSync(docsHook);
+      fs.unlinkSync(docsUpdateHook);
       git(fixture.root, ["fetch", "--no-tags", "origin"]);
       git(docs, ["fetch", "--no-tags", "origin"]);
-      git(docs, ["tag", "v99.0", docsCommit]);
       const tagRefs = data(await readPublicationRefs({ project: fixture.project }), "registered short tag selection");
-      expect(tagRefs.docsTags).toEqual([managed.version]);
+      expect(tagRefs.docsTags).toEqual(registeredTags);
       const tagPlan = data(await planPublication({ project: fixture.project, refs: tagRefs }), "tag-only plan");
       expect(tagPlan.repositories.every((repository) => repository.commits.length === 0)).toBe(true);
       const completed = publicData(await client.publish.push(), "publish the missing short tag");
       expect(completed.publication).toMatchObject({ complete: true,
         codePrerequisite: { state: "verified", observedCommit: codeCommit, requiredCommits: [] }, repositories: [
         { name: "host", status: "nothing", refs: [{ status: "nothing" }] },
-        { name: "docs", status: "pushed", refs: [{ kind: "branch", status: "nothing" },
-          { kind: "tag", status: "pushed", expectedCommit: docsCommit, observedCommit: docsCommit }] },
+        { name: "docs", status: "pushed", refs: [
+          { ...docsBranch, status: "nothing", observedCommit: docsCommit },
+          { ...legacyTagResult, status: "pushed", observedCommit: legacyDocsCommit },
+          { ...managedTagResult, status: "nothing", observedCommit: docsCommit },
+        ] },
       ] });
-      expect(git(fixture.docsRemote, ["tag", "--list"])).toBe(managed.version);
-      expect(git(fixture.docsRemote, ["rev-parse", "refs/tags/" + managed.version])).toBe(docsCommit);
+      const publishedTags = [legacyShortRef + " " + legacyDocsCommit, managedTagRef + " " + docsCommit];
+      expect(remoteTags()).toEqual(publishedTags);
+      const completedBatches = [...partialBatches, ["docs", legacyShortRef]];
+      expect(receiveBatches()).toEqual(completedBatches);
       const repeated = publicData(await client.publish.push(), "repeat completed publication");
       expect(repeated.publication).toMatchObject({ complete: true, repositories: [
         { name: "host", status: "nothing", refs: [{ kind: "branch", status: "nothing" }] },
-        { name: "docs", status: "nothing", refs: [{ kind: "branch", status: "nothing" }, { kind: "tag", status: "nothing" }] },
+        { name: "docs", status: "nothing", refs: [
+          { ...docsBranch, status: "nothing", observedCommit: docsCommit },
+          { ...legacyTagResult, status: "nothing", observedCommit: legacyDocsCommit },
+          { ...managedTagResult, status: "nothing", observedCommit: docsCommit },
+        ] },
       ] });
+      expect(remoteTags()).toEqual(publishedTags);
+      expect(receiveBatches()).toEqual(completedBatches);
       expect(git(fixture.root, ["rev-parse", "HEAD"])).toBe(codeCommit);
       expect(git(docs, ["rev-parse", "HEAD"])).toBe(docsCommit);
       checkHost();
@@ -2238,7 +2272,7 @@ describe("custom branches and restored version", () => {
         host: { path: cloneRoot, url: hostRemote, branch: "main", commit: codeCommit },
         docs: { path: path.join(cloneRoot, "project-docs"), url: fixture.docsRemote, branch: "main", commit: docsCommit },
       });
-      expect(git(path.join(cloneRoot, "project-docs"), ["tag", "--list"])).toBe(managed.version);
+      expect(git(path.join(cloneRoot, "project-docs"), ["tag", "--list"]).split(/\r?\n/u)).toEqual(registeredTags);
       expect(git(cloneRoot, ["rev-parse", "--abbrev-ref", "@{upstream}"])).toBe("origin/main");
       expect(git(path.join(cloneRoot, "project-docs"), ["rev-parse", "--abbrev-ref", "@{upstream}"])).toBe("origin/main");
       const cloneDocs = path.join(cloneRoot, "project-docs");
@@ -2334,7 +2368,7 @@ describe("custom branches and restored version", () => {
       expect(fs.existsSync(path.join(cloneDocs, docsExtra))).toBe(false);
       expect(git(hostRemote, ["rev-parse", "refs/heads/main"])).toBe(codeCommit);
       expect(git(fixture.docsRemote, ["rev-parse", "refs/heads/main"])).toBe(docsCommit);
-      expect(git(fixture.docsRemote, ["tag", "--list"])).toBe(managed.version);
+      expect(remoteTags()).toEqual(publishedTags);
       for (const [target, bytes] of checkedOutArtifacts) expect(fs.readFileSync(path.resolve(cloneRoot, target))).toEqual(bytes);
 
       // Continue the handed-off baseline within the destination's own work session.

@@ -711,8 +711,9 @@ describe("unit_api_docs", () => {
     const execution = documentedMethodRow(NODE_REFERENCE, publish, "v1执行");
     expect(execution).toMatch(/dryRun:true[^。]*只读取本地引用[^。]*不访问远端或触发认证/u);
     expect(execution).toMatch(/publication\.dryRun=true.*complete=false.*codePrerequisite\.state="unverified"/u);
-    expect(execution).toMatch(/先[^。]*代码当前分支[^。]*已配置的上游。[^。]*成功或已同步后[^。]*文档当前分支[^。]*已登记的版本标签/u);
-    expect(execution).toMatch(/代码分支推送失败或结果无法确认时[^。]*文档分支与标签均不执行/u);
+    expect(execution).toMatch(/先[^。]*代码当前分支[^。]*已配置的上游。[^。]*成功或已同步后[^。]*文档仓[^。]*当前分支[^。]*全部已登记的版本标签[^。]*一次推送中共同发送/u);
+    expect(execution).toMatch(/未登记标签不在推送范围内。[^。]*双仓[^。]*每仓各推送一次/u);
+    expect(execution).toMatch(/代码分支推送失败或结果无法确认时[^。]*文档仓不执行/u);
     expect(documentedMethodRow(NODE_REFERENCE, publish, "代码绑定"))
       .toMatch(/version\.confirm[^。]*建立[^。]*代码提交绑定[^。]*version\.merge[^。]*核对绑定[^。]*文档提交和版本标签。[^。]*不重读[^。]*code_result[^。]*不复查[^。]*可达性/u);
     const codeBranch = documentedMethodRow(NODE_REFERENCE, publish, "代码分支结果");
@@ -720,8 +721,13 @@ describe("unit_api_docs", () => {
     expect(codeBranch).toMatch(/requiredCommits\s*始终为\s*\[\]/u);
     const failure = documentedMethodRow(NODE_REFERENCE, publish, "v1失败");
     expect(failure).toMatch(/成功信封[^。]*逐仓及逐引用[^。]*publication\.complete=false。预检或输入错误[^。]*失败信封/u);
-    expect(failure).toMatch(/宿主推送被拒绝时[^。]*文档仓标为\s*not-run/u);
-    expect(failure).toMatch(/文档分支或标签失败时[^。]*已推送与已同步的引用仍有效[^。]*not-run。[^。]*再次调用[^。]*nothing[^。]*不会撤销/u);
+    expect(failure).toMatch(/代码分支推送失败或结果未知时[^。]*文档仓及其目标引用均为\s*not-run[^。]*原因见宿主结果/u);
+    expect(failure.match(/\bnot-run\b/gu), "only the host prerequisite can block the document batch").toHaveLength(1);
+    expect(failure).toMatch(/文档仓同批各目标的结果见\s*publication\.repositories\[\]\.refs/u);
+    expect(failure).toMatch(/pushed 表示已推送，nothing 表示已同步，failed 表示明确失败，unknown 表示结果无法确认/u);
+    expect(failure).toMatch(/失败或未知的原因[^。]*相应引用的 code 和 error/u);
+    expect(failure).toMatch(/同批[^。]*已推送或已同步[^。]*失败或结果未知[^。]*文档仓报告\s*partial。已成功的远端更新保留/u);
+    expect(failure).toMatch(/修正原因后可再次调用[^。]*文档分支已同步也能补齐[^。]*已登记标签/u);
     expect(documentedMethodRow(NODE_REFERENCE, "core.version.merge", "前置与副作用"))
       .toMatch(/标签短名直接取\s*D\s*内\s*\.meta\.docs_ref[^。]*vx\.x/u);
     for (const term of ["required_decisions", "before_hash", "required_runs", "original_request", "TRANSPORT_RESULT_UNKNOWN", "before_interfaces", "before_dependency_uses", "publication_details", "spec-evolution/1", "InterfaceReviewSubmission", "GitCredentialRequest.attempt"]) expect(text).toContain(term);
