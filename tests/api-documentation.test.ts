@@ -700,7 +700,7 @@ describe("unit_api_docs", () => {
   it("describes exact public unions, capability checks and complete requirement sources", () => {
     const text = document(NODE_REFERENCE);
     checkNamedMethods(text);
-    expect(text.split("\n\n")[1]).toMatch(/\bv0\.73\b[^。]*公开 Node 接口/u);
+    expect(text.split("\n\n")[1]).toMatch(/随包提供的公开 Node 接口[\s\S]*core\.governance\.getPolicy\(\)[^。]*package_version[^。]*capabilities/u);
 
     const publish = "core.publish.push";
     expect(documentedMethodRow(NODE_REFERENCE, publish, "input.dryRun")).toMatch(/缺省\s*false/u);

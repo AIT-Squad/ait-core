@@ -453,6 +453,29 @@ const artifactBindings = [
 ] satisfies T.GraphChanges['artifacts']['set'];
 void artifactBindings;
 
+const testInputCorrectionApply = {
+  protocol: 'spec-evolution/1',
+  kind: 'apply',
+  testInputCorrection: {
+    inputFile: 'tests/fixtures/consumer-input.ts',
+    testFile: 'tests/consumer.unit.test.ts',
+    reason: 'The fixture is an input to the registered test',
+  },
+  decisions: [],
+  graph: {
+    nodes: { set: [], remove: [] },
+    add: [],
+    remove: [],
+    artifacts: { set: [], remove: [] },
+    tests: { set: [], remove: [] },
+    interfaces: { set: [], remove: [] },
+    uses: { set: [], remove: [] },
+  },
+} satisfies Extract<T.EvolutionApply, { testInputCorrection: object }>;
+const correctionRequest = { id: tddRootId, contextToken: 'opaque', evolution: testInputCorrectionApply };
+const correctedTestInput: T.R<T.DocumentResult> = api.tdd.create(correctionRequest);
+void correctedTestInput;
+
 type GraphTestBinding = T.GraphChanges['tests']['set'][number];
 type RequiredAcceptanceRun = T.AcceptanceStatus['required_runs'][number];
 type GraphRunExecution = NonNullable<RequiredAcceptanceRun['execution']>;
@@ -887,6 +910,39 @@ const boundMigration: T.MigrationDispositions['chunks'][number] = {
 };
 // @ts-expect-error a migration source disposition cannot be submitted as an ordinary decision
 api.prd.create({id,contextToken:'opaque',evolution:{protocol:'spec-evolution/1',kind:'apply',userRequest:'change',decisions:[boundMigration],graph}});
+
+// @ts-expect-error PRD create cannot apply a test input correction
+api.prd.create({ ...correctionRequest, id, evolution: { ...testInputCorrectionApply, userRequest: 'change' } });
+// @ts-expect-error FSD create cannot apply a test input correction
+api.fsd.create({ ...correctionRequest, id: '[FSD]-consumer' });
+// @ts-expect-error FSD decomposition cannot apply a test input correction
+api.fsd.decompose({ parentSplit: ready.id, childRootId: '[FSD]-consumer-child', contextToken: correctionRequest.contextToken, evolution: testInputCorrectionApply });
+
+const correctionAnalysis = {
+  protocol: 'spec-evolution/1', kind: 'analyze', testInputCorrection: testInputCorrectionApply.testInputCorrection,
+} as const;
+// @ts-expect-error TDD analysis cannot carry a test input correction
+api.tdd.create({ id: tddRootId, evolution: correctionAnalysis });
+
+const correctionMigration = {
+  protocol: 'spec-migration/1', chunks: [boundMigration], artifacts: [], auxiliary_files: [],
+} satisfies T.MigrationDispositions;
+// @ts-expect-error a test input correction cannot include migration dispositions
+api.tdd.create({ ...correctionRequest, evolution: { ...testInputCorrectionApply, migration: correctionMigration } });
+// @ts-expect-error a test input correction cannot resolve a pending origin
+api.tdd.create({ ...correctionRequest, evolution: { ...testInputCorrectionApply, originId: 'pending-origin', originResolution } });
+
+const correctionDecision = {
+  id: tddRootId, action: 'modify', content: 'Revised test design', reason: 'Update the design',
+} satisfies T.Decision;
+// @ts-expect-error a test input correction requires an empty decisions tuple
+api.tdd.create({ ...correctionRequest, evolution: { ...testInputCorrectionApply, decisions: [correctionDecision] } });
+const correctionGraphEdit = {
+  ...testInputCorrectionApply.graph, artifacts: { set: artifactBindings, remove: [] },
+} satisfies T.GraphChanges;
+// @ts-expect-error a test input correction requires empty graph edits
+api.tdd.create({ ...correctionRequest, evolution: { ...testInputCorrectionApply, graph: correctionGraphEdit } });
+
 function readLog(evidence: T.TestEvidence): string {
   // @ts-expect-error callers must handle a missing log reference
   return evidence.log_ref;

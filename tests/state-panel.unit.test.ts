@@ -60,11 +60,32 @@ describe("unit_state_panel", () => {
   it("keeps compatibility exports identical and rejects invalid ordinary State input", () => {
     expect(CompatibilityState.renderState).toBe(OwnerState.renderState);
     expect(CompatibilityState.saveStateView).toBe(OwnerState.saveStateView);
+    const state: QueriedState = {
+      project: {
+        cwd: path.resolve("state-panel-fixture"),
+        ready: false,
+        initialized: false,
+        context: null,
+        repositories: null,
+        issues: [],
+        projectModel: null,
+        specificationState: "uninitialized",
+      },
+      version: null,
+      layers: [],
+      generation: null,
+      acceptance: null,
+    };
+    expect(OwnerState.renderState({ state }))
+      .toMatchObject({ ok: true, data: { format: "markdown", content: expect.any(String) } });
+
+    const inputWithExtra = { state, extra: true };
+    expect(OwnerState.renderState(inputWithExtra))
+      .toMatchObject({ ok: false, code: "USAGE_ERROR" });
+
     expect(OwnerState.renderState({} as { state: QueriedState }))
       .toMatchObject({ ok: false, code: "USAGE_ERROR" });
     expect(OwnerState.renderState({ state: {} as QueriedState }))
-      .toMatchObject({ ok: false, code: "USAGE_ERROR" });
-    expect(OwnerState.renderState({ state: {} as QueriedState, extra: true } as unknown as { state: QueriedState }))
       .toMatchObject({ ok: false, code: "USAGE_ERROR" });
   });
 

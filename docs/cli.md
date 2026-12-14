@@ -1333,7 +1333,7 @@ ait specgraph validate-new-model [--version <v>]
 
 | 参数 | 必填/默认/语义 |
 | --- | --- |
-| `--version <v>` | 缺省当前活动/基线，显式选择指定规格视图；不切换工作树。 |
+| `--version <v>` | 缺省当前活动/基线，显式选择指定规格视图。legacy 项目显式选择已合入版本时仍校验当前基线。不切换工作树。 |
 
 | 结果与执行 | 规约 |
 | --- | --- |
@@ -1380,7 +1380,7 @@ ait baseline-summary [--scope prd|fsd|tdd|all] [--format yaml|json]
 | 成功data | 摘要items数组，每项{id,heading,summary}；默认直接YAML，无JSON信封。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
-| 副作用/错误/重试 | 只读，非统计；错误仍单JSON/exit1。 通用输入错误为 `USAGE_ERROR`；来源损坏保留实际 code 和定位；失败先核对公开业务状态与 details，再决定后续调用。 |
+| 副作用/错误/重试 | 只读摘要。有效索引为空或所选层无条目时返回空数组。旧格式的 `chunks-index.yaml` 损坏时返回 `INDEX_UNREADABLE`。现行规格索引形状不合法时返回 `SOURCE_INVALID`。两种情况下，无论选择哪种输出格式，stdout 都输出单行 JSON 失败信封，包含 `ok:false`、实际 `code` 和 `error` 诊断，进程退出 `1`。通用输入错误为 `USAGE_ERROR`。来源损坏保留实际错误码和定位。 |
 
 ### `state`
 

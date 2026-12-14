@@ -1,6 +1,6 @@
 # Node API 参考
 
-`ait-core` 为 Node.js 22 及以上环境提供 ESM API。集成代码从包根导入 `createCoreApi`，通过 `CoreApi` 的 47 个分组方法读写项目；类型也从包根导入。本文描述 v0.73 规格对应的公开 Node 接口，包括按所选版本读取有效图、登记项目公开接口、纠正顶层 FSD 的既有设计偏差、使用直接 TEST 制品、纠正误登记的测试输入、配置项目运行器及按图执行 TEST，以及在讨论、审阅和生成中使用单份模型阅读正文。ait-pi 和 ait-skill 可从包根使用这些接口。调用 `core.governance.getPolicy()` 读取已安装包报告的 `package_version` 与 `capabilities`，再决定能否采用 `spec-evolution/1`。0.4.1 保留旧调用形态。
+`ait-core` 为 Node.js 22 及以上环境提供 ESM API。集成代码从包根导入 `createCoreApi`，通过 `CoreApi` 的 47 个分组方法读写项目；类型也从包根导入。本文介绍随包提供的公开 Node 接口，包括按所选版本读取有效图、登记项目公开接口、纠正顶层 FSD 的既有设计偏差、使用直接 TEST 制品、纠正误登记的测试输入、配置项目运行器及按图执行 TEST，以及在讨论、审阅和生成中使用单份模型阅读正文。ait-pi 和 ait-skill 可从包根使用这些接口。调用 `core.governance.getPolicy()` 读取已安装包报告的 `package_version` 与 `capabilities`，再决定能否采用 `spec-evolution/1`。0.4.1 保留旧调用形态。
 
 ```ts
 import { createCoreApi } from "ait-core";
@@ -1505,7 +1505,7 @@ export async function adoptTrackedUnownedFile(
 | `evolution.pending[].targets` | `targets?: {id:string;state:"ready"\|"blocked";blocked_by:string[];sources:{source_id:string;confirmation_id:string\|null;batch_id:string}[]}[]`。普通讨论列出实际目标及各自来源。`ready` 是当前可受理目标，`blocked` 先处理 `blocked_by` 指明的提供方。`required_decisions` 仅列本次可提交的已有目标；`sources` 还包含只读依据。 |
 | `evolution.upstream_changes` | 普通 `analyze` 返回影响当前文件设计的已确认 FSD 来源，无相关变化时为 `[]`。历史兼容、显式迁移及 `originId` 旧来源讨论可省略。每项的 `batch_id:string` 是该来源在本次上层确认中最后生效的变更批次 ID，可与该次确认返回的 `confirmed_batches` 对照。`source_id:string` 为稳定的上层 chunk ID。`source_revision:string`、`revision:string` 分别标识这条来源的前、后修订，外层 `evolution.source_revision` 绑定本次讨论。`target_ids:string[]` 列当前文件被影响的责任 ID，`reasons:string[]` 列去重后的传播原因。`before`、`after` 各为 `string \| null`，分别给完整的前、后 chunk 正文，缺少对应态时为 `null`，例如新增块的 `before`。同一块在一次确认前多次提交时，仍给首次变更前的正文和最终生效后的正文。同一来源沿多条路径到达当前文件时合并原因，不同确认分别保留。 |
 | 普通测试制品现状 | 对 /2 中已绑定制品的 TDD TEST，或 /1 中已绑定唯一制品的旧测试 TDD，完整背景的“现行测试文件”段给出实际路径及工作区完整 UTF-8 正文，保留空文件。引用分支按 `background_refs` 还原后可读同一段。模型分支在 `evolution.test_artifact` 中区分 `loaded` 与 `absent`，已读取的内容使用 `content_ref` 从 `model_input.sources` 还原。目标尚不存在时省略该段；不可读或无法按 UTF-8 解码时讨论失败并返回定位。新建未绑定的测试设计没有该段。该内容由图自动定位，`includeArtifactPaths` 仍仅用于本方法既有的迁移原制品接管分支。 |
-| written | `mode:"written";layer:DocLayer;id:string;file:string;chunks:string[];edges:EdgeRef[];phase:VersionPhase;audit?:SkipContextAudit;evolution?:EvolutionApplied`。新格式 apply 必有 evolution，包含 revision/decisions/pending/staged_deletions、可选 migration/pending_origins。`decisions` 列出本次实际正文增改，`chunks` 列出实际触及的块。只新增一条合法边时 `decisions` 为 `[]`，`chunks` 包含两个端点。正文和图均无差异时两者均为 `[]`。当前普通 `staged_deletions` 为空；written 不含 version，不等于已确认/生成/验收。 |
+| written | `mode:"written";layer:DocLayer;id:string;file:string;chunks:string[];edges:EdgeRef[];phase:VersionPhase;audit?:SkipContextAudit;evolution?:EvolutionApplied`。新格式 apply 必有 evolution，包含 revision/decisions/pending/staged_deletions、可选 migration/pending_origins。`decisions` 列出本次实际正文增改，`chunks` 列出实际触及的块。只新增一条合法边时 `decisions` 为 `[]`，`chunks` 包含两个端点。普通提交的正文和图均无差异时，`decisions` 与 `chunks` 均为 `[]`。普通提交的 `evolution.staged_deletions` 为 `[]`。`testInputCorrection` 成功时，`evolution.decisions` 为 `[]`，`evolution.staged_deletions` 只包含待退役的外层 TEST 属主 ID。written 不含 version，不等于已确认/生成/验收。 |
 
 | 本方法全部基础输入 | 类型、默认与组合 |
 | --- | --- |
@@ -2387,10 +2387,10 @@ export async function inheritedModules(core: CoreApi, opened: VersionCreateResul
 | 调用签名 | `core.search.baselineSummary(input?: BaselineSummaryInput): R<BaselineSummary>` |
 | 调用与缺省语义 | `scope?: "prd" \| "fsd" \| "tdd"`，省略表示全部基线条目；不接受 `"all"` 或 `format` 字段 |
 | 返回语义 | 默认全部基线索引摘要，按索引顺序；可筛 PRD/FSD/TDD |
-| 错误、前置条件与副作用 | 只读，不重建索引。合法空索引或所选层无匹配条目时返回 `items: []`。基线索引文件可读，但 YAML 无法解析或内容不符合受支持的索引格式时，返回 `ok:false` 和 `code:"INDEX_UNREADABLE"`，错误消息包含索引路径。索引文件读取失败也返回 `INDEX_UNREADABLE`。 |
+| 错误、前置条件与副作用 | 只读，不重建索引。合法空索引或所选层无匹配条目时返回 `items: []`。旧格式 `chunks-index.yaml` 可读但 YAML 无法解析或内容不符合旧索引格式时，返回 `ok:false` 和 `code:"INDEX_UNREADABLE"`，错误消息包含索引路径。现行规格索引格式不合法时返回 `ok:false` 和 `code:"SOURCE_INVALID"`。其他读取故障保留实际错误码。 |
 | Node 用法 | `await core.search.baselineSummary({scope:"prd"})`；实际 ID/版本/令牌取本轮公开来源，先判断结果信封。 |
 | CLI 调用 | `ait baseline-summary [--scope prd\|fsd\|tdd\|all] [--format yaml\|json]` |
-| CLI 与 Node 的既有差异 | Node 返回 {scope,items}，scope 可省略或 prd/fsd/tdd。CLI 接受 prd/fsd/tdd/all，缺省 all；成功默认输出 items 的 YAML 序列，--format json 输出 {ok:true,data:items}，不返回 Node 外层 scope/items 对象。同样的可读索引内容损坏时，CLI 在 stdout 输出带 `ok:false`、`code:"INDEX_UNREADABLE"` 和 `error` 的单行 JSON，退出码为 `1`。此失败格式适用于默认输出和显式指定的两种 `--format`。 |
+| CLI 与 Node 的既有差异 | Node 返回 {scope,items}，scope 可省略或 prd/fsd/tdd。CLI 接受 prd/fsd/tdd/all，缺省 all；成功默认输出 items 的 YAML 序列，--format json 输出 {ok:true,data:items}，不返回 Node 外层 scope/items 对象。可读索引内容损坏时，CLI 保留所用索引格式对应的实际错误码，在 stdout 输出带 `ok:false`、`code` 和 `error` 的单行 JSON，退出码为 `1`。此失败格式适用于默认输出和显式指定的两种 `--format`。 |
 
 | 输入字段 | 类型 | 必填性 | 默认值及说明 |
 | --- | --- | --- | --- |
@@ -4715,7 +4715,7 @@ export async function twoGraphRounds(host:Host,runner:NonNullable<T.AcceptanceSe
 | 图方向 `from/to` 已移除 | 使用 `in/out/both`；方向原值在结果中返回 |
 | 关系过滤与版本选择 | `rels` 使用四种实际 `EdgeRel`，与 `direction` 独立；`version` 由共享 API 校验；CLI `--depends-on` 对应 `depends_on` |
 | `baseline-summary` 始终表示摘要 | Node `baselineSummary()` 返回 `{ scope, items }`；原统计消费者改用 `baselineStats()` |
-| CLI 摘要默认 YAML，JSON 成功为 `{ ok: true, data: items }` | API 始终返回完整 DTO，不能把 CLI 数组投影当作 API 的 `data`；CLI scope 仅 `prd/all`，API 还支持 `fsd/tdd` |
+| CLI 摘要默认 YAML，JSON 成功为 `{ ok: true, data: items }` | API 始终返回完整 DTO，CLI 成功结果只投影条目数组。CLI 的 `--scope` 接受 `prd`、`fsd`、`tdd` 和 `all`，缺省为 `all`。Node 调用省略 `scope` 即查询全部基线条目。 |
 | CLI `--content-file` | Node 只收 `content` 字符串；不传 shell 引号、argv 或文件来源选项 |
 | CLI `codegen prepare` 固定文件交付 | Node 缺省内存交付；`output: "file"` 才返回文件指针，两者均登记元数据 |
 | CLI `--new-model` 为兼容空操作 | Node `InitInput` 不包含 `newModel` |
