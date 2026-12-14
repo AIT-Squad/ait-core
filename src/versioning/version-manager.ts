@@ -294,7 +294,7 @@ export interface LayerWorkingCapture {
 export interface VersionProgressProposal { sourceRevision: Protocol.Sha256; versionRevision: Protocol.Sha256;
   version: Protocol.VersionId; layer: Protocol.Layer; commit: "none" | "pending" | "reopen"; phase: Protocol.Phase;
   committed: Protocol.ChunkId[]; reopened: Protocol.ChunkId[]; changes: string[]; invalidatedChanges: string[];
-  writes: Foundation.WriteSet; }
+  confirmedRetentions?: string[]; writes: Foundation.WriteSet; }
 export interface PrepareVersionProgressInput { project: Protocol.ProjectContext; version: Protocol.VersionId;
   before: Specs.MutationSnapshot; working: Specs.MutationSnapshot; layer: Protocol.Layer;
   expectedPhase: Protocol.Phase; nextPhase: Protocol.Phase; commit: "none" | "pending" | "reopen"; }
@@ -5881,6 +5881,7 @@ export async function prepareVersionProgress(input: VersionProgressDispatch): Pr
       ...(ordinary && input.commit === "reopen" ? { confirmed_plan: null, code_result: null, revert_anchor: null } : {}),
     }, input.nextPhase);
     const writes = metaWrite(project.data, metadata.data, nextMeta);
+    const confirmedRetentionFiles: Protocol.SpecFile[] = [];
     if (layerCapture !== null) {
       const { state } = layerCapture;
       let next: LayerWorkingState = state;
@@ -5893,8 +5894,11 @@ export async function prepareVersionProgress(input: VersionProgressDispatch): Pr
         const confirmation = await planLayerConfirmationRecord(project.data, state, input.layer, working.data, committedIds, restoredBatches);
         if (!confirmation.ok) return confirmation;
         next = { ...next, confirmations: [...(state.confirmations ?? []), confirmation.data],
-          acceptedFiles: next.acceptedFiles.map(entry => confirmedRetentions.has(entry.file)
-            ? { ...entry, retainedEpoch: state.epochs[input.layer] } : entry),
+          acceptedFiles: next.acceptedFiles.map(entry => {
+            if (entry.batchId !== null || !confirmedRetentions.has(entry.file)) return entry;
+            if (input.layer === "tdd") confirmedRetentionFiles.push(entry.file);
+            return { ...entry, retainedEpoch: state.epochs[input.layer] };
+          }),
         };
       } else {
         const affected = new Set(reopened);
@@ -5916,7 +5920,8 @@ export async function prepareVersionProgress(input: VersionProgressDispatch): Pr
     }
     return success({sourceRevision:writeSetSourceRevision({project:project.data,version:version.data,mutationRevision:before.data.revision,meta:metadata.data,profile:working.data.semantic.profile}),
       versionRevision:versionProjectionRevision(nextMeta),version:version.data,layer:input.layer,commit:input.commit,phase:input.nextPhase,
-      committed,reopened,changes,invalidatedChanges,writes});
+      committed,reopened,changes,invalidatedChanges,
+      ...(confirmedRetentionFiles.length === 0 ? {} : { confirmedRetentions: confirmedRetentionFiles }), writes});
   } catch(error) {return caughtFailure(error,"prepareVersionProgress failed");}
 }
 function versionLayout(
@@ -8446,7 +8451,7 @@ function checkFinalDirectRound(plan: Acceptance.Plan, ledger: Registry.LedgerSna
     const configuration = finalRunSource(record, "configuration", "acceptance-configuration");
     if (!direct.success || run === undefined || required === undefined || item.target !== run.target ||
         item.sourceFingerprint !== fingerprints.get(item.runId) || item.startedAt === null ||
-        record.recordedAt !== item.finishedAt || bindingRecord.recordedAt > item.startedAt ||
+        record.recordedAt !== item.finishedAt || Registry.compareEvidenceTime(bindingRecord.recordedAt, item.startedAt) > 0 ||
         canonicalJson(payload.command) !== canonicalJson(run.command) ||
         typeof payload.materialFingerprint !== "string" || !SHA256_PATTERN.test(payload.materialFingerprint) ||
         finalRunSource(record, "command", "acceptance-run:" + item.runId) !== item.sourceFingerprint ||
@@ -8460,7 +8465,8 @@ function checkFinalDirectRound(plan: Acceptance.Plan, ledger: Registry.LedgerSna
     for (const reference of direct.data.prerequisites) {
       const prior = executions.get(reference.runId);
       if (prior === undefined || prior.record.id !== reference.recordId || prior.record.payloadHash !== reference.payloadHash ||
-          prior.item.status !== "passed" || prior.item.finishedAt === null || prior.item.finishedAt > item.startedAt)
+          prior.item.status !== "passed" || prior.item.finishedAt === null ||
+          Registry.compareEvidenceTime(prior.item.finishedAt, item.startedAt) > 0)
         return failure("SOURCE_INVALID", "Final TEST prerequisite differs from its actual passing result", { chunk: item.target });
     }
   }
@@ -8493,7 +8499,7 @@ function withInvocationAcceptance(facts: PreparedFinalFacts, outcome: Acceptance
     const previous = previouslyRecorded.get(item.id);
     if (run === undefined || item.target !== run.target || previous === undefined && item.planId !== plan.id ||
         item.sourceFingerprint !== fingerprints.get(item.runId) || item.status !== "passed" ||
-        item.startedAt === null || item.finishedAt === null || item.startedAt > item.finishedAt ||
+        item.startedAt === null || item.finishedAt === null || Registry.compareEvidenceTime(item.startedAt, item.finishedAt) > 0 ||
         item.exitCode !== 0 || item.signal !== null || item.reason !== null || item.logRef !== null || !active.has(item.id)) {
       return failure("ACCEPTANCE_FAILED", "A required TEST has no current successful execution in this confirmation", { chunk: item.target });
     }
@@ -8554,7 +8560,8 @@ function finalAcceptanceIsLatest(ledger: Registry.LedgerSnapshot<Protocol.Versio
   const identity = round === null ? null : canonicalJson(round);
   const latest = new Map<string, string>();
   let latestRound: string | undefined;
-  const ordered = [...ledger.records].sort((a, b) => a.recordedAt.localeCompare(b.recordedAt) || a.id.localeCompare(b.id));
+  const ordered = [...ledger.records].sort((a, b) =>
+    Registry.compareEvidenceTime(a.recordedAt, b.recordedAt) || compareStr(a.id, b.id));
   for (const record of ordered) {
     const payload = acceptancePayload(record);
     if (payload.schema !== "ait-acceptance-result/1") continue;
@@ -8605,7 +8612,7 @@ export async function readFinalConfirmation(input:{project:Protocol.ProjectConte
     let compact = false;
     const executions = new Map<string, FinalRoundExecution>();
     for (const item of acceptance.evidence) {
-      if (item.status !== "passed" || item.startedAt === null || item.finishedAt === null || item.startedAt > item.finishedAt ||
+      if (item.status !== "passed" || item.startedAt === null || item.finishedAt === null || Registry.compareEvidenceTime(item.startedAt, item.finishedAt) > 0 ||
           item.exitCode !== 0 || item.signal !== null || item.reason !== null || !active.has(item.id)) {
         return failure("CONFIRMATION_STALE", "A confirmed TEST no longer has its current successful execution result");
       }

@@ -2052,6 +2052,10 @@ describe("unit_version_manager | current lifecycle and ordinary state", () => {
         return confirmLayer({ project, layer: "fsd", review: e3ReviewSubmission(review) });
       };
       const oldDiscussion = await reviewTdd();
+      const beforeInitial = await readCurrent();
+      const initialProposal = e4Data(await prepareVersionProgress({ ...selection, before: beforeInitial, working: beforeInitial,
+        layer: "tdd", expectedPhase: "tdd-creating", nextPhase: "tdd-confirm", commit: "pending" }), "first TDD confirmation proposal");
+      expect(initialProposal).not.toHaveProperty("confirmedRetentions");
       const initial = e4Data(await confirmTdd(), "confirm the original directly owned TDD");
       expect(initial).toMatchObject({ phase: "tdd-confirm", confirmedBatchIds: [accepted.batchId] });
       const original = await readCurrent();
@@ -3089,6 +3093,62 @@ describe("unit_version_manager | actual TEST and final binding", () => {
       for (const recorded of firstRound.records) expect(completedRound.records.find(({ id }) => id === recorded.id)).toEqual(recorded);
       expect(e4RoundPreparation(completedRound.records, completedBinding)).toEqual(firstPreparation);
       e4ExpectDirectExecutions(plan, completedRound.records, completedBinding, saved.result.acceptance.evidence, firstPreparation);
+
+      // Vary the observed ordering of real attempts without changing the saved confirmation or the on-disk ledger.
+      const moduleRun = "module_generation";
+      const successfulModule = saved.result.acceptance.evidence.find(({ runId }) => runId === moduleRun);
+      const selectedModule = completedRound.records.find(({ id }) => id === successfulModule?.id);
+      const priorFailure = completedRound.records.find(({ id }) => id === failed.find(({ runId }) => runId === moduleRun)?.id);
+      const standaloneModule = firstRecords.ledger.records.find(({ id }) => id === independent.evidence.find(({ runId }) => runId === moduleRun)?.id);
+      if (selectedModule === undefined || priorFailure === undefined || standaloneModule === undefined) {
+        throw new Error("Expected actual module attempts from both TEST purposes");
+      }
+      const time = selectedModule.recordedAt;
+      const wholeSecond = time.slice(0, 19) + "Z";
+      const equalTime = time.replace(/Z$/, "0Z");
+      const laterFraction = time.replace(/Z$/, "1Z");
+      const earlyId = "0-module-attempt";
+      const lateId = "z-module-attempt";
+      const standalonePayload = JSON.parse(Buffer.from(standaloneModule.payload).toString("utf8")) as {
+        roundBinding?: { recordId: string };
+      };
+      const standaloneRoundId = standalonePayload.roundBinding?.recordId;
+      if (standaloneRoundId === undefined) throw new Error("Expected the independent acceptance round binding");
+      const standaloneRoundRecords = firstRecords.ledger.records.filter((record) => {
+        const payload = JSON.parse(Buffer.from(record.payload).toString("utf8")) as {
+          roundBinding?: { recordId: string };
+        };
+        return record.id === standaloneRoundId || payload.roundBinding?.recordId === standaloneRoundId;
+      });
+      expect(standaloneRoundRecords.map(({ id }) => id)).toEqual(expect.arrayContaining([standaloneModule.id]));
+      const readRound = vi.spyOn(await import("../src/evidence/registry.js"), "readAcceptanceRound");
+      try {
+        for (const { name, source, id, recordedAt, stale } of [
+          { name: "whole second", source: priorFailure, id: earlyId, recordedAt: wholeSecond, stale: false },
+          { name: "later nonzero fraction", source: priorFailure, id: earlyId, recordedAt: laterFraction, stale: true },
+          { name: "equal instant and earlier ID", source: priorFailure, id: earlyId, recordedAt: equalTime, stale: false },
+          { name: "equal instant and later ID", source: priorFailure, id: lateId, recordedAt: equalTime, stale: true },
+          { name: "later independent acceptance", source: standaloneModule, id: lateId, recordedAt: laterFraction, stale: false },
+        ]) {
+          const actual = JSON.parse(Buffer.from(source.payload).toString("utf8")) as { evidence: E4Acceptance.Evidence };
+          const payload = Buffer.from(JSON.stringify({ ...actual, evidence: { ...actual.evidence, id,
+            startedAt: recordedAt, finishedAt: recordedAt } }));
+          const competingResult = { ...source, id, recordedAt, payload, payloadHash: e3Sha256(payload) };
+          const additions = source.id === standaloneModule.id
+            ? [...standaloneRoundRecords, competingResult]
+            : [competingResult];
+          readRound.mockResolvedValueOnce({ ok: true, data: { ...completedRound,
+            records: [...completedRound.records, ...additions],
+            activeIds: [...completedRound.activeIds, ...additions.map(({ id: recordId }) => recordId)] } });
+          const result = await readFinalConfirmation(selection);
+          if (stale) expect(result, name).toMatchObject({ ok: false, code: "CONFIRMATION_STALE",
+            error: "A recorded TEST result changed after confirmation" });
+          else expect(result, name).toEqual({ ok: true, data: saved });
+        }
+        expect(readRound).toHaveBeenCalledTimes(5);
+      } finally {
+        readRound.mockRestore();
+      }
       const artifactPaths = [e4IMPL_ARTIFACT, e4TEST_ARTIFACT, unitTarget].sort();
       const { hostCommit } = saved.result.binding;
       expect(hostCommit).toBe(git(base, ["rev-parse", "HEAD"]));
@@ -4519,6 +4579,26 @@ describe("unit_version_manager_continuity", () => {
         await e4ExpectFreshBaselineRound(project, successor, directBaseline);
         for (const layer of ["prd", "fsd", "tdd"] as const) await e4ReviewUnchangedLayer(fixture, successor, layer);
         const successorScope = { project, version: successor };
+        e4Data(await reopenLayer({ project, layer: "tdd" }), "reopen the successor's confirmed retained TDD");
+        const retainedState = e4Data(await readLayerWorkingState(successorScope), "previously accepted retention")?.state;
+        if (retainedState === undefined) throw new Error("Expected the inherited TDD acceptance in the working lifecycle");
+        expect(retainedState.acceptedFiles.find(({ file }) => file === e3IMPL_FILE)).toMatchObject({
+          batchId: null, retainedEpoch: retainedState.epochs.tdd - 1,
+        });
+        const retainedDesign = await snapshot({ kind: "version", id: successor });
+        const retainedProposal = e4Data(await prepareVersionProgress({ ...successorScope, before: retainedDesign,
+          working: retainedDesign, layer: "tdd", expectedPhase: "tdd-creating", nextPhase: "tdd-confirm", commit: "pending" }),
+        "propose reconfirmation of the already accepted TDD");
+        const lifecycleWrite = retainedProposal.writes.changes.find(({ path }) =>
+          path === "project-docs/.meta/spec-lifecycle/" + successor + ".json");
+        if (lifecycleWrite?.action !== "write") throw new Error("Expected the proposed lifecycle write");
+        const written = JSON.parse(Buffer.from(lifecycleWrite.bytes).toString("utf8")) as { acceptedFiles: unknown };
+        expect(retainedProposal.confirmedRetentions).toEqual([e3IMPL_FILE]);
+        expect(written.acceptedFiles).toEqual(retainedState.acceptedFiles.map(entry => entry.file === e3IMPL_FILE
+          ? { ...entry, retainedEpoch: retainedState.epochs.tdd } : entry));
+        e4Data(await confirmLayer({ project, layer: "tdd" }), "apply the retained TDD reconfirmation");
+        expect(e4Data(await readLayerWorkingState(successorScope), "persisted retained TDD reconfirmation")?.state.acceptedFiles)
+          .toEqual(written.acceptedFiles);
         expect(fs.existsSync(planFile(successor))).toBe(false);
         const earlierVersions = [e3VERSION, conversion.id];
         const formerRecords = (await Promise.all(earlierVersions.map(async version =>

@@ -1257,6 +1257,9 @@ export async function readStoredGraph(input: {
     const state = await observeProjectFile(project, file);
     if (!state.ok) return state;
     if (state.data.state === "absent") {
+      if (storage.data?.projection === "indexed/1") {
+        return await readIndexedStoredGraph(project, selected, file);
+      }
       return resultSuccess({ graph: emptyStoredGraph() });
     }
     const text = decodeUtf8(state.data, file, "GRAPH_UNREADABLE");

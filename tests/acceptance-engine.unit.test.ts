@@ -1352,10 +1352,19 @@ describe("unit_acceptance_engine", () => {
       testResults: [{ name: "failed.test.cjs", status: "failed", assertionResults: [{ fullName: "reported failing assertion", status: "failed" }] }],
     };
     const { numPendingTests: _missing, ...missingPendingCount } = passedReport;
-    const cases: { id: string; behavior: Behavior; status: Acceptance.Evidence["status"]; reason: RegExp | null }[] = [
+    const todoTapReport = "TAP version 13\nnot ok 1 - pending assertion # TODO fixture todo\n1..1\n";
+    const tapExitCode = 17;
+    const cases: { id: string; behavior: Behavior; status: Acceptance.Evidence["status"]; reason: RegExp | null; exitCode?: number }[] = [
       { id: "plain_wording", behavior: { mode: "text_skipped" }, status: "passed", reason: null },
       { id: "tap_positive", behavior: { stdout: "TAP version 13\nok 1 - real assertion\n1..1\n" }, status: "passed", reason: null },
       { id: "tap_directive", behavior: { mode: "tap_skip" }, status: "skipped", reason: /skipped/i },
+      { id: "tap_todo", behavior: { stdout: todoTapReport }, status: "skipped", reason: /todo/i },
+      { id: "tap_todo_nonzero", behavior: { mode: "exit", exitCode: tapExitCode, stdout: todoTapReport },
+        status: "failed", reason: /exited with 17/i, exitCode: tapExitCode },
+      { id: "tap_todo_with_failure", behavior: { stdout: "TAP version 13\nnot ok 1 - real failure\nnot ok 2 - pending assertion # TODO fixture todo\n1..2\n" },
+        status: "failed", reason: /TAP.*failed test/i },
+      { id: "tap_todo_with_bailout", behavior: { stdout: "TAP version 13\nnot ok 1 - pending assertion # TODO fixture todo\nBail out! fixture cannot continue\n" },
+        status: "failed", reason: /TAP.*failed test|Bail out/i },
       { id: "tap_no_collection", behavior: { mode: "tap_empty" }, status: "failed", reason: /zero collected/i },
       { id: "json_complete", behavior: { mode: "json", reporter: "split", report: passedReport }, status: "passed", reason: null },
       { id: "json_structured_skip", behavior: { mode: "json", reporter: "joined", report: pendingReport }, status: "skipped", reason: /pending/i },
@@ -1375,13 +1384,13 @@ describe("unit_acceptance_engine", () => {
       const fixture = await makeFixture(sandbox, 1, cases.map(({ id }) => id));
       const plan = await configure(fixture, Object.fromEntries(cases.map(({ id, behavior }) => [id, behavior])));
       const outcome = await run(fixture, plan);
-      expect(outcome).toMatchObject({ ran: true, passed: false, exitCode: 0 });
+      expect(outcome).toMatchObject({ ran: true, passed: false, exitCode: tapExitCode });
       assertRunEvents(fixture, plan, []);
       const facts = data(await Acceptance.readCurrentAcceptanceFacts({ project: fixture.project, version: VERSION }), "current report classifications");
       expect(facts.records.check.passed).toBe(false);
-      for (const { id, status, reason } of cases) {
+      for (const { id, status, reason, exitCode = 0 } of cases) {
         const evidence = outcome.evidence.find(({ runId }) => runId === id)!;
-        expect(evidence, id).toMatchObject({ status, exitCode: 0, signal: null, logRef: null,
+        expect(evidence, id).toMatchObject({ status, exitCode, signal: null, logRef: null,
           startedAt: expect.any(String), finishedAt: expect.any(String) });
         if (reason === null) expect(evidence.reason, id).toBeNull();
         else expect(evidence.reason, id).toMatch(reason);

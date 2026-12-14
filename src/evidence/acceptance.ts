@@ -184,10 +184,12 @@ async function runProcess(run: TestRun, evidenceId: string, plan: Plan, onStarte
   let structuredRecognized = jsonReporterDeclared(run.command.args);
   const line = (value: string, stream: "stdout" | "stderr"): void => {
     const trimmed = value.trim();
-    if (/^(?:TAP version \d+|1\.\.\d+(?:\s|$))/.test(trimmed)) tapDetected = true;
-    if (/^(?:(?:not )?ok(?:\s+\d+)?(?:\s+.*?)?\s+#\s*(?:SKIP|TODO)(?:\s|$)|1\.\.0\s+#\s*SKIP(?:\s|$))/i.test(trimmed)) tapSkipped = true;
+    const bailOut = /^Bail out!/i.test(trimmed);
+    if (bailOut || /^(?:TAP version \d+|1\.\.\d+(?:\s|$))/.test(trimmed)) tapDetected = true;
+    const incompleteAssertion = /^(?:not )?ok(?:\s+\d+)?(?:\s+.*?)?\s+#\s*(?:SKIP|TODO)(?:\s|$)/i.test(trimmed);
+    if (incompleteAssertion || /^1\.\.0\s+#\s*SKIP(?:\s|$)/i.test(trimmed)) tapSkipped = true;
     if (/^(?:not )?ok(?:\s|$)/.test(trimmed)) tapAssertions += 1;
-    if (/^not ok(?:\s|$)|^Bail out!/i.test(trimmed)) tapFailed = true;
+    if (bailOut || (!incompleteAssertion && /^not ok(?:\s|$)/i.test(trimmed))) tapFailed = true;
     if (/^1\.\.0\s*$/.test(trimmed)) reporterFailure = "TAP reported zero collected tests";
     if (trimmed && stream === "stderr") diagnostic = trimmed.slice(0, 2000);
   };
@@ -207,7 +209,7 @@ async function runProcess(run: TestRun, evidenceId: string, plan: Plan, onStarte
     captureText(stream, decoders[stream].end());
     line(lineCarry[stream], stream);
   }
-  if (tapDetected && tapFailed) reporterFailure = "TAP explicitly reported a failed test";
+  if ((tapDetected || tapSkipped) && tapFailed) reporterFailure = "TAP explicitly reported a failed test";
   else if (tapDetected && tapAssertions === 0 && !tapSkipped) reporterFailure = "TAP reported zero collected tests";
   if (structuredTooLarge && structuredRecognized) reporterFailure = "Structured runner output exceeded the verification budget";
   if (!structuredTooLarge && structuredRecognized) {

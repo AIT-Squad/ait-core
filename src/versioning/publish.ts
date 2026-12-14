@@ -409,6 +409,54 @@ function publicationInput(value: unknown, keys: readonly string[], required = ke
   return Object.keys(value).every((key) => keys.includes(key)) &&
     required.every((key) => Object.hasOwn(value, key));
 }
+const publicationProjectKeys = ["cwd", "docsRoot", "metaRoot"] as const;
+
+function publicationAbsolutePath(value: unknown): boolean {
+  return typeof value === "string" && path.isAbsolute(value) && !value.includes("\0");
+}
+function publicationSha256(value: unknown): boolean {
+  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+}
+function publicationCommit(value: unknown): boolean {
+  return typeof value === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value);
+}
+function publicationList(value: unknown, validItem: (item: unknown) => boolean): boolean {
+  if (!Array.isArray(value)) return false;
+  const keys = Object.keys(value);
+  return keys.length === value.length && keys.every((key, index) => key === String(index) && validItem(value[index]));
+}
+function publicationRefsInput(value: unknown): value is PublicationRefs {
+  return publicationInput(value, ["revision", "docsTags"]) &&
+    typeof value.revision === "string" && publicationList(value.docsTags, (tag) => typeof tag === "string");
+}
+function publicationRefInput(value: unknown): boolean {
+  return publicationInput(value, ["kind", "source", "destination", "commit"]) &&
+    (value.kind === "branch" || value.kind === "tag") &&
+    typeof value.source === "string" && typeof value.destination === "string" && publicationCommit(value.commit);
+}
+function publicationRepositoryInput(value: unknown): boolean {
+  if (!publicationInput(value, ["name", "directory", "applicable", "head", "localRef", "remoteName", "remoteRef",
+    "remoteUrl", "originalRemoteUrl", "upstream", "dirty", "commits", "refs"]) ||
+    (value.name !== "host" && value.name !== "docs") || !publicationAbsolutePath(value.directory) ||
+    typeof value.applicable !== "boolean" || typeof value.dirty !== "boolean" ||
+    !publicationList(value.commits, publicationCommit) || !publicationList(value.refs, publicationRefInput)) return false;
+
+  const identities = [value.localRef, value.remoteName, value.remoteRef, value.remoteUrl, value.originalRemoteUrl, value.upstream];
+  return value.applicable
+    ? publicationCommit(value.head) && identities.every((identity) => typeof identity === "string")
+    : value.head === null && identities.every((identity) => identity === null);
+}
+function publicationPlanInput(value: unknown): boolean {
+  if (!publicationInput(value, ["id", "project", "refs", "remoteVerification", "repositories", "fingerprint"])) return false;
+  const { project, repositories } = value;
+  // Traversal follows the fixed plan schema. Every leaf has a primitive type, so cycles fail before canonicalization.
+  return typeof value.id === "string" && publicationSha256(value.fingerprint) &&
+    value.remoteVerification === "required-at-execution" &&
+    publicationInput(project, publicationProjectKeys) && publicationProjectKeys.every((key) => publicationAbsolutePath(project[key])) &&
+    publicationRefsInput(value.refs) && publicationSha256(value.refs.revision) &&
+    Array.isArray(repositories) && repositories.length === 2 &&
+    publicationList(repositories, publicationRepositoryInput);
+}
 async function publicationGit(directory: string, args: string[], remote?: { url: string; purpose: "read" | "write" },
   onCredential?: Git.CredentialHandler): Protocol.AsyncResult<Git.Execution> {
   return executeGit({ cwd: directory, command: { args, purpose: remote?.purpose ?? "local",
@@ -463,7 +511,7 @@ async function planPublicationRepository(
   if (path.relative(directory, root.data.stdout.trim()) !== "")
     return publicationFailure("INVALID_PATH", "Publication repository root is not its exact project root");
   const head = await localPublicationGit(directory, ["rev-parse", "--verify", "HEAD"]); if (!head.ok) return head;
-  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(head.data)) return publicationFailure("SOURCE_INVALID", "Publication HEAD is not a full commit");
+  if (!publicationCommit(head.data)) return publicationFailure("SOURCE_INVALID", "Publication HEAD is not a full commit");
   const branch = await localPublicationGit(directory, ["symbolic-ref", "--quiet", "HEAD"]); if (!branch.ok) return publicationFailure("PUSH_NO_UPSTREAM", "Publication repository is not on a local branch");
   if (!branch.data.startsWith("refs/heads/")) return publicationFailure("SOURCE_INVALID", "Publication branch is outside refs/heads");
   validateBranchName(branch.data.slice("refs/heads/".length));
@@ -531,20 +579,22 @@ async function preparePublication(
 }
 
 export async function planPublication(input: { project: Protocol.ProjectContext; refs: PublicationRefs }): Protocol.AsyncResult<PublicationPlan> {
+  return buildPublicationPlan(input, "INVALID_PATH");
+}
+async function buildPublicationPlan(
+  input: Parameters<typeof planPublication>[0], projectMismatchCode: "INVALID_PATH" | "STALE_INPUT",
+): Protocol.AsyncResult<PublicationPlan> {
   try {
     if (!publicationInput(input, ["project", "refs"]) ||
-        !publicationInput(input.project, ["cwd", "docsRoot", "metaRoot"]) ||
-        !publicationInput(input.refs, ["revision", "docsTags"]) ||
-        typeof input.refs.revision !== "string" || !Array.isArray(input.refs.docsTags) ||
-        Array.from(input.refs.docsTags).some((tag) => typeof tag !== "string")) {
+        !publicationInput(input.project, publicationProjectKeys) || !publicationRefsInput(input.refs)) {
       return publicationFailure("USAGE_ERROR", "Publication planning requires project and registered document refs");
     }
-    if (Object.values(input.project).some((value) => typeof value !== "string" || !path.isAbsolute(value) || value.includes("\0"))) {
+    if (!publicationProjectKeys.every((key) => publicationAbsolutePath(input.project[key]))) {
       return publicationFailure("INVALID_PATH", "Publication project context requires absolute paths");
     }
     const root = resolveProjectRoot(input.project.cwd);
     if (path.resolve(input.project.docsRoot) !== root.docs || path.resolve(input.project.metaRoot) !== root.meta)
-      return publicationFailure("INVALID_PATH", "Publication project context does not match its actual layout");
+      return publicationFailure(projectMismatchCode, "Publication project context does not match its actual layout");
     const snapshot = await readPublicationSnapshot({ project: input.project });
     if (!snapshot.ok) return snapshot;
     if (publicationCanonical(snapshot.data.refs) !== publicationCanonical(input.refs)) return publicationFailure("STALE_INPUT", "Publication refs differ from the unique Lifecycle owner");
@@ -659,17 +709,16 @@ function finalizePublicationRepository(result: PublicationRepositoryResult): voi
 export async function publishProject(input: { plan: PublicationPlan; expectedFingerprint: Protocol.Sha256;
   onCredential?: Git.CredentialHandler }): Protocol.AsyncResult<PublicationResult> {
   if (!publicationInput(input, ["plan", "expectedFingerprint", "onCredential"], ["plan", "expectedFingerprint"]) ||
-    input.onCredential !== undefined && typeof input.onCredential !== "function") return publicationFailure("USAGE_ERROR", "Publication execution input is invalid");
-  if (!publicationInput(input.plan, ["id", "project", "refs", "remoteVerification", "repositories", "fingerprint"]))
-    return publicationFailure("USAGE_ERROR", "Publication Plan is incomplete");
-  const repositories: unknown = input.plan.repositories;
-  if (!Array.isArray(repositories) || repositories.length !== 2 || [0, 1].some((index) =>
-    !publicationInput(repositories[index], ["name", "directory", "applicable", "head", "localRef", "remoteName", "remoteRef",
-      "remoteUrl", "originalRemoteUrl", "upstream", "dirty", "commits", "refs"])))
-    return publicationFailure("USAGE_ERROR", "Publication Plan requires its exact original and effective repository identities");
-  const fresh = await planPublication({ project: input.plan.project, refs: input.plan.refs }); if (!fresh.ok) return fresh;
-  if (input.expectedFingerprint !== input.plan.fingerprint || fresh.data.fingerprint !== input.expectedFingerprint ||
-    publicationCanonical(fresh.data) !== publicationCanonical(input.plan)) return publicationFailure("STALE_INPUT", "Publication Plan changed before execution");
+    (input.onCredential !== undefined && typeof input.onCredential !== "function") || !publicationSha256(input.expectedFingerprint)) {
+    return publicationFailure("USAGE_ERROR", "Publication execution input is invalid");
+  }
+  if (!publicationPlanInput(input.plan)) return publicationFailure("USAGE_ERROR", "Publication Plan is invalid");
+
+  const { plan, expectedFingerprint } = input;
+  if (expectedFingerprint !== plan.fingerprint) return publicationFailure("STALE_INPUT", "Publication Plan changed before execution");
+  const fresh = await buildPublicationPlan({ project: plan.project, refs: plan.refs }, "STALE_INPUT"); if (!fresh.ok) return fresh;
+  if (fresh.data.fingerprint !== expectedFingerprint || publicationCanonical(fresh.data) !== publicationCanonical(plan))
+    return publicationFailure("STALE_INPUT", "Publication Plan changed before execution");
   return executePublicationPlan(fresh.data, input.onCredential);
 }
 

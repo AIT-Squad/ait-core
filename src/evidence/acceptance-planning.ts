@@ -547,7 +547,7 @@ function evidenceCheck(value: unknown): Protocol.Result<Evidence> {
   if (item.status === "not-run" && (item.startedAt !== null || item.finishedAt !== null || item.exitCode !== null ||
     item.signal !== null || item.logRef !== null || item.reason === null))
     return fail("SOURCE_INVALID", "not-run evidence contains execution facts");
-  if (item.startedAt !== null && item.finishedAt !== null && item.startedAt > item.finishedAt)
+  if (item.startedAt !== null && item.finishedAt !== null && Registry.compareEvidenceTime(item.startedAt, item.finishedAt) > 0)
     return fail("SOURCE_INVALID", "evidence end precedes its start");
   if (item.status === "passed" && (item.startedAt === null || item.finishedAt === null || item.exitCode !== 0 ||
     item.signal !== null || item.reason !== null && !item.reason.startsWith(REUSE_REASON)))
@@ -572,7 +572,11 @@ function latestEvidence(evidence: Evidence[]): Protocol.Result<Map<string, Evide
     if (prior !== undefined) {
       if (legacy !== null && prior.legacy !== null) newer = legacy > prior.legacy;
       else if (/^ar-[0-9]{13}-[0-9]{6}-/.test(item.id) && /^ar-[0-9]{13}-[0-9]{6}-/.test(prior.id)) newer = item.id > prior.id;
-      else newer = time === "" || prior.time === "" || time >= prior.time;
+      else if (time === "" || prior.time === "") newer = true;
+      else {
+        const comparison = Registry.compareEvidenceTime(time, prior.time);
+        newer = comparison > 0 || (comparison === 0 && item.id > prior.id);
+      }
     }
     if (newer) { latest.set(item.runId, item); order.set(item.runId, { time, id: item.id, legacy }); }
   }

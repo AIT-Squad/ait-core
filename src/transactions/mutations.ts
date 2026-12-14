@@ -264,6 +264,44 @@ async function restoreFileSets(fileSets: readonly FileSet[]): Promise<{
   return { changed, issues };
 }
 
+/** Match inner recovery issues against the files, directories and temporary paths of this set. */
+async function innerRecoveryComplete(fileSet: FileSet, issues: readonly Protocol.Issue[]): Promise<boolean> {
+  const [primary, ...recoveryIssues] = issues;
+  if (primary?.code !== "WRITE_FAILED" || recoveryIssues.length === 0) return false;
+
+  const files = new Set(fileSet.originals.map(({ absolute }) => pathIdentity(absolute)));
+  const directories = new Set(fileSet.missingDirectories.map(pathIdentity));
+  const parents = new Set(fileSet.originals.map(({ absolute }) => pathIdentity(path.dirname(absolute))));
+  for (const issue of recoveryIssues) {
+    if (issue.file === undefined) return false;
+    const target = normalizePath({ scope: fileSet.writeSet.scope, path: issue.file });
+    if (!target.ok) return false;
+    const { absolute } = target.data;
+    const identity = pathIdentity(absolute);
+    switch (issue.code) {
+      case "FILE_RESTORE_FAILED":
+        if (!files.has(identity)) return false;
+        break;
+      case "DIRECTORY_REMOVE_FAILED":
+      case "DIRECTORY_RESTORE_FAILED":
+        if (!directories.has(identity)) return false;
+        break;
+      case "TEMP_REMOVE_FAILED":
+        if (!parents.has(pathIdentity(path.dirname(absolute)))) return false;
+        try {
+          await fs.promises.lstat(absolute);
+          return false;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+        }
+        break;
+      default:
+        return false;
+    }
+  }
+  return true;
+}
+
 /** Apply explicit file sets in order, with consistency limited to this call. */
 export async function applyFileSets(input: {
   fileSets: WriteSet[];
@@ -310,11 +348,13 @@ export async function applyFileSets(input: {
     if (!result.ok) {
       if (result.details?.effect === "none" || result.details?.effect === "rolled-back") attempted.pop();
       const restored = await restoreFileSets(attempted);
+      const issues = issuesFor(result);
+      const incomplete = restored.issues.length > 0 ||
+        (result.details?.effect === "partial" && !(await innerRecoveryComplete(fileSet, issues)));
       const effected = changed.length > 0 || restored.changed || result.details?.effect === "rolled-back" || result.details?.effect === "partial";
       return failure(result.code, result.error, {
-        issues: [...issuesFor(result), ...restored.issues],
-        effect: restored.issues.length > 0 || result.details?.effect === "partial"
-          ? "partial" : effected ? "rolled-back" : "none",
+        issues: [...issues, ...restored.issues],
+        effect: incomplete ? "partial" : effected ? "rolled-back" : "none",
         retryable: result.details?.retryable ?? false,
       });
     }

@@ -361,15 +361,19 @@ describe("unit_publish", () => {
       publicationGit(docs, ["push", "--no-follow-tags", "origin", "main"]);
       publicationGit(docs, ["tag", registeredTag]);
 
-      writeFile(fixture.root, HOST_PATH, "new actual host bytes\n");
-      const hostCommit = commitAll(fixture.root, "actual local-only host change");
       writeFile(docs, "release-note.txt", "actual local-only docs change\n");
       const docsCommit = commitAll(docs, "actual local-only docs change");
       publicationGit(docs, ["tag", "v99.0"]);
       publicationGit(fixture.root, ["remote", "set-url", "--push", "origin", "https://offline.invalid/never-contact-host.git"]);
       publicationGit(docs, ["remote", "set-url", "--push", "origin", "https://offline.invalid/never-contact-docs.git"]);
+      const refs = data(await readPublicationRefs({ project: fixture.project }), "registered preview refs");
+      const oldPlan = data(await planPublication({ project: fixture.project, refs }), "plan before host commit");
+      writeFile(fixture.root, HOST_PATH, "new actual host bytes\n");
+      const hostCommit = commitAll(fixture.root, "actual local-only host change");
+
       let callbacks = 0;
-      const client = publicationClient(fixture.root, { onCredential: async () => { callbacks++; return null; } });
+      const onCredential = async () => { callbacks++; return null; };
+      const client = publicationClient(fixture.root, { onCredential });
       const result = publicData(await client.publish.push({ dryRun: true }), "public dry-run publication");
       expect(callbacks).toBe(0);
       expect(result.publication).toMatchObject({
@@ -383,6 +387,57 @@ describe("unit_publish", () => {
           ] },
         ],
       });
+
+      const plan = data(await planPublication({ project: fixture.project, refs }), "current preview plan");
+      const input = { plan, expectedFingerprint: plan.fingerprint, onCredential };
+      const hostPlan = plan.repositories[0]!;
+      const docsPlan = plan.repositories[1]!;
+      const docsBranch = docsPlan.refs[0]!;
+      const docsTag = docsPlan.refs[1]!;
+      expect(oldPlan.repositories[0]?.head).toBe(hostBefore);
+      expect(hostPlan.head).toBe(hostCommit);
+      expect(docsTag).toMatchObject({ kind: "tag", destination: tagRef });
+
+      const cyclicTags: unknown[] = [];
+      cyclicTags.push(cyclicTags);
+      const invalidInputs = [
+        ["non-string expected fingerprint", { expectedFingerprint: 123 }],
+        ["non-string plan fingerprint", { plan: { ...plan, fingerprint: null } }],
+        ["invalid project path type", { plan: { ...plan, project: { ...plan.project, docsRoot: null } } }],
+        ["missing registration revision", { plan: { ...plan, refs: { docsTags: refs.docsTags } } }],
+        ["sparse registered tag list", { plan: { ...plan, refs: { ...refs, docsTags: Array<string>(1) } } }],
+        ["cyclic registered tag list", { plan: { ...plan, refs: { ...refs, docsTags: cyclicTags } } }],
+        ["null upstream in an applicable repository", { plan: { ...plan,
+          repositories: [{ ...hostPlan, upstream: null }, docsPlan] } }],
+        ["non-finite commit entry", { plan: { ...plan,
+          repositories: [{ ...hostPlan, commits: [Number.POSITIVE_INFINITY] }, docsPlan] } }],
+        ["invalid document tag kind", { plan: { ...plan,
+          repositories: [hostPlan, { ...docsPlan, refs: [docsBranch, { ...docsTag, kind: "note" }] }] } }],
+        ["unknown field on a document tag", { plan: { ...plan,
+          repositories: [hostPlan, { ...docsPlan, refs: [docsBranch, { ...docsTag, extra: true }] }] } }],
+      ] as const;
+      const executeGit = gitRunner.executeGit;
+      const isRemote = ({ command }: Parameters<typeof executeGit>[0]) =>
+        command.purpose !== "local" || command.args[0] === "push";
+      const validationGit = vi.spyOn(gitRunner, "executeGit").mockImplementation(async (operation) => {
+        if (isRemote(operation)) throw new Error("Publication validation attempted a remote Git operation");
+        return executeGit(operation);
+      });
+      try {
+        for (const [label, override] of invalidInputs) {
+          const malformed = { ...input, ...override } as unknown as Parameters<typeof publishProject>[0];
+          expect(await publishProject(malformed), label)
+            .toMatchObject({ ok: false, code: "USAGE_ERROR", details: { effect: "none" } });
+        }
+        expect(await publishProject({ ...input, expectedFingerprint: sha256("unrelated publication plan") }))
+          .toMatchObject({ ok: false, code: "STALE_INPUT", details: { effect: "none" } });
+        expect(await publishProject({ ...input, plan: oldPlan, expectedFingerprint: oldPlan.fingerprint }))
+          .toMatchObject({ ok: false, code: "STALE_INPUT", details: { effect: "none" } });
+        expect(validationGit.mock.calls.filter(([operation]) => isRemote(operation))).toEqual([]);
+        expect(callbacks).toBe(0);
+      } finally {
+        validationGit.mockRestore();
+      }
       expect(publicationGit(fixture.hostRemote, ["rev-parse", "refs/heads/main"])).toBe(hostBefore);
       expect(publicationGit(fixture.docsRemote, ["rev-parse", "refs/heads/main"])).toBe(earlyDocsCommit);
       expect(publicationGit(fixture.docsRemote, ["tag", "--list"])).toBe("");

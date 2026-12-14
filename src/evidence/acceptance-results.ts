@@ -264,7 +264,8 @@ function decodePreparation(record: Registry.Record, value: unknown): Protocol.Re
   if (round.data?.roundId !== data.roundBinding.recordId || !historicalCommandPaths(command) || command.env !== undefined ||
       sourceFingerprint !== preparationFingerprint(data) || record.manifest.policyVersion !== "spec-evolution/1" ||
       record.manifest.sources.length !== 2 || !recordedSource(record, `acceptance-preparation:${name}`, sourceFingerprint) ||
-      finishedAt !== null && finishedAt !== record.recordedAt || startedAt !== null && finishedAt !== null && startedAt > finishedAt ||
+      finishedAt !== null && finishedAt !== record.recordedAt ||
+      startedAt !== null && finishedAt !== null && Registry.compareEvidenceTime(startedAt, finishedAt) > 0 ||
       status === "passed" && (startedAt === null || finishedAt === null || exitCode !== 0 || signal !== null || reason !== null) ||
       status === "not-run" && (startedAt !== null || finishedAt !== null || exitCode !== null || signal !== null) ||
       status !== "passed" && reason === null)
@@ -389,7 +390,7 @@ function validateDirectReferences(raw: RawRecords, active: Set<string>): Protoco
     if (!round.ok) return round;
     if (binding === undefined || bindingRecord?.payloadHash !== preparation.roundBinding.payloadHash ||
         round.data?.purpose !== binding.purpose || round.data.codeFingerprint !== binding.codeFingerprint ||
-        bindingRecord.recordedAt > (preparation.startedAt ?? record.recordedAt))
+        Registry.compareEvidenceTime(bindingRecord.recordedAt, preparation.startedAt ?? record.recordedAt) > 0)
       return fail("SOURCE_INVALID", `Acceptance preparation ${id} does not identify its shared round binding`);
   }
   for (const [id, payload] of raw.payloads) {
@@ -400,7 +401,7 @@ function validateDirectReferences(raw: RawRecords, active: Set<string>): Protoco
     const record = byId.get(id)!;
     if (binding === undefined || bindingRecord?.payloadHash !== payload.roundBinding.payloadHash ||
         binding.purpose !== payload.purpose || binding.codeFingerprint !== payload.codeFingerprint ||
-        bindingRecord.recordedAt > (payload.evidence.startedAt ?? record.recordedAt) ||
+        Registry.compareEvidenceTime(bindingRecord.recordedAt, payload.evidence.startedAt ?? record.recordedAt) > 0 ||
         payload.evidence.planId === binding.planId &&
           boundSource(record, "configuration", "acceptance-configuration") !== binding.configurationFingerprint)
       return fail("SOURCE_INVALID", `Acceptance record ${id} does not identify its shared round binding`);
@@ -412,7 +413,7 @@ function validateDirectReferences(raw: RawRecords, active: Set<string>): Protoco
           byId.get(reference.recordId)?.payloadHash !== reference.payloadHash || !same(preparation.roundBinding, payload.roundBinding))
         return fail("SOURCE_INVALID", `Acceptance record ${id} has an invalid preparation reference for ${reference.name}`);
       if (payload.evidence.startedAt !== null && (preparation.status !== "passed" ||
-          preparation.finishedAt === null || preparation.finishedAt > payload.evidence.startedAt))
+          preparation.finishedAt === null || Registry.compareEvidenceTime(preparation.finishedAt, payload.evidence.startedAt) > 0))
         return fail("SOURCE_INVALID", `Acceptance record ${id} started before preparation ${reference.name} passed`);
       if (!active.has(reference.recordId)) unavailable.add(id);
       preparationNames.add(reference.name);
@@ -426,7 +427,7 @@ function validateDirectReferences(raw: RawRecords, active: Set<string>): Protoco
           prerequisite?.roundBinding?.recordId !== bindingId || prerequisite.roundBinding.payloadHash !== payload.roundBinding.payloadHash)
         return fail("SOURCE_INVALID", `Acceptance record ${id} has an invalid prerequisite reference for ${reference.runId}`);
       if (payload.evidence.startedAt !== null && (prerequisite.evidence.status !== "passed" ||
-          prerequisite.evidence.finishedAt === null || prerequisite.evidence.finishedAt > payload.evidence.startedAt))
+          prerequisite.evidence.finishedAt === null || Registry.compareEvidenceTime(prerequisite.evidence.finishedAt, payload.evidence.startedAt) > 0))
         return fail("SOURCE_INVALID", `Acceptance record ${id} started without its prerequisite ${reference.runId} passing`);
       runIds.add(reference.runId);
       const next = dependents.get(reference.recordId);
@@ -549,7 +550,8 @@ function qualifiedCompactReopenResults(design: ResultDesign, raw: RawRecords, cu
       if (runArtifacts.some(({ target: file }) => {
         const hash = boundArtifacts.get(file);
         const completedAt = hash === undefined ? undefined : lineage.get(canonical([file, hash]));
-        return hash !== artifacts.get(file) || completedAt === undefined || completedAt > observedAt;
+        return hash !== artifacts.get(file) || completedAt === undefined ||
+          Registry.compareEvidenceTime(completedAt, observedAt) > 0;
       })) continue;
       compact.add(record.id);
     }
@@ -625,7 +627,7 @@ async function qualifyMigrationReopenEvidence(design: ResultDesign, generation: 
   const lineage = new Map<string, string>();
   for (const proof of proofs) if (instances.has(proof.instance)) {
     const key = canonical([proof.target, proof.hash]), before = lineage.get(key);
-    if (before === undefined || proof.recordedAt < before) lineage.set(key, proof.recordedAt);
+    if (before === undefined || Registry.compareEvidenceTime(proof.recordedAt, before) < 0) lineage.set(key, proof.recordedAt);
   }
   if (lineage.size === 0) return success(baseline);
   const compactManifests = new Map(runSources?.map(({ runId, manifest }) => [runId, manifest]));
@@ -674,7 +676,10 @@ async function qualifyMigrationReopenEvidence(design: ResultDesign, generation: 
     const match = expected.get(payload.evidence.runId)?.find((entry) => entry.fingerprint === payload.evidence.sourceFingerprint && (same(record.manifest, entry.manifest) || entry.effective && sameRunManifest(record.manifest, entry.manifest)));
     if (match === undefined) return item;
     const observedAt = payload.evidence.startedAt ?? payload.evidence.finishedAt ?? record.recordedAt, artifacts = match.manifest.sources.filter((entry) => entry.kind === "artifact");
-    if (artifacts.length === 0 || artifacts.some((entry) => { const completedAt = lineage.get(canonical([entry.id, entry.sha256])); return completedAt === undefined || completedAt > observedAt; })) return item;
+    if (artifacts.length === 0 || artifacts.some((entry) => {
+      const completedAt = lineage.get(canonical([entry.id, entry.sha256]));
+      return completedAt === undefined || Registry.compareEvidenceTime(completedAt, observedAt) > 0;
+    })) return item;
     return { ...item, status: payload.evidence.status, reason: payload.evidence.reason, sourceFingerprint: fingerprints.get(payload.evidence.runId)! };
   }));
 }
@@ -696,7 +701,8 @@ function sameExecution(left: Evidence, right: Evidence): boolean {
 }
 
 function recordOrder(left: Registry.Record<Protocol.VersionId>, right: Registry.Record<Protocol.VersionId>): number {
-  return left.recordedAt.localeCompare(right.recordedAt) || left.id.localeCompare(right.id);
+  const byTime = Registry.compareEvidenceTime(left.recordedAt, right.recordedAt);
+  return byTime || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
 }
 
 function latestPhysical(raw: RawRecords, runId: string, roundId?: string): Registry.Record<Protocol.VersionId> | undefined {
@@ -853,7 +859,7 @@ async function readRawRecords(project: Protocol.ProjectContext, version: string,
   const raw: RawRecords = { ...read.data, evidence: [...read.data.evidence], payloads: new Map(read.data.payloads), inherited: [] };
   const ownRuns = new Set(raw.evidence.map(item => item.runId));
   const chosen = new Map<string, Registry.Record<Protocol.VersionId>>();
-  for (const record of [...raw.ledger.records].sort((a, b) => a.recordedAt.localeCompare(b.recordedAt) || a.id.localeCompare(b.id))) {
+  for (const record of [...raw.ledger.records].sort(recordOrder)) {
     const reference = raw.references.get(record.id);
     if (reference !== undefined && !ownRuns.has(reference.runId)) chosen.set(reference.runId, record);
   }

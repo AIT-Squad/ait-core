@@ -1516,6 +1516,7 @@ function validateEdgesAndReachability(
   snapshot: ValidationGraph,
   indexes: SpecIndexes,
   issues: Protocol.Issue[],
+  stage: Specs.ValidationInput["stage"],
 ): EdgeValidationFacts {
   const direct = snapshot.graphSchema === "ait-specgraph/2";
   const derivesTargetFiles = new Set<Protocol.SpecFile>();
@@ -1631,8 +1632,10 @@ function validateEdgesAndReachability(
 
   const prdRoots = [...indexes.rootsByFile.values()].filter((root) => root.layer === "prd");
   const prdDocuments = [...indexes.documentFiles].filter((file) => fileLayer(file) === "prd");
-  const hasSpecifications = direct ? indexes.documentFiles.size > 0 : snapshot.profile === "spec-evolution/1";
-  if ((snapshot.chunks.length > 0 || hasSpecifications) &&
+  const requiresPrd = direct
+    ? indexes.documentFiles.size > 0 || stage === "fsd" || stage === "tdd" || stage === "final"
+    : snapshot.profile === "spec-evolution/1";
+  if ((snapshot.chunks.length > 0 || requiresPrd) &&
     (prdRoots.length !== 1 || prdDocuments.length !== 1)) {
     issues.push(makeIssue({
       code: "PRD_NOT_UNIQUE",
@@ -2232,7 +2235,7 @@ function validateContinuation(
     validateDocumentProjection(source, indexes, sourceIssues);
     validateStoredContentRelations(source.profile, source.chunks, sourceIssues);
     validateNewProfileNames(indexes, sourceIssues, "block");
-    const edges = validateEdgesAndReachability(source, indexes, sourceIssues);
+    const edges = validateEdgesAndReachability(source, indexes, sourceIssues, "prd");
     const artifacts = validateArtifactBindings(source, indexes, sourceIssues);
     validateInterfaces(source, indexes, edges, sourceIssues, "block", (id) =>
       readChunk({ snapshot: source, chunk: id, projection: "public-interface" }));
@@ -3232,7 +3235,7 @@ function validateGraph(
 
   validateStoredContentRelations(snapshot.profile, contentChunks.values(), issues);
   validateNewProfileNames(indexes, issues, newRuleSeverity);
-  const edgeFacts = validateEdgesAndReachability(snapshot, indexes, issues);
+  const edgeFacts = validateEdgesAndReachability(snapshot, indexes, issues, validation.stage);
   const continuation = validateContinuation(snapshot, validation, indexes, issues);
   const requiredScope = buildRequiredScope(snapshot, validation, indexes, issues, continuation);
   validatePendingOrigins(continuation, validation, issues);

@@ -18,7 +18,7 @@ import { executeOperation } from "../src/api/operations.js";
 import type { AcceptanceConfigResult } from "../src/api/types.js";
 import * as Acceptance from "../src/evidence/acceptance.js";
 import {
-  configurationFromObservation, configureAcceptance, planFromIndexedObservation,
+  configurationFromObservation, configureAcceptance, evidenceCheck, latestEvidence, planFromIndexedObservation,
   readPlanningConfiguration, readPlanningGraph, readStoredPlan,
 } from "../src/evidence/acceptance-planning.js";
 import { readIndexedAcceptanceFacts } from "../src/evidence/acceptance-results.js";
@@ -698,6 +698,73 @@ async function withoutSpecBodyReads<T>(project: Protocol.ProjectContext, invoke:
 }
 
 describe("unit_acceptance_planning | unit_acceptance_engine", () => {
+
+  describe("execution evidence ordering", () => {
+    const wholeSecond = "2025-12-01T00:00:00Z";
+    const passingEvidence: Acceptance.Evidence = {
+      id: "result-passed", planId: "plan-fixture", runId: "run-fixture", target: IMPL_TEST,
+      status: "passed", sourceFingerprint: digest("fixture"), startedAt: wholeSecond,
+      finishedAt: wholeSecond, exitCode: 0, signal: null, logRef: null, reason: null,
+    };
+    const notRun: Acceptance.Evidence = {
+      ...passingEvidence, id: "result-a", status: "not-run", startedAt: null, finishedAt: null,
+      exitCode: null, reason: "Prerequisite did not pass",
+    };
+
+    it("accepts an execution from a whole second to a fractional second and rejects the reverse", () => {
+      const fractionalSecond = "2025-12-01T00:00:00.000000001Z";
+      const valid = { ...passingEvidence, finishedAt: fractionalSecond };
+      expect(data(evidenceCheck(valid), "valid mixed-precision execution")).toEqual(valid);
+      expect(failure(evidenceCheck({ ...passingEvidence, startedAt: fractionalSecond }), "SOURCE_INVALID").error)
+        .toBe("evidence end precedes its start");
+    });
+
+    it.each([
+      { label: "whole and fractional seconds", earlier: wholeSecond, later: "2025-12-01T00:00:00.000000001Z" },
+      { label: "different submillisecond times", earlier: "2025-12-01T00:00:00.000000001Z", later: "2025-12-01T00:00:00.000000002Z" },
+    ])("chooses the latest execution by UTC time in either input order for $label", ({ earlier, later }) => {
+      const older = { ...passingEvidence, id: "result-z", finishedAt: earlier };
+      const newer = { ...passingEvidence, id: "result-a", finishedAt: later };
+      for (const candidates of [[older, newer], [newer, older]]) {
+        expect(data(latestEvidence(candidates), "latest by UTC time").get(passingEvidence.runId)).toEqual(newer);
+      }
+    });
+
+    it("breaks equal UTC times by ID code order in either input order", () => {
+      const smallerId = { ...passingEvidence, id: "result-Z", finishedAt: "2025-12-01T00:00:00.1Z" };
+      const largerId = { ...passingEvidence, id: "result-a", finishedAt: "2025-12-01T00:00:00.100000000Z" };
+      for (const candidates of [[smallerId, largerId], [largerId, smallerId]]) {
+        expect(data(latestEvidence(candidates), "latest at equal UTC time").get(passingEvidence.runId)).toEqual(largerId);
+      }
+    });
+
+    it("retains input order when a result has no execution time or sequence", () => {
+      const runId = passingEvidence.runId;
+      expect(data(latestEvidence([passingEvidence, notRun]), "not-run result last").get(runId)).toEqual(notRun);
+      expect(data(latestEvidence([notRun, passingEvidence]), "passed result last").get(runId)).toEqual(passingEvidence);
+    });
+
+    it("retains numeric historical attempt order even when the higher attempt did not run", () => {
+      const earlierAttempt = { ...passingEvidence, id: "result-z", attempt: 2 };
+      const laterAttempt = { ...notRun, attempt: 10 };
+      for (const candidates of [[earlierAttempt, laterAttempt], [laterAttempt, earlierAttempt]]) {
+        expect(data(latestEvidence(candidates), "latest historical attempt").get(passingEvidence.runId)).toEqual(notRun);
+      }
+    });
+
+    it("retains the execution ID sequence when completion times are reversed", () => {
+      const earlierSequence = {
+        ...passingEvidence, id: "ar-1764547200000-000009-fixture", finishedAt: "2025-12-01T00:00:00.2Z",
+      };
+      const laterSequence: Acceptance.Evidence = {
+        ...passingEvidence, id: "ar-1764547200000-000010-fixture", finishedAt: "2025-12-01T00:00:00.1Z",
+        status: "stale", reason: "Sources changed",
+      };
+      for (const candidates of [[earlierSequence, laterSequence], [laterSequence, earlierSequence]]) {
+        expect(data(latestEvidence(candidates), "latest numbered execution").get(passingEvidence.runId)).toEqual(laterSequence);
+      }
+    });
+  });
 
   it("reads plan configuration and artifact sources directly from the ordinary project", async () => {
     const cwd = ordinaryProjectRoot();

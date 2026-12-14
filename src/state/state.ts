@@ -267,17 +267,19 @@ export function saveState(
   version?: string | null,
   panel?: StatePanel,
 ): string {
-  if (
-    panel !== undefined &&
-    version !== undefined &&
-    version !== null &&
-    version !== "" &&
-    panel.version !== version
-  ) {
-    throw new TypeError(`状态面板版本 ${panel.version} 与指定版本 ${version} 不一致`);
+  const hasExplicitVersion = version !== undefined && version !== null && version !== "";
+  if (hasExplicitVersion && !stateVersion(version)) {
+    throw new TypeError("指定版本必须为 vMAJOR.MINOR");
   }
   const snapshot = panel ?? loadVersionState(root, version);
-  const dir = ensureWithin(root.root, path.join(root.root, "versions", snapshot.version));
+  const versionName = snapshot.version;
+  if (!stateVersion(versionName)) {
+    throw new TypeError("状态面板版本必须为 vMAJOR.MINOR");
+  }
+  if (hasExplicitVersion && versionName !== version) {
+    throw new TypeError(`状态面板版本 ${versionName} 与指定版本 ${version} 不一致`);
+  }
+  const dir = ensureWithin(root.root, path.join(root.root, "versions", versionName));
   fs.mkdirSync(dir, { recursive: true });
   const target = ensureWithin(root.root, path.join(dir, "state.md"));
   atomicWriteText(target, renderMarkdown(snapshot));

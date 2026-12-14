@@ -1109,18 +1109,20 @@ async function confirmFsdWithReviewedDesign(fixture: E2Fixture, retainChild = fa
   e2Data(await confirmLayer({ project, layer: "fsd", review: e4BirthReview(context) }), "confirm the reviewed FSD");
 }
 
-async function confirmTddWithObservedProgress(fixture: E2Fixture, expectedPhase: "tdd-creating" | "fsd-confirm") {
+async function confirmTddWithObservedProgress(fixture: E2Fixture, expectedPhase: "tdd-creating" | "fsd-confirm",
+  expectation?: "reject" | readonly Protocol.SpecFile[]) {
   const { project, version } = fixture;
   const progress = vi.spyOn(VersionRecords, "prepareVersionProgress");
   const reuse = vi.spyOn(GenerationReceipts, "planArtifactReuses");
   const commit = vi.spyOn(Transactions, "applyFileSets");
   try {
     const result = await confirmLayer({ project, layer: "tdd" });
-    if (!result.ok) {
+    if (expectation === "reject") {
       expect(reuse).not.toHaveBeenCalled();
       expect(commit).not.toHaveBeenCalled();
       return result;
     }
+    if (!result.ok) return result;
     expect(progress).toHaveBeenCalledTimes(1);
     expect(reuse).toHaveBeenCalledTimes(1);
     expect(commit).toHaveBeenCalledTimes(1);
@@ -1131,6 +1133,12 @@ async function confirmTddWithObservedProgress(fixture: E2Fixture, expectedPhase:
     expect(reuseRequest.snapshot).toBe(request.before.semantic);
     const preparation: Awaited<ReturnType<typeof VersionRecords.prepareVersionProgress>> = await progress.mock.results[0]!.value;
     const proposal = e2Data(preparation, "read the original progress proposal");
+    expect(proposal.confirmedRetentions).toEqual(expectation);
+    if (expectation === undefined) {
+      expect(reuseRequest).not.toHaveProperty("confirmedRetentions");
+    } else {
+      expect(reuseRequest.confirmedRetentions).toBe(proposal.confirmedRetentions);
+    }
     expect(commit.mock.calls[0]![0].fileSets).toContain(proposal.writes);
     expect(result.data).toMatchObject({ phase: proposal.phase, confirmedChunks: proposal.committed, confirmedBatchIds: proposal.changes });
     const order = [progress, reuse, commit].map((spy) => spy.mock.invocationCallOrder[0]!);
@@ -1150,7 +1158,7 @@ async function rejectTddWithoutAcceptedSource(fixture: E2Fixture, source: Protoc
   fs.unlinkSync(sourcePath);
   try {
     const beforeFailure = treeSnapshot(fixture.root);
-    expect(e2Failure(await confirmTddWithObservedProgress(fixture, expectedPhase), "SOURCE_MISSING").details).toMatchObject({
+    expect(e2Failure(await confirmTddWithObservedProgress(fixture, expectedPhase, "reject"), "SOURCE_MISSING").details).toMatchObject({
       effect: "none", issues: expect.arrayContaining([expect.objectContaining({ code: "SOURCE_MISSING", file: source })]),
     });
     expect(treeSnapshot(fixture.root)).toEqual(beforeFailure);
@@ -1581,6 +1589,20 @@ describe("unit_layer_confirmation", () => {
     expect(e2Data(await prepareGeneration(generation), "prepare from the retained TDD")).toMatchObject({
       mode: "prepare", delivery: { record: { owner: E2_TDD_ROOT, ownerFile: E2_TDD_FILE, target: E2_ARTIFACT } },
     });
+
+    expect(e2Data(await reopenLayer({ project, layer: "tdd" }), "reopen TDD for unchanged design acceptance").phase)
+      .toBe("tdd-creating");
+    const discussion = await v048Analyze(fixture, "tdd.create", V048_TDD_SCOPE);
+    expect(await v048Apply(fixture, "tdd.create", V048_TDD_SCOPE, discussion, [])).toMatchObject({
+      mode: "written", file: E2_TDD_FILE,
+    });
+    const accepted = await working(fixture);
+    expect(accepted.acceptedFiles.find(({ file }) => file === E2_TDD_FILE)).toMatchObject({
+      batchId: null, retainedEpoch: accepted.epochs.tdd,
+    });
+    e2Data(await confirmTddWithObservedProgress(fixture, "tdd-creating"), "confirm the accepted unchanged TDD design");
+    expect(e2Data(await reopenLayer({ project, layer: "tdd" }), "reopen the confirmed TDD design").phase).toBe("tdd-creating");
+    e2Data(await confirmTddWithObservedProgress(fixture, "tdd-creating", [E2_TDD_FILE]), "reconfirm the carried TDD design");
   });
 
   it("prepares and uses one progress proposal before planning artifact reuse for reopened indexed TDD", async () => {

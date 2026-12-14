@@ -682,36 +682,49 @@ export class IndexManager {
   }
 
   /**
-   * 从 docs/ 全量重建基线索引并原子写 `.meta/chunks-index.yaml`。
-   *
-   * 摘要沿用顺序（硬约束）：先读**重建前**的 `.meta/chunks-index.yaml` 取 id→summary 映射，
-   * 再逐 chunk 用 `carriedSummary` 兜底——既有摘要不得因重建而丢失或改写；
-   * 本方法不调用任何首行/标题截断逻辑，`chunk.summary` 直接取自解析器。
-   * 索引不存内容哈希。
+   * 从 docs/ 全量计算基线索引，仅在首次建立或派生数据变化时原子写入。
+   * 显式摘要优先，缺失时沿用重建前同名 id 的摘要。
    */
   rebuildBaseline(): BaselineIndex {
-    const index = legacyIndexRebuildPreflight(() => {
-    const previous = this.previousSummaries();
-    const scanned = this.scanDocsChunks();
-    const chunks: BaselineChunkEntry[] = scanned.map(({ file, chunk }) => ({
-      id: chunk.id,
-      file: stripMdExt(file),
-      heading: chunk.heading,
-      level: chunk.level,
-      summary: carriedSummary(chunk.summary, previous.get(chunk.id)),
-      metadata: {},
-    }));
-    chunks.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    const { file, index, changed } = legacyIndexRebuildPreflight(() => {
+      const file = this.indexPath();
+      const previous = this.readBaseline(file);
+      const previousSummaries = new Map<string, string>();
+      for (const entry of previous?.chunks ?? []) {
+        if (entry.summary !== null) previousSummaries.set(entry.id, entry.summary);
+      }
 
-    const index: BaselineIndex = {
-      version: 1,
-      scope: "global",
-      updated: new Date().toISOString(),
-      chunks,
-    };
-    return index;
+      const scanned = this.scanDocsChunks();
+      const chunks: BaselineChunkEntry[] = scanned.map(({ file, chunk }) => ({
+        id: chunk.id,
+        file: stripMdExt(file),
+        heading: chunk.heading,
+        level: chunk.level,
+        summary: carriedSummary(chunk.summary, previousSummaries.get(chunk.id)),
+        metadata: {},
+      }));
+      chunks.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+
+      const version = 1;
+      const scope = "global";
+      if (
+        previous !== null &&
+        previous.version === version &&
+        previous.scope === scope &&
+        isDeepStrictEqual(previous.chunks, chunks)
+      ) {
+        return { file, index: previous, changed: false };
+      }
+
+      const index: BaselineIndex = {
+        version,
+        scope,
+        updated: new Date().toISOString(),
+        chunks,
+      };
+      return { file, index, changed: true };
     });
-    saveModel(this.indexPath(), index);
+    if (changed) saveModel(file, index);
     return index;
   }
 
@@ -739,15 +752,9 @@ export class IndexManager {
 
   /** 加载基线索引；文件不存在返回空索引（chunks: []），损坏抛 IndexError(INDEX_UNREADABLE)。 */
   loadBaseline(): BaselineIndex {
-    const p = this.indexPath();
-    try {
-      return loadModel(p, BaselineIndexSchema);
-    } catch (err) {
-      if (isEnoent(err)) {
-        return { version: 1, scope: "global", updated: null, chunks: [] };
-      }
-      throw unreadable(p, err);
-    }
+    return this.readBaseline(this.indexPath()) ?? {
+      version: 1, scope: "global", updated: null, chunks: [],
+    };
   }
 
   /** Load only this version's actions. Current-format inherited rows are effective index facts. */
@@ -843,20 +850,14 @@ export class IndexManager {
     return ensureWithin(this.root.root, path.join(this.root.meta, name));
   }
 
-  /**
-   * 读**重建前**的基线索引，取「非 null 摘要」的 id→summary 映射。
-   * 文件不存在返回空映射（合法，非错误）；文件损坏经 `loadBaseline` 抛
-   * IndexError(INDEX_UNREADABLE)，fail closed 不静默降级为空映射——
-   * 否则一次读损坏就会把全部历史摘要清空。
-   */
-  private previousSummaries(): Map<string, string> {
-    const previous = new Map<string, string>();
-    for (const entry of this.loadBaseline().chunks) {
-      if (entry.summary !== null) {
-        previous.set(entry.id, entry.summary);
-      }
+  /** 读取有效基线索引，文件缺失与损坏分别处理。 */
+  private readBaseline(file: string): BaselineIndex | null {
+    try {
+      return loadModel(file, BaselineIndexSchema);
+    } catch (err) {
+      if (isEnoent(err)) return null;
+      throw unreadable(file, err);
     }
-    return previous;
   }
 
   /**

@@ -349,4 +349,99 @@ describe("unit_mutation_engine", () => {
     const after = snapshotTree(fixture.sandbox);
     expect(after.filter((entry) => !blockRestoration || entry.path !== "project/created.bin")).toEqual(before);
   });
+
+  it.each(["removed", "remaining", "unverified"] as const)(
+    "reports the effect of a rename failure when cleanup is %s after outer restoration",
+    async (cleanup) => {
+      const rewritten = Buffer.from("first set applied");
+      const failingBytes = Buffer.from([0, 255, 42]);
+      const fixture = makeFileFixture([
+        [{ path: "rewritten.bin", before: Buffer.from("original\0"), action: "write", bytes: rewritten, mode: 0o640, afterMode: 0o600 }],
+        [
+          { path: "new-dir/created.bin", before: null, action: "write", bytes: Buffer.alloc(0) },
+          { path: "z-failing.bin", before: null, action: "write", bytes: failingBytes },
+        ],
+      ]);
+      writeFixtureFile(fixture.root, "unselected/keep.bin", Buffer.from("unrelated\0"));
+      const before = snapshotTree(fixture.sandbox);
+      const rename = fs.promises.rename;
+      const blockedPath = path.join(fixture.sandbox, "outside.bin", "blocked.bin");
+      let temporary: string | undefined;
+      let renameError: NodeJS.ErrnoException | undefined;
+      vi.spyOn(fs.promises, "rename").mockImplementation(async (source, destination) => {
+        if (path.resolve(String(destination)) !== fixture.target("z-failing.bin")) return rename(source, destination);
+        temporary = path.resolve(String(source));
+        expect(fs.readFileSync(fixture.target("rewritten.bin"))).toEqual(rewritten);
+        expect(fs.readFileSync(fixture.target("new-dir/created.bin"))).toEqual(Buffer.alloc(0));
+        try {
+          await rename(source, blockedPath);
+        } catch (error) {
+          renameError = error as NodeJS.ErrnoException;
+          throw error;
+        }
+        throw new Error("The OS accepted a file as a parent directory");
+      });
+
+      const cleanupError = Object.assign(new Error("Injected cleanup failure"), { code: "EACCES" });
+      if (cleanup === "removed") {
+        const rmdir = fs.promises.rmdir;
+        let firstRemoval = true;
+        vi.spyOn(fs.promises, "rmdir").mockImplementation(async (target, options) => {
+          if (firstRemoval && path.resolve(String(target)) === fixture.target("new-dir")) {
+            firstRemoval = false;
+            throw cleanupError;
+          }
+          return rmdir(target, options);
+        });
+      } else {
+        const unlink = fs.promises.unlink;
+        vi.spyOn(fs.promises, "unlink").mockImplementation(async (target) => {
+          if (path.resolve(String(target)) !== temporary) return unlink(target);
+          // A cleanup error can leave the runtime unable to tell whether the file was removed.
+          if (cleanup === "unverified") await unlink(target);
+          throw cleanupError;
+        });
+        if (cleanup === "unverified") {
+          const lstat = fs.promises.lstat;
+          vi.spyOn(fs.promises, "lstat").mockImplementation(async (target, options) => {
+            if (path.resolve(String(target)) === temporary) {
+              throw Object.assign(new Error("Injected temporary file inspection failure"), { code: "EACCES" });
+            }
+            return lstat(target, options);
+          });
+        }
+      }
+
+      const result = await applyFileSets({ fileSets: fixture.fileSets });
+
+      if (!temporary || !renameError?.code) throw new Error("Expected a native rename failure");
+      const relative = path.relative(fixture.root, temporary).split(path.sep).join("/");
+      expect(result).toMatchObject({
+        ok: false,
+        code: "WRITE_FAILED",
+        error: expect.stringContaining(renameError.message),
+        details: {
+          effect: cleanup === "removed" ? "rolled-back" : "partial",
+          issues: expect.arrayContaining([
+            expect.objectContaining({
+              code: "WRITE_FAILED", severity: "block", file: "z-failing.bin",
+              message: expect.stringContaining(renameError.message),
+            }),
+            expect.objectContaining({
+              code: cleanup === "removed" ? "DIRECTORY_REMOVE_FAILED" : "TEMP_REMOVE_FAILED",
+              severity: "block", file: cleanup === "removed" ? "new-dir" : relative,
+              message: expect.stringContaining(cleanupError.message),
+            }),
+          ]),
+        },
+      });
+      const after = snapshotTree(fixture.sandbox);
+      if (cleanup === "remaining") {
+        expect(fs.readFileSync(temporary)).toEqual(failingBytes);
+        expect(after.filter((entry) => entry.path !== `project/${relative}`)).toEqual(before);
+      } else {
+        expect(after).toEqual(before);
+      }
+    },
+  );
 });

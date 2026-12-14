@@ -2434,7 +2434,6 @@ describe("unit_generation_coordinator | unit_version_manager | module_versioning
         if (version === "v1.1") {
           // Completed retirements create no successor obligation. Artifact reuse in B
           // still verifies its source against A's indexed generation ledger.
-          const sourceIndex = aRecords.ledger.index.path;
           const sourceReceipt = path.relative(project.cwd, receiptFile).split(path.sep).join("/");
           for (const damage of ["missing", "corrupt"] as const) {
             try {
@@ -2442,7 +2441,7 @@ describe("unit_generation_coordinator | unit_version_manager | module_versioning
               else fs.writeFileSync(receiptFile, Buffer.concat([receiptBytes, Buffer.from("\ninvalid historical receipt\n")]));
               const damaged = treeDigest(root.root, [".git"]);
               const expected = { code: "SOURCE_INVALID", details: { effect: "none", issues: expect.arrayContaining([
-                expect.objectContaining({ code: "SOURCE_INVALID", file: damage === "missing" ? sourceIndex : sourceReceipt }),
+                expect.objectContaining({ code: "SOURCE_INVALID", file: sourceReceipt }),
               ]) } };
               expect(fs.existsSync(path.join(root.cwd, target))).toBe(false);
               expect(e4Data(await Generation.readInheritedRetirements({ project, snapshot: current.semantic }),

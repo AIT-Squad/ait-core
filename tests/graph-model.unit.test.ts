@@ -21,6 +21,8 @@ import { parseSpecDocument, readChunk } from "../src/doc-model/chunk-parser.js";
 import {
   VersionMetaSchema,
   encodeIndexedGraph,
+  encodeIndexedIndex,
+  encodeRetiringRecord,
   hashMutation,
   hashSnapshot,
   hashStorage,
@@ -920,7 +922,121 @@ async function e1ObserveIndexedRead<T>(project: Protocol.ProjectContext, run: ()
   }
 }
 
+function e1HistoricalIndexFixture(projection?: "indexed/1") {
+  const fixture = e1ProjectFixture();
+  const { project } = fixture;
+  const version = { kind: "version", id: "v0.20" } as const;
+  const layout = e1Layout(version);
+  const { writes } = e1Data(emptySpecState({ project }), "prepare a historical project profile");
+  const profile = writes.changes.find((change) => change.path === E1_PROFILE_PATH);
+  if (profile?.action !== "write") throw new Error("profile write missing");
+  fs.writeFileSync(e1ProjectFile(project, E1_PROFILE_PATH), profile.bytes);
+  const mergedAt = "2026-11-06T00:00:00Z";
+  const meta = VersionMetaSchema.parse({
+    version: version.id,
+    ...(projection === undefined ? {} : { projection }),
+    created_at: mergedAt,
+    merged_at: mergedAt,
+    phase: "merged",
+  });
+  fs.writeFileSync(path.join(project.metaRoot, "versions", `${version.id}.yaml`), dumpModel(meta), "utf8");
+  return { ...fixture, version, layout };
+}
+
 describe("indexed graph export", () => {
+  it("reports the missing historical graph when an earlier indexed/1 version lists a node", async () => {
+    const { base, project, version, layout } = e1HistoricalIndexFixture("indexed/1");
+    const node: Specs.NodeFact = {
+      id: "[PRD]-historical",
+      file: "prd/[PRD]-historical.md",
+      layer: "prd",
+      containingChunk: null,
+      role: "root",
+    };
+    const { document, chunks } = e1Document(node.file, version,
+      `<!-- @id:${node.id} -->
+# Historical product
+
+Archived description.
+`, [node]);
+    const { title, summary, startLine } = chunks[0]!;
+    const indexBytes = e1Data(encodeIndexedIndex({
+      documents: [{ file: document.file, sha256: document.sha256 }],
+      chunks: [{ id: node.id, file: node.file, title, summary, startLine, range: document.chunks[0]! }],
+    }), "encode the historical index");
+    fs.writeFileSync(e1ProjectFile(project, layout.indexPath), indexBytes);
+
+    const graphPath = e1ProjectFile(project, layout.graphPath);
+    const before = e1TreeDigests(base);
+    const read = () => readStoredGraph({ project, version: version.id });
+    const observed = await e1ObserveIndexedRead(project, async () => ({
+      exported: await read(),
+      scoped: await readMutationSnapshot({ project, version, scope: { ids: [], files: [] } }),
+    }));
+    const missingGraph = {
+      ok: false,
+      code: "SOURCE_MISSING",
+      details: { issues: expect.arrayContaining([expect.objectContaining({ file: layout.graphPath })]) },
+    };
+    expect(observed.value.exported).toMatchObject(missingGraph);
+    expect(observed.value.scoped).toMatchObject(missingGraph);
+    expect(observed.markdown).toEqual([]);
+    expect(e1TreeDigests(base)).toEqual(before);
+    expect(fs.existsSync(graphPath)).toBe(false);
+
+    // The full reader also verifies the archived Markdown before reporting the missing graph.
+    const documentPath = e1ProjectFile(project, `${layout.documentsRoot}/${node.file}`);
+    fs.mkdirSync(path.dirname(documentPath), { recursive: true });
+    fs.writeFileSync(documentPath, document.content, "utf8");
+    const beforeFullRead = e1TreeDigests(base);
+    expect(await readSpecSnapshot({ project, version })).toMatchObject(missingGraph);
+    expect(e1TreeDigests(base)).toEqual(beforeFullRead);
+
+    const graphBytes = e1Data(encodeIndexedGraph({
+      nodes: [node], edges: [], artifacts: [], testCoverage: [], interfaceExports: [], dependencyUses: [],
+    }), "encode the original /1 graph");
+    fs.writeFileSync(graphPath, graphBytes);
+    const retiringBytes = e1Data(encodeRetiringRecord({ schema: "ait-spec-retiring/1", slices: [] }),
+      "encode the empty historical retirement record");
+    const retiringPath = e1ProjectFile(project, layout.retiringPath);
+    fs.mkdirSync(path.dirname(retiringPath), { recursive: true });
+    fs.writeFileSync(retiringPath, retiringBytes);
+    const beforeStoredRead = e1TreeDigests(base);
+    expect(e1Data(await read(), "export the saved historical graph").graph).toStrictEqual({
+      version: 1,
+      updated: null,
+      specs: [{
+        uri: `spec:prd:${version.id}:${node.id}`,
+        title,
+        type: "prd",
+        version: version.id,
+        chunk_id: node.id,
+        file: node.file,
+        metadata: { source: "spec-evolution/1", containingChunk: null, role: "root" },
+      }],
+      edges: [],
+    });
+    expect(e1TreeDigests(base)).toEqual(beforeStoredRead);
+  });
+
+  it.each([
+    { description: "an earlier indexed/1 version with an empty index", projection: "indexed/1" },
+    { description: "an original version with omitted projection", projection: undefined },
+  ] as const)("exports an empty graph for $description", async ({ projection }) => {
+    const { base, project, version, layout } = e1HistoricalIndexFixture(projection);
+    if (projection === "indexed/1") {
+      fs.mkdirSync(e1ProjectFile(project, layout.documentsRoot), { recursive: true });
+    }
+    const indexBytes = e1Data(encodeIndexedIndex({ documents: [], chunks: [] }), "encode the empty historical index");
+    fs.writeFileSync(e1ProjectFile(project, layout.indexPath), indexBytes);
+    const before = e1TreeDigests(base);
+    const { value, markdown } = await e1ObserveIndexedRead(project, () => readStoredGraph({ project, version: version.id }));
+    expect(value).toStrictEqual({ ok: true, data: { graph: { version: 1, updated: null, specs: [], edges: [] } } });
+    expect(markdown).toEqual([]);
+    expect(fs.existsSync(e1ProjectFile(project, layout.graphPath))).toBe(false);
+    expect(e1TreeDigests(base)).toEqual(before);
+  });
+
   it("exports each version's actual /2 edges and direct TEST owners while retaining the original /1 graph", { timeout: 60_000 }, async () => {
     await withE1InheritedIndex(async ({ project, parent, version, historical }) => {
       const layout = e1Layout(version);

@@ -238,6 +238,17 @@ function failure(
   };
 }
 
+function withIssueFile(error: Protocol.Failure, file: Protocol.ProjectPath): Protocol.Failure {
+  if (error.details === undefined) return error;
+  return {
+    ...error,
+    details: {
+      ...error.details,
+      issues: error.details.issues.map(issue => issue.file === undefined ? { ...issue, file } : issue),
+    },
+  };
+}
+
 function snapshotObject(value: unknown): DataObject | null {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     return null;
@@ -266,6 +277,15 @@ function isOneOf<T extends string>(
 
 function compareText(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
+}
+
+/** Compare previously validated UTC timestamps at their full fractional precision. */
+export function compareEvidenceTime(left: string, right: string): number {
+  const seconds = compareText(left.slice(0, 19), right.slice(0, 19));
+  return seconds || compareText(
+    left.slice(20, -1).padEnd(9, "0"),
+    right.slice(20, -1).padEnd(9, "0"),
+  );
 }
 
 function canonicalJson(value: Foundation.JsonValue): string {
@@ -1805,13 +1825,20 @@ async function readLedgerEntries<V extends EvidenceVersion>(capture: IndexCaptur
     invalidations: Invalidation<V>[];
   }> {
   const { scope, projectReal } = capture;
+  const checkRoundBindings = capture.loaded?.index.acceptanceRounds === true;
   if (checkDirectories) {
     for (const [directory, count] of [["records", records.length], ["invalidations", invalidations.length]] as const) {
       if (count === 0) continue;
       const relative = `${ledgerBase(scope.version, scope.kind)}/${directory}`;
       const state = await optionalLedgerDirectory(path.join(scope.project.cwd, ...relative.split("/")), relative, projectReal);
       if (!state.ok) return state;
-      if (state.data === "absent") return failure("SOURCE_INVALID", `Indexed evidence directory is missing: ${relative}`, { file: relative });
+      if (state.data === "absent") {
+        if (directory === "records") {
+          const recordPath = recordFilePath(scope.version, scope.kind, records[0]!.id);
+          return failure("SOURCE_INVALID", `Indexed record is missing: ${recordPath}`, { file: recordPath });
+        }
+        return failure("SOURCE_INVALID", `Indexed evidence directory is missing: ${relative}`, { file: relative });
+      }
     }
   }
   const capturedRecords: Record<V>[] = [];
@@ -1819,17 +1846,20 @@ async function readLedgerEntries<V extends EvidenceVersion>(capture: IndexCaptur
     const relative = recordFilePath(scope.version, scope.kind, reference.id);
     const file = await readRegularFile(scope.project, projectReal, relative);
     if (!file.ok) return file;
-    if (file.data === null || file.data.sha256 !== reference.sha256) {
-      return failure(file.data === null && !checkDirectories ? "STALE_INPUT" : "SOURCE_INVALID", `Indexed record is missing or has an invalid hash: ${relative}`, { file: relative });
+    if (file.data === null) {
+      return failure(checkDirectories ? "SOURCE_INVALID" : "STALE_INPUT", `Indexed record is missing: ${relative}`, { file: relative });
+    }
+    if (file.data.sha256 !== reference.sha256) {
+      return failure("SOURCE_INVALID", `Indexed record has an invalid hash: ${relative}`, { file: relative });
     }
     const record = decodeRecordEnvelope(file.data.bytes, relative);
-    if (!record.ok) return record;
+    if (!record.ok) return withIssueFile(record, relative);
     if (record.data.id !== reference.id || !sameEvidenceVersion(record.data.version, scope.version) || record.data.kind !== scope.kind) {
       return failure("SOURCE_INVALID", `Indexed record identity is invalid: ${relative}`, { file: relative });
     }
-    if (checkDirectories) {
+    if (checkRoundBindings) {
       const round = acceptanceRoundReference(record.data);
-      if (!round.ok) return round;
+      if (!round.ok) return withIssueFile(round, relative);
       if (!sameRoundReference(round.data, reference.round)) {
         return failure("SOURCE_INVALID", `Indexed record round binding is invalid: ${relative}`, { file: relative });
       }
@@ -1891,10 +1921,15 @@ async function readCompleteLedger<V extends EvidenceVersion>(capture: IndexCaptu
       { file: ledgerBase(captured.version, captured.kind) },
     );
   }
-  if (
-    layout.data.recordNames.length !== expectedRecordNames.size ||
-    layout.data.invalidationNames.length !== expectedInvalidationNames.size
-  ) {
+  if (layout.data.recordNames.length !== expectedRecordNames.size) {
+    const present = new Set(layout.data.recordNames);
+    for (const name of expectedRecordNames) {
+      if (present.has(name)) continue;
+      const relative = `${ledgerBase(captured.version, captured.kind)}/records/${name}`;
+      return failure("SOURCE_INVALID", `Indexed record is missing: ${relative}`, { file: relative });
+    }
+  }
+  if (layout.data.invalidationNames.length !== expectedInvalidationNames.size) {
     return failure("SOURCE_INVALID", "Evidence index references missing history files", {
       file: indexPath,
     });
@@ -1947,7 +1982,7 @@ function selectedRoundEntries(index: LedgerIndex, purpose: AcceptanceRoundPurpos
   for (const { id, round } of index.records) {
     if (round === undefined || purpose !== undefined && purpose !== round.purpose) continue;
     const prior = latest.get(round.purpose);
-    if (prior === undefined || (round.recordedAt.localeCompare(prior.round.recordedAt) || id.localeCompare(prior.id)) > 0) {
+    if (prior === undefined || (compareEvidenceTime(round.recordedAt, prior.round.recordedAt) || compareText(id, prior.id)) > 0) {
       latest.set(round.purpose, { id, round });
     }
   }

@@ -172,7 +172,11 @@ export async function confirmLayer(
       version, instanceId: working.state.instanceId, layer,
       epoch: working.state.epochs[layer], revision: current.revision,
     });
-    const reuse = await planArtifactReuses({ snapshot: current.semantic, mutationId, recordedAt });
+    const confirmedRetentions = preparedProgress?.data.confirmedRetentions;
+    const reuse = await planArtifactReuses({
+      snapshot: current.semantic, mutationId, recordedAt,
+      ...(confirmedRetentions === undefined ? {} : { confirmedRetentions }),
+    });
     if (!reuse.ok) return reuse;
     const state = operations.planReuseConfirmationState({
       current, prepared: reuse.data, mutationId, reportFingerprint: governance.data.fingerprint,

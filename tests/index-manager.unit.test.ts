@@ -1254,6 +1254,8 @@ describe("legacy IndexManager compatibility", () => {
     const { im, docsRoot, metaRoot } = setup(mkTmp());
     writeDocs(docsRoot);
     fs.writeFileSync(path.join(docsRoot, "loose.md"), "<!-- @id:[PRD]-loose -->\n## Loose\n正文。\n");
+    const indexPath = path.join(metaRoot, "chunks-index.yaml");
+    expect(fs.existsSync(indexPath)).toBe(false);
     const original = im.rebuildBaseline();
     expect(original).toEqual({
       version: 1,
@@ -1266,10 +1268,48 @@ describe("legacy IndexManager compatibility", () => {
         { id: "[TDD]-delta", file: "tdd/delta", heading: "Delta 设计", level: 2, summary: null, metadata: {} },
       ],
     });
-    expect(parseYaml(fs.readFileSync(path.join(metaRoot, "chunks-index.yaml"), "utf8"))).toEqual(original);
+    expect(parseYaml(fs.readFileSync(indexPath, "utf8"))).toEqual(original);
     expect(im.queryBaseline("[TDD]-delta")).toEqual(original.chunks[3]);
     expect(im.queryBaseline("[PRD]-ghost")).toBeNull();
-    expect(im.rebuildBaseline()).toEqual({ ...original, updated: expect.any(String) });
+
+    const storedAt = new Date("2000-01-01T00:00:00.000Z");
+    const previous = {
+      ...original,
+      updated: storedAt.toISOString(),
+      chunks: original.chunks.map((chunk) => chunk.id === "[PRD]-alpha"
+        ? { ...chunk, summary: "保留的旧摘要" } : chunk),
+    };
+    fs.writeFileSync(indexPath, "# Existing legacy index\n" + dumpModel(previous), "utf8");
+    fs.utimesSync(indexPath, storedAt, storedAt);
+    const indexBytes = fs.readFileSync(indexPath);
+    const mtime = fs.statSync(indexPath).mtimeMs;
+
+    const read = vi.spyOn(e1MutableFs, "readFileSync");
+    try {
+      expect(im.rebuildBaseline()).toEqual(previous);
+      expect(read.mock.calls.filter(([file]) => file === indexPath)).toHaveLength(1);
+    } finally {
+      read.mockRestore();
+    }
+    expect(im.rebuildBaseline()).toEqual(previous);
+    expect(fs.readFileSync(indexPath)).toEqual(indexBytes);
+    expect(fs.statSync(indexPath).mtimeMs).toBe(mtime);
+  });
+
+  it("writes the first baseline when the managed directories are empty", () => {
+    const { im, metaRoot } = setup(mkTmp());
+    const indexPath = path.join(metaRoot, "chunks-index.yaml");
+    expect(fs.existsSync(indexPath)).toBe(false);
+
+    const created = im.rebuildBaseline();
+
+    expect(created).toEqual({
+      version: 1,
+      scope: "global",
+      updated: expect.any(String),
+      chunks: [],
+    });
+    expect(parseYaml(fs.readFileSync(indexPath, "utf8"))).toEqual(created);
   });
 
   it("carries legacy summaries forward and uses an explicit summary from the document", () => {
@@ -1278,16 +1318,49 @@ describe("legacy IndexManager compatibility", () => {
     im.rebuildBaseline();
     patchBaselineSummary(metaRoot, "[PRD]-alpha", "人工摘要");
     patchBaselineSummary(metaRoot, "[PRD]-beta", "旧摘要");
+    const indexPath = path.join(metaRoot, "chunks-index.yaml");
+    const previous = { ...im.loadBaseline(), updated: "2000-01-01T00:00:00.000Z" };
+    fs.writeFileSync(indexPath, dumpModel(previous), "utf8");
+    const previousBytes = fs.readFileSync(indexPath);
     fs.writeFileSync(path.join(docsRoot, "prd", "alpha.md"), alphaWithBetaBlock(`<!-- @id:[PRD]-beta -->
 <!-- @summary: 新摘要 -->
-## Beta 需求
+## Beta 需求更新
 beta 正文。`), "utf8");
 
     const rebuilt = im.rebuildBaseline();
     expect(rebuilt.chunks.map(({ id, summary }) => [id, summary])).toEqual([
       ["[FSD]-gamma", null], ["[PRD]-alpha", "人工摘要"], ["[PRD]-beta", "新摘要"], ["[TDD]-delta", null],
     ]);
+    expect(rebuilt.updated).toEqual(expect.any(String));
+    expect(rebuilt.updated).not.toBe(previous.updated);
+    expect(rebuilt.chunks.find(({ id }) => id === "[PRD]-beta")?.heading).toBe("Beta 需求更新");
+    const rebuiltBytes = fs.readFileSync(indexPath);
+    expect(rebuiltBytes).not.toEqual(previousBytes);
+    expect(parseYaml(rebuiltBytes.toString("utf8"))).toEqual(rebuilt);
     expect(im.loadBaseline()).toEqual(rebuilt);
+  });
+
+  it("rejects a malformed document before replacing the baseline index", () => {
+    const { im, docsRoot, metaRoot } = setup(mkTmp());
+    writeDocs(docsRoot);
+    im.rebuildBaseline();
+    const indexPath = path.join(metaRoot, "chunks-index.yaml");
+    const storedAt = new Date("2000-01-01T00:00:00.000Z");
+    fs.utimesSync(indexPath, storedAt, storedAt);
+    const mtime = fs.statSync(indexPath).mtimeMs;
+    const root = path.dirname(metaRoot);
+
+    fs.writeFileSync(path.join(docsRoot, "prd", "alpha.md"), ALPHA_MD.replace("Alpha 需求", "Alpha 需求更新"), "utf8");
+    fs.appendFileSync(path.join(docsRoot, "tdd", "delta.md"), "\n" + DELTA_MD, "utf8");
+    const before = e1TreeDigests(root);
+
+    expect(() => im.rebuildBaseline()).toThrow(expect.objectContaining({
+      code: "CHUNK_PARSE_ERROR",
+      file: "tdd/delta.md",
+      message: expect.stringContaining("重复 chunk id: [TDD]-delta"),
+    }));
+    expect(e1TreeDigests(root)).toEqual(before);
+    expect(fs.statSync(indexPath).mtimeMs).toBe(mtime);
   });
 
   it("recalculates every statistic on each developing version save and retains every action row", () => {

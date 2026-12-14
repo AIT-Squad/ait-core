@@ -101,6 +101,14 @@ function rehashSnapshot(snapshot: Specs.Snapshot): Specs.Snapshot {
   };
 }
 
+function emptySnapshot(base: Specs.Snapshot): Specs.Snapshot {
+  return rehashSnapshot({
+    ...base,
+    chunks: [], edges: [], documents: [], artifacts: [], testCoverage: [],
+    interfaceExports: [], dependencyUses: [], retiring: [],
+  });
+}
+
 function validationFor(
   snapshot: Specs.Snapshot,
   stage: Specs.ValidationInput["stage"] = "final",
@@ -186,13 +194,8 @@ describe("unit_model_validator | 完整图与严格结构门禁", () => {
     expect(report.fingerprint).toMatch(/^[0-9a-f]{64}$/);
   });
 
-  it("初始化空 prestate 可作为存储输入，但 fsd/tdd/final candidate 不得冒充有效规格", () => {
-    const complete = makeCompleteSnapshot();
-    const empty = rehashSnapshot({
-      ...cloneFixture(complete),
-      chunks: [], edges: [], documents: [], artifacts: [], testCoverage: [],
-      interfaceExports: [], dependencyUses: [], retiring: [], revision: ZERO_SHA256,
-    });
+  it("旧图的严格 profile 在 fsd、tdd 和 final 继续要求唯一 PRD", () => {
+    const empty = emptySnapshot(makeCompleteSnapshot());
     for (const stage of ["fsd", "tdd", "final"] as const) {
       const report = expectOk(validateSpec({
         snapshot: empty,
@@ -201,6 +204,16 @@ describe("unit_model_validator | 完整图与严格结构门禁", () => {
       expect(report.passed, stage).toBe(false);
       expect(report.issues.map((issue) => issue.code), stage).toContain("PRD_NOT_UNIQUE");
     }
+  });
+
+  it("历史 profile 保留空图的分阶段判定，终审仍要求已建规格", () => {
+    const empty = emptySnapshot({ ...makeCompleteSnapshot(), profile: "legacy-v019" });
+    for (const stage of ["prd", "fsd", "tdd"] as const) {
+      expect(validateCompleteAndIndexed(empty, validationFor(empty, stage, true, [])), stage)
+        .toMatchObject({ passed: true, issues: [] });
+    }
+    expect(validateCompleteAndIndexed(empty, validationFor(empty, "final", true, [])))
+      .toMatchObject({ passed: false, issues: [{ code: "SPEC_INVALID", severity: "block" }] });
   });
 
   it.each([
@@ -510,10 +523,68 @@ function makeDirectGraphSnapshot(legacy = makeCompleteSnapshot()): Specs.Snapsho
 }
 
 describe("/2 structural validation and direct TEST ownership", () => {
+  it("允许读取初始化空图，在 fsd、tdd 和 final 按候选阻断缺少 PRD", () => {
+    const empty = emptySnapshot({ ...makeCompleteSnapshot(), graphSchema: "ait-specgraph/2" });
+    expect(validateCompleteAndIndexed(empty, validationFor(empty, "prd", true, [])))
+      .toMatchObject({ passed: true, issues: [] });
+
+    for (const stage of ["fsd", "tdd", "final"] as const) {
+      const report = validateCompleteAndIndexed(empty, validationFor(empty, stage, true, []));
+      expect(report.passed, stage).toBe(false);
+      expect(report.issues, stage).toMatchObject(stage === "final" ? [
+        { code: "PRD_NOT_UNIQUE", severity: "block" },
+        { code: "SPEC_INVALID", severity: "block" },
+      ] : [{ code: "PRD_NOT_UNIQUE", severity: "block" }]);
+    }
+  });
+
+  it("从合法空前态提出首份 PRD，之后只把未建 FSD 报作待办", () => {
+    const complete = makeCompleteSnapshot();
+    const empty = emptySnapshot({ ...complete, graphSchema: "ait-specgraph/2" });
+    const { id, file, layer, role, containingChunk, content } = complete.chunks.find(
+      (chunk) => chunk.layer === "prd" && chunk.role === "root",
+    )!;
+    const validation = validationFor(empty, "prd", true, [id]);
+    const before = makeGraphOnlyIndexedView(empty, validation.policy, [file]);
+    const original = cloneFixture(before);
+    const proposal = expectOk(proposeSpecChange({
+      before,
+      validation,
+      changes: {
+        decisions: [{ action: "add", id, placement: { file, after: null }, content, reason: "建立首份 PRD" }],
+        graph: {
+          nodes: { set: [{ id, file, layer, role, containingChunk }], remove: [] },
+          add: [], remove: [],
+          artifactBindings: { set: [], removeOwners: [] },
+          testCoverage: { set: [], removeTests: [] },
+          interfaceExports: { set: [], remove: [] },
+          dependencyUses: { set: [], remove: [] },
+        },
+      },
+    }), "first PRD proposal");
+    const pending = { code: "SPEC_PENDING", severity: "warning", chunk: id, file };
+    expect(proposal.report).toMatchObject({ passed: true, issues: [pending] });
+    expect(proposal.batch).not.toBeNull();
+    expect(proposal.touched).toEqual([id]);
+    expect(proposal.after.graph.nodes).toEqual([{ id, file, layer, role, containingChunk }]);
+    expect(proposal.after.index.documents).toEqual([{ file, sha256: rawSha256(content) }]);
+    expect(proposal.writes.changes).toContainEqual({
+      path: before.physical.find((entry) => entry.path.endsWith(`/${file}`))!.path,
+      action: "write", before: { state: "absent" }, bytes: new Uint8Array(Buffer.from(content, "utf8")),
+    });
+    expect(before).toEqual(original);
+
+    const prdOnly = rehashSnapshot({
+      ...empty, documents: proposal.after.documents, chunks: complete.chunks.filter((chunk) => chunk.id === id),
+    });
+    expect(validateCompleteAndIndexed(prdOnly, validationFor(prdOnly, "fsd", true, [])))
+      .toMatchObject({ passed: true, issues: [pending] });
+  });
+
   it("validates direct TEST owners independently of the implementation in the same TDD file", () => {
     const snapshot = makeDirectGraphSnapshot();
     const original = cloneFixture(snapshot);
-    const result = expectOk(validateSpec({ snapshot, validation: validationFor(snapshot, "final", false) }), "direct graph report");
+    const result = validateCompleteAndIndexed(snapshot, validationFor(snapshot));
     expect(result).toMatchObject({ passed: true, issues: [] });
     expect(snapshot.chunks.filter(({ file }) => file === MODEL_TDD).map(({ id }) => id)).toEqual([
       MODEL_ROOT, "[TDD]-model:legacy_helper", MODEL_TEST,
@@ -660,6 +731,7 @@ function makeSiblingModesSnapshot(storageDetailed = true): Specs.Snapshot {
 function makeGraphOnlyIndexedView(
   snapshot: Specs.Snapshot,
   policy = validationFor(snapshot).policy,
+  absentFiles: readonly Protocol.SpecFile[] = [],
 ): IndexedView {
   const { project, version, profile } = snapshot;
   if (version.kind !== "version") throw new Error("Expected an active version in the validator fixture");
@@ -667,7 +739,7 @@ function makeGraphOnlyIndexedView(
   const metadata = "project-docs/.meta";
   const input: IndexedViewInput = {
     project, version, index, graph, projection: "indexed/1",
-    documents: [], origins: [], scope: { ids: [], files: [] },
+    documents: [], origins: [], scope: { ids: [], files: [...absentFiles] },
     physical: [
       { path: metadata + "/chunks-index-" + version.id + ".yaml",
         before: { state: "loaded", sha256: rawSha256(expectOk(encodeIndexedIndex(index), "encode fixture index")) } },
@@ -676,6 +748,9 @@ function makeGraphOnlyIndexedView(
       { path: metadata + "/spec-history/" + version.id + ".json", before: { state: "absent" } },
       { path: metadata + "/spec-retiring/" + version.id + ".json", before: { state: "absent" } },
       { path: metadata + "/profile.json", before: { state: "absent" } },
+      ...absentFiles.map((file) => ({
+        path: `project-docs/versions/${version.id}/${file}`, before: { state: "absent" as const },
+      })),
     ],
     history: null,
     profileState: { persisted: profile, view: profile, sourceFingerprint: ZERO_SHA256, transition: null },
@@ -756,9 +831,8 @@ describe("unit_model_validator | /2 普通职责向下去向", () => {
     { stage: "tdd", passed: false, severity: "block" },
   ] as const)("$stage 按阶段报告尚未细化的同级职责", ({ stage, passed, severity }) => {
     const snapshot = makeSiblingModesSnapshot(false);
-    const view = makeGraphOnlyIndexedView(snapshot);
     const validation = validationFor(snapshot, stage, true);
-    const report = expectOk(validateSpec({ view, validation }), "indexed pending responsibility");
+    const report = validateCompleteAndIndexed(snapshot, validation);
     expect(report).toMatchObject({ passed, issues: [
       { code: "SPEC_PENDING", severity, file: ROOT_FSD_FILE, chunk: STORAGE_RESPONSIBILITY },
     ] });

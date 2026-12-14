@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { fileURLToPath } from "node:url";
 import * as OwnerState from "../src/state/state.js";
+import { resolveProjectRoot } from "../src/foundation/root.js";
 import { initializeProject } from "../src/init/init-manager.js";
 import { bindSources } from "../src/evidence/registry.js";
 import type { ArtifactReuseRecord, ArtifactReuseSource, GenerationEvidencePayload } from "../src/orchestration/generation-receipts.js";
@@ -275,6 +276,40 @@ describe("unit_state_api", () => {
         .toMatchObject({ ok: false, code: "NO_ACTIVE_VERSION", details: { effect: "none" } });
       expect(snapshot(root)).toEqual(before); expect(snapshot(home)).toEqual(homeBefore);
     }, false);
+  });
+
+  it("saves the legacy state for a valid version and rejects invalid version identities without writes", { timeout: 120_000 }, async () => {
+    await nativeStateFixture(async ({ root, home }) => {
+      const legacyRoot = resolveProjectRoot(root);
+      const before = snapshot(root), homeBefore = snapshot(home);
+      const panel = OwnerState.loadVersionState(legacyRoot, NEW_VERSION);
+      expect(panel.version).toBe(NEW_VERSION);
+      expect(snapshot(root)).toEqual(before);
+
+      const target = path.join(root, STATE_OUTPUT);
+      const expected = new Map(before);
+      expected.set("project-docs/versions/", null);
+      expected.set(`project-docs/versions/${NEW_VERSION}/`, null);
+      expected.set(STATE_OUTPUT, Buffer.from(OwnerState.renderMarkdown(panel), "utf8"));
+      expect(OwnerState.saveState(legacyRoot, NEW_VERSION)).toBe(target);
+      expect(snapshot(root)).toEqual(expected);
+
+      fs.unlinkSync(target);
+      expect(OwnerState.saveState(legacyRoot, undefined, panel)).toBe(target);
+      expect(snapshot(root)).toEqual(expected);
+
+      fs.writeFileSync(target, "# Previous state output\n");
+      const beforeRejection = snapshot(root);
+      for (const invalidVersion of [`${NEW_VERSION}/nested`, `${NEW_VERSION}/../${NEW_VERSION}`, `${NEW_VERSION}.1`, "baseline"]) {
+        expect(() => OwnerState.saveState(legacyRoot, invalidVersion)).toThrow(TypeError);
+        expect(snapshot(root)).toEqual(beforeRejection);
+        expect(() => OwnerState.saveState(legacyRoot, undefined, { ...panel, version: invalidVersion })).toThrow(TypeError);
+        expect(snapshot(root)).toEqual(beforeRejection);
+      }
+      expect(() => OwnerState.saveState(legacyRoot, "v9.0", panel)).toThrow(TypeError);
+      expect(snapshot(root)).toEqual(beforeRejection);
+      expect(snapshot(home)).toEqual(homeBefore);
+    });
   });
 
   it("rejects output outside the selected fixed state.md without changing source bytes", { timeout: 120_000 }, async () => {

@@ -2128,6 +2128,7 @@ interface ArtifactReuseCandidate {
   originalEvidenceId?: string;
   originalTestProof?: Evidence.Manifest;
   originalRefresh?: { version: Protocol.VersionRef; read: TestDiscoveryRefreshReader };
+  confirmedRetention?: { prior: Evidence.SourceEntry; current: Evidence.SourceEntry };
   state: Pick<MigrationArtifactState, "status" | "evidenceId">;
   values: Omit<ArtifactReuseRecord, "id" | "createdAt" | "active">;
 }
@@ -4337,6 +4338,7 @@ interface OrdinaryReuseReads {
   changedContractSources?: Map<Protocol.ProjectPath, { source: Protocol.Source; items: GenerationSourceContext["items"]; context: GenerationSourceContext }>;
   checkoutReads?: OrdinaryCheckoutReads;
   manifestReads?: GenerationManifestReads;
+  confirmedRetentions?: ReadonlySet<Protocol.SpecFile>;
 }
 
 /** Project only the proved module scheduling change onto the opening design for reuse comparison. */
@@ -5265,8 +5267,16 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
     const confirmationBound = manifest.data.sources.some(source => source.id === GENERATION_CONFIRMATIONS)
       ? manifest : bindGenerationConfirmations(manifest.data, snapshot.version, signedConfirmations.data.sources);
     if (!confirmationBound.ok) return confirmationBound;
-    const analyzed = acceptedAnalysis !== undefined && analysisRequired ? Evidence.bindSources({ policyVersion: manifest.data.policyVersion,
-      sources: [...confirmationBound.data.sources, acceptedAnalysisSource(snapshot.version, acceptedAnalysis)] }) : confirmationBound;
+    const acceptedSource = acceptedAnalysis !== undefined && analysisRequired
+      ? acceptedAnalysisSource(snapshot.version, acceptedAnalysis) : undefined;
+    // Sign the retained design at the epoch this confirmation will commit, after verifying its original source.
+    const confirmedRetention = acceptedSource !== undefined && acceptedAnalysis?.layer === "tdd" &&
+        acceptedAnalysis.batchId === null && acceptedAnalysis.retainedEpoch !== round.tddEpoch && activeReceipt === undefined &&
+        ordinary.confirmedRetentions?.has(acceptedAnalysis.file) === true
+      ? { prior: acceptedSource, current: acceptedAnalysisSource(snapshot.version, { ...acceptedAnalysis, retainedEpoch: round.tddEpoch }) }
+      : undefined;
+    const analyzed = acceptedSource === undefined ? confirmationBound : Evidence.bindSources({ policyVersion: manifest.data.policyVersion,
+      sources: [...confirmationBound.data.sources, confirmedRetention?.current ?? acceptedSource] });
     if (!analyzed.ok) return analyzed;
     let reuseManifest = withArtifactResultSources(analyzed.data, snapshot.version, fact.data, retained?.record.manifest);
     if (reuseManifest.ok && observed !== undefined && retained !== undefined)
@@ -5276,6 +5286,7 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
     result.push({kind:"normal-baseline",tddRoot:binding.owner,manifest:reuseManifest.data,
       artifact:fact.data, originalEvidenceId: original.record.id, originalTestProof: retained?.record.manifest ?? original.record.manifest,
       ...(retained === undefined ? { originalRefresh: { version: source.version, read: parentRefresh } } : {}),
+      ...(confirmedRetention === undefined ? {} : { confirmedRetention }),
       state:{status:retained === undefined ? "pending" : "verified",evidenceId:retained?.record.id ?? null},
       values:{version:snapshot.version.id,...ownerFields,target:binding.target,sourcePath:binding.target,
         baselineFingerprint:base.revision,originFingerprint:digest(canonical(sourceIdentity)),beforeSha256:fact.data.sha256,
@@ -9359,8 +9370,21 @@ async function ordinaryArtifactTargets(snapshot: Specs.Snapshot, reuseIds: Reado
   return resultSuccess(targets);
 }
 
+/** For renewal, project only the exact prior analysis whose retained epoch is being confirmed. */
+function reuseSourcesForConfirmation(manifest: Evidence.Manifest, candidate: ArtifactReuseCandidate): Evidence.SourceEntry[] {
+  const { confirmedRetention } = candidate;
+  if (confirmedRetention === undefined) return manifest.sources;
+  return manifest.sources.map(source => source.id === GENERATION_ACCEPTED_ANALYSIS &&
+    canonical(source) === canonical(confirmedRetention.prior) ? confirmedRetention.current : source);
+}
+
 /** Plan byte-identical reuse and identify designs that can proceed to generation. */
-type ArtifactReuseInput = { snapshot: Specs.Snapshot; mutationId: string; recordedAt: Protocol.Timestamp };
+interface ArtifactReuseInput {
+  snapshot: Specs.Snapshot;
+  mutationId: string;
+  recordedAt: Protocol.Timestamp;
+  confirmedRetentions?: string[];
+}
 
 export function planArtifactReuses(input: ArtifactReuseInput): Protocol.AsyncResult<PreparedArtifactReuses> {
   return withLayerSourceReads(() => planArtifactReusesInScope(input));
@@ -9368,11 +9392,18 @@ export function planArtifactReuses(input: ArtifactReuseInput): Protocol.AsyncRes
 
 async function planArtifactReusesInScope(input: ArtifactReuseInput): Protocol.AsyncResult<PreparedArtifactReuses> {
   const object = plainRecord(input);
-  if (object === null || !exactKeys(object, ["snapshot", "mutationId", "recordedAt"]) ||
+  if (object === null || !exactKeys(object, ["snapshot", "mutationId", "recordedAt",
+      ...(Object.hasOwn(object, "confirmedRetentions") ? ["confirmedRetentions"] : [])]) ||
       !isGenerationId(object.mutationId) || !isGenerationTimestamp(object.recordedAt)) {
     return resultFailure("USAGE_ERROR", "planArtifactReuses input is invalid", {
       field: "input",
     });
+  }
+  const requestedRetentions = Object.hasOwn(object, "confirmedRetentions") ? object.confirmedRetentions : undefined;
+  const confirmedRetentions = requestedRetentions === undefined ? [] : denseStringArray(requestedRetentions);
+  if (confirmedRetentions === null || confirmedRetentions.some(file => !normalCanonicalPath(file, true) || path.posix.basename(file) === ".md") ||
+      new Set(confirmedRetentions).size !== confirmedRetentions.length) {
+    return resultFailure("USAGE_ERROR", "confirmedRetentions must contain unique canonical TDD file paths", { field: "confirmedRetentions" });
   }
   const parsedSnapshot = SpecsSnapshotSchema.safeParse(object.snapshot);
   if (!parsedSnapshot.success) return resultFailure("USAGE_ERROR", "Artifact reuse requires a complete snapshot", { field: "snapshot" });
@@ -9393,7 +9424,9 @@ async function planArtifactReusesInScope(input: ArtifactReuseInput): Protocol.As
   if (!decoded.ok) return decoded;
   const readRunnerConfiguration = generationConfigurationReader(snapshot.project, snapshot.profile, undefined, decoded.data);
   const manifestReads: GenerationManifestReads = { readConfiguration: readRunnerConfiguration };
-  const ordinary: OrdinaryReuseReads = { analysis: {}, decoded: decoded.data, manifestReads };
+  const ordinary: OrdinaryReuseReads = { analysis: {}, decoded: decoded.data, manifestReads,
+    ...(kind === "normal-baseline" && snapshot.projection === "indexed/1" && snapshot.graphSchema === "ait-specgraph/2" &&
+      confirmedRetentions.length > 0 ? { confirmedRetentions: new Set(confirmedRetentions) } : {}) };
   const candidates = await artifactReuseCandidates(snapshot, round?.ok ? { round: round.data, facts,
     ...(sourceReads===undefined?{}:{sourceReads}) } : undefined, ordinary);
   if (!candidates.ok) return candidates;
@@ -9505,9 +9538,10 @@ async function planArtifactReusesInScope(input: ArtifactReuseInput): Protocol.As
             { file: candidate.values.target });
         }
         const record = { ...previous.payload.reuse, active: true, designFingerprint: candidate.manifest.fingerprint };
-        const withoutTest = (manifest: Evidence.Manifest) => Evidence.bindSources({ policyVersion: manifest.policyVersion,
-          sources: manifest.sources.filter(source => !isTestEntrypointSource(source) && !isIndexedDesignSource(source) && !isIndexedSelectionSource(source)) });
-        const original = withoutTest(previous.record.manifest), current = withoutTest(candidate.manifest);
+        const withoutTest = (manifest: Evidence.Manifest, sources = manifest.sources) => Evidence.bindSources({ policyVersion: manifest.policyVersion,
+          sources: sources.filter(source => !isTestEntrypointSource(source) && !isIndexedDesignSource(source) && !isIndexedSelectionSource(source)) });
+        const original = withoutTest(previous.record.manifest, reuseSourcesForConfirmation(previous.record.manifest, candidate));
+        const current = withoutTest(candidate.manifest);
         if (!original.ok) return original;
         if (!current.ok) return current;
         let sameDesign = previous.active && original.data.fingerprint === current.data.fingerprint;
@@ -9655,7 +9689,8 @@ async function planArtifactReusesInScope(input: ArtifactReuseInput): Protocol.As
       if (!renew && (kind === "normal-baseline" || replacedLegacySelection) &&
           existing.active && record.createdAt === existing.record.recordedAt &&
           reuseMatchesCandidate({ ...record, designFingerprint: candidate.manifest.fingerprint }, candidate) &&
-          canonical(existing.record.manifest.sources.filter(entry => !isTestEntrypointSource(entry) && !isIndexedDesignSource(entry) && !isIndexedSelectionSource(entry))) ===
+          canonical(reuseSourcesForConfirmation(existing.record.manifest, candidate)
+            .filter(entry => !isTestEntrypointSource(entry) && !isIndexedDesignSource(entry) && !isIndexedSelectionSource(entry))) ===
             canonical(candidate.manifest.sources.filter(entry => !isTestEntrypointSource(entry) && !isIndexedDesignSource(entry) && !isIndexedSelectionSource(entry)))) renew = true;
       if (!renew) return resultFailure("MIGRATION_STALE", `Verified reuse sources changed: ${candidate.values.target}`,
         { file: candidate.values.target });

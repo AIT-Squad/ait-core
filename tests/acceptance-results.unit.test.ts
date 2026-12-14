@@ -786,6 +786,11 @@ function decodePayload<T>(record: Registry.Record): T {
   return JSON.parse(Buffer.from(record.payload).toString("utf8")) as T;
 }
 
+function nextExecutionSecond(ledger: Registry.LedgerSnapshot): string {
+  const last = Math.max(...ledger.records.map(({ recordedAt }) => Date.parse(recordedAt)));
+  return new Date((Math.floor(last / 1_000) + 1) * 1_000).toISOString().slice(0, -5);
+}
+
 function indexedRound({ records, runSources, currentPlan }: IndexedAcceptanceFacts, evidence: Acceptance.Evidence) {
   const record = records.ledger.records.find(({ id }) => id === evidence.id);
   if (record === undefined) throw new Error(`Execution ${evidence.id} is absent from the physical ledger`);
@@ -960,11 +965,12 @@ function useLegacyIndex(project: Protocol.ProjectContext, ledger: Registry.Ledge
 // Adapt an isolated copy of genuine merged results to the historical storage format.
 // Preserve the actual execution and material sources while removing the round binding.
 function replaceArchivedPayload(project: Protocol.ProjectContext, ledger: Registry.LedgerSnapshot<string>, recordId: string,
-  payload: unknown, legacy = true, sourceHashes: Readonly<Record<string, string>> = {}): { payloadHash: string; restore: () => void } {
+  payload: unknown, legacy = true, sourceHashes: Readonly<Record<string, string>> = {},
+  recordedAt?: string): { payloadHash: string; restore: () => void } {
   const file = archivedRecordFile(project, ledger, recordId), indexFile = path.join(project.cwd, ledger.index.path);
   const recordBytes = fs.readFileSync(file), indexBytes = fs.readFileSync(indexFile);
   const envelope = JSON.parse(recordBytes.toString("utf8")) as {
-    record: { id: string; payloadBase64: string; payloadHash: string; manifest: Registry.Manifest };
+    record: { id: string; recordedAt: string; payloadBase64: string; payloadHash: string; manifest: Registry.Manifest };
   };
   const index = JSON.parse(indexBytes.toString("utf8")) as ArchivedIndex;
   expect(envelope.record.id).toBe(recordId);
@@ -979,8 +985,13 @@ function replaceArchivedPayload(project: Protocol.ProjectContext, ledger: Regist
         .map(source => Object.hasOwn(sourceHashes, source.id) ? { ...source, sha256: sourceHashes[source.id]! } : source),
     }), "bind archived execution sources");
   }
+  const indexed = index.records.find((entry) => entry.id === recordId)!;
+  if (recordedAt !== undefined) {
+    envelope.record.recordedAt = recordedAt;
+    if (indexed.round !== undefined) indexed.round.recordedAt = recordedAt;
+  }
   const updated = Buffer.from(Planning.canonical(envelope) + "\n");
-  index.records.find((entry) => entry.id === recordId)!.sha256 = digest(updated);
+  indexed.sha256 = digest(updated);
   fs.writeFileSync(file, updated);
   fs.writeFileSync(indexFile, Planning.canonical(index) + "\n");
   return { payloadHash, restore: () => { fs.writeFileSync(file, recordBytes); fs.writeFileSync(indexFile, indexBytes); } };
@@ -1247,6 +1258,31 @@ describe("unit_acceptance_results | unit_acceptance_engine", () => {
         expect(confirmationRound.roundId).not.toBe(revisedRound.roundId);
         const independent = await readFacts();
         expect(independent.records.evidence.map(({ id }) => id).sort()).toEqual(reexecuted.evidence.map(({ id }) => id).sort());
+
+        const history = data(await Registry.readRecords({ project, version: VERSION, kind: "acceptance" }), "read both purposes and prior rounds");
+        const second = nextExecutionSecond(history);
+        const earlier = history.records.find(({ id }) => id === rootExecution.id)!;
+        const later = history.records.find(({ id }) => id === affected.id)!;
+        const laterTime = second + ".0000001Z";
+        const laterPayload = decodePayload<LedgerPayload>(later);
+        const beforeTimes = tree(project.metaRoot);
+        const shiftedLater = replaceArchivedPayload(project, history, later.id, { ...laterPayload,
+          evidence: { ...laterPayload.evidence, finishedAt: laterTime },
+        }, false, {}, laterTime);
+        try {
+          for (const [fraction, expected] of [["Z", reexecuted], [".0000002Z", newPartial]] as const) {
+            const shiftedEarlier = replaceArchivedPayload(project, history, earlier.id,
+              decodePayload<LedgerPayload>(earlier), false, {}, second + fraction);
+            try {
+              const current = await readFacts("acceptance.run");
+              expect(current.records.evidence.map(({ id }) => id).sort()).toEqual(expected.evidence.map(({ id }) => id).sort());
+              const confirmationOnly = await readFacts("version.confirm");
+              expect(confirmationOnly.records.evidence).toEqual(confirmedFacts.records.evidence);
+              expect(confirmationOnly.records.check).toEqual(confirmedFacts.records.check);
+            } finally { shiftedEarlier.restore(); }
+          }
+        } finally { shiftedLater.restore(); }
+        expect(tree(project.metaRoot)).toEqual(beforeTimes);
       } finally { processorTopology.cores = undefined; }
 
       const allRecords = data(await Acceptance.readAcceptanceRecords({ project, version: VERSION }), "read records for an actual prerequisite invalidation");
@@ -1311,6 +1347,42 @@ describe("unit_acceptance_results | unit_acceptance_engine", () => {
         retained: new Map(), retainedPreparations: new Map() });
       expect(otherPurpose.identity.roundId).not.toBe(chosen.identity.roundId);
 
+      const second = nextExecutionSecond(incomplete.records.ledger);
+      const failedRecord = incomplete.records.ledger.records.find(({ id }) => id === failed.id)!;
+      const failedPayload = decodePayload<LedgerPayload>(failedRecord);
+      const prerequisiteReference = failedPayload.prerequisites!.find(({ runId }) => runId === "module_leaf_contract")!;
+      const prerequisiteRecord = incomplete.records.ledger.records.find(({ id }) => id === prerequisiteReference.recordId)!;
+      const prerequisitePayload = decodePayload<LedgerPayload>(prerequisiteRecord);
+      const manifests = new Map(incomplete.runSources.map(({ runId, manifest }) => [runId, manifest]));
+      for (const [source, description] of [[preparationRecord, "started before preparation " + HISTORY_PREPARATION],
+        [prerequisiteRecord, "started without its prerequisite " + prerequisiteReference.runId]] as const) {
+        for (const [completion, launch, invalid] of [["Z", ".0000001Z", false], [".0000001Z", "Z", true]] as const) {
+          const finishedAt = second + completion;
+          const shiftedSource = Buffer.from(JSON.stringify(source.id === preparationRecord.id ? { ...preparation, finishedAt }
+            : { ...prerequisitePayload, evidence: { ...prerequisitePayload.evidence, finishedAt } }));
+          const payloadHash = digest(shiftedSource);
+          const shiftedFailure = Buffer.from(JSON.stringify({ ...failedPayload,
+            evidence: { ...failed, startedAt: second + launch, finishedAt: second + ".1Z" },
+            preparations: failedPayload.preparations?.map(reference => reference.recordId === source.id ? { ...reference, payloadHash } : reference),
+            prerequisites: failedPayload.prerequisites?.map(reference => reference.recordId === source.id ? { ...reference, payloadHash } : reference),
+          }));
+          const changedRecords = incomplete.records.ledger.records.map(record => {
+            if (record.id === source.id) return { ...record, recordedAt: finishedAt, payload: shiftedSource, payloadHash };
+            if (record.id === failed.id) return { ...record, recordedAt: second + ".1Z", payload: shiftedFailure, payloadHash: digest(shiftedFailure) };
+            return record;
+          });
+          const records = { ...incomplete.records, ledger: { ...incomplete.records.ledger, records: changedRecords } };
+          const selected = selectRound(incomplete.currentPlan, "version.confirm", records, manifests, incomplete.preparations);
+          if (invalid) expect(failure(selected, "SOURCE_INVALID").error).toContain(description);
+          else {
+            const result = data(selected, "select the same round after a passing prerequisite finished");
+            expect(result.identity).toEqual(chosen.identity);
+            expect([...result.retained.values()].map(({ id }) => id)).toEqual(retained.map(({ id }) => id));
+            expect(result.retainedPreparations.get(HISTORY_PREPARATION)).toMatchObject({ recordId: preparationRecord.id });
+          }
+        }
+      }
+
       const confirmed = data(await confirmVersion({ project, version: VERSION, accepted: true }), "confirm the graph round");
       const completed = await readFacts();
       assertRealEvidence(confirmed.acceptance, completed.currentPlan, retained);
@@ -1326,6 +1398,51 @@ describe("unit_acceptance_results | unit_acceptance_engine", () => {
       expect(current).toMatchObject({ mode: "current", plan: { fingerprint: completed.currentPlan.fingerprint },
         publicPlan: completed.publicPlan, check: { passed: true } });
       expect(current.evidence).toEqual(expect.arrayContaining(confirmed.acceptance.evidence));
+
+      // Keep the real execution IDs while varying the ledger times before merge.
+      const executionId = /^ar-[0-9]{13}-[0-9]{6}-/;
+      expect(failed.id).toMatch(executionId);
+      expect(final.id).toMatch(executionId);
+      expect(final.id > failed.id, "the passing retry has the later execution ID").toBe(true);
+      const currentLedger = completed.records.ledger;
+      const currentSecond = nextExecutionSecond(currentLedger);
+      const passingPayload = decodePayload<LedgerPayload>(currentLedger.records.find(({ id }) => id === final.id)!);
+      const currentInput = { project, version: VERSION };
+      const beforeTimes = tree(project.metaRoot);
+      for (const [passedFraction, failedFraction, latestByTimePassed] of [
+        [".0000001Z", "Z", true],
+        ["Z", ".0000001Z", false],
+        [".0000000Z", "Z", true],
+      ] as const) {
+        const shiftedPass = { ...final, finishedAt: currentSecond + passedFraction };
+        const shiftedFailure = { ...failed, finishedAt: currentSecond + failedFraction };
+        const passing = replaceArchivedPayload(project, currentLedger, final.id,
+          { ...passingPayload, evidence: shiftedPass }, false, {}, shiftedPass.finishedAt);
+        try {
+          const failing = replaceArchivedPayload(project, currentLedger, failed.id,
+            { ...failedPayload, evidence: shiftedFailure }, false, {}, shiftedFailure.finishedAt);
+          try {
+            const beforeRead = tree(project.metaRoot);
+            const observed = await readFacts();
+            const selected = choose(observed, "version.confirm");
+            const view = data(await Acceptance.readAcceptanceView(currentInput), "read the current executions with their original IDs");
+            expect(view.publicPlan).toEqual(current.publicPlan);
+            expect(view.evidence).toEqual(expect.arrayContaining([shiftedPass, shiftedFailure]));
+            // The current check follows execution ID order. Retry selection follows ledger time.
+            expect(view.check).toEqual(current.check);
+            if (latestByTimePassed) {
+              expect(selected.identity.roundId).not.toBe(chosen.identity.roundId);
+              expect(selected.retained.size).toBe(0);
+            } else {
+              expect(selected.identity).toEqual(chosen.identity);
+              expect([...selected.retained.values()]).toEqual(retained);
+              expect(selected.retained.has(runId)).toBe(false);
+            }
+            expect(tree(project.metaRoot)).toEqual(beforeRead);
+          } finally { failing.restore(); }
+        } finally { passing.restore(); }
+      }
+      expect(tree(project.metaRoot)).toEqual(beforeTimes);
 
       expect(data(await mergeVersion({ project, version: VERSION, accepted: true, confirmationToken: confirmed.confirmationToken }),
         "merge the confirmed graph history").merged).toBe(true);
@@ -1383,8 +1500,33 @@ describe("unit_acceptance_results | unit_acceptance_engine", () => {
       const originalConfirmation = fs.readFileSync(confirmationFile);
       try {
         replaceArchivedConfirmationEvidence(project, VERSION, failed);
-        failure(await Acceptance.readAcceptanceView(archivedInput), "SOURCE_INVALID");
+        expect(failure(await Acceptance.readAcceptanceView(archivedInput), "SOURCE_INVALID").error)
+          .toContain("historical confirmation differs from its saved document commit");
       } finally { fs.writeFileSync(confirmationFile, originalConfirmation); }
+
+      const archivedFailed = ledger.records.find(({ id }) => id === failed.id)!;
+      const archivedFailedPayload = decodePayload<LedgerPayload>(archivedFailed);
+      const confirmedAt = final.finishedAt!;
+      const laterFailureAt = confirmedAt.replace(/Z$/, "000001Z");
+      const laterFailure = replaceArchivedPayload(project, ledger, failed.id,
+        { ...archivedFailedPayload, evidence: { ...failed, finishedAt: laterFailureAt } }, false, {}, laterFailureAt);
+      try {
+        const beforeRejectedRead = tree(project.metaRoot);
+        expect(failure(await Acceptance.readAcceptanceView(archivedInput), "SOURCE_INVALID").error)
+          .toContain("does not select its real final record");
+        expect(tree(project.metaRoot)).toEqual(beforeRejectedRead);
+      } finally { laterFailure.restore(); }
+
+      const equivalentAt = confirmedAt.replace(/Z$/, "0Z");
+      const equivalent = replaceArchivedPayload(project, ledger, final.id,
+        { ...payload, evidence: { ...final, finishedAt: equivalentAt } }, false, {}, equivalentAt);
+      try {
+        const beforeRejectedRead = tree(project.metaRoot);
+        expect(failure(await Acceptance.readAcceptanceView(archivedInput), "SOURCE_INVALID").error)
+          .toContain("differs from its actual final ledger result");
+        expect(tree(project.metaRoot)).toEqual(beforeRejectedRead);
+      } finally { equivalent.restore(); }
+      expect(fs.readFileSync(confirmationFile)).toEqual(originalConfirmation);
       expect(tree(project.metaRoot)).toEqual(beforeReads);
     });
   });
