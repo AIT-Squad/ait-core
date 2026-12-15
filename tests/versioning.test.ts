@@ -8686,14 +8686,32 @@ function readPayload(record: Registry.Record<Registry.EvidenceVersion>): {
 }
 
 async function expectRealExecution(project: Protocol.ProjectContext, plan: Acceptance.Plan, outcome: Acceptance.Outcome,
-  firstEvent: number, previous: readonly Acceptance.Evidence[] = []): Promise<void> {
+  firstEvent: number, previous: readonly Acceptance.Evidence[] = [],
+  purpose: "acceptance.run" | "version.confirm" = "acceptance.run"): Promise<void> {
   expect(outcome).toMatchObject({ ran: true, passed: true, exitCode: 0, changedFiles: [] });
   const expected = plan.targets.flatMap(target => target.requiredRuns.map(run => [run.id, target.id]));
   expect(outcome.evidence.map(item => [item.runId, item.target]).sort()).toEqual(expected.sort());
   expect(new Set(outcome.evidence.map(item => item.id)).size).toBe(expected.length);
   expect(outcome.evidence.some(item => previous.some(old => old.id === item.id))).toBe(false);
+  const plannedRunIds = plan.runs.map(run => run.id);
+  expect(outcome.evidence.map(item => item.runId)).toEqual(plannedRunIds);
   const events = executionEvents(project).slice(firstEvent);
-  expect(events.map(event => event.run)).toEqual(plan.runs.map(run => run.id));
+  const actualRunIds = events.map(event => event.run);
+  if (purpose === "acceptance.run") {
+    expect(actualRunIds).toEqual(plannedRunIds);
+  } else {
+    expect([...actualRunIds].sort()).toEqual([...plannedRunIds].sort());
+    const evidenceByRun = new Map(outcome.evidence.map(item => [item.runId, item]));
+    for (const { run, prerequisites } of plan.after) {
+      const startedAt = Date.parse(evidenceByRun.get(run)!.startedAt!);
+      for (const prerequisite of prerequisites) {
+        expect(actualRunIds.indexOf(prerequisite), prerequisite + " process event before " + run)
+          .toBeLessThan(actualRunIds.indexOf(run));
+        expect(Date.parse(evidenceByRun.get(prerequisite)!.finishedAt!), prerequisite + " finished before " + run + " started")
+          .toBeLessThanOrEqual(startedAt);
+      }
+    }
+  }
   expect(events.every(event => Number.isInteger(event.pid) && event.pid > 0 && event.pid !== process.pid)).toBe(true);
   const ledger = data(await Registry.readRecords({ project, version: plan.version, kind: "acceptance" }), "actual execution ledger");
   for (const evidence of outcome.evidence) {
@@ -8730,7 +8748,7 @@ async function expectPublicConfirmation(project: Protocol.ProjectContext, plan: 
     status: item.status, source_fingerprint: item.sourceFingerprint, exit_code: item.exitCode, signal: item.signal,
     reason: item.reason, started_at: item.startedAt, finished_at: item.finishedAt, log_ref: item.logRef,
   })));
-  await expectRealExecution(project, plan, outcome, firstEvent, previous);
+  await expectRealExecution(project, plan, outcome, firstEvent, previous, "version.confirm");
   return outcome;
 }
 

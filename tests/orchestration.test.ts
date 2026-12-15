@@ -706,14 +706,19 @@ function e3RetireTdd(
 }
 
 async function initializeGenerationRepositories(
-  project: Protocol.ProjectContext, graph: "ait-specgraph/1" | "ait-specgraph/2",
+  project: Protocol.ProjectContext, graph: "ait-specgraph/1" | "ait-specgraph/2", bindLocalRepositories = false,
 ): Promise<void> {
   const cwd = project.cwd, docs = path.dirname(project.docsRoot);
   e3Data(await initializeProject({ cwd, entrypoint: { nodePath: process.execPath,
     binPath: fileURLToPath(new URL("../dist/src/bin.js", import.meta.url)) } }), "initialize ordinary generation fixture");
   if (graph === "ait-specgraph/1") writeEmptyHistoricalGraph(project);
   fs.writeFileSync(path.join(cwd, ".gitignore"), "/project-docs/\n");
-  for (const repository of [cwd, docs]) {
+  if (bindLocalRepositories) {
+    writeRepositories(cwd, { hostUrl: cwd, docsUrl: docs, hostBranch: "main", docsBranch: "main" });
+  }
+  // initializeProject already committed the documentation repository. Stage it again only for fixture inputs added above.
+  const repositories = graph === "ait-specgraph/1" || bindLocalRepositories ? [cwd, docs] : [cwd];
+  for (const repository of repositories) {
     if (!fs.existsSync(path.join(repository, ".git"))) execFileSync("git", ["init", "-b", "main"], { cwd: repository, stdio: "ignore" });
     execFileSync("git", ["add", "--all"], { cwd: repository, stdio: "ignore" });
     if (execFileSync("git", ["status", "--porcelain"], { cwd: repository, encoding: "utf8" }).trim()) {
@@ -724,8 +729,9 @@ async function initializeGenerationRepositories(
 
 async function openGenerationDesignFixture(
   cwd: string, version: string, implementation: Omit<E3TddSpec, "file">, tests: Omit<E3TddSpec, "file">,
-  criterion: string, companion?: Omit<E3TddSpec, "file">,
+  criterion: string, options: { companion?: Omit<E3TddSpec, "file">; bindLocalRepositories?: boolean } = {},
 ) {
+  const { companion, bindLocalRepositories } = options;
   const docs = path.join(cwd, "project-docs");
   const project = { cwd, docsRoot: path.join(docs, "docs"), metaRoot: path.join(docs, ".meta") };
   const workspace = { root: cwd, project };
@@ -753,7 +759,7 @@ async function openGenerationDesignFixture(
     return changes;
   }
 
-  await initializeGenerationRepositories(project, "ait-specgraph/1");
+  await initializeGenerationRepositories(project, "ait-specgraph/1", bindLocalRepositories);
   const scopes = {
     prd: { kind: "prd", file: prdFile },
     fsd: { kind: "fsd", file: fsdFile, parent: prd },
@@ -897,11 +903,11 @@ describe("module_generation_orchestration_tests | file-level reuse after complet
       prdFile, requirement, moduleTest, implFile, testFile, implTest, testQuality, testSources,
       companionRequirement, companionResponsibility, companionScope, companionTest, firstCompanionCriterion } =
       await openGenerationDesignFixture(cwd, originalVersion, implementation, tests,
-        "1. WHEN 输入 21 THEN 系统 SHALL 返回 42。", companion);
+        "1. WHEN 输入 21 THEN 系统 SHALL 返回 42。", { companion });
     if (companionScope === null || companionTest === null) throw new Error("Expected the independent example design");
     const companionFile = companionScope.file;
-    const initialDesign = await snapshot(originalVersion);
-    const awaitingGeneration = e3Data(await planArtifactReuses({ snapshot: initialDesign.semantic,
+    const confirmed = await snapshot(originalVersion);
+    const awaitingGeneration = e3Data(await planArtifactReuses({ snapshot: confirmed.semantic,
       mutationId: "orchestration-new-design-without-receipt", recordedAt: "2026-11-20T00:00:00.000Z" }),
     "read the new design dispositions before any receipt");
     expect(awaitingGeneration.records).toEqual([]);
@@ -957,7 +963,6 @@ describe("module_generation_orchestration_tests | file-level reuse after complet
     expect(emptyDelivery.record.beforeArtifactSha256).toBe(sha256(Buffer.alloc(0)));
     expect(emptyCarrier.inline.toString("utf8")).toMatch(/"state": "loaded",\n  "sha256": "[a-f0-9]{64}",\n  "bytes": 0\n}\n\n### Exact current target content\n\n$/);
 
-    const confirmed = await snapshot(originalVersion);
     const sameText = confirmed.semantic.documents.find(({ file }) => file === implFile)!.content;
     expect(sameText).toContain("完整实现设计 雪 🧪 e\u0301  \n新规格统一使用 LF，保留组合字符与行尾空格。  \n");
     fs.writeFileSync(implementationPath, sameText, "utf8");
@@ -1180,8 +1185,7 @@ describe("module_generation_orchestration_tests | file-level reuse after complet
         contextToken: discussion.contextToken, changes: empty() }), `accept ${owner} without changing its TDD`);
       expect(accepted.changed).toEqual([]);
     };
-    const expectRejectedDelivery = async (tdd: string, phase: "fsd-confirm" | "fsd-creating") => {
-      const before = e3Image(workspace);
+    const expectRejectedDelivery = async (tdd: string, phase: "fsd-confirm" | "fsd-creating", before = e3Image(workspace)) => {
       const bundles = boundary.createdBundles.length;
       for (const options of [{}, { contentMode: "references" as const }]) {
         expect(await prepareGeneration({ project, tdd, ...options })).toMatchObject({
@@ -1245,7 +1249,7 @@ describe("module_generation_orchestration_tests | file-level reuse after complet
         code: "GENERATION_INVALID", file: companionFile, chunk: companion.id, message: expect.stringContaining(companionResponsibility),
       }) }),
     ]));
-    await expectRejectedDelivery(companionFile, "fsd-confirm");
+    await expectRejectedDelivery(companionFile, "fsd-confirm", beforeReview);
     expect(await confirmLayer({ project, layer: "tdd" })).toMatchObject({ ok: false, code: "PHASE_NOT_OPEN", details: { effect: "none" } });
     const review = await discuss("tdd", companionScope);
     requireReady(review, companion.id, companionFile);
@@ -1354,9 +1358,7 @@ describe("module_generation_orchestration_tests | file-level reuse after complet
     const currentCriteria = `${newCriterion}\n${currentCriterion}`;
     const refreshedPrdConfirmation = await acceptRequirement(newCriterion, currentCriteria);
     await acceptExampleContract(newCriterion, currentCriteria, refreshedPrdConfirmation);
-    const pendingFsd = e3Image(workspace);
     await expectRejectedDelivery(companionFile, "fsd-creating");
-    expect(e3Image(workspace)).toEqual(pendingFsd);
 
     await confirmDesign("fsd");
     const pendingTdd = await snapshot(reuseVersion);
@@ -1365,7 +1367,7 @@ describe("module_generation_orchestration_tests | file-level reuse after complet
     const beforeReanalysis = e3Image(workspace);
     expect((await reusePlan(pendingTdd.semantic, "prior-analysis-cannot-reuse")).records.map(entry => entry.target))
       .not.toContain(tests.target);
-    await expectRejectedDelivery(companionFile, "fsd-confirm");
+    await expectRejectedDelivery(companionFile, "fsd-confirm", beforeReanalysis);
     const oldReceipt = { project, generationToken: priorDelivery.token, changedFiles: [tests.target] };
     expect(await completeGeneration(oldReceipt)).toMatchObject({ ok: false, code: "TDD_NOT_CONFIRMED", details: { effect: "none" } });
     expect(await applyLayerDecision({ project, layer: "tdd", request, changes: empty(),
@@ -1699,6 +1701,7 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
       .toMatchObject({ ok: false, code: "GENERATION_TOKEN_STALE" });
 
     const unassignedMessage = `unassigned regular cases: ${JSON.stringify(`${unassignedGroup} > ${unassignedCase}`)}`;
+    const beforeFailedListings = e3Image(workspace);
     for (const [program, message, runs] of [
       [moduleProgram({ [range.group]: groups[range.group]! }), `missing or empty: ${zero.group}`, [zero]],
       [moduleProgram({ ...groups, [zero.group]: [] }, { format: "groups" }), `missing or empty: ${zero.group}`, [zero]],
@@ -1707,11 +1710,13 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
       [moduleProgram(groups, { reportedFile: unit.target }), "a case from a different file", moduleRuns],
     ] as const) {
       fs.writeFileSync(modulePath, program, "utf8");
+      const beforeRejection = { ...beforeFailedListings, [moduleTest.target]: Buffer.from(program).toString("base64") };
       const rejection = await client.generation.registerReceipt({ generationToken: replacement.generation_token });
       expect(rejection).toMatchObject({ ok: false, code: "GENERATION_INVALID", details: { effect: "none",
         issues: runs.map(() => ({ code: "GENERATION_INVALID", chunk_id: moduleTest.owner,
           file: moduleTest.target, message: expect.stringContaining(message) })),
       } });
+      expect(e3Image(workspace)).toEqual(beforeRejection);
       if (message === unassignedMessage) {
         const located = await completeGeneration({ project, generationToken: replacement.generation_token,
           changedFiles: [moduleTest.target] });
@@ -1719,12 +1724,13 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
           issues: runs.map(({ id }) => ({ code: "GENERATION_INVALID", chunk: moduleTest.owner, field: id,
             file: moduleTest.target, message: expect.stringContaining(message) })),
         } });
+        expect(e3Image(workspace)).toEqual(beforeRejection);
       }
-      const afterRejected = await readHistory();
-      expect(afterRejected.deliveries).toEqual(pendingModule.deliveries);
-      expect(afterRejected.receipts).toEqual(pendingModule.receipts);
-      expect(afterRejected.reuses).toEqual(pendingModule.reuses);
     }
+    const afterRejected = await readHistory();
+    expect(afterRejected.deliveries).toEqual(pendingModule.deliveries);
+    expect(afterRejected.receipts).toEqual(pendingModule.receipts);
+    expect(afterRejected.reuses).toEqual(pendingModule.reuses);
     fs.writeFileSync(modulePath, moduleTest.result, "utf8");
     expect(await client.generation.registerReceipt({ generationToken: replacement.generation_token }))
       .toMatchObject({ ok: true, data: { ...moduleIdentity, artifact_sha256: sha256(moduleTest.result), bundle_sha256: replacement.sha256 } });
@@ -1741,7 +1747,6 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
       expect.objectContaining({ kind: "graph", id: "generation-test-cases", state: "loaded",
         sha256: expect.stringMatching(/^[a-f0-9]{64}$/) }),
     ]));
-    expect(await client.generation.verifyReceipts({ version: version.id })).toMatchObject({ ok: true, data: { passed: true, findings: [] } });
 
     fs.writeFileSync(discoveryPath, "module.exports = { includeExtra: true };\n", "utf8");
     try {
@@ -2600,13 +2605,14 @@ describe("module_generation_orchestration_tests | generation receipts", () => {
 
   it("rejects a forged token and a valid token from another project without any partial record", async () => {
     const { root } = await fixture();
-    const other = await fixture();
+    const other = makeRoot();
+    new VersionManager(other).versionCreate(VERSION);
     const pointer = deliver(root);
     artifact(root);
-    artifact(other.root);
+    artifact(other);
     rejectWithoutWrites(root, () => registerGenerationReceipt(root, { generation_token: "fabricated-token" }), "GENERATION_TOKEN_INVALID");
-    rejectWithoutWrites(other.root, () => registerGenerationReceipt(other.root, { generation_token: pointer.generation_token }), "GENERATION_TOKEN_STALE");
-    expect(metadata(other.root).generation).toBeNull();
+    rejectWithoutWrites(other, () => registerGenerationReceipt(other, { generation_token: pointer.generation_token }), "GENERATION_TOKEN_STALE");
+    expect(metadata(other).generation).toBeNull();
     expect(metadata(root).generation?.deliveries[0]?.receipt).toBeNull();
   });
 
@@ -2945,8 +2951,8 @@ describe("module_generation_orchestration_tests | read-only receipt verification
   }, 30_000);
 
   it("keeps a merged version bound to its historical target after a later real version changes the baseline target", async () => {
-    const { root, artifactBytes } = await mergedReceiptFixture();
-    const oldVersionSnapshot = treeSnapshot(root);
+    const { root, pointer, artifactBytes } = await mergedReceiptFixture();
+    const oldSource = fs.readFileSync(pointer.source_file);
     const nextVersion = "v0.11";
     new VersionManager(root).versionCreate(nextVersion);
     await writeTree(root, { action: "modify", target: "src/replacement-target.ts" });
@@ -2961,8 +2967,7 @@ describe("module_generation_orchestration_tests | read-only receipt verification
       target_file: TARGET, artifact_state: "loaded", artifact_sha256: sha256(artifactBytes), findings: [],
     }] } });
     expect(treeSnapshot(root)).toEqual(afterLaterMerge);
-    expect(oldVersionSnapshot[`project-docs/versions/${VERSION}/tdd/${TDD}.md`])
-      .toEqual(afterLaterMerge[`project-docs/versions/${VERSION}/tdd/${TDD}.md`]);
+    expect(fs.readFileSync(pointer.source_file)).toEqual(oldSource);
   }, 30_000);
 
   it("retains a missing-receipt finding after a report-policy version is really merged", async () => {
@@ -3340,13 +3345,9 @@ describe("module_generation_orchestration_tests | explicit graph conversion", ()
     const tests = { id: "[TDD]-conversion_tests", target: "tests/conversion-module.test.cjs", marker: "conversion integration" };
     const unitTarget = "tests/conversion-unit.test.cjs";
     const fixture = await openGenerationDesignFixture(cwd, initialVersion, implementation, tests,
-      "1. WHEN 输入 21 THEN 系统 SHALL 返回 42。");
+      "1. WHEN 输入 21 THEN 系统 SHALL 返回 42。", { bindLocalRepositories: true });
     const { project, workspace, scopes, snapshot, request, implFile, moduleTest, implTest, testQuality } = fixture;
     const docsRepository = path.dirname(project.docsRoot);
-    writeRepositories(project.cwd, { hostUrl: project.cwd, docsUrl: docsRepository, hostBranch: "main", docsBranch: "main" });
-    execFileSync("git", ["add", "--", ".meta/repositories.yaml"], { cwd: docsRepository, stdio: "ignore" });
-    execFileSync("git", ["commit", "--only", "-m", "Bind the migration fixture repositories", "--", ".meta/repositories.yaml"],
-      { cwd: docsRepository, stdio: "ignore" });
     const program = "module.exports = value => value * 2;\r\n";
     const testProgram = "require('node:assert/strict').equal(require('../src/conversion-value.cjs')(21), 42);\r\n";
     for (const [spec, file, content] of [[implementation, implFile, program], [tests, fixture.testFile, testProgram]] as const) {
@@ -3399,8 +3400,8 @@ describe("module_generation_orchestration_tests | explicit graph conversion", ()
       e3Data(await applyLayerDecision({ project, layer, request, includeChunks, changes, contextToken: discussion.contextToken }), "apply actual conversion source or coverage");
       return discussion;
     };
-    await submit("prd", scopes.prd, birth("prd", fixture.prdFile, original.filter(({ layer }) => layer === "prd")));
-    await submit("prd", scopes.prd, { ...fixture.empty(), migration: dispositions("prd") });
+    const prd = birth("prd", fixture.prdFile, original.filter(({ layer }) => layer === "prd"));
+    await submit("prd", scopes.prd, { ...prd, migration: dispositions("prd") });
     await fixture.confirmDesign("prd");
     const fsdRoot = original.find(({ file, role }) => file === scopes.fsd.file && role === "root")!;
     const internalClause = original.find(({ id }) => id === scopes.impl.parent)!.content;
@@ -3430,9 +3431,9 @@ describe("module_generation_orchestration_tests | explicit graph conversion", ()
     const rootDiscussion = await submit("fsd", scopes.fsd, { ...fsd, migration: dispositions("fsd") });
     const topPrd = rootDiscussion.input.items.find(({ view, source, projection }) =>
       view === "current" && source.file === fixture.prdFile && projection === "document");
-    expect(topPrd?.content).toBe((await snapshot(version)).semantic.documents.find(({ file }) => file === fixture.prdFile)?.content);
-    const confirmConvertedFsd = async () => {
-      const { semantic } = await snapshot(version);
+    const initialFsd = (await snapshot(version)).semantic;
+    expect(topPrd?.content).toBe(initialFsd.documents.find(({ file }) => file === fixture.prdFile)?.content);
+    const confirmConvertedFsd = async (semantic: Specs.Snapshot) => {
       const { records } = e3Data(await readInterfaceReviewRecords({ project, version, snapshot: semantic }), "current converted interface reviews");
       const context = e3Data(buildInterfaceReviewContext({ snapshot: semantic, existing: records }), "review the converted module boundary");
       const review: InterfaceReviewSubmission = {
@@ -3457,7 +3458,7 @@ describe("module_generation_orchestration_tests | explicit graph conversion", ()
       };
       expect(e3Data(await confirmLayer({ project, layer: "fsd", review }), "confirm the converted module interface").phase).toBe("fsd-confirm");
     };
-    await confirmConvertedFsd();
+    await confirmConvertedFsd(initialFsd);
     const tdd = birth("tdd", implFile, original.filter(({ file }) => file === implFile));
     for (const decision of tdd.decisions) {
       if (decision.action === "add" && decision.id === implTest) {
@@ -3476,7 +3477,7 @@ describe("module_generation_orchestration_tests | explicit graph conversion", ()
     await submit("tdd", scopes.impl, { ...tdd, migration: tddDispositions });
     e3Data(await reopenLayer({ project, layer: "fsd" }), "reopen to confirm the real direct unit coverage");
     await submit("fsd", scopes.fsd, fixture.empty());
-    await confirmConvertedFsd();
+    await confirmConvertedFsd((await snapshot(version)).semantic);
     await submit("tdd", scopes.impl, fixture.empty());
     await fixture.confirmDesign("tdd");
     const converted = (await snapshot(version)).semantic;

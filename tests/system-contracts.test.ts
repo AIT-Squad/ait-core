@@ -356,8 +356,9 @@ async function seedGit(cwd: string, tracked: string[], copied: string[], host: b
     await git(cwd, ["--literal-pathspecs", "add", "--force", `--pathspec-from-file=${list}`, "--pathspec-file-nul"]);
   }
   await git(cwd, ["commit", "--quiet", "--allow-empty", "-m", "Copy corpus worktree and original tracking scope"]);
-  expect(await tracking(cwd)).toEqual(tracked);
-  expect((await gitEvidence(cwd, "copied repository")).status).toBe("");
+  const evidence = await gitEvidence(cwd, "copied repository");
+  expect(evidence.tracked).toEqual(tracked);
+  expect(evidence.status).toBe("");
 }
 async function copyRepository(source: string, destination: string): Promise<void> {
   owned(destination);
@@ -650,7 +651,10 @@ async function writeFeature(feature: Feature): Promise<void> {
   await ok(cwd, ["fsd", "confirm"], entry ?? "bin");
 }
 async function prepare(cwd: string, entry?: Entry): Promise<Feature> {
-  const feature = await startFeature(cwd, entry);
+  return prepareFeatureDesign(await startFeature(cwd, entry));
+}
+async function prepareFeatureDesign(feature: Feature): Promise<Feature> {
+  const { cwd, entry } = feature;
   await writeFeature(feature);
   await create(cwd, ["tdd", "create", TDD, "--parent", `${CHILD_FSD}:implementation`], tddContent(), entry ?? "bin");
   await ok(cwd, ["tdd", "confirm"], entry);
@@ -1371,8 +1375,21 @@ describe("module_root_installed_ownership | legacy installed public contracts", 
 
 describe("module_root_system_contract_tests | legacy cross-domain write and version gates", () => {
   beforeAll(ensureLegacySuite, TIMEOUT);
+  let prdConfirmed: Promise<Feature> | undefined;
+  let tddConfirmed: Promise<Feature> | undefined;
+  const preparePrdFixture = () => prdConfirmed ??= startFeature(cloneFixture());
+  // Prepare the designs through the installed entry once, then copy them into private projects for the gate checks.
+  async function copyDesign(source: Promise<Feature>): Promise<Feature> {
+    const feature = await source;
+    return { ...feature, cwd: cloneDocs(projectDocs(feature.cwd)) };
+  }
+  function copyConfirmedDesign(): Promise<Feature> {
+    tddConfirmed ??= copyDesign(preparePrdFixture()).then(prepareFeatureDesign);
+    return copyDesign(tddConfirmed);
+  }
+
   it.each(["dispatch", "bin"] as const)("%s rejects malformed FSD declarations and unknown endpoints before writing", async (entry) => {
-    const feature = await startFeature(cloneFixture());
+    const feature = await copyDesign(preparePrdFixture());
     const id = `${feature.fsd}:system_contract`;
     const argv = ["fsd", "create", id];
     for (const [body, code] of [["derives: [", "FSD_DECLARATION_INVALID"], ["derives:\n  - '[PRD]-missing:requirement'", "MISSING_ENDPOINT"]]) {
@@ -1387,8 +1404,8 @@ describe("module_root_system_contract_tests | legacy cross-domain write and vers
   }, TIMEOUT);
 
   it("does not fall back to baseline or publish a pointer when an active TDD source disappears", async () => {
-    const cwd = cloneFixture();
-    const feature = await startFeature(cwd);
+    const feature = await copyDesign(preparePrdFixture());
+    const { cwd } = feature;
     await writeFeature(feature);
     await create(cwd, ["tdd", "create", "[TDD]-legacy", "--parent", "[FSD]-legacy-feature:implementation", "--action", "modify"],
       tddContent("[TDD]-legacy", "legacy.cjs"));
@@ -1407,7 +1424,7 @@ describe("module_root_system_contract_tests | legacy cross-domain write and vers
   }, TIMEOUT);
 
   it("keeps core confirmation gates effective when the host ignores a write-guard block", async () => {
-    const feature = await prepare(cloneFixture());
+    const feature = await copyConfirmedDesign();
     const source = path.join(projectDocs(feature.cwd), "versions", feature.version, "tdd", `${TDD}.md`);
     const beforeGuard = managed(feature.cwd);
     expect(await coreOk(feature.cwd, "guard.evaluate", {
@@ -1421,7 +1438,7 @@ describe("module_root_system_contract_tests | legacy cross-domain write and vers
   }, TIMEOUT);
 
   it("reports missing receipts by default, blocks when configured, and fails closed on damaged policy", async () => {
-    const feature = await prepare(cloneFixture());
+    const feature = await copyConfirmedDesign();
     write(path.join(feature.cwd, TARGET), `module.exports = { value: 42, source: '${TDD}' };\n`);
     const reported = await coreOk(feature.cwd, "generation.verifyReceipts", { version: feature.version });
     expect(reported).toMatchObject({ enforcement: "report", passed: true });
@@ -1441,7 +1458,7 @@ describe("module_root_system_contract_tests | legacy cross-domain write and vers
   }, TIMEOUT);
 
   it.each(["artifact", "receipt", "policy"] as const)("rejects a confirmed merge after %s changes without modifying managed bytes", async (mutation) => {
-    const feature = await prepare(cloneFixture());
+    const feature = await copyConfirmedDesign();
     policy(feature.cwd, "block");
     const delivery = await deliver(feature);
     generate(feature.cwd, delivery);
@@ -2056,16 +2073,15 @@ function graphFacts(graph){
 }
 function canonicalFact(value){if(Array.isArray(value))return '['+value.map(canonicalFact).join(',')+']';if(value!==null&&typeof value==='object')return '{'+Object.keys(value).sort().map(key=>JSON.stringify(key)+':'+canonicalFact(value[key])).join(',')+'}';return JSON.stringify(value);}
 function canonicalCoverage(value){return canonicalFact({...value,test_tdd_roots:[...value.test_tdd_roots].sort(),subjects:[...value.subjects].sort(),child_tests:[...value.child_tests].sort(),unit_targets:[...value.unit_targets].sort(),runs:[...value.runs].sort((a,b)=>a.id.localeCompare(b.id))});}
-function selectedTddInput(task,actualGraph){
-  const actual=graphFacts(actualGraph),current=actual.facts.get(task.id);
-  assert.deepEqual(actualGraph.pending_origins??[],[],'A normal iteration has no unresolved historical source');
+function selectedTddInput(task,actual){
+  const current=actual.facts.get(task.id);
   if(current===undefined)return {id:task.id,parent:task.parent};
   const parents=actual.edges.filter(edge=>edge.rel==='details'&&edge.dst===task.id);
   assert.equal(parents.length,1,'The existing TDD keeps its unique design parent');
   return {id:task.id,file:current.file,parent:parents[0].src};
 }
-function draft(context,actualGraph,intent){
-  const c=context.evolution,f=c.scope.file,delta=graph(),wanted=[],actual=graphFacts(actualGraph),wantedFacts=new Map();
+function draft(context,actual,intent){
+  const c=context.evolution,f=c.scope.file,delta=graph(),wanted=[],wantedFacts=new Map();
   const put=(id,content,parent,role)=>{wanted.push({id,content});wantedFacts.set(id,node(id,f,c.scope.layer,parent,role));};
   const exists=id=>actual.facts.has(id),existingEdges=actual.edges;
   const addEdge=(src,dst,rel)=>{if(!existingEdges.some(edge=>edge.src===src&&edge.dst===dst&&edge.rel===rel))delta.add.push({src,dst,rel});};
@@ -2169,7 +2185,7 @@ function artifactFor(delivery){
 }
 function runCommand(run){const owners={quality_root:rootTest,quality_leaf:leafTest,unit_greeting:leafTest,unit_obsolete:leafTest,module_root:rootTest,module_leaf:leafTest,module_root_independent:rootTest};assert.equal(run.test_tdd_root,owners[run.id],'Every required run selects its real test artifact');const target=targets[run.test_tdd_root];assert.ok(target);return '"'+process.execPath+'" --test --test-name-pattern="^'+run.id+'$" "'+target+'"';}
 const host={
-  propose(context,intent,actualGraph){assert.ok(context.context_token);assert.ok(context.evolution);return draft(context,actualGraph,intent);},
+  propose(context,intent,actual){assert.ok(context.context_token);assert.ok(context.evolution);return draft(context,actual,intent);},
   async modules(){return [{id:root,parent:prd},{id:leaf,parentSplit:root+':engine',childRootId:leaf}];},
   async tdds(){const tasks=[{id:rootTest,parent:root+':TEST'},{id:leafTest,parent:leaf+':TEST'},{id:greet,parent:leaf+':greeting'},{id:obsolete,parent:leaf+':obsolete'}];return [...tasks,{id:rootTest,parent:root+':TEST'},{id:leafTest,parent:leaf+':TEST'}];},
   async review(context){return reviewFixtureInterfaces(context);},
@@ -2196,7 +2212,6 @@ const call=async(method,input)=>{
   return api[group][name](input);
 };
 const ok=async(method,input)=>unwrap(await call(method,input));
-const readProposalGraph=version=>ok('graph.export',{version,includePendingOrigins:true});
 function tree(directory){
   const output={};if(!fs.existsSync(directory))return output;
   function walk(current){for(const entry of fs.readdirSync(current,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))){
@@ -2291,31 +2306,34 @@ async function assertEmptyDelta(version,parent){
   assertEdge(child,decomposition);
   assertDependency(child,version==='v0.3'?replacementProvider:originalProvider);
   assertArtifactTrace(child);
+  return child;
 }
 function git(directory,args){const result=spawnSync('git',['--no-optional-locks',...args],{cwd:directory,encoding:'utf8',windowsHide:true,env:process.env});assert.equal(result.status,0,result.stderr);return result.stdout.trim();}
 const heads=()=>[process.cwd(),path.resolve('project-docs')].map(directory=>git(directory,['rev-parse','HEAD']));
-async function write(layer,task,request,scope='normal',unchangedTargets){
+async function write(version,layer,task,request,{scope='normal',unchangedTargets,priorGraph}={}){
   const decomposing=task.parentSplit!==undefined,method=decomposing?'fsd.decompose':layer+'.create';
-  const session=layer==='tdd'?await ok('session.get'):null;
-  const selectionGraph=session===null?null:await readProposalGraph(session.active_version);
-  const intent=layer==='tdd'?selectedTddInput(task,selectionGraph):
+  const tddGraph=layer==='tdd'?(priorGraph??await ok('graph.export',{version,includePendingOrigins:true})):null;
+  const tddFacts=tddGraph===null?null:graphFacts(tddGraph);
+  if(tddGraph!==null)assert.deepEqual(tddGraph.pending_origins??[],[],'A normal iteration has no unresolved historical source');
+  const intent=layer==='tdd'?selectedTddInput(task,tddFacts):
     decomposing?{parentSplit:task.parentSplit,childRootId:task.childRootId}:{id:task.id,...(task.parent===undefined?{}:{parent:task.parent}),...(task.file===undefined?{}:{file:task.file})};
   const analysis={protocol:'spec-evolution/1',kind:'analyze',...(layer==='prd'?{userRequest:request}:{})};
   const analysisStart=performance.now();
   const context=await ok(method,{...intent,evolution:analysis});
   const analysisMs=performance.now()-analysisStart;
-  const {version}=context;
-  if(session!==null)assert.equal(version,session.active_version);
+  assert.equal(context.version,version);
   assert.equal(context.mode,'discussion-context');assert.equal(context.evolution.original_request,request);
   if(scope==='provider-review'||scope==='replace-dependency')measurements.discussions.push({version,scope,analysisMs,
     sourceItems:context.evolution.sources.length,publicSourceContentBytes:context.evolution.sources.reduce((bytes,source)=>bytes+Buffer.byteLength(source.content),0),
     reporterRssBytes:process.memoryUsage().rss});
-  let proposal=host.propose(context,intent,selectionGraph??await readProposalGraph(version));
+  const proposalGraph=tddGraph??priorGraph??(scope==='replace-dependency'?
+    await specifiedGraph(version,'before-swap'):await ok('graph.export',{version}));
+  let proposal=host.propose(context,intent,tddFacts??graphFacts(proposalGraph));
   const apply=proposal=>({ ...intent,contextToken:context.context_token,evolution:{...analysis,kind:'apply',...proposal} });
   if(scope==='sparse-first'){
     assert.deepEqual(proposal.decisions.map(item=>[item.id,item.action]),[[prd+':greeting','modify'],[prd+':suffix','add']]);
     proposal={decisions:[proposal.decisions[0]],graph:graph()};
-    const before=docs(),original=await ok('graph.export',{version}),state=await ok('version.inspect',{version});
+    const before=docs(),state=await ok('version.inspect',{version});
     const complete=context.evolution.sources.filter(source=>source.view==='current'&&source.state==='active'&&
       source.projection==='document'&&source.file===fileOf(prd));
     assert.equal(complete.length,1,'Ordinary iteration must receive the complete current PRD');
@@ -2330,7 +2348,7 @@ async function write(layer,task,request,scope='normal',unchangedTargets){
     }
     const forbidden=graph();forbidden.nodes.remove.push(shared);
     reject(await call(method,apply({...proposal,graph:forbidden})),'USAGE_ERROR');
-    assert.deepEqual(docs(),before);assert.deepEqual(await ok('graph.export',{version}),original);assert.deepEqual(await ok('version.inspect',{version}),state);
+    assert.deepEqual(docs(),before);assert.deepEqual(await ok('graph.export',{version}),proposalGraph);assert.deepEqual(await ok('version.inspect',{version}),state);
     calls.push('shared-removal-rejected:'+version);
   }
   if(scope==='sparse-second'){
@@ -2396,8 +2414,7 @@ async function write(layer,task,request,scope='normal',unchangedTargets){
   }
   const checksUnchangedBytes=['edge-only','provider-review','root-review'].includes(scope);
   const before=checksUnchangedBytes?specificationBytes(version):null;
-  const beforeGraph=scope==='replace-dependency'?await specifiedGraph(version,'before-swap'):
-    checksUnchangedBytes?await ok('graph.export',{version}):null;
+  const beforeGraph=proposalGraph;
   if(scope==='provider-review'){
     assertDependency(beforeGraph,originalProvider);
     const beforeAttempt=docs(),beforeStatus=await ok('version.inspect',{version});
@@ -2464,9 +2481,12 @@ async function write(layer,task,request,scope='normal',unchangedTargets){
   return result;
 }
 async function closeCurrentTddTests(version,request){
-  const inspection=await ok('version.inspect',{version}),beforeGraph=await ok('graph.export',{version,includePendingOrigins:true}),actual=graphFacts(beforeGraph),files=new Map();
-  assert.equal(inspection.evolution.pending.filter(item=>item.layer==='fsd').length,0,'Current TDD TEST review cannot consume an unresolved FSD obligation');
-  for(const pending of inspection.evolution.pending.filter(item=>item.layer==='tdd')){
+  const {evolution}=await ok('version.inspect',{version});
+  assert.equal(evolution.pending.filter(item=>item.layer==='fsd').length,0,'Current TDD TEST review cannot consume an unresolved FSD obligation');
+  const pendingTdds=evolution.pending.filter(item=>item.layer==='tdd');
+  if(pendingTdds.length===0)return;
+  const beforeGraph=await ok('graph.export',{version,includePendingOrigins:true}),actual=graphFacts(beforeGraph),files=new Map();
+  for(const pending of pendingTdds){
     const roots=[...actual.facts.values()].filter(fact=>fact.file===pending.file&&fact.layer==='tdd'&&fact.role==='root');
     assert.equal(roots.length,1,'Finite TEST closure requires a unique actual current TDD file');assert.equal(roots[0].id,pending.root_id);
     assert.ok(Object.hasOwn(targets,roots[0].id),'The pending file belongs to this fixture');
@@ -2484,8 +2504,9 @@ async function closeCurrentTddTests(version,request){
     fsd:tree(path.resolve('project-docs','versions',version,'fsd')),tdd:tree(path.resolve('project-docs','versions',version,'tdd'))});
   const beforeDocuments=documents(),tasks=[...files.values()].sort((a,b)=>a.file.localeCompare(b.file));
   assert.ok(tasks.length<=[...actual.facts.values()].filter(fact=>fact.layer==='tdd'&&fact.role==='root').length);
-  for(const task of tasks){
-    await write('tdd',task,request,'closure',[...task.targets].sort());
+  for(const [index,task] of tasks.entries()){
+    await write(version,'tdd',task,request,{scope:'closure',unchangedTargets:[...task.targets].sort(),
+      priorGraph:index===0?beforeGraph:undefined});
     calls.push('tdd-test-closure:'+version+':'+task.id);
   }
   assert.deepEqual(documents(),beforeDocuments,'Finite TDD TEST closure preserves all specification document bytes');
@@ -2500,39 +2521,44 @@ async function confirmDesignLayer(version,layer,expected,review){
   assert.equal(confirmed.phase,layer+'-confirm');
   assert.deepEqual([...confirmed.confirmed].sort(),[...expected].sort(),'All effective '+layer.toUpperCase()+' chunks in '+version);
 }
+async function writeTddTasks(version,request){
+  assert.equal((await ok('session.get')).active_version,version);
+  const tasks=await host.tdds(),decisions=[];
+  for(const task of tasks){
+    const applied=await write(version,'tdd',task,request);
+    decisions.push(...applied.evolution.decisions.map(({id,action})=>[id,action]));
+  }
+  return {tasks,decisions};
+}
 async function design(version,iteration,expectedBase,parentGraph){
   round=iteration;
   const request=iteration===1?'建立完整系统和问候能力':iteration===2?'修改现有问候并新增同模块需求':'完整复核现有产品与模块并继续交付';
   const opened=await ok('version.create',{version});assert.equal(opened.based_on,expectedBase);assert.equal(opened.graph_schema,'ait-specgraph/1');
-  if(expectedBase!==null)await assertEmptyDelta(version,parentGraph);
+  const openingGraph=expectedBase===null?undefined:await assertEmptyDelta(version,parentGraph);
   let result;
   if(iteration===2){
-    await write('prd',{id:prd},request,'sparse-first');
-    result=await write('prd',{id:prd},request,'sparse-second');
-    await write('prd',{id:prd},request,'edge-only');
+    await write(version,'prd',{id:prd},request,{scope:'sparse-first',priorGraph:openingGraph});
+    result=await write(version,'prd',{id:prd},request,{scope:'sparse-second'});
+    await write(version,'prd',{id:prd},request,{scope:'edge-only'});
     const status=await ok('version.status',{version});assert.deepEqual(status.by_action,{modify:1,add:1});
-  }else result=await write('prd',{id:prd},request,iteration===3?'closure':'normal');
+  }else result=await write(version,'prd',{id:prd},request,{scope:iteration===3?'closure':'normal',priorGraph:openingGraph});
   await confirmDesignLayer(version,'prd',[prd,prd+':greeting',prd+':obsolete',...(iteration===1?[]:[prd+':suffix'])]);
   const modules=await host.modules(result);
   for(const task of modules){
     if(iteration===2&&task.id===root){
-      const applied=await write('fsd',task,request);
+      const applied=await write(version,'fsd',task,request);
       assert.deepEqual(applied.evolution.decisions,[{id:root+':engine',action:'modify'}]);
-      await write('fsd',task,request,'root-review');
+      await write(version,'fsd',task,request,{scope:'root-review'});
     }else if(iteration===2&&task.id===leaf){
-      await write('fsd',task,request,'provider-review');
-      await write('fsd',task,request,'replace-dependency');
+      await write(version,'fsd',task,request,{scope:'provider-review'});
+      await write(version,'fsd',task,request,{scope:'replace-dependency'});
       await assertParentGraph(expectedBase,parentGraph,'parent-during-child');
-    }else await write('fsd',task,request);
+    }else await write(version,'fsd',task,request);
   }
   assert.deepEqual((await ok('version.inspect',{version})).evolution.pending.filter(item=>item.layer==='fsd'),[],
     'The individual FSD discussions close all selected design obligations');
   const review=await ok('fsd.confirm',{reviewContext:true}),submission=await host.review(review);assert.ok(submission.items.every(item=>item.checks.every(check=>check.verdict!=='blocked')&&item.scenarios.length>0),'The actual source must support every applicable criterion and scenario');await confirmDesignLayer(version,'fsd',[root,root+':engine',root+':TEST',leaf,consumerRole,originalProvider,replacementProvider,leaf+':TEST'],submission);
-  const tasks=await host.tdds(),tddDecisions=[];
-  for(const task of tasks){
-    const applied=await write('tdd',task,request);
-    tddDecisions.push(...applied.evolution.decisions.map(({id,action})=>[id,action]));
-  }
+  const {tasks,decisions:tddDecisions}=await writeTddTasks(version,request);
   if(iteration>1)assert.deepEqual(tddDecisions,iteration===2?[[greet,'modify']]:[],
     'Inherited TDD bodies and their target projections produce no write decisions');
   await closeCurrentTddTests(version,request);
@@ -2679,7 +2705,7 @@ async function reworkTdd(version,roots){
   assert.deepEqual(tree(path.resolve('project-docs','versions',version)),before);
   assert.deepEqual(await ok('graph.export'),graphBefore);
   const request=(await ok('version.inspect',{version})).evolution.original_request;
-  for(const task of await host.tdds())await write('tdd',task,request);
+  await writeTddTasks(version,request);
   await closeCurrentTddTests(version,request);
   await confirmDesignLayer(version,'tdd',[...roots.flatMap(owner=>[owner,owner+':TEST']),compatibilityDetail]);
   calls.push('active-layer-rework:'+version);
@@ -3988,7 +4014,8 @@ describe("module_root_system_contract_tests", () => {
     const { files } = JSON.parse(fs.readFileSync(path.join(fixture, "seed.json"), "utf8")) as { files: string[] };
     copyOrdinaryProjectFiles(cwd, files);
     const docs = projectDocs(cwd);
-    const retained = [...snapshot(docs).keys()].sort();
+    const docsPrefix = "project-docs/";
+    const retained = [...new Set(files.filter(file => file.startsWith(docsPrefix)).map(file => file.slice(docsPrefix.length)))].sort();
     await seedGit(docs, retained, retained, false);
     await git(docs, ["tag", "v0.1"]);
     const script = path.join(consumer, "system-context.mjs");

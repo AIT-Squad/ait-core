@@ -3539,30 +3539,51 @@ type SelectedGenerationInput = {
   correctionBefore?: CorrectedTestBefore;
 };
 
+type PrdChangeScope = { ids: ReadonlySet<Protocol.ChunkId>; files: ReadonlySet<Protocol.SpecFile> };
+type PrdChangeLocation = { chunk: Protocol.ChunkId; file: Protocol.SpecFile };
+
+function selectedPrdChangeScope(selected: SelectedGenerationView): PrdChangeScope {
+  return {
+    ids: new Set([
+      ...selected.sections.map(({ source }) => source.chunk),
+      ...(selected.migrationPrdSections ?? []).map(({ source }) => source.chunk),
+    ]),
+    files: new Set(selected.view.documents.map(({ file }) => file)),
+  };
+}
+
+function inPrdChangeScope(scope: PrdChangeScope, chunk: Protocol.ChunkId, file: Protocol.SpecFile): boolean {
+  return scope.ids.has(chunk) || scope.files.has(file);
+}
+
+function missingPrdChangeBatch({ chunk, file }: PrdChangeLocation): Protocol.Failure {
+  return resultFailure("SOURCE_INVALID", "PRD source has no accepted batch", { chunk, file });
+}
+
 async function readSelectedPrdChanges(view: IndexedView, selected: SelectedGenerationView): Protocol.AsyncResult<PrdChange[]> {
   if (view.graph.graphSchema !== "ait-specgraph/2" || view.version.kind !== "version") return resultSuccess([]);
   const { project, version } = view;
   const confirmations = await readLayerConfirmations({ project, version: version.id, layer: "prd", projection: "graph" }, view);
   if (!confirmations.ok) return confirmations;
-  const ids = new Set([
-    ...selected.sections.map(({ source }) => source.chunk),
-    ...(selected.migrationPrdSections ?? []).map(({ source }) => source.chunk),
-  ]);
-  const files = new Set(selected.view.documents.map(({ file }) => file));
-  const changes = confirmedPrdChanges(confirmations.data, view.history, { ids, files });
+  const changes = confirmedPrdChanges(confirmations.data, view.history, selectedPrdChangeScope(selected));
   if (!changes.ok || changes.data.length === 0) return changes;
+  return readPrdChangeBodies(view, version.id, changes.data);
+}
+
+async function readPrdChangeBodies(view: IndexedView, version: Protocol.VersionId,
+  changes: readonly PrdChange[]): Protocol.AsyncResult<PrdChange[]> {
   const sourceIds = new Map<string, Protocol.ChunkId[]>();
-  for (const { confirmationId, chunk } of changes.data) {
+  for (const { confirmationId, chunk } of changes) {
     const chunks = sourceIds.get(confirmationId) ?? [];
     chunks.push(chunk);
     sourceIds.set(confirmationId, chunks);
   }
-  const material = await readLayerConfirmations({ project, version: version.id, layer: "prd",
+  const material = await readLayerConfirmations({ project: view.project, version, layer: "prd",
     sources: [...sourceIds].map(([confirmationId, sourceIds]) => ({ confirmationId, sourceIds })) }, view);
   if (!material.ok) return material;
   const byId = new Map(material.data.map(record => [record.id, record]));
   const result: PrdChange[] = [];
-  for (const change of changes.data) {
+  for (const change of changes) {
     const source = byId.get(change.confirmationId);
     const before = source?.before.chunks.find(({ id }) => id === change.chunk) ?? null;
     const after = source?.after.chunks.find(({ id }) => id === change.chunk);
@@ -3574,6 +3595,28 @@ async function readSelectedPrdChanges(view: IndexedView, selected: SelectedGener
     result.push({ ...change, before, after });
   }
   return resultSuccess(result);
+}
+
+type ReadSelectedPrdChanges = (selected: SelectedGenerationView) => Protocol.AsyncResult<readonly PrdChange[]>;
+
+/** Share only the confirmed bodies requested from this fixed indexed view. */
+function indexedPrdChangeReader(view: IndexedView, version: Protocol.VersionId, locations: readonly PrdChange[],
+  missingBatches: readonly PrdChangeLocation[]): ReadSelectedPrdChanges {
+  const bodies = new Map<string, Protocol.AsyncResult<PrdChange[]>>();
+  return async selected => {
+    const scope = selectedPrdChangeScope(selected);
+    const missing = missingBatches.find(({ chunk, file }) => inPrdChangeScope(scope, chunk, file));
+    if (missing !== undefined) return missingPrdChangeBatch(missing);
+    const changes = locations.filter(({ chunk, after }) => inPrdChangeScope(scope, chunk, after.file));
+    if (changes.length === 0) return resultSuccess([]);
+    const key = canonical(changes.map(({ confirmationId, chunk }) => [confirmationId, chunk]));
+    let read = bodies.get(key);
+    if (read === undefined) {
+      read = readPrdChangeBodies(view, version, changes);
+      bodies.set(key, read);
+    }
+    return read;
+  };
 }
 
 /** Recapture original PRD identities and only the historical sections requested by this delivery. */
@@ -3792,7 +3835,7 @@ async function readGenerationPrdChanges(snapshot: Specs.Snapshot, version: Proto
 }
 
 function confirmedPrdChanges(confirmations: LayerConfirmedGraph[], history: Specs.ChangeHistory | null,
-  scope?: { ids: ReadonlySet<string>; files: ReadonlySet<string> }): Protocol.Result<PrdChange[]> {
+  scope?: PrdChangeScope, missingBatches?: PrdChangeLocation[]): Protocol.Result<PrdChange[]> {
   const batches = new Map(history?.batches.map(batch => [batch.id, batch]));
   const changes: PrdChange[] = [];
   for (const confirmation of confirmations) {
@@ -3811,9 +3854,12 @@ function confirmedPrdChanges(confirmations: LayerConfirmedGraph[], history: Spec
       const next = after.get(chunk);
       const batchId = contentBatch.get(chunk);
       if (next?.layer !== "prd" || prior?.source.sha256 === next.source.sha256 ||
-        scope !== undefined && !scope.ids.has(chunk) && !scope.files.has(next.file)) continue;
+        scope !== undefined && !inPrdChangeScope(scope, chunk, next.file)) continue;
       if (batchId === undefined) {
-        if (scope !== undefined) return resultFailure("SOURCE_INVALID", "PRD source has no accepted batch", { chunk, file: next.file });
+        const location = { chunk, file: next.file };
+        if (scope !== undefined) return missingPrdChangeBatch(location);
+        // The unscoped lookup omits these changes. Indexed readers still reject them if selected.
+        missingBatches?.push(location);
         continue;
       }
       const withContent = (source: typeof next): Specs.Chunk => ({ ...source,
@@ -6592,8 +6638,10 @@ async function readIndexedAcceptanceGenerationInScope(view: IndexedView): Protoc
   const round = { instanceId: state.instanceId, tddEpoch: state.epochs.tdd };
   const sourceGraph = await readLayerConfirmations({ project, version: versionId, layer: "prd", projection: "graph" }, view);
   if (!sourceGraph.ok) return sourceGraph;
-  const prdChanges = confirmedPrdChanges(sourceGraph.data, view.history);
+  const missingPrdBatches: PrdChangeLocation[] = [];
+  const prdChanges = confirmedPrdChanges(sourceGraph.data, view.history, undefined, missingPrdBatches);
   if (!prdChanges.ok) return prdChanges;
+  const readPrdChanges = indexedPrdChangeReader(view, versionId, prdChanges.data, missingPrdBatches);
   const tddConfirmations = await readLayerConfirmations({ project, version: versionId, layer: "tdd", projection: "identities" }, view);
   if (!tddConfirmations.ok) return tddConfirmations;
   if (tddConfirmations.data.length === 0)
@@ -6690,7 +6738,7 @@ async function readIndexedAcceptanceGenerationInScope(view: IndexedView): Protoc
     return projected;
   };
   const indexed = { view, snapshot, chunks, documents, round, policy, prdChanges: prdChanges.data,
-    analysis: observed, readPublicInterface,
+    analysis: observed, readPublicInterface, readPrdChanges,
     selectionFacts: () => selectionFacts ??= indexedSelectionFacts(snapshot, retiredGraphs.data),
     artifactFor, retirementGraphs: retiredGraphs.data, predecessorIndex,
     readRunnerConfiguration: generationConfigurationReader(project, snapshot.profile, policy.fingerprint, decoded.data, artifactFor) };
@@ -7152,6 +7200,7 @@ interface IndexedGenerationSources {
   policy: GenerationPolicy;
   readRunnerConfiguration: ReadGenerationConfiguration;
   prdChanges: readonly PrdChange[];
+  readPrdChanges?: ReadSelectedPrdChanges;
   artifactFor: IndexedArtifactReader;
   retirementGraphs: readonly RetirementClosureGraph[];
   selectionFacts: () => IndexedSelectionFacts;
@@ -7296,7 +7345,7 @@ async function indexedGenerationClosureIds(input: IndexedGenerationSources, owne
   return resultSuccess({ sourceIds: { current, before: ids.before } });
 }
 
-async function readIndexedGenerationItems(input: Pick<IndexedGenerationSources, "view" | "chunks" | "prdChanges">,
+async function readIndexedGenerationItems(input: Pick<IndexedGenerationSources, "view" | "chunks" | "prdChanges" | "readPrdChanges">,
   owner: Protocol.ChunkId, file: Protocol.SpecFile, precise: boolean, scoped: boolean, stored: Evidence.Manifest,
   historical?: { read: (selection: GenerationReadSelection) => Protocol.AsyncResult<SelectedGenerationView>; prdChanges: readonly PrdChange[] },
 ): Protocol.AsyncResult<GenerationContext["items"]> {
@@ -7342,7 +7391,8 @@ async function readIndexedGenerationItems(input: Pick<IndexedGenerationSources, 
   const resolver = createSourceResolver({ selected, signatureClosure: precise, ...(!scoped && precise ? { scopedContracts: false } : {}) });
   if (!resolver.ok) return resolver;
   const changes = historical !== undefined ? resultSuccess(historical.prdChanges)
-    : input.prdChanges.length === 0 ? resultSuccess([]) : await readSelectedPrdChanges(view, selected);
+    : input.prdChanges.length === 0 ? resultSuccess([])
+    : await (input.readPrdChanges?.(selected) ?? readSelectedPrdChanges(view, selected));
   if (!changes.ok) return changes;
   const sources = resolver.data.resolve({ profile: "generation", target: file, owner, artifactAction: "write", prdChanges: changes.data });
   return sources.ok ? resultSuccess(resolvedGenerationItems(sources.data)) : sources;

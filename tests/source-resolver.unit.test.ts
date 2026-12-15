@@ -3546,12 +3546,15 @@ function signatureTypeClosureFixture(damage?: "missing nested export" | "stale n
   };
 }
 
-async function readSignatureTypeSources(snapshot: Specs.Snapshot, target: string, owner: string) {
+async function readSignatureTypeSources(snapshot: Specs.Snapshot, target: string, owner: string,
+  alterRead?: (data: SelectedGenerationView) => void) {
   const reads: GenerationReadSelection[] = [];
   const result = await discussionSources.readGenerationSources({ view: captureDirectSources(snapshot).view,
     target, owner, prdChanges: [], async read(selection) {
       reads.push(structuredClone(selection));
-      return { ok: true, data: captureDirectSources(snapshot, selection) };
+      const data = captureDirectSources(snapshot, selection);
+      alterRead?.(data);
+      return { ok: true, data };
     },
   });
   return { result, reads };
@@ -3679,7 +3682,7 @@ describe("unit_source_resolver | direct TEST owner sources", () => {
       const chunkReads = reads.flatMap(({ chunks }) => chunks);
       const expectedChunks = [...commonChunks, ...(includeNested ? [SIGNATURE_DETAIL_TYPE] : [])].sort();
       expect(fileReads.sort()).toEqual(expectedFiles);
-      expect([...chunkReads].sort()).toEqual(expectedChunks);
+      expect([...chunkReads].sort(), "request each chunk once, including the return type shared by both methods").toEqual(expectedChunks);
       expect(selection).toEqual({ files: expectedFiles, chunks: expectedChunks });
       expect(reads.every(({ migrationPrdChunks }) => migrationPrdChunks === undefined)).toBe(true);
       expect(reads.findIndex(({ chunks }) => chunks.includes(SIGNATURE_REPORT_TYPE)))
@@ -3696,11 +3699,30 @@ describe("unit_source_resolver | direct TEST owner sources", () => {
       expect(indexed.edges).toEqual(full.edges);
       const definitions = [[SIGNATURE_REPORT_TYPE, reportType], ...(includeNested ? [[SIGNATURE_DETAIL_TYPE, detailType]] : [])];
       for (const [id, contract] of definitions) {
-        const actualSource = snapshot.chunks.find((chunk) => chunk.id === id)!.source;
-        expect(selected.sections).toContainEqual(expect.objectContaining({ source: actualSource }));
+        const original = snapshot.chunks.find((chunk) => chunk.id === id)!;
+        expect(selected.sections.filter(({ source }) => source.chunk === id)).toEqual([expect.objectContaining({
+          source: original.source, range: chunkSourceRef(snapshot, original.id).range, content: original.content,
+        })]);
         expect(indexed.items.filter((item) => item.source.chunk === id)).toEqual([
-          expect.objectContaining({ view: "current", source: actualSource, text: contract, roles, projection: "public-interface" }),
+          expect.objectContaining({ view: "current", source: original.source, text: contract, roles, projection: "public-interface" }),
         ]);
+      }
+      if (!includeNested) expect(indexed.items.some(({ text }) => text === nested.reportType)).toBe(false);
+      if (moduleTest && includeNested) {
+        const invalid = await readSignatureTypeSources(snapshot, target, owner, ({ sections }) => {
+          const payload = sections.find(({ source }) => source.chunk === SIGNATURE_DETAIL_TYPE);
+          if (payload === undefined) return;
+          const changed = payload.content.replace("readonly string[]", "readonly number[]");
+          expect(changed).not.toBe(payload.content);
+          expect(Buffer.byteLength(changed, "utf8")).toBe(Buffer.byteLength(payload.content, "utf8"));
+          payload.content = changed;
+        });
+        expect(invalid.reads).toEqual(reads);
+        const failure = expectFailure(invalid.result, "reject changed bytes in the later payload read");
+        expect(failure).toMatchObject({ code: "SOURCE_INVALID", details: { issues: [expect.objectContaining({
+          file: SIGNATURE_DETAIL_FILE, chunk: SIGNATURE_DETAIL_TYPE,
+        })] } });
+        expect(failure.error).toContain("indexed identity, origin, or bytes");
       }
       if (moduleTest) {
         const methodSource = snapshot.chunks.find((chunk) => chunk.id === SIGNATURE_METHODS)!.source;

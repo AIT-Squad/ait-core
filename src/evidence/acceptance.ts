@@ -335,6 +335,39 @@ async function runPreparation(preparation: ScheduledPreparation, version: Protoc
     result: { reference: { name, recordId: id, payloadHash }, reason } };
 }
 
+interface ScheduledRun {
+  run: TestRun;
+  evidenceId: string;
+}
+
+function orderRunsBySuccessorLength(runs: ScheduledRun[], prerequisites: ReadonlyMap<string, readonly string[]>): ScheduledRun[] {
+  const successors = new Map<string, string[]>(runs.map(({ run }) => [run.id, []]));
+  for (const { run } of runs) {
+    for (const prerequisite of prerequisites.get(run.id)!) {
+      successors.get(prerequisite)?.push(run.id);
+    }
+  }
+
+  // Filtering already-passed runs preserves the validated plan's topological order.
+  const lengths = new Map<string, number>();
+  for (let index = runs.length - 1; index >= 0; index -= 1) {
+    const { id } = runs[index]!.run;
+    let length = 0;
+    for (const successor of successors.get(id)!) {
+      length = Math.max(length, 1 + lengths.get(successor)!);
+    }
+    lengths.set(id, length);
+  }
+
+  // Each path length is bounded by the number of runs. Keep ties in plan order.
+  const byLength: ScheduledRun[][] = [];
+  for (const entry of runs) {
+    const length = lengths.get(entry.run.id)!;
+    (byLength[length] ??= []).push(entry);
+  }
+  return byLength.reverse().flat();
+}
+
 async function scheduleAcceptance(plan: Plan, evidenceByRun: Map<string, Evidence>, existing: Evidence[], coreCount: number,
   preparationInputs: {
     byRun: ReadonlyMap<string, ScheduledPreparation[]>;
@@ -343,8 +376,10 @@ async function scheduleAcceptance(plan: Plan, evidenceByRun: Map<string, Evidenc
   }, onStarted: () => void): Promise<{ results: ProcessResult[]; preparationRecords: Registry.Record[] }> {
   const runs = plan.runs.filter((run) => !evidenceByRun.has(run.id));
   const ids = resultIds(existing, runs.length);
-  const pending = new Map(runs.map((run, index) => [run.id, { run, evidenceId: ids[index]! }]));
+  const scheduled = runs.map((run, index) => ({ run, evidenceId: ids[index]! }));
   const prerequisites = new Map(plan.after.map((entry) => [entry.run, entry.prerequisites]));
+  const ordered = coreCount > 1 ? orderRunsBySuccessorLength(scheduled, prerequisites) : scheduled;
+  const pending = new Map(ordered.map((entry) => [entry.run.id, entry]));
   const fingerprints = new Map(plan.runFingerprints.map((entry) => [entry.runId, entry.fingerprint]));
   const results = new Map<string, ProcessResult>();
   const active = new Set<Promise<void>>();

@@ -5389,7 +5389,7 @@ function sameGenerationView(left: IndexedView, right: IndexedView): boolean {
 
 /** Determine required entry ranges, then extend the request as verified public declarations become available. */
 export function planGenerationSources(input: GenerationReadInput, selected?: SelectedGenerationView): Protocol.Result<GenerationReadSelection> {
-  return input?.artifactAction === "delete" ? resolveGenerationReadSelection(input) : resolveGenerationReadSelection(input, selected, true);
+  return resolveGenerationReadSelection(input, { material: selected, analysis: new ContractAnalysis() });
 }
 
 function combineGenerationMaterial(view: IndexedView, previous: SelectedGenerationView | undefined,
@@ -5429,9 +5429,11 @@ export async function readGenerationSources(input: Omit<GenerationReadInput, "mo
 }): Protocol.AsyncResult<{ selection: GenerationReadSelection; selected: SelectedGenerationView }> {
   const { read, ...request } = input;
   const generation = { ...request, mode: "generation-selection" as const };
+  // Share only analysis of exact text. Every round validates the returned material.
+  const analysis = new ContractAnalysis();
   let selected: SelectedGenerationView | undefined;
   for (;;) {
-    const next = planGenerationSources(generation, selected);
+    const next = resolveGenerationReadSelection(generation, { material: selected, analysis });
     if (!next.ok) return next;
     const files = new Set(selected?.view.documents.map(({ file }) => file));
     const chunks = new Set(selected?.sections.map(({ source }) => source.chunk));
@@ -5450,7 +5452,10 @@ export async function readGenerationSources(input: Omit<GenerationReadInput, "mo
     selected = combined.data;
   }
 }
-function resolveGenerationReadSelection(input: GenerationReadInput, material?: SelectedGenerationView, progressive = false): Protocol.Result<GenerationReadSelection> {
+
+function resolveGenerationReadSelection(input: GenerationReadInput,
+  planning?: { material: SelectedGenerationView | undefined; analysis: ContractAnalysis },
+): Protocol.Result<GenerationReadSelection> {
   const record = ownRecord(input, ["mode", "view", "owner", "target", "prdChanges"], ["artifactAction", "correctionBefore"]);
   if (!record.ok) return record;
   if (input.mode !== "generation-selection" || typeof input.owner !== "string" || input.owner.length === 0 ||
@@ -5458,6 +5463,8 @@ function resolveGenerationReadSelection(input: GenerationReadInput, material?: S
       (input.artifactAction !== undefined && input.artifactAction !== "write" && input.artifactAction !== "delete")) {
     return failure("USAGE_ERROR", "Generation selection requires a valid mode, owner, target, PRD changes, and action.", { field: "input" });
   }
+  const progressive = input.artifactAction === "delete" ? undefined : planning;
+  const material = progressive?.material;
   const current = material === undefined ? indexedSourceView("current", input.view, undefined) : selectedGenerationIndex("current", material);
   if (material !== undefined && !sameGenerationView(input.view, material.view)) {
     return failure("STALE_INPUT", "Selected declaration material belongs to a different generation view.", { field: "input.view" });
@@ -5475,7 +5482,7 @@ function resolveGenerationReadSelection(input: GenerationReadInput, material?: S
   if (!prdChanges.ok) return prdChanges;
   const selection = { files: new Set<Protocol.SpecFile>(), chunks: new Map<Protocol.ChunkId, Protocol.SpecFile>() };
   const collector = new SourceCollector(selection, correctionBefore === undefined ? "current" : "before",
-    progressive, input.artifactAction === "delete");
+    progressive !== undefined, input.artifactAction === "delete", undefined, undefined, planning?.analysis);
   const resolved = resolveSourcesWithIndexes({ profile: "generation", current: current.data.snapshot,
     target: input.target, owner: input.owner, prdChanges: [],
     ...(input.artifactAction === undefined ? {} : { artifactAction: input.artifactAction }) },

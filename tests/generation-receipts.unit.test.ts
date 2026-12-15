@@ -1,6 +1,6 @@
 // [TDD]-generation_receipts:TEST — immutable receipts, current validity and ordinary reuse.
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const boundary = vi.hoisted(() => ({
   bundleWrite: false, bundleCorrupt: false, forbidBundleIO: false,
@@ -158,6 +158,8 @@ const ownedDirectories = new Set<string>();
 
 const retainedOrchestrationDirectories = new Set<string>();
 
+const sharedOrchestrationDirectories = new Set<string>();
+
 const governedEnvironmentRestores: Array<Record<string, string | undefined>> = [];
 
 let governedTimedOut = false;
@@ -178,6 +180,13 @@ function trackDirectory(directory: string): void {
     throw new Error(`Refusing to own a directory outside this test's temporary roots: ${absolute}`);
   }
   ownedDirectories.add(absolute);
+}
+
+function removeOrchestrationDirectory(directory: string): void {
+  const absolute = path.resolve(directory);
+  const relative = path.relative(temporaryRoot, absolute);
+  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) throw new Error("Unsafe test cleanup target");
+  fs.rmSync(absolute, { recursive: true, force: true });
 }
 
 function isolateOrchestrationEnvironment(): void {
@@ -236,10 +245,9 @@ afterEach((context) => {
     console.error(JSON.stringify({ orchestrationFixtures: [...ownedDirectories], retained: true }));
   }
   for (const directory of ownedDirectories) {
-    if (retainedOrchestrationDirectories.has(directory)) continue;
-    const relative = path.relative(temporaryRoot, path.resolve(directory));
-    if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) throw new Error("Unsafe test cleanup target");
-    fs.rmSync(directory, { recursive: true, force: true });
+    if (!retainedOrchestrationDirectories.has(directory) && !sharedOrchestrationDirectories.has(directory)) {
+      removeOrchestrationDirectory(directory);
+    }
   }
   ownedDirectories.clear();
   boundary.createdBundles.length = 0;
@@ -1206,8 +1214,26 @@ describe("unit_generation_receipts | v043_shared_generation_sources", () => {
     return { workspace, snapshot, receiptIds: receiptIds.sort() };
   }
 
+  let sharedSources: Awaited<ReturnType<typeof recordedSources>> | undefined;
+
+  async function readOnlyRecordedSources() {
+    // The receipt project stays fixed. Each case can change its own observation independently.
+    sharedSources ??= await recordedSources();
+    const { workspace, snapshot, receiptIds } = sharedSources;
+    trackDirectory(workspace.root);
+    sharedOrchestrationDirectories.add(path.resolve(workspace.root));
+    return { workspace, snapshot: structuredClone(snapshot), receiptIds };
+  }
+
+  afterAll(() => {
+    if (sharedSources === undefined || governedTimedOut) return;
+    const directory = path.resolve(sharedSources.workspace.root);
+    sharedOrchestrationDirectories.delete(directory);
+    if (!retainedOrchestrationDirectories.has(directory)) removeOrchestrationDirectory(directory);
+  });
+
   it("shares one real resolver, chunk reader and configuration across unchanged artifacts without rebuilding bundles", { timeout: 90_000 }, async () => {
-    const { workspace, snapshot, receiptIds } = await recordedSources();
+    const { workspace, snapshot, receiptIds } = await readOnlyRecordedSources();
     const before = e3Image(workspace);
     const resolver = vi.spyOn(SourceSelection, "createSourceResolver");
     const reader = vi.spyOn(ChunkParsing, "createChunkReader");
@@ -1273,8 +1299,8 @@ describe("unit_generation_receipts | v043_shared_generation_sources", () => {
     ["duplicate target owner", "SOURCE_INVALID", "snapshot.artifacts",
       `snapshot.artifacts contains duplicate identity ["${specs[1]!.file}","${specs[1]!.id}"]`],
   ] as const)("rejects %s in a malformed observed snapshot without writing", { timeout: 90_000 }, async (failure, code, field, message) => {
-    const { workspace, snapshot } = await recordedSources();
-    const changed = structuredClone(snapshot);
+    const { workspace, snapshot } = await readOnlyRecordedSources();
+    const changed = snapshot;
     const first = specs[0]!;
     if (failure === "missing document") changed.documents = changed.documents.filter((document) => document.file !== first.file);
     if (failure === "changed document bytes") changed.documents.find((document) => document.file === first.file)!.content += "\r\nchanged actual source bytes";
@@ -1295,8 +1321,8 @@ describe("unit_generation_receipts | v043_shared_generation_sources", () => {
 
   it.each(["changed provider interface", "added dependency", "removed dependency"] as const)(
     "still rejects %s with a supplied complete observation", { timeout: 90_000 }, async (failure) => {
-      const { workspace, snapshot } = await recordedSources();
-      let changed = structuredClone(snapshot);
+      const { workspace, snapshot } = await readOnlyRecordedSources();
+      let changed = snapshot;
       const first = specs[0]!;
       if (failure === "changed provider interface") {
         const fsd = changed.documents.find((document) => document.file.startsWith("fsd/"))!;
@@ -1332,7 +1358,7 @@ describe("unit_generation_receipts | v043_shared_generation_sources", () => {
     });
 
   it("checks observed scope and full identity while historical reads preserve their original sources", { timeout: 90_000 }, async () => {
-    const { workspace, snapshot, receiptIds } = await recordedSources();
+    const { workspace, snapshot, receiptIds } = await readOnlyRecordedSources();
     const input = { project: workspace.project, version: snapshot.version };
     const before = e3Image(workspace);
     expect(await readGenerationRecords({ ...input, observed: { snapshot: { ...snapshot, revision: "0".repeat(64) } } }))
@@ -1991,8 +2017,8 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
     const extraGroup = "leaf_extra";
     const extraTitle = "handles zero [0]";
     const extraCase = { ...betaCase, name: "Outer > " + extraGroup + " | additional input > " + extraTitle };
-    const rootProvider = async (version: Protocol.VersionRef, scopedContracts: boolean) => {
-      const current = await readDesign(version);
+    const rootProvider = async (version: Protocol.VersionRef, scopedContracts: boolean, observed?: Specs.Snapshot) => {
+      const current = observed ?? await readDesign(version);
       const resolver = e3Data(SourceSelection.createSourceResolver({ current, signatureClosure: true, scopedContracts }),
         "open the root TEST's real contract projection");
       const sources = e3Data(resolver.resolve({ profile: "generation", owner: parentTest, target: parentFile, prdChanges: [] }),
@@ -2494,7 +2520,7 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       expect(selectedText).toContain(formatDeclaration);
       expect(selectedText).toContain(aliasLine);
       expect(selectedText).not.toContain("siblingOnly");
-      const [selected] = await selectedProvider(true);
+      const [selected] = await selectedProvider(true, E3_WORKING, snapshot);
       expect(selected).toMatchObject({ source: provider.source, text: selectedText,
         ranges: [[clauses[0]!.startByte, clauses[0]!.endByte]] });
       const aliases = e3Data(ChunkParsing.readContractOccurrences(selectedText), "read the actual aliased declaration");
@@ -2529,6 +2555,10 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       expect(exportLine).toBeGreaterThan(0);
       expect(missingLine).not.toBe(selectedText);
       const withBytes = (text: string): Evidence.SourceEntry => ({ ...proof, sha256: sha256(text) });
+      const sharedOwners = [implementation, unitTest];
+      const sharedReceiptIds = new Set(original.receipts.filter(({ owner }) => owner !== undefined && sharedOwners.includes(owner))
+        .map(({ id }) => id));
+      expect(sharedReceiptIds.size).toBe(sharedOwners.length);
       for (const [reason, replacement, issueSource] of [
         ["substituted sibling", withBytes(siblingClause!.toString("utf8")), leafDuty],
         ["missing clause", null, leafDuty],
@@ -2538,9 +2568,21 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
         ["stale signature", withBytes(selectedText.replace("value: string", "value: number")), leafDuty],
         ["whole provider interface", withBytes(provider.content), leafDuty],
       ] as const) {
+        const exerciseSharedSelection = reason === "substituted sibling";
+        const trackPrdReads = exerciseSharedSelection || reason === "missing clause";
+        const confirmationReads = trackPrdReads ? vi.spyOn(VersionReads, "readLayerConfirmations") : undefined;
+        const selectedReads = exerciseSharedSelection ? vi.spyOn(SourceSelection, "readGenerationSources") : undefined;
+        const bytesRead = trackPrdReads ? vi.spyOn(FileReads, "readBytes") : undefined;
         const registry = vi.spyOn(Evidence, "readRecords").mockResolvedValueOnce({
           ok: true,
           data: { ...original.ledger, records: original.ledger.records.map(record => {
+            if (exerciseSharedSelection && sharedReceiptIds.has(record.id)) {
+              // Older receipts without an indexed selection proof reconstruct their own sources.
+              const sources = record.manifest.sources.filter(({ id }) => id !== "generation-indexed-selection/1");
+              expect(sources).toHaveLength(record.manifest.sources.length - 1);
+              return { ...record, manifest: e3Data(Evidence.bindSources({ policyVersion: record.manifest.policyVersion, sources }),
+                "read the receipt without a recorded indexed selection") };
+            }
             if (!records.includes(record)) return record;
             const sources = replacement === null
               ? record.manifest.sources.filter(source => !isProviderProof(source))
@@ -2554,8 +2596,35 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
             expect.objectContaining({ code: "GENERATION_SPEC_CHANGED", file: leafFile, chunk: leafTest,
               message: "Generation source changed: " + issueSource }),
           ]) });
+          if (selectedReads !== undefined) {
+            expect(rejected.check.issues.filter(({ chunk, file }) => file === tddFile || file === implementationTarget ||
+              file === unitTarget || chunk !== undefined && sharedOwners.includes(chunk))).toEqual([]);
+            expect(selectedReads.mock.calls.map(([request]) => request.owner).filter(owner => sharedOwners.includes(owner)).sort())
+              .toEqual([...sharedOwners].sort());
+          }
+          if (confirmationReads !== undefined && bytesRead !== undefined) {
+            const requests = confirmationReads.mock.calls.map(([request]) => request).filter(({ layer }) => layer === "prd");
+            expect(requests).toHaveLength(2);
+            expect(requests[0]).toEqual({ project, version: E3_VERSION, layer: "prd", projection: "graph" });
+            const graphCall = confirmationReads.mock.calls.findIndex(([request]) => request.layer === "prd");
+            const observation = confirmationReads.mock.results[graphCall];
+            if (observation?.type !== "return") throw new Error("Expected the actual PRD confirmation graph");
+            const graph = e3Data(await observation.value, "read the actual confirmed PRD graph");
+            const sources = graph.flatMap(({ id: confirmationId, changedChunks, before, after }) => {
+              const sourceIds = changedChunks.filter(id => (id === prd || id === requirementId) && after.chunks.some(next =>
+                next.id === id && next.source.sha256 !== before.chunks.find(previous => previous.id === id)?.source.sha256));
+              return sourceIds.length === 0 ? [] : [{ confirmationId, sourceIds }];
+            });
+            expect(sources.flatMap(({ sourceIds }) => sourceIds)).toContain(requirementId);
+            expect(requests[1]).toEqual({ project, version: E3_VERSION, layer: "prd", sources });
+            expect(bytesRead.mock.calls.filter(([{ path: file, range }]) => file.endsWith("/" + prdFile) && range === undefined))
+              .toEqual([]);
+          }
         } finally {
           registry.mockRestore();
+          bytesRead?.mockRestore();
+          selectedReads?.mockRestore();
+          confirmationReads?.mockRestore();
         }
       }
       const historical = e3Data(await readGenerationRecords({ project, version: E3_WORKING, owner: leafTest, mode: "historical" }),
@@ -2674,17 +2743,18 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       await changeChunk(successor, "fsd", leafScope, leafDuty, unusedContract, unusedContract + unselectedAddition);
       await confirmGenerationLayer(project, "fsd");
       await applyGenerationDesign(project, "tdd", tddScope, emptyGenerationChanges());
-      const shiftedLeafItems = await selectedProvider(true, successor);
+      const successorDesign = await readDesign(successor);
+      const shiftedLeafItems = await selectedProvider(true, successor, successorDesign);
       const shift = Buffer.byteLength(unselectedAddition, "utf8");
       const orderedSelection = (items: SourceSelection.Item[], displacement: number) => items.map(({ text, roles, ranges }) => {
         if (ranges === undefined) throw new Error("Expected the selected provider's UTF-8 intervals");
         return { text, roles, ranges: ranges.map(([start, end]) => [start - displacement, end - displacement]) };
       }).sort((left, right) => left.ranges[0]![0]! - right.ranges[0]![0]!);
       expect(orderedSelection(shiftedLeafItems, shift)).toEqual(orderedSelection(oldLeafItems, 0));
-      const currentClauses = await rootProvider(successor, true);
+      const currentClauses = await rootProvider(successor, true, successorDesign);
       expect(currentClauses.map(({ text }) => text).sort()).toEqual((await rootProvider(E3_WORKING, false)).map(({ text }) => text).sort());
       expect(currentClauses).toHaveLength(3);
-      const chunkReader = e3Data(ChunkParsing.createChunkReader({ snapshot: await readDesign(successor) }), "open the original provider section");
+      const chunkReader = e3Data(ChunkParsing.createChunkReader({ snapshot: successorDesign }), "open the original provider section");
       const provider = e3Data(chunkReader.read(leafDuty, "public-interface"), "read the provider interface without selecting ranges");
       if (provider.state !== "present") throw new Error("Expected the provider's complete public interface");
       const designBytes = Buffer.from(provider.content, "utf8");
@@ -3190,14 +3260,18 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       return;
     }
 
-    const readIndexed = (version: Protocol.VersionRef, at = project) => withoutGenerationSpecReads(at, async () => {
+    const captureIndex = async (version: Protocol.VersionRef, at = project) => {
       const selected = e3Data(await readMutationSnapshot({ project: at, version,
         selection: { files: [], chunks: [] } }), "load the accepted TEST index and graph");
       expect(selected.view.graph.graphSchema).toBe("ait-specgraph/2");
       expect(selected.view.documents).toEqual([]);
       expect(selected.sections).toEqual([]);
-      return readIndexedAcceptanceGeneration(selected.view);
-    });
+      return selected.view;
+    };
+    const readIndexed = (version: Protocol.VersionRef, at = project) => withoutGenerationSpecReads(at, async () =>
+      readIndexedAcceptanceGeneration(await captureIndex(version, at)));
+    const verifyIndex = (view: SelectedGenerationView["view"]) =>
+      withoutGenerationSpecReads(view.project, () => readIndexedAcceptanceGeneration(view));
     if (grouped) {
       expect(e3Data(await readVersionHeader({ project }), "read the active version with no merged parent"))
         .toMatchObject({ version: E3_VERSION, basedOn: null, merged: false, phase: "tdd-confirm" });
@@ -3395,7 +3469,8 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       state: "loaded", sha256: sha256(publicSection.content),
     });
     const beforeIndexedRead = e3Image(workspace);
-    const indexed = await readIndexed(E3_WORKING);
+    const { result: predecessorIndex } = await withoutGenerationSpecReads(project, () => captureIndex(E3_WORKING));
+    const indexed = await verifyIndex(predecessorIndex);
     expect(e3Data(indexed.result, "verify actual ordinary, module and unit receipts from the TEST index"))
       .toMatchObject({ check: { passed: true, issues: [] }, receipts: original.receipts,
         deliveries: original.deliveries, reuses: [], ledger: original.ledger });
@@ -3409,7 +3484,7 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
     try {
       if (checkoutHandoff) fs.writeFileSync(implementationPath, implementationBytes.toString("utf8").replaceAll("\r\n", "\n"));
       else fs.appendFileSync(implementationPath, "// change a tested artifact after registration\r\n");
-      const changed = e3Data((await readIndexed(E3_WORKING)).result, "check changed target and changed unit TEST source");
+      const changed = e3Data((await verifyIndex(predecessorIndex)).result, "check changed target and changed unit TEST source");
       expect(changed.check.passed).toBe(false);
       expect(changed.check.issues).toEqual(expect.arrayContaining([
         expect.objectContaining({ code: "GENERATION_ARTIFACT_CHANGED", file: implementationTarget }),
@@ -3427,7 +3502,7 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
     const removedDelivery = path.join(workspace.root, "removed-delivery.json");
     fs.renameSync(deliveryPath, removedDelivery);
     try {
-      expect((await readIndexed(E3_WORKING)).result).toMatchObject({ ok: false, code: "SOURCE_INVALID",
+      expect((await verifyIndex(predecessorIndex)).result).toMatchObject({ ok: false, code: "SOURCE_INVALID",
         details: { issues: [expect.objectContaining({ file: deliveryRecordPath })] } });
     } finally {
       fs.renameSync(removedDelivery, deliveryPath);
@@ -3516,7 +3591,8 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       const leafPath = path.join(lf.cwd, leafTarget);
       fs.writeFileSync(leafPath, leafBytes);
       await confirmGenerationLayer(lf, "tdd");
-      const registered = e3Data((await readIndexed(next, lf)).result, "verify LF reuses from the index");
+      const { result: lfIndex } = await withoutGenerationSpecReads(lf, () => captureIndex(next, lf));
+      const registered = e3Data((await verifyIndex(lfIndex)).result, "verify LF reuses from the index");
       expect(registered.check).toMatchObject({ passed: true, issues: [] });
       expect(registered.receipts).toEqual([]);
       expect(registered.reuses).toHaveLength(artifacts.length);
@@ -3553,7 +3629,7 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       fs.chmodSync(leafPath, leafMode ^ 0o200);
       try {
         expect(fs.statSync(leafPath).mode & 0o777).not.toBe(leafMode);
-        const drifted = e3Data((await readIndexed(next, lf)).result, "reject same-round byte and mode conversions");
+        const drifted = e3Data((await verifyIndex(lfIndex)).result, "reject same-round byte and mode conversions");
         expect(drifted.check).toMatchObject({ passed: false, issues: expect.arrayContaining([
           expect.objectContaining({ file: unitTarget, code: "GENERATION_ARTIFACT_CHANGED" }),
           expect.objectContaining({ file: leafFile, code: "GENERATION_SPEC_CHANGED" }),
@@ -4347,10 +4423,9 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
         expect(retainedReuse.reuses).toContainEqual(leafReuse);
         expect(leafIssues(retainedReuse)).toEqual([]);
         expect(e3Image(workspace)).toEqual(beforeRead);
-        return leafReuse;
+        return { leafReuse, records: retainedReuse };
       };
-      const proseReuse = await persistAndVerifyLeafReuse(afterCriterionEdit);
-      const publicReuseCheck = await readLeafResult();
+      const { leafReuse: proseReuse, records: publicReuseCheck } = await persistAndVerifyLeafReuse(afterCriterionEdit);
       const consumesWidth = ({ owner }: { owner?: Protocol.ChunkId }) => owner === implementation || owner === unitTest;
       const consumerReuses = publicReuseCheck.reuses.filter(consumesWidth);
       const byId = (left: { id: string }, right: { id: string }) => left.id.localeCompare(right.id);
@@ -4378,7 +4453,7 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       await acceptCurrentTdds();
       const beforeInterfaceEdit = await readDesign(next);
       const currentPlan = e3Data(await reuse(beforeInterfaceEdit, "receipt-before-parent-signature"), "plan a leaf reuse in the reopened round");
-      const leafReuse = await persistAndVerifyLeafReuse(currentPlan);
+      const { leafReuse } = await persistAndVerifyLeafReuse(currentPlan);
       expect(leafReuse.id).not.toBe(proseReuse.id);
       await confirmRequirementChange("空字符串的宽度为零。",
         "空字符串的宽度为零。\n2. WHEN 调用方向公开的 format 接口传入 string 或 number 值 THEN 系统 SHALL 通过同一签名接受两种输入并返回带前缀的字符串。");

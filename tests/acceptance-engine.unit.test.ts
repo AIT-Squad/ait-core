@@ -632,6 +632,7 @@ async function configureSchedule(fixture: Fixture, settings: Record<string, { af
 
 interface ScheduleControl {
   ready(runId: string): Promise<Event>;
+  expectStartedRuns(runIds: readonly string[]): Promise<void>;
   complete(runId: string, result?: "fail"): Promise<void>;
 }
 
@@ -640,21 +641,33 @@ async function withSchedule<T>(fixture: Fixture, invoke: () => Promise<T>, drive
   fs.writeFileSync(path.join(fixture.project.cwd, "schedule-control"), directory);
   const execution = invoke();
   void execution.catch(() => {});
-  const wait = (file: string, label: string) => expect.poll(() => fs.existsSync(file), { timeout: 25_000, interval: 20, message: label }).toBe(true);
+  const wait = (condition: () => boolean, label: string) =>
+    expect.poll(condition, { timeout: 25_000, interval: 20, message: label }).toBe(true);
   const ready = async (runId: string): Promise<Event> => {
     const marker = path.join(directory, runId + ".ready");
-    await wait(marker, runId + " child ready");
+    await wait(() => fs.existsSync(marker), runId + " child ready");
     const event = JSON.parse(fs.readFileSync(marker, "utf8")) as Event;
     expect(event.runId).toBe(runId);
     return event;
   };
   try {
-    await drive({ ready, async complete(runId, result) {
-      const { nonce } = await ready(runId);
-      if (result === "fail") fs.writeFileSync(path.join(directory, nonce + ".fail"), "");
-      fs.writeFileSync(path.join(directory, nonce + ".release"), "");
-      await wait(path.join(directory, nonce + ".finished"), runId + " child finished");
-    } });
+    await drive({
+      ready,
+      async expectStartedRuns(runIds) {
+        const startedRuns = () => fs.readdirSync(directory)
+          .filter((file) => file.endsWith(".ready")).map((file) => path.basename(file, ".ready")).sort();
+        // Wait for the number of ready children before checking which runs acquired the slots.
+        await wait(() => startedRuns().length >= runIds.length, `waiting for ${runIds.length} children to be ready`);
+        expect(startedRuns()).toEqual([...runIds].sort());
+      },
+      async complete(runId, result) {
+        const { nonce } = await ready(runId);
+        if (result === "fail") fs.writeFileSync(path.join(directory, nonce + ".fail"), "");
+        fs.writeFileSync(path.join(directory, nonce + ".release"), "");
+        const marker = path.join(directory, nonce + ".finished");
+        await wait(() => fs.existsSync(marker), runId + " child finished");
+      },
+    });
     return await execution;
   } finally {
     // Let waiting children exit if the controller fails before releasing them.
@@ -871,32 +884,45 @@ function tree(root: string): [string, string][] {
 
 describe("unit_acceptance_engine", () => {
   it("bounds real confirmation processes by physical cores and fills a free slot", { timeout: 240_000 }, async () => {
-    const rootRuns = ["root_a_fast", "root_b_slow", "root_c_refill", "root_d_join"];
+    const [refillRun, fastRun, slowRun, peerRun, joinRun, tailRun] = [
+      "root_a_refill", "root_b_fast", "root_c_slow", "root_d_peer", "root_e_join", "root_f_tail",
+    ] as const;
+    const rootRuns = [refillRun, fastRun, slowRun, peerRun, joinRun, tailRun];
+    const setupRuns = ["quality_root", "unit_engine"];
     await withSandbox(async (sandbox) => {
       const fixture = await makeFixture(sandbox, 1, rootRuns);
-      const plan = await configureSchedule(fixture, { root_d_join: { after: ["root_a_fast", "root_b_slow"] } });
+      // Each branch has one direct successor. The refill reaches the tail in one edge, and the other three go through the join.
+      const plan = await configureSchedule(fixture, {
+        [joinRun]: { after: [fastRun, slowRun, peerRun] },
+        [tailRun]: { after: [refillRun, joinRun] },
+      });
       const runIds = plan.runs.map(({ id }) => id);
-      expect(runIds).toEqual(["quality_root", "unit_engine", ...rootRuns]);
+      expect(runIds).toEqual([...setupRuns, ...rootRuns]);
       const planPath = path.join(fixture.project.metaRoot, "acceptance", VERSION, "plan.local.json");
       const planBytes = fs.readFileSync(planPath);
       for (const cores of [1, 2]) {
         const before = events(fixture);
         processorTopology.cores = cores;
         try {
-          const confirmation = await withSchedule(fixture, () => publicConfirm(fixture), async ({ complete, ready }) => {
+          const confirmation = await withSchedule(fixture, () => publicConfirm(fixture), async ({ complete, expectStartedRuns }) => {
+            for (const runId of setupRuns) await complete(runId);
             if (cores === 1) {
-              for (const runId of runIds) await complete(runId);
+              await expectStartedRuns([...setupRuns, refillRun]);
+              for (const runId of rootRuns) await complete(runId);
               return;
             }
-            await complete("quality_root");
-            await complete("unit_engine");
-            // Both branches must be ready before either can finish. The refill must
-            // finish in the released slot while the slow branch still awaits release.
-            await Promise.all([ready("root_a_fast"), ready("root_b_slow")]);
-            await complete("root_a_fast");
-            await complete("root_c_refill");
-            await complete("root_b_slow");
-            await complete("root_d_join");
+            // The first two of the three equally long branches acquire both slots before the earlier short branch.
+            const firstStarts = [...setupRuns, fastRun, slowRun];
+            await expectStartedRuns(firstStarts);
+            await complete(fastRun);
+            await expectStartedRuns([...firstStarts, peerRun]);
+            await complete(peerRun);
+            // The join still depends on the held slow child, so the shorter branch can fill the slot.
+            await expectStartedRuns([...firstStarts, peerRun, refillRun]);
+            await complete(refillRun);
+            await complete(slowRun);
+            await complete(joinRun);
+            await complete(tailRun);
           });
           const outcome = await assertPublicConfirmation(fixture, plan, confirmation);
           assertRunEvents(fixture, plan, before, undefined, cores === 1 ? "serial" : "parallel");
@@ -906,18 +932,23 @@ describe("unit_acceptance_engine", () => {
           }));
           expect(peakRunning(recorded)).toBe(cores);
           const byRun = new Map(recorded.map((interval) => [interval.runId, interval]));
-          const fast = byRun.get("root_a_fast")!;
-          const slow = byRun.get("root_b_slow")!;
-          const refill = byRun.get("root_c_refill")!;
-          const join = byRun.get("root_d_join")!;
-          expect(join.start).toBeGreaterThanOrEqual(Math.max(fast.finish, slow.finish));
+          const fast = byRun.get(fastRun)!;
+          const slow = byRun.get(slowRun)!;
+          const peer = byRun.get(peerRun)!;
+          const refill = byRun.get(refillRun)!;
+          const join = byRun.get(joinRun)!;
+          const tail = byRun.get(tailRun)!;
+          expect(join.start).toBeGreaterThanOrEqual(Math.max(fast.finish, slow.finish, peer.finish));
+          expect(tail.start).toBeGreaterThanOrEqual(Math.max(refill.finish, join.finish));
           expect(fs.readFileSync(planPath)).toEqual(planBytes);
           if (cores === 1) {
             for (let index = 1; index < recorded.length; index++) {
               expect(recorded[index]!.start).toBeGreaterThanOrEqual(recorded[index - 1]!.finish);
             }
           } else {
-            expect(refill.start).toBeGreaterThanOrEqual(fast.finish);
+            expect(peer.start).toBeGreaterThanOrEqual(fast.finish);
+            expect(refill.start).toBeGreaterThanOrEqual(Math.max(fast.finish, peer.finish));
+            expect(refill.finish).toBeLessThanOrEqual(slow.finish);
           }
           const { ledger } = await assertRecordedRuns(fixture, plan, outcome, "version.confirm");
           const executionIds = new Set(outcome.evidence.map(({ id }) => id));
@@ -971,8 +1002,10 @@ describe("unit_acceptance_engine", () => {
       const byRun = (outcome: Acceptance.Outcome, runId: string) => outcome.evidence.find((entry) => entry.runId === runId)!;
       processorTopology.cores = 2;
       try {
-        const standalone = await withSchedule(fixture, () => withoutSpecBodyReads(project, () => run(fixture, plan)), async ({ complete }) => {
-          for (const runId of runIds) await complete(runId);
+        const standalone = await withSchedule(fixture, () => withoutSpecBodyReads(project, () => run(fixture, plan)), async ({ complete, expectStartedRuns }) => {
+          await complete("unit_engine");
+          await expectStartedRuns(["unit_engine", passingRun]);
+          for (const runId of moduleRuns) await complete(runId);
         });
         assertRunEvents(fixture, plan, []);
         assertRealEvidence(standalone, plan);
