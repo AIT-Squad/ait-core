@@ -80,7 +80,10 @@ import {
   proposeSpecChange,
   readMigrationArtifactSelection,
 } from "../specgraph/model.js";
-import { queryImpact, type ConfirmedImpactBatch, type ConfirmedImpactTarget, type Impact } from "../specgraph/queries.js";
+import {
+  contractImpactTargets, queryImpact, sameConsumedContracts,
+  type ConfirmedImpactBatch, type ConfirmedImpactGraph, type ConfirmedImpactTarget, type Impact,
+} from "../specgraph/queries.js";
 import { readMutationSnapshot } from "../specgraph/snapshot.js";
 import {
   canonical as acceptanceCanonical,
@@ -4769,16 +4772,25 @@ async function checkAcceptedArtifactAnalysis(snapshot: Specs.MutationSnapshot, s
   return lifecycleSuccess(null);
 }
 
-interface TestDesignSource {
+interface PendingDesignSource {
+  kind?: "fsd-contract";
+  parent?: Protocol.ChunkId;
   batchId: string;
   source: Protocol.ChunkId;
   target: Protocol.ChunkId;
 }
 
-function pendingTestDesignSource(issue: Protocol.Issue): TestDesignSource | undefined {
+function pendingDesignSource(issue: Protocol.Issue): PendingDesignSource | undefined {
   if (issue.code !== "IMPACT_PENDING" || issue.chunk === undefined) return undefined;
-  const match = /^testCoverage:(chg-[0-9a-f]{64}):(.+)$/.exec(issue.field ?? "");
-  return match === null ? undefined : { batchId: match[1]!, source: match[2]!, target: issue.chunk };
+  const match = /^(testCoverage|contractImpact):(chg-[0-9a-f]{64}):([^|]+)(?:\|([^|]+))?$/.exec(issue.field ?? "");
+  if (match === null || match[4] !== undefined && (match[1] !== "contractImpact" || !isLegalChunkId(match[4]))) return undefined;
+  return { batchId: match[2]!, source: match[3]!, target: issue.chunk,
+    ...(match[1] === "contractImpact" ? { kind: "fsd-contract" } : {}),
+    ...(match[4] === undefined ? {} : { parent: match[4] }) };
+}
+
+function fsdContractImpactField(batchId: string, source: Protocol.ChunkId, parent?: Protocol.ChunkId): string {
+  return "contractImpact:" + batchId + ":" + source + (parent === undefined ? "" : "|" + parent);
 }
 
 /** A test design consumes the TDD files explicitly covered by its FSD TEST. */
@@ -4844,6 +4856,77 @@ function nextTestDesignPending(input: {
   return pending;
 }
 
+function nextFsdContractPending(input: {
+  before: LayerApplyFacts; after: LayerApplyFacts; scope: SpecScope; batch: Specs.ChangeBatch | null;
+  state: Pick<LayerWorkingState, "acceptedFiles" | "confirmations">;
+}): Protocol.Issue[] {
+  const { before, after, scope, batch, state } = input;
+  if (batch?.validation.stage !== "fsd" || before.graphSchema !== "ait-specgraph/2" ||
+      after.graphSchema !== "ait-specgraph/2" || !isOrdinaryScope(before, scope)) return [];
+  const previous = new Map(before.chunks.map((chunk) => [chunk.id, chunk] as const));
+  const current = new Map(after.chunks.map((chunk) => [chunk.id, chunk] as const));
+  const decided = new Set(batch.changes.decisions.filter(({ action }) => action === "add" || action === "modify").map(({ id }) => id));
+  const delta = batch.changes.graph;
+  if (![...decided].some((id) => (current.get(id) ?? previous.get(id))?.role !== "test") &&
+      delta.interfaceExports.set.length === 0 && delta.interfaceExports.remove.length === 0 &&
+      delta.dependencyUses.set.length === 0 && delta.dependencyUses.remove.length === 0 &&
+      delta.add.length === 0 && delta.remove.length === 0) return [];
+  const impacts = contractImpactTargets(before, after);
+  if (impacts.length === 0) return [];
+  const owners = ordinaryDecisionOwners(batch.changes, after, scope.file);
+  const accepted = new Map(state.acceptedFiles.filter(({ layer }) => layer === "fsd").map((entry) => [entry.file, entry] as const));
+  const prd = new Set(state.confirmations?.filter(({ layer, invalidated }) => layer === "prd" && !invalidated).map(({ id }) => id));
+  const priorAttachments = new Set(before.edges.filter(({ rel }) => rel === "decomposes").map(impactEdgeIdentity));
+  const children = groupImpactFacts(after.edges.filter((edge) => edge.rel === "decomposes" && priorAttachments.has(impactEdgeIdentity(edge))), ({ src }) => src);
+  const originIdentity = ({ confirmationId, source }: LayerAcceptedSource): string => JSON.stringify([confirmationId, source]);
+  const pending = new Map<string, Protocol.Issue>();
+  const inheritedTargets = new Map<Protocol.ChunkId, LayerApplyFacts["chunks"][number][]>();
+  const add = (source: Protocol.ChunkId, target: LayerApplyFacts["chunks"][number], parent?: Protocol.ChunkId): void => {
+    const key = JSON.stringify([source, target.id]);
+    if (parent === undefined && pending.has(key)) return;
+    pending.set(key, { code: "IMPACT_PENDING", severity: "warning", file: target.file, chunk: target.id,
+      field: fsdContractImpactField(batch.id, source, parent),
+      message: "Affected specification " + target.id + " requires analysis of contract source " + source + " from batch " + batch.id + "." });
+  };
+  const targetsInDecomposition = (parent: LayerApplyFacts["chunks"][number]): LayerApplyFacts["chunks"] => {
+    if (parent.role !== "responsibility") return [];
+    const cached = inheritedTargets.get(parent.id);
+    if (cached !== undefined) return cached;
+    const targets: LayerApplyFacts["chunks"] = [];
+    inheritedTargets.set(parent.id, targets);
+    const attachments = children.get(parent.id) ?? [];
+    if (attachments.length === 0) return targets;
+    const origins = new Set((accepted.get(parent.file)?.confirmationSources ?? [])
+      .filter((entry) => entry.target === parent.id && prd.has(entry.confirmationId)).map(originIdentity));
+    if (origins.size === 0 || sameConsumedContracts(before, after, new Set([parent.id]))) return targets;
+    // A previously accepted child depends on the contract actually consumed by
+    // its immediate parent. Follow only the existing attachment and shared origin.
+    for (const { dst } of attachments) {
+      const root = current.get(dst);
+      if (root?.layer !== "fsd" || root.role !== "root" || root.file === parent.file) continue;
+      for (const entry of accepted.get(root.file)?.confirmationSources ?? []) {
+        if (entry.target === undefined || !origins.has(originIdentity(entry))) continue;
+        const child = current.get(entry.target);
+        if (child?.file !== root.file || previous.get(child.id)?.file !== root.file ||
+            (child.id !== root.id && (child.role !== "responsibility" || child.containingChunk !== root.id))) continue;
+        targets.push(child);
+      }
+    }
+    return targets;
+  };
+  for (const { source, target } of impacts) {
+    const old = previous.get(target), next = current.get(target);
+    const provider = current.get(source) ?? previous.get(source);
+    if (provider?.layer !== "fsd" || provider.role === "test" ||
+        old?.layer !== "fsd" || next?.layer !== "fsd" || old.file !== next.file ||
+        (next.role !== "responsibility" && next.role !== "test")) continue;
+    const covered = next.file === scope.file && (decided.has(target) || next.role === "responsibility" && owners.has(target));
+    if (!covered) add(source, next);
+    for (const child of targetsInDecomposition(next)) add(source, child, next.id);
+  }
+  return [...pending.values()];
+}
+
 function pendingImpactKey(file: Protocol.SpecFile, chunk: Protocol.ChunkId, field?: string): string {
   return `impact\0${file}\0${chunk}` + (field === undefined ? "" : "\0" + field);
 }
@@ -4860,8 +4943,8 @@ function currentPending(snapshot: LayerApplyFacts, pending: readonly Protocol.Is
     if (source === undefined) return lifecycleFailure("SOURCE_INVALID", "Pending impact has no complete current or original source", {
       chunk: issue.chunk, ...(issue.file === undefined ? {} : { file: issue.file }),
     });
-    const testSource = pendingTestDesignSource(issue);
-    const key = pendingImpactKey(source.file, issue.chunk, testSource === undefined ? undefined : issue.field);
+    const batchSource = pendingDesignSource(issue);
+    const key = pendingImpactKey(source.file, issue.chunk, batchSource === undefined ? undefined : issue.field);
     issues.set(key, { ...issue, file: source.file });
   }
   for (const origin of snapshot.continuation?.origins ?? []) {
@@ -5008,6 +5091,8 @@ function discussedTargetChunks(discussion: InputBundle, document: Specs.Document
 function advanceCurrentPending(input: {
   state: LayerWorkingState; before: LayerApplyFacts; after: LayerApplyFacts; changes: Specs.ChangeSet; scope: SpecScope;
   discussed: ReadonlySet<Protocol.ChunkId>;
+  batchSources?: readonly PendingDesignSource[];
+  trackFsdContracts: boolean;
   migrationDispositions: readonly DiscussedMigrationDisposition[];
   batch: Specs.ChangeBatch | null;
   report: Protocol.CheckReport;
@@ -5044,6 +5129,8 @@ function advanceCurrentPending(input: {
       return issue.file === undefined || issue.file === input.scope.file;
     }
     if (issue.file === undefined) return false;
+    const batchSource = pendingDesignSource(issue);
+    if (batchSource?.kind === "fsd-contract" && !input.batchSources?.some((source) => semanticEqual(source, batchSource))) return false;
     const decision = decided.get(issue.chunk);
     const active = activeChunks.get(issue.chunk)?.file === issue.file;
     const original = originalsByChunk.get(issue.file + "\0" + issue.chunk);
@@ -5063,6 +5150,7 @@ function advanceCurrentPending(input: {
   for (const issue of input.report.issues) if (issue.severity === "warning" && issue.code !== "IMPACT_PENDING") pending.push(issue);
   const tddWrite = writesDirectMigrationTdd(input.before, input.after, input.scope);
   const nextTests = nextTestDesignPending(input);
+  const nextContracts = input.trackFsdContracts ? nextFsdContractPending(input) : [];
   const newIssues: Protocol.Issue[] = [];
   const addPending = (id: Protocol.ChunkId, file?: Protocol.SpecFile): void => {
     newIssues.push({ code: "IMPACT_PENDING", severity: "warning", chunk: id, field: "impact",
@@ -5084,16 +5172,17 @@ function advanceCurrentPending(input: {
       addPending(id);
     }
   }
-  const updated = currentPending(input.after, [...pending, ...newIssues, ...nextTests]);
+  const updated = currentPending(input.after, [...pending, ...newIssues, ...nextTests, ...nextContracts]);
   if (!updated.ok) return updated;
   if (!tddWrite) {
-    return lifecycleSuccess({ pending: updated.data, applied: pendingIssues(input.report, input.impact, input.excluded) });
+    return lifecycleSuccess({ pending: updated.data,
+      applied: pendingIssues({ ...input.report, issues: [...input.report.issues, ...nextContracts] }, input.impact, input.excluded) });
   }
 
   // Use the stored identity so a second route to an outstanding decision cannot report it as new.
   const impactIdentity = (issue: Protocol.Issue): string | undefined => {
     if (issue.code !== "IMPACT_PENDING" || issue.chunk === undefined || issue.file === undefined) return undefined;
-    return pendingImpactKey(issue.file, issue.chunk, pendingTestDesignSource(issue) === undefined ? undefined : issue.field);
+    return pendingImpactKey(issue.file, issue.chunk, pendingDesignSource(issue) === undefined ? undefined : issue.field);
   };
   const prior = new Set(input.state.pending.map(impactIdentity));
   const added = updated.data.filter((issue) => {
@@ -5388,7 +5477,7 @@ interface DownstreamSelection {
   blocked: DiscussionSourceBinding["blocked"];
   selected: DiscussionSourceKey[];
   planning: DiscussionPlanningSource[];
-  testSources: readonly TestDesignSource[];
+  testSources: readonly PendingDesignSource[];
   supersededSources: DiscussionSourceKey[];
   testArtifact?: Specs.ArtifactBinding;
 }
@@ -5498,7 +5587,7 @@ async function readDecompositionBatches(input: {
 
 function selectDownstreamScope(graph: DiscussionGraph, scope: DownstreamScope, state: LayerWorkingState,
   batches: readonly ConfirmedDiscussionBatch[], pendingProviders: readonly Protocol.ChunkId[],
-  testSources: readonly TestDesignSource[], acceptedDesign = true,
+  testSources: readonly PendingDesignSource[], obsoleteTargets: ReadonlySet<Protocol.ChunkId> = new Set(),
 ): Protocol.Result<DownstreamSelection> {
   const prior = state.acceptedFiles.find(({ file }) => file === scope.file);
   const consumed = new Set(prior?.confirmationSources?.map(discussionSourceIdentity));
@@ -5522,7 +5611,7 @@ function selectDownstreamScope(graph: DiscussionGraph, scope: DownstreamScope, s
     const confirmationId = record?.reconfirmedBySource?.get(fact.source_id) ?? original.confirmationId;
     const current = { ...original, confirmationId };
     const recorded = [original, current].filter((key) => consumed.has(discussionSourceIdentity(key)));
-    if (acceptedDesign && recorded.length > 0) return [];
+    if (!obsoleteTargets.has(target) && recorded.length > 0) return [];
     for (const key of recorded) supersededSources.set(discussionSourceIdentity(key), key);
     return [current];
   };
@@ -5539,7 +5628,13 @@ function selectDownstreamScope(graph: DiscussionGraph, scope: DownstreamScope, s
     else { ready.push(target.id); selected.push(...keys); }
   }
   const statesByTarget = new Map(targetStates.map((target) => [target.id, target] as const));
-  for (const { target, source, batchId } of testSources) {
+  const waiting = new Set(pendingProviders);
+  const needsProviders = testSources.some(({ kind }) => kind === "fsd-contract") && waiting.size > 0;
+  const providerUses = needsProviders ? groupImpactFacts(graph.dependencyUses, ({ consumer }) => consumer) : new Map<string, Specs.Snapshot["dependencyUses"]>();
+  const boundaryUses = needsProviders ? groupImpactFacts(graph.dependencyUses, ({ boundaryConsumer }) => boundaryConsumer) : new Map<string, Specs.Snapshot["dependencyUses"]>();
+  const providerEdges = needsProviders ? groupImpactFacts(graph.edges.filter(({ rel }) => rel === "depends_on"), ({ src }) => src)
+    : new Map<string, Specs.Edge[]>();
+  for (const { target, source, batchId, kind, parent } of testSources) {
     let state = statesByTarget.get(target);
     if (state === undefined) {
       state = { id: target, file: scope.file, state: "ready", blocked_by: [], sources: [] };
@@ -5547,9 +5642,25 @@ function selectDownstreamScope(graph: DiscussionGraph, scope: DownstreamScope, s
       statesByTarget.set(target, state);
       ready.push(target);
     }
+    if (kind === "fsd-contract" && needsProviders) {
+      const providers = [...(providerUses.get(target) ?? []), ...(boundaryUses.get(target) ?? [])]
+        .map(({ boundaryProvider }) => boundaryProvider);
+      for (const { dst } of providerEdges.get(target) ?? []) providers.push(dst);
+      if (scope.kind === "decompose") providers.push(scope.parent);
+      const blockedBy = sortedUniqueStrings([...state.blocked_by, ...[source, ...providers].filter((id) => id !== target && waiting.has(id))]);
+      if (blockedBy.length > 0) {
+        state.state = "blocked";
+        state.blocked_by = blockedBy;
+      }
+    }
+    const attachment = parent === undefined ? undefined : graph.edges.find(({ rel, src, dst }) =>
+      scope.kind === "decompose" && rel === "decomposes" && src === parent && dst === scope.childRoot);
+    if (parent !== undefined && attachment === undefined) return lifecycleFailure("SOURCE_INVALID",
+      "Pending FSD source lost its parent responsibility", { file: scope.file, chunk: target });
     state.sources.push({ source_id: source, confirmation_id: null, batch_id: batchId,
-      reasons: graph.graphSchema === "ait-specgraph/2" ? []
-        : [{ origin: source, from: source, to: target, view: "current", relation: "details" }] });
+      reasons: attachment !== undefined ? [{ origin: source, from: attachment.src, to: attachment.dst, view: "current", relation: "decomposes" }]
+        : graph.graphSchema === "ait-specgraph/2" ? []
+          : [{ origin: source, from: source, to: target, view: "current", relation: "details" }] });
   }
   const planning: DiscussionPlanningSource[] = [];
   for (const target of selection.data.targets) {
@@ -5577,7 +5688,12 @@ function selectDownstreamScope(graph: DiscussionGraph, scope: DownstreamScope, s
   });
   const testArtifact = graph.graphSchema === "ait-specgraph/2" ? directDiscussionTestBinding(graph, scope)
     : discussionTestBinding(selection.data);
-  return lifecycleSuccess({ targets, targetStates, ready: sortedUniqueStrings(ready), blocked, selected: selected.sort(compareDiscussionSourceKeys),
+  const localBlockers = new Map(blocked.map((entry) => [entry.target, entry] as const));
+  for (const { id, state, blocked_by } of targetStates) if (state === "blocked") {
+    localBlockers.set(id, { target: id, providers: blocked_by });
+  }
+  return lifecycleSuccess({ targets, targetStates, ready: sortedUniqueStrings(ready.filter((id) => !localBlockers.has(id))),
+    blocked: [...localBlockers.values()], selected: selected.filter(({ target }) => !localBlockers.has(target)).sort(compareDiscussionSourceKeys),
     planning: [...new Map(planning.map((entry) => [discussionSourceIdentity(entry), entry])).values()].sort(compareDiscussionSourceKeys),
     testSources, supersededSources: [...supersededSources.values()],
     ...(testArtifact === undefined ? {} : { testArtifact }) });
@@ -5614,11 +5730,35 @@ function tddDiscussionDesign(graph: Omit<DiscussionGraph, "graphSchema">, file: 
   };
 }
 
-/** A source key carries a decision only while its recorded local design and owner still apply. */
+/** Select only the FSD files that can supply these owners' consumed declarations. */
+function consumedContractFiles(graph: ConfirmedImpactGraph, owners: ReadonlySet<Protocol.ChunkId>): Protocol.SpecFile[] {
+  const nodes = new Map(graph.chunks.map((chunk) => [chunk.id, chunk] as const));
+  const uses = groupImpactFacts(graph.dependencyUses, ({ consumer }) => consumer);
+  const edges = groupImpactFacts(graph.edges.filter(({ rel }) => rel === "depends_on"), ({ src }) => src);
+  const exports = groupImpactFacts(graph.interfaceExports, ({ boundary }) => boundary);
+  const pending = new Set(owners);
+  const files = new Set<Protocol.SpecFile>();
+  for (const id of pending) {
+    const providers = new Set([...(edges.get(id) ?? []).map(({ dst }) => dst),
+      ...(uses.get(id) ?? []).flatMap(({ boundaryProvider, provider }) => [boundaryProvider, provider])]);
+    for (const provider of providers) {
+      pending.add(provider);
+      const material = [provider, ...(exports.get(provider) ?? []).map(({ definition }) => definition)];
+      for (const source of material) {
+        const node = nodes.get(source);
+        if (node?.layer === "fsd") files.add(node.file);
+        pending.add(source);
+      }
+    }
+  }
+  return sortedUniqueStrings(files);
+}
+
+/** A source key carries a decision only while its recorded design and consumed contracts still apply. */
 async function obsoleteTddDiscussionDecisions(input: {
   graph: DiscussionGraph; project: Protocol.ProjectContext; state: LayerWorkingState; observed: DiscussionObservation;
-}, scopes: readonly DownstreamScope[], batches: readonly ConfirmedDiscussionBatch[]): Protocol.AsyncResult<ReadonlySet<Protocol.SpecFile>> {
-  const obsolete = new Set<Protocol.SpecFile>();
+}, scopes: readonly DownstreamScope[], batches: readonly ConfirmedDiscussionBatch[]): Protocol.AsyncResult<ReadonlyMap<Protocol.SpecFile, ReadonlySet<Protocol.ChunkId>>> {
+  const obsolete = new Map<Protocol.SpecFile, Set<Protocol.ChunkId>>();
   if (input.graph.graphSchema !== "ait-specgraph/2" || batches.length === 0) return lifecycleSuccess(obsolete);
   const { graph, project, state, observed } = input;
   const current = "semantic" in observed ? observed.semantic : observed;
@@ -5629,10 +5769,17 @@ async function obsoleteTddDiscussionDecisions(input: {
     const active = reconfirmedBySource?.get(source_id);
     return [JSON.stringify([confirmation_id, source_id]), ...(active === undefined ? [] : [JSON.stringify([active, source_id])])];
   })));
-  const anchors = new Map<Specs.SemanticRevision, LayerAcceptedFile[]>();
+  const anchors = new Map<Specs.SemanticRevision, { entry: LayerAcceptedFile; localChanged: boolean; contractsChanged: boolean }[]>();
   const owners = new Map(graph.chunks.filter(({ layer }) => layer === "tdd").map(({ id, file }) => [id, file] as const));
   const lastLocalChange = new Map<Protocol.SpecFile, number>();
-  for (const [index, { changes }] of (history?.batches ?? []).entries()) {
+  let lastFsdChange = -1;
+  const mark = (file: Protocol.SpecFile, targets: Iterable<Protocol.ChunkId>): void => {
+    const invalid = obsolete.get(file) ?? new Set<Protocol.ChunkId>();
+    for (const target of targets) invalid.add(target);
+    obsolete.set(file, invalid);
+  };
+  for (const [index, { changes, validation }] of (history?.batches ?? []).entries()) {
+    if (validation.stage === "fsd" && validation.pendingAllowed) lastFsdChange = index;
     const { graph: delta, decisions } = changes;
     const owned = [
       ...decisions.map(({ id }) => id), ...delta.nodes.remove,
@@ -5655,7 +5802,7 @@ async function obsoleteTddDiscussionDecisions(input: {
     if (changed && (anchor === undefined || !anchor.batch.validation.pendingAllowed || (batchId === null
         ? source.selection?.file !== file || source.selection.sourceRevision !== anchor.batch.candidateSemanticRevision
         : anchor.batch.id !== batchId || anchor.batch.validation.stage !== "tdd"))) {
-      obsolete.add(file);
+      mark(file, [...owners].filter(([, owner]) => owner === file).map(([id]) => id));
       continue;
     }
     if (!changed && !semanticEqual(source, state.base)) {
@@ -5665,19 +5812,59 @@ async function obsoleteTddDiscussionDecisions(input: {
     }
     const revision = anchor?.batch.candidateSemanticRevision ?? state.base.sha256;
     if (revision === current.revision) continue;
-    // Unrelated provider bodies and execution-only TEST settings do not make
-    // a previously accepted local file design stale.
-    if ((lastLocalChange.get(file) ?? -1) <= (anchor?.index ?? -1)) continue;
+    const position = anchor?.index ?? -1;
+    const localChanged = (lastLocalChange.get(file) ?? -1) > position;
+    const contractsChanged = lastFsdChange > position;
+    if (!localChanged && !contractsChanged) continue;
     const group = anchors.get(revision) ?? [];
-    group.push(accepted);
+    group.push({ entry: accepted, localChanged, contractsChanged });
     anchors.set(revision, group);
   }
+  const inputFiles = groupImpactFacts(graph.chunks, ({ file }) => file);
+  const parents = new Map(graph.edges.filter(({ rel }) => rel === "details" || rel === "decomposes")
+    .map(({ src, dst }) => [dst, src] as const));
+  const live = new Map(graph.chunks.map((node) => [node.id, node] as const));
   for (const [revision, acceptedFiles] of anchors) {
-    const historical = await readVersionChangeSource({ project, version: state.version, current, history, revision,
-      files: acceptedFiles.map(({ file }) => file), projection: "graph" });
+    const contractChanged = acceptedFiles.some(({ contractsChanged }) => contractsChanged);
+    const observation = { project, version: state.version, current, history };
+    const historical = await readVersionChangeSource({ ...observation, revision, projection: "graph",
+      ...(contractChanged ? {} : { files: acceptedFiles.map(({ entry }) => entry.file) }) });
     if (!historical.ok) return historical;
-    for (const { file } of acceptedFiles) {
-      if (!semanticEqual(tddDiscussionDesign(historical.data, file), tddDiscussionDesign(graph, file))) obsolete.add(file);
+    const previous: ConfirmedImpactGraph = { ...historical.data, graphSchema: "ait-specgraph/2" };
+    for (const { entry, localChanged, contractsChanged } of acceptedFiles) {
+      const { file } = entry;
+      const members = inputFiles.get(file) ?? [];
+      if (localChanged && !semanticEqual(tddDiscussionDesign(historical.data, file), tddDiscussionDesign(graph, file))) {
+        mark(file, members.map(({ id }) => id));
+        continue;
+      }
+      if (!contractsChanged) continue;
+      const root = members.find(({ role }) => role === "root");
+      const ancestors = new Set<Protocol.ChunkId>();
+      for (let id = root === undefined ? undefined : parents.get(root.id); id !== undefined && !ancestors.has(id);) {
+        ancestors.add(id);
+        const containing: Protocol.ChunkId | null | undefined = live.get(id)?.containingChunk;
+        id = containing == null ? undefined : parents.get(containing);
+      }
+      const acceptedTargets = sortedUniqueStrings((entry.confirmationSources ?? []).flatMap(({ target }) => target === undefined ? [] : [target]));
+      const needed = new Map(acceptedTargets.map((target) => [target, new Set([...ancestors, target,
+        ...members.filter(({ containingChunk, role }) => containingChunk === target && role === "responsibility").map(({ id }) => id)])] as const));
+      const affected = [...needed].filter(([, selection]) => !sameConsumedContracts(previous, graph, selection));
+      if (affected.length === 0) continue;
+      const relevant = new Set(affected.flatMap(([, selection]) => [...selection]));
+      const oldFiles = consumedContractFiles(previous, relevant);
+      const newFiles = consumedContractFiles(graph, relevant);
+      const historicalBodies = await readVersionChangeSource({ ...observation, revision, files: oldFiles });
+      if (!historicalBodies.ok) return historicalBodies;
+      const currentBodies = await readVersionChangeSource({ ...observation, revision: current.revision, files: newFiles });
+      if (!currentBodies.ok) return currentBodies;
+      const withBodies = (snapshot: ConfirmedImpactGraph, chunks: readonly Specs.Chunk[]): ConfirmedImpactGraph => {
+        const bodies = new Map(chunks.map(({ id, content }) => [id, content] as const));
+        return { ...snapshot, chunks: snapshot.chunks.map((node) => ({ ...node, content: bodies.get(node.id) ?? node.content })) };
+      };
+      const before = withBodies(previous, historicalBodies.data.chunks);
+      const after = withBodies(graph, currentBodies.data.chunks);
+      mark(file, affected.filter(([, selection]) => !sameConsumedContracts(before, after, selection)).map(([target]) => target));
     }
   }
   return lifecycleSuccess(obsolete);
@@ -5699,14 +5886,14 @@ async function collectDiscussionSelections(input: {
   const existing = existingDownstreamScopes(graph, input.layer);
   const scopes = input.scope === undefined ? existing : [input.scope, ...existing.filter(({ file }) => file !== input.scope?.file)];
   const invalidDesigns = input.layer === "tdd" ? await obsoleteTddDiscussionDecisions(input, scopes, confirmedBatches)
-    : lifecycleSuccess(new Set<Protocol.SpecFile>());
+    : lifecycleSuccess(new Map<Protocol.SpecFile, ReadonlySet<Protocol.ChunkId>>());
   if (!invalidDesigns.ok) return invalidDesigns;
   const entries: { scope: DownstreamScope; batches: ConfirmedDiscussionBatch[]; preflight: DownstreamSelection }[] = [];
   const providers = new Set(state.pending.flatMap(({ chunk, code }) => code === "IMPACT_PENDING" && chunk !== undefined ? [chunk] : []));
-  const testSources = new Map<Protocol.SpecFile, TestDesignSource[]>();
-  if (input.layer === "tdd") for (const issue of state.pending) {
-    const source = pendingTestDesignSource(issue);
-    if (source === undefined || issue.file === undefined) continue;
+  const testSources = new Map<Protocol.SpecFile, PendingDesignSource[]>();
+  for (const issue of state.pending) {
+    const source = pendingDesignSource(issue);
+    if (source === undefined || issue.file === undefined || (source.kind === "fsd-contract" ? input.layer !== "fsd" : input.layer !== "tdd")) continue;
     const sources = testSources.get(issue.file) ?? [];
     sources.push(source);
     testSources.set(issue.file, sources);
@@ -5716,7 +5903,7 @@ async function collectDiscussionSelections(input: {
     if (!batches.ok) return batches;
     const coveredSources = testSources.get(scope.file) ?? [];
     if (batches.data.length === 0 && coveredSources.length === 0 && scope !== input.scope) continue;
-    const preflight = selectDownstreamScope(graph, scope, state, batches.data, [], coveredSources, !invalidDesigns.data.has(scope.file));
+    const preflight = selectDownstreamScope(graph, scope, state, batches.data, [], coveredSources, invalidDesigns.data.get(scope.file));
     if (!preflight.ok) return preflight;
     for (const id of preflight.data.ready) providers.add(id);
     entries.push({ scope, batches: batches.data, preflight: preflight.data });
@@ -5728,7 +5915,7 @@ async function collectDiscussionSelections(input: {
   for (const entry of entries) {
     const selection = providers.size === 0 ? lifecycleSuccess(entry.preflight)
       : selectDownstreamScope(graph, entry.scope, state, entry.batches, [...providers], entry.preflight.testSources,
-          !invalidDesigns.data.has(entry.scope.file));
+          invalidDesigns.data.get(entry.scope.file));
     if (!selection.ok) return selection;
     const file = entry.scope.file;
     targetStates.push(...selection.data.targetStates);
@@ -5792,14 +5979,26 @@ function downstreamContractFingerprint(graph: DiscussionGraph, state: LayerWorki
 function pendingDiscussionIssues(pending: readonly DiscussionSourceBinding["pending"][number][],
   targetStates: readonly ConfirmedImpactTarget[] = []): Protocol.Issue[] {
   const sources = new Map(targetStates.map(({ file, id, sources }) =>
-    [pendingImpactKey(file, id), sortedUniqueStrings(sources.map(({ source_id }) => source_id))] as const));
-  return pending.map(({ file, chunk, providers }) => {
+    [pendingImpactKey(file, id), sources] as const));
+  return pending.flatMap(({ file, chunk, providers }): Protocol.Issue[] => {
+    const facts = sources.get(pendingImpactKey(file, chunk)) ?? [];
     const affected = "Affected specification " + chunk;
-    const sourceIds = sources.get(pendingImpactKey(file, chunk)) ?? [];
+    const sameLayer = file.startsWith("fsd/") ? facts.filter(({ confirmation_id }) => confirmation_id === null) : [];
+    const result = sameLayer.map(({ source_id, batch_id, reasons }): Protocol.Issue => ({
+      code: "IMPACT_PENDING", severity: "warning", file, chunk,
+      field: fsdContractImpactField(batch_id, source_id, reasons.find(({ relation }) => relation === "decomposes")?.from),
+      message: providers.length === 0
+        ? affected + " requires analysis of contract source " + source_id + " from batch " + batch_id + "."
+        : affected + " is waiting for provider " + providers.join(", ") + " for contract source " + source_id + " from batch " + batch_id + ".",
+    }));
+    if (sameLayer.length > 0 && sameLayer.length === facts.length) return result;
+    const sourceIds = sortedUniqueStrings(facts.filter(({ confirmation_id }) => confirmation_id !== null || sameLayer.length === 0)
+      .map(({ source_id }) => source_id));
     const source = sourceIds.length === 0 ? "its confirmed upstream source" : "confirmed upstream source " + sourceIds.join(", ");
-    return { code: "IMPACT_PENDING", severity: "warning", file, chunk, field: "impact", message: providers.length === 0
+    result.push({ code: "IMPACT_PENDING", severity: "warning", file, chunk, field: "impact", message: providers.length === 0
       ? affected + " requires analysis of " + source + "."
-      : affected + " is waiting for provider " + providers.join(", ") + (sourceIds.length === 0 ? "." : " for " + source + ".") };
+      : affected + " is waiting for provider " + providers.join(", ") + (sourceIds.length === 0 ? "." : " for " + source + ".") });
+    return result;
   });
 }
 
@@ -5950,9 +6149,9 @@ async function readSelectedDiscussionChanges(input: {
     compareLifecycleText(left.change.source, right.change.source)).map(({ change }) => change));
 }
 
-async function readTestDesignChanges(input: {
+async function readPendingDesignChanges(input: {
   project: Protocol.ProjectContext; state: LayerWorkingState; scope: DownstreamScope;
-  observed: DiscussionObservation; graph: DiscussionGraph; sources: readonly TestDesignSource[];
+  observed: DiscussionObservation; graph: DiscussionGraph; sources: readonly PendingDesignSource[];
 }): Protocol.AsyncResult<DiscussionUpstreamChange[]> {
   const { project, state, scope, observed, graph, sources } = input;
   if (sources.length === 0) return lifecycleSuccess([]);
@@ -5965,17 +6164,18 @@ async function readTestDesignChanges(input: {
   for (const [batchId, entries] of groupImpactFacts(sources, ({ batchId }) => batchId)) {
     const position = positions.get(batchId);
     const batch = position === undefined ? undefined : batches[position];
-    if (batch?.validation.stage !== "tdd" || position === undefined) {
-      return lifecycleFailure("SOURCE_INVALID", "Test design references an unavailable TDD batch " + batchId,
+    const contract = entries[0]!.kind === "fsd-contract";
+    if (batch?.validation.stage !== (contract ? "fsd" : "tdd") || position === undefined || !batch.validation.pendingAllowed) {
+      return lifecycleFailure("SOURCE_INVALID", "Design refers to an unavailable source batch " + batchId,
         { file: scope.file, chunk: entries[0]!.source });
     }
     const ownersByFile = new Map<Protocol.SpecFile, ReadonlySet<Protocol.ChunkId>>();
     for (const entry of entries) {
       const file = files.get(entry.source);
-      if (file === undefined) return lifecycleFailure("SOURCE_MISSING", "Covered TDD source is unavailable",
+      if (file === undefined) return lifecycleFailure("SOURCE_MISSING", "Pending design source is unavailable",
         { file: scope.file, chunk: entry.source });
       const owners = ownersByFile.get(file) ?? ordinaryDecisionOwners(batch.changes, graph, file);
-      if (!owners.has(entry.source)) {
+      if (!contract && !owners.has(entry.source)) {
         return lifecycleFailure("SOURCE_INVALID", "Test design references a source outside its TDD batch",
           { file: scope.file, chunk: entry.source });
       }
@@ -5990,14 +6190,33 @@ async function readTestDesignChanges(input: {
     if (!after.ok) return after;
     for (const [source, targets] of groupImpactFacts(entries, ({ source }) => source)) {
       if (!after.data.chunks.some(({ id }) => id === source)) {
-        return lifecycleFailure("SOURCE_MISSING", "Test design source has no accepted TDD body", { file: scope.file, chunk: source });
+        return lifecycleFailure("SOURCE_MISSING", "Pending design source has no accepted body", { file: scope.file, chunk: source });
       }
-      const reason = "The test design covers this changed TDD source.";
-      changes.push(upstreamChange({ file: scope.file, source, batchId, targetChunks: sortedUniqueStrings(targets.map(({ target }) => target)),
-        beforeRelations: [], relations: [], reasons: [reason] }, source,
+      const targetChunks = sortedUniqueStrings(targets.map(({ target }) => target));
+      const parents = new Set(targets.flatMap(({ parent }) => parent === undefined ? [] : [parent]));
+      const consumers = new Set([...targetChunks, ...parents]);
+      const targetRoots = new Set(graph.chunks.filter(({ id, role }) => role === "test" && targetChunks.includes(id))
+        .map(({ containingChunk }) => containingChunk));
+      const contractRelations = (snapshot: typeof before.data): Specs.Edge[] => {
+        if (!contract) return [];
+        const boundaries = new Set([source, ...snapshot.interfaceExports.filter(({ definition }) => definition === source).map(({ boundary }) => boundary)]);
+        const routes = new Set(snapshot.dependencyUses.filter(({ consumer, provider, boundaryProvider }) =>
+          consumers.has(consumer) && (provider === source || boundaries.has(boundaryProvider)))
+          .map(({ boundaryConsumer, boundaryProvider }) => impactEdgeIdentity({ src: boundaryConsumer, dst: boundaryProvider, rel: "depends_on" })));
+        return snapshot.edges.filter((edge) => routes.has(impactEdgeIdentity(edge)) || edge.rel === "decomposes" && (
+          boundaries.has(edge.src) && targetRoots.has(edge.dst) ||
+          scope.kind === "decompose" && parents.has(edge.src) && edge.dst === scope.childRoot));
+      };
+      const reasons = parents.size > 0
+        ? [...parents].map((parent) => "This FSD target carries the design of parent responsibility " + parent + " and the contract it consumes.")
+        : [contract ? "This FSD target consumes the changed public contract." : "The test design covers this changed TDD source."];
+      changes.push(upstreamChange({ file: scope.file, source, batchId, targetChunks,
+        beforeRelations: contractRelations(before.data), relations: contractRelations(after.data), reasons }, source,
       { before: before.data, after: after.data, beforeRevision, afterRevision, batchIds: [batchId] }, null, batchId));
     }
   }
+  if (scope.kind !== "tdd") changes.sort((left, right) => positions.get(left.batchId)! - positions.get(right.batchId)! ||
+    compareLifecycleText(left.source, right.source));
   return lifecycleSuccess(changes);
 }
 
@@ -6011,7 +6230,7 @@ function testDiscussionChunks(graph: DiscussionGraph, scope: DownstreamScope, se
       const definitions = graph.interfaceExports.filter((entry) =>
         entry.boundary === boundary || scope.kind === "fsd" && entry.projectPublic === true).map(({ definition }) => definition);
       return sortedUniqueStrings([...(boundary === undefined ? [] : [boundary]), ...definitions,
-        ...selected.testSources.map(({ source }) => source)]);
+        ...selected.testSources.filter(({ kind }) => kind !== "fsd-contract").map(({ source }) => source)]);
     }
     const parent = scope.kind !== "fsd" && !graph.chunks.some(({ file }) => file === scope.file)
       ? graph.chunks.find(({ id }) => id === scope.parent) : undefined;
@@ -6282,6 +6501,7 @@ export async function prepareDownstreamDiscussion(input: {
 }): Protocol.AsyncResult<{
   binding: DiscussionSourceBinding; targetStates: ConfirmedImpactTarget[]; testArtifact?: ArtifactText;
   pendingTargetStates: ConfirmedImpactTarget[];
+  batchSources: readonly PendingDesignSource[];
   testChunks: Protocol.ChunkId[];
   writableTargets: Protocol.ChunkId[];
   supersededSources: DiscussionSourceKey[];
@@ -6298,12 +6518,20 @@ export async function prepareDownstreamDiscussion(input: {
   if (!collected.ok) return collected;
   const { selected, batches, pending, confirmed, emptyPrdConfirmation } = collected.data;
   if (selected === null) return lifecycleFailure("SOURCE_INVALID", "Discussion did not resolve its current target", { file: scope.file });
+  const sourceBatches = new Map(observed.history?.batches.map((batch) => [batch.id, batch] as const));
+  for (const source of selected.testSources) if (source.kind === "fsd-contract") {
+    const batch = sourceBatches.get(source.batchId);
+    if (batch?.validation.stage !== "fsd" || !batch.validation.pendingAllowed) return lifecycleFailure(
+      "SOURCE_INVALID", "Pending contract refers to an unavailable FSD change batch " + source.batchId,
+      { file: scope.file, chunk: source.source });
+  }
   const testChunks = testDiscussionChunks(current, scope, selected);
   const artifact = await readDiscussionTestArtifact(project, selected.testArtifact);
   if (!artifact.ok) return artifact;
+  const inheritedContract = selected.testSources.some(({ parent }) => parent !== undefined);
   const correction = scope.kind === "fsd"
     ? topLevelCorrectionTargets({ graph: current, scope, observed, state, selected, pending, emptyPrdConfirmation })
-    : directCorrectionTargets({ graph: current, scope, state, selected, pending });
+    : inheritedContract ? undefined : directCorrectionTargets({ graph: current, scope, state, selected, pending });
   const ready = correction === undefined ? selected.ready : sortedUniqueStrings([...selected.ready, ...correction.targets]);
   const available = downstreamContractFingerprint(current, state, scope, { ...selected, ready }, testChunks);
   const target = targetDiscussionRound({ graph: current, scope, state, observed, selection: selected, pending });
@@ -6318,9 +6546,14 @@ export async function prepareDownstreamDiscussion(input: {
     !pending.some(({ chunk, providers }) => chunk === id && providers.length > 0))?.id : undefined;
   // Optional local TEST design does not create or consume an upstream change by itself.
   const test = directTest ?? moduleTest?.id;
-  const directFile = readyDirectFile(current, scope, binding);
+  const fileDesign = readyDirectFile(current, scope, binding);
+  const rootSources = selected.targetStates.find(({ id }) => id === fileDesign?.root)?.sources;
+  const inheritedRootOnly = rootSources !== undefined && rootSources.length > 0 && rootSources.every((fact) =>
+    fact.confirmation_id === null && fact.reasons.some(({ relation }) => relation === "decomposes"));
+  const directFile = inheritedRootOnly ? undefined : fileDesign;
   const writableTargets = sortedUniqueStrings([...ready, ...(test === undefined ? [] : [test]), ...(directFile?.members ?? [])]);
-  return lifecycleSuccess({ binding, targetStates: selected.targetStates, pendingTargetStates: collected.data.targetStates, testChunks, writableTargets,
+  return lifecycleSuccess({ binding, targetStates: selected.targetStates, pendingTargetStates: collected.data.targetStates,
+    batchSources: selected.testSources, testChunks, writableTargets,
     supersededSources: selected.supersededSources,
     ...(moduleTest === undefined ? {} : { moduleTest }),
     ...(directTest === undefined ? {} : { directTest }),
@@ -6334,7 +6567,7 @@ export async function prepareDownstreamDiscussion(input: {
       const upstream = await readSelectedDiscussionChanges({ project, state, scope, selected, batches, confirmed, observed: observation,
         ...(scope.kind !== "tdd" && prd.data !== null ? { prdMaterial: prd.data.material } : {}) });
       if (!upstream.ok) return upstream;
-      const covered = await readTestDesignChanges({ project, state, scope, observed: observation, graph: current, sources: selected.testSources });
+      const covered = await readPendingDesignChanges({ project, state, scope, observed: observation, graph: current, sources: selected.testSources });
       return covered.ok ? lifecycleSuccess({ upstream: [...upstream.data, ...covered.data],
         ...(prd.data === null ? {} : { prdChanges: prd.data.changes }) }) : covered;
     },
@@ -6944,7 +7177,7 @@ async function readLayerPendingView(context: LayerApplyCommandContext): Protocol
     const selected = await collectDiscussionSelections({ project: snapshot.project, graph: snapshot, layer: nextLayer,
       state: working.state, observed: "kind" in context ? context.selected : context.current });
     if (!selected.ok) return selected;
-    pending.push(...pendingDiscussionIssues(selected.data.pending, snapshot.graphSchema === "ait-specgraph/2" && nextLayer === "tdd"
+    pending.push(...pendingDiscussionIssues(selected.data.pending, snapshot.graphSchema === "ait-specgraph/2"
       ? selected.data.targetStates : []));
     if (selected.data.targetStates.length > 0) targetStates = selected.data.targetStates;
   }
@@ -7566,6 +7799,13 @@ async function applyIndexedLayerDecision(input: CheckedLayerDecision, context: I
         downstream.data?.directFile)
     : lifecycleSuccess({ settled: correction.data, accepted: [] });
   if (!selectedDecision.ok) return selectedDecision;
+  if (checkedToken === token && downstream.data !== null && scope.kind !== "prd") {
+    const batchSources = downstream.data.batchSources.filter(({ kind, target }) =>
+      kind === "fsd-contract" && selectedDecision.data?.settled.has(target));
+    const material = await readPendingDesignChanges({ project, state, scope,
+      observed: captured.data, graph: beforeFacts, sources: batchSources });
+    if (!material.ok) return material;
+  }
   const migrationDispositions = discussedMigrationDispositions({ snapshot: beforeFacts, layer, includeChunks: input.includeChunks,
     changes, indexedDiscussion: { scope, originalFiles: sources.data.originalFiles } });
   if (!migrationDispositions.ok) return migrationDispositions;
@@ -7647,6 +7887,8 @@ async function applyIndexedLayerDecision(input: CheckedLayerDecision, context: I
   if (!progress.ok) return progress;
   const pending = advanceCurrentPending({ state, before: beforeFacts, after: afterFacts, changes: actual, scope,
     discussed: selectedDecision.data?.settled ?? new Set(sources.data.targetChunks),
+    ...(downstream.data === null ? {} : { batchSources: downstream.data.batchSources }),
+    trackFsdContracts: header.basedOn !== null || state.confirmations?.some(({ layer }) => layer === "fsd") === true,
     migrationDispositions: migrationDispositions.data, batch, report, impact, excluded });
   if (!pending.ok) return pending;
   const workingState = workingAfterSnapshot(state, after);
@@ -7657,7 +7899,7 @@ async function applyIndexedLayerDecision(input: CheckedLayerDecision, context: I
   if (downstream.data !== null) {
     const downstreamPending = currentPending(afterFacts, [...workingState.pending,
       ...pendingDiscussionIssues(downstream.data.binding.pending.filter(({ chunk }) => !selectedDecision.data?.settled.has(chunk)),
-        beforeFacts.graphSchema === "ait-specgraph/2" && layer === "tdd" ? downstream.data.pendingTargetStates : [])]);
+        beforeFacts.graphSchema === "ait-specgraph/2" ? downstream.data.pendingTargetStates : [])]);
     if (!downstreamPending.ok) return downstreamPending;
     workingState.pending = downstreamPending.data;
   }
@@ -7890,6 +8132,8 @@ async function applyCheckedLayerDecision(input: CheckedLayerDecision, context: L
   const pending = advanceCurrentPending({ state: working.state, before: current.data.semantic, after: proposal.after.semantic,
     changes: actualChanges, scope, discussed: selectedDecision.data?.settled ?? discussedTargetChunks(decisionBundle.data,
       current.data.semantic.documents.find((entry) => entry.file === scope.file)),
+    ...(downstream.data === null ? {} : { batchSources: downstream.data.batchSources }),
+    trackFsdContracts: state.basedOn !== null || working.state.confirmations?.some(({ layer }) => layer === "fsd") === true,
     migrationDispositions: migrationDispositions.data, batch, report: proposal.report,
     impact: analysis.data.impact, excluded: analysis.data.excluded });
   if (!pending.ok) return pending;
@@ -7903,7 +8147,7 @@ async function applyCheckedLayerDecision(input: CheckedLayerDecision, context: L
   if (downstream.data !== null) {
     const downstreamPending = currentPending(proposal.after.semantic, [...workingState.pending,
       ...pendingDiscussionIssues(downstream.data.binding.pending.filter(({ chunk }) => !selectedDecision.data?.settled.has(chunk)),
-        current.data.semantic.graphSchema === "ait-specgraph/2" && input.layer === "tdd" ? downstream.data.pendingTargetStates : [])]);
+        current.data.semantic.graphSchema === "ait-specgraph/2" ? downstream.data.pendingTargetStates : [])]);
     if (!downstreamPending.ok) return downstreamPending;
     workingState.pending = downstreamPending.data;
   }

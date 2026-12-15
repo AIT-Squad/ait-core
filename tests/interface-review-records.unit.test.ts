@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { parseSpecDocument, readChunk } from "../src/doc-model/chunk-parser.js";
-import { hashSnapshot, type Specs } from "../src/doc-model/schemas.js";
+import { hashMutation, hashSnapshot, hashStorage, materializeSpecStorage, type Specs } from "../src/doc-model/schemas.js";
 import {
   buildInterfaceReviewContext,
   canonical,
@@ -24,16 +24,20 @@ import {
   type ReviewAnchor,
   type ReviewScenario,
 } from "../src/evidence/interface-review.js";
+import { assembleHistoricalInterfaceReviewContext } from "../src/evidence/interface-review-context.js";
 import { prepareInterfaceReviewFacts, readInterfaceReviewFacts, readInterfaceReviewRecords } from "../src/evidence/interface-review-records.js";
 import { bindSources, proposeInvalidation, proposeRecord, readRecords } from "../src/evidence/registry.js";
 import { commitWriteSet } from "../src/foundation/io.js";
+import { encodeRecord } from "../src/foundation/yaml.js";
 import { applyLayerDecision, confirmLayer, reopenLayer, reviewLayer, type SpecScope } from "../src/new-model/model-manager.js";
 import type * as Protocol from "../src/protocol/types.js";
 import { emptySpecState } from "../src/specgraph/graph-model.js";
-import { readMutationSnapshot, readVersionIdentity } from "../src/specgraph/snapshot.js";
+import { readMutationSnapshot, readSpecSnapshot, readVersionIdentity } from "../src/specgraph/snapshot.js";
 import { openVersion } from "../src/versioning/version-manager.js";
 
 const VERSION_ID = "v0.21";
+const NEXT_VERSION = "v0.22";
+const REVIEW_DATE = "2026-11-07T00:30:00.000Z";
 const VERSION_REF: Protocol.VersionRef = {
   kind: "version",
   id: VERSION_ID,
@@ -666,10 +670,11 @@ async function persistRecordsForReview(
   project: Protocol.ProjectContext,
   context: InterfaceReviewContext,
   submission: InterfaceReviewSubmission,
+  withRequestProof = false,
 ): Promise<{ records: InterfaceReviewRecord[]; recordPath: Protocol.ProjectPath }> {
   const version = { kind: "version" as const, id: context.version };
   const ledger = expectOk(await readRecords({ project, version: context.version, kind: "review" }), "read the fixture review ledger");
-  const manifest = expectOk(bindSources({ policyVersion: context.rule_version, sources: context.sources.map((source) => ({
+  const sources = context.sources.map((source) => ({
     kind: "chunk" as const,
     view: "current" as const,
     projection: "content" as const,
@@ -677,9 +682,14 @@ async function persistRecordsForReview(
     id: source.source_id,
     state: "loaded" as const,
     sha256: source.hash,
-  })) }), "bind delivered source bytes");
+  }));
+  const manifest = expectOk(bindSources({ policyVersion: context.rule_version, sources: [
+    ...sources,
+    ...(withRequestProof ? [{ kind: "graph", view: "current", projection: "record", version,
+      id: `interface-review:${context.version}`, state: "loaded", sha256: context.request_fingerprint } as const] : []),
+  ] }), "bind delivered source bytes");
   const payload = Buffer.from(JSON.stringify(submission, null, 2) + "\n", "utf8");
-  const recordedAt = "2026-11-07T00:30:00.000Z";
+  const recordedAt = REVIEW_DATE;
   const writeSet = expectOk(proposeRecord({
     project,
     existing: ledger,
@@ -750,13 +760,13 @@ function reviewDesignBirth(snapshot: Specs.Snapshot, file: Protocol.SpecFile, ch
   if (file === FSD_FILE) {
     graph.add.push({ src: PRD_ROOT, dst: FSD_ROOT, rel: "derives" });
     graph.artifactBindings.set.push({ owner: MODULE_TEST, target: "tests/review-product.acceptance.test.ts" });
-    graph.testCoverage.set.push({ test: MODULE_TEST, kind: "module", subjects: [PROVIDER],
+    graph.testCoverage.set.push({ test: MODULE_TEST, kind: "module", subjects: chunks.filter((id) => id !== FSD_ROOT && id !== MODULE_TEST),
       testTdds: [], childTests: [], unitTargets: [], requiredRuns: [{ id: "review_module", scenario: null }] });
   }
   return { decisions, graph };
 }
 
-async function openReviewDesign(empty: boolean): Promise<Protocol.ProjectContext> {
+async function openReviewDesign(empty: boolean, withConsumer = false): Promise<Protocol.ProjectContext> {
   const project = makeReviewProject();
   const baseline = expectOk(emptySpecState({ project }), "create the actual empty baseline");
   expectOk(await commitWriteSet({ writeSet: baseline.writes }), "save the actual empty baseline");
@@ -764,7 +774,21 @@ async function openReviewDesign(empty: boolean): Promise<Protocol.ProjectContext
   const snapshot = makeReviewSnapshot(project);
   await applyReviewDesign(project, "prd", { kind: "prd", file: PRD_FILE }, reviewDesignBirth(snapshot, PRD_FILE, [PRD_ROOT, REQUIREMENT], empty));
   expectOk(await confirmLayer({ project, layer: "prd" }), "confirm the fixture PRD");
-  await applyReviewDesign(project, "fsd", FSD_SCOPE, reviewDesignBirth(snapshot, FSD_FILE, [FSD_ROOT, PROVIDER, MODULE_TEST], empty));
+  const responsibilities = withConsumer ? [CONSUMER, PROVIDER] : [PROVIDER];
+  const design = reviewDesignBirth(snapshot, FSD_FILE, [FSD_ROOT, ...responsibilities, MODULE_TEST], empty);
+  if (withConsumer) {
+    const provider = design.decisions.find(({ id }) => id === PROVIDER);
+    if (provider?.action !== "add") throw new Error("Missing provider design for the scoped review fixture");
+    provider.content = provider.content.replace("export interface ProviderInput", "#### `ProviderInput`\nexport interface ProviderInput")
+      .replace("export function publicCall", "#### `publicCall`\nexport function publicCall");
+    design.graph.add.push({ src: CONSUMER, dst: PROVIDER, rel: "depends_on" });
+    design.graph.dependencyUses.set.push({ consumer: CONSUMER, provider: PROVIDER,
+      symbols: ["ProviderInput"], boundaryConsumer: CONSUMER, boundaryProvider: PROVIDER });
+    for (const symbol of ["ProviderInput", "publicCall"]) {
+      design.graph.interfaceExports.set.push({ boundary: PROVIDER, symbol, definition: PROVIDER, implementation: PROVIDER });
+    }
+  }
+  await applyReviewDesign(project, "fsd", FSD_SCOPE, design);
   return project;
 }
 
@@ -827,6 +851,143 @@ function preparedReviewSourceRevision(result: Awaited<ReturnType<typeof prepareI
     if (source?.sha256 != null) return source.sha256;
   }
   throw new Error("The real prepared review did not bind the current source revision");
+}
+
+async function currentReviewSnapshot(project: Protocol.ProjectContext): Promise<Specs.Snapshot> {
+  return expectOk(await readSpecSnapshot({ project, version: VERSION_REF }), "read the complete managed review source");
+}
+
+function reviewRecordFor(records: InterfaceReviewRecord[], target: Protocol.ChunkId): InterfaceReviewRecord {
+  const record = records.find(({ target_chunk }) => target_chunk === target);
+  if (record === undefined) throw new Error(`Missing verified review record for ${target}`);
+  return record;
+}
+
+function scopedReviewSubmission(context: InterfaceReviewContext): InterfaceReviewSubmission {
+  const submission = makeSubmission(context);
+  const consumer = findItem(submission, CONSUMER);
+  const type = context.sources.find(({ chunk_id, content }) =>
+    chunk_id === PROVIDER && content.includes("export interface ProviderInput") && !content.includes("publicCall"));
+  const line = type?.content.split("\n").findIndex((text) => text.includes("export interface ProviderInput"));
+  const check = consumer.checks.find(({ criterion }) => criterion === "D19.03");
+  const scenario = consumer.scenarios.find(({ kind }) => kind === "success");
+  if (type === undefined || line === undefined || line < 0 || check === undefined || scenario === undefined) {
+    throw new Error("The review fixture must contain the actual selected shared type and its checks");
+  }
+  const anchor = { sourceId: type.source_id, startLine: line + 1, endLine: line + 1 };
+  check.anchors.push(anchor);
+  scenario.basis.push(anchor);
+  return submission;
+}
+
+function changeProviderClause(snapshot: Specs.Snapshot, original: string, replacement: string): Specs.Snapshot {
+  const provider = snapshot.chunks.find(({ id }) => id === PROVIDER);
+  const document = snapshot.documents.find(({ file }) => file === FSD_FILE);
+  if (provider === undefined || document === undefined || !provider.content.includes(original)) {
+    throw new Error("The fixture lacks the exact provider source to edit");
+  }
+  const changed = replaceFixtureDocument(snapshot, FSD_FILE, document.content.replace(
+    provider.content, provider.content.replace(original, replacement),
+  ));
+  const contract = expectOk(readChunk({ snapshot: changed, chunk: PROVIDER, projection: "public-interface" }), "read the changed provider contract");
+  if (contract.state !== "present") throw new Error("The changed provider interface is absent");
+  return rehashSnapshot({ ...changed, interfaceExports: changed.interfaceExports.map((entry) =>
+    entry.boundary === PROVIDER ? { ...entry, contractSha256: sha256(contract.content) } : entry) });
+}
+
+const TDD_ROOT = "[TDD]-review_consumer";
+const TDD_TEST = `${TDD_ROOT}:TEST`;
+const TDD_FILE = "tdd/[TDD]-review_consumer.md";
+
+function withConsumerTest(snapshot: Specs.Snapshot): Specs.Snapshot {
+  const design = fixtureDocument(TDD_FILE, snapshot.version, "# Consumer design\n\n", [
+    { id: TDD_ROOT, layer: "tdd", containingChunk: null, role: "root",
+      raw: chunkRaw(TDD_ROOT, "Consumer implementation", "Implements the public consumer call.") },
+    { id: TDD_TEST, layer: "tdd", containingChunk: TDD_ROOT, role: "test",
+      raw: chunkRaw(TDD_TEST, "TEST", "Verify a successful consumer call.") },
+  ]);
+  return rehashSnapshot({ ...snapshot,
+    chunks: [...snapshot.chunks, ...design.chunks].sort((left, right) => compareText(left.id, right.id)),
+    documents: [...snapshot.documents, design.document],
+    edges: [...snapshot.edges, { src: CONSUMER, dst: TDD_ROOT, rel: "details" }],
+    artifacts: [...snapshot.artifacts,
+      { owner: TDD_ROOT, target: "src/review-consumer.ts" },
+      { owner: TDD_TEST, target: "tests/review-consumer.unit.test.ts" },
+    ],
+    testCoverage: [...snapshot.testCoverage.map((coverage) => coverage.test === MODULE_TEST ? { ...coverage, unitTargets: [TDD_TEST] } : coverage),
+      { test: TDD_TEST, kind: "unit", subjects: [TDD_ROOT], testTdds: [], childTests: [], unitTargets: [],
+        requiredRuns: [{ id: "review_consumer_unit", scenario: null }] },
+    ],
+  });
+}
+
+async function writeStoredReviewSource(project: Protocol.ProjectContext, source: Specs.Snapshot,
+  versionId: Protocol.VersionId, basedOn: Protocol.VersionId | null): Promise<Specs.Snapshot> {
+  // Materialize a historical/current archive directly for this unit boundary.
+  // Ledger writes are still issued and validated by the real review APIs.
+  const version = { kind: "version", id: versionId } as const;
+  const current = rehashSnapshot({ ...source, project, version,
+    documents: source.documents.map((document) => ({ ...document, version })),
+    chunks: source.chunks.map((chunk) => ({ ...chunk, source: { ...chunk.source, version } })),
+  });
+  const baseline = expectOk(await readMutationSnapshot({ project, version: { kind: "baseline" } }), "read the empty fixture baseline");
+  const layout = { version, documentsRoot: `project-docs/versions/${versionId}`, migrationPath: null,
+    graphPath: `project-docs/.meta/specgraph-${versionId}.yaml`,
+    indexPath: `project-docs/.meta/chunks-index-${versionId}.yaml`,
+    historyPath: `project-docs/.meta/spec-history/${versionId}.json`,
+    retiringPath: `project-docs/.meta/spec-retiring/${versionId}.json`,
+  };
+  const absentEntry = (path: Protocol.ProjectPath, role: Specs.StorageRole): Specs.StorageEntry =>
+    ({ path, key: { role, version, file: null }, state: "absent" });
+  const storage = { protocol: "spec-storage/1" as const, project, layout: { ...baseline.storage.layout, view: layout },
+    entries: [...baseline.storage.entries.filter(({ key }) => key.role === "profile"),
+      absentEntry(layout.graphPath, "graph"), absentEntry(layout.indexPath, "index"),
+      absentEntry(layout.historyPath, "history"), absentEntry(layout.retiringPath, "retiring")],
+    completeRoots: [{ version, role: "document" as const, root: layout.documentsRoot, filePaths: [] }],
+  };
+  const before = { semantic: rehashSnapshot({ ...baseline.semantic, version }),
+    policy: baseline.policy, profileState: baseline.profileState, history: null,
+    storage: { ...storage, fingerprint: expectOk(hashStorage(storage), "hash the empty archive storage") },
+  };
+  const writes = expectOk(materializeSpecStorage({ before: { ...before,
+    revision: expectOk(hashMutation(before), "hash the empty archive mutation") }, after: current,
+    profileState: baseline.profileState, history: null }), "materialize actual source and graph bytes").writes;
+  const metadata = { version: versionId, dependencies: { based_on: basedOn }, projection: "indexed/1",
+    created_at: REVIEW_DATE, merged_at: basedOn === null ? REVIEW_DATE : null,
+    phase: basedOn === null ? "merged" : "fsd-creating",
+  };
+  const encoded = expectOk(encodeRecord({ format: "yaml", value: metadata }), "encode the archived version identity");
+  writes.changes.push({ action: "write", path: `project-docs/.meta/versions/${versionId}.yaml`,
+    before: { state: "absent" }, bytes: encoded.bytes });
+  expectOk(await commitWriteSet({ writeSet: writes }), "store the real review graph, index, and Markdown");
+  return expectOk(await readSpecSnapshot({ project, version }), "reopen the stored review source");
+}
+
+async function crossVersionReviewFixture(withLowerTest = false) {
+  const originalProject = await openReviewDesign(false, true);
+  const original = await currentReviewSnapshot(originalProject);
+  const project = makeReviewProject();
+  const baseline = expectOk(emptySpecState({ project }), "create the empty archive baseline");
+  expectOk(await commitWriteSet({ writeSet: baseline.writes }), "save the empty archive baseline");
+  const parent = await writeStoredReviewSource(project, withLowerTest ? withConsumerTest(original) : original, VERSION_ID, null);
+  const tdd = parent.documents.find(({ file }) => file === TDD_FILE);
+  const nextSource = tdd === undefined ? parent : replaceFixtureDocument(parent, TDD_FILE,
+    tdd.content.replace("Verify a successful consumer call.", "Verify a successful consumer call and its return value."));
+  const current = await writeStoredReviewSource(project, nextSource, NEXT_VERSION, VERSION_ID);
+  expect(expectOk(await readVersionIdentity({ project, version: NEXT_VERSION }), "check the real ancestry read"))
+    .toMatchObject({ basedOn: VERSION_ID, merged: false, phase: "fsd-creating" });
+  expect(expectOk(await readVersionIdentity({ project, version: VERSION_ID }), "check the real merged archive read"))
+    .toMatchObject({ merged: true, phase: "merged" });
+  return { project, parent, current };
+}
+
+async function issueCrossVersionParent(project: Protocol.ProjectContext, parent: Specs.Snapshot) {
+  const context = buildContext(parent);
+  const prepared = expectOk(await prepareInterfaceReviewFacts({ project, version: VERSION_ID, snapshot: parent,
+    submission: scopedReviewSubmission(context), recordedAt: REVIEW_DATE }), "issue the merged parent's real review");
+  expect(prepared.status).toMatchObject({ state: "valid", valid_targets: [CONSUMER, PROVIDER] });
+  expectOk(await commitWriteSet({ writeSet: prepared.writes }), "persist the parent's original review payload");
+  return { context, records: await readRecordsForReview(project) };
 }
 
 describe("unit_interface_review", () => {
@@ -1055,5 +1216,197 @@ describe("unit_interface_review", () => {
     await appendEmptyReviewClaim(project, revision, "2099-01-01T00:00:00.000Z");
     expect(await readInterfaceReviewFacts({ project, version: VERSION_ID, snapshot: confirmed }))
       .toMatchObject({ ok: false, code: "SOURCE_INVALID" });
+  });
+
+  it("requalifies only the untouched same-file responsibility after a real review is reopened", { timeout: 60_000 }, async () => {
+    const project = await openReviewDesign(false, true);
+    const initial = await currentReviewSnapshot(project);
+    expect(initial.graphSchema).toBe("ait-specgraph/2");
+    const context = buildContext(initial);
+    expect(context.targets.map(({ target_chunk }) => target_chunk)).toEqual([CONSUMER, PROVIDER]);
+    const originalSubmission = scopedReviewSubmission(context);
+    expectOk(await confirmLayer({ project, layer: "fsd", review: originalSubmission }), "issue both real review records");
+    const original = await readRecordsForReview(project);
+    expect(original.map(({ target_chunk }) => target_chunk)).toEqual([CONSUMER, PROVIDER]);
+    const ancestorRecord = reviewRecordFor(original, CONSUMER);
+    const input = { project, version: VERSION_ID, kind: "review" as const };
+    const issued = expectOk(await readRecords(input), "read the actual issuance");
+
+    expectOk(await reopenLayer({ project, layer: "fsd" }), "reopen the review's FSD");
+    const reopened = await currentReviewSnapshot(project);
+    expect(expectOk(await readInterfaceReviewRecords({ project, version: VERSION_ID, snapshot: reopened }), "requalify the unchanged review").records)
+      .toEqual(original);
+
+    const changed = changeProviderClause(await currentReviewSnapshot(project), 'code: "INVALID_INPUT"', 'code: "INVALID_INPUT" | "UNAVAILABLE"');
+    const current = buildContext(changed);
+    const records = expectOk(await readInterfaceReviewRecords({ project, version: VERSION_ID, snapshot: changed }), "qualify only the still-matching responsibility").records;
+    expect(records).toEqual([ancestorRecord]);
+    expect(expectOk(evaluateInterfaceReview({ context: current, existing: records }), "evaluate the requalified responsibility").status)
+      .toMatchObject({ state: "pending", valid_targets: [CONSUMER], issues: [expect.objectContaining({
+        code: "INTERFACE_REVIEW_RECORD_MISSING", chunk: PROVIDER,
+      })] });
+    expect(expectOk(await readRecords(input), "verify the original issuance after reading").records).toEqual(issued.records);
+
+    const replacement = makeSubmission(current);
+    replacement.items = [findItem(replacement, PROVIDER)];
+    const blocked = clone(replacement);
+    const check = findItem(blocked, PROVIDER).checks.find(({ criterion }) => criterion === "D19.03");
+    if (check === undefined) throw new Error("Missing required review criterion");
+    check.verdict = "blocked";
+    check.rationale = "The UNAVAILABLE result does not specify whether it can be retried.";
+    const preparation = { project, version: VERSION_ID, snapshot: changed, recordedAt: "2098-01-01T00:00:00.000Z" };
+    expect(await prepareInterfaceReviewFacts({ ...preparation, submission: blocked }))
+      .toMatchObject({ ok: false, code: "INTERFACE_REVIEW_BLOCKED" });
+    const refreshed = expectOk(await prepareInterfaceReviewFacts({ ...preparation, submission: replacement }),
+      "replace only the changed provider review");
+    expect(refreshed.status).toMatchObject({ state: "valid", valid_targets: [CONSUMER, PROVIDER] });
+    expectOk(await commitWriteSet({ writeSet: refreshed.writes }), "persist the checked replacement review");
+    const latest = expectOk(await readInterfaceReviewRecords({ project, version: VERSION_ID, snapshot: changed }), "read restored review identities").records;
+    expect(reviewRecordFor(latest, CONSUMER)).toEqual(ancestorRecord);
+    expect(reviewRecordFor(latest, PROVIDER).record_fingerprint).not.toBe(reviewRecordFor(original, PROVIDER).record_fingerprint);
+  });
+
+  it("requires new review for both responsibilities when their actual shared input type changes", { timeout: 60_000 }, async () => {
+    const project = await openReviewDesign(false, true);
+    const initial = await currentReviewSnapshot(project);
+    const submission = makeSubmission(buildContext(initial));
+    expectOk(await confirmLayer({ project, layer: "fsd", review: submission }), "issue reviews that both rely on ProviderInput");
+    expect((await readRecordsForReview(project)).map(({ target_chunk }) => target_chunk)).toEqual([CONSUMER, PROVIDER]);
+    expectOk(await reopenLayer({ project, layer: "fsd" }), "reopen the review's FSD");
+
+    const changed = changeProviderClause(await currentReviewSnapshot(project), "ProviderInput { value: string }", 'ProviderInput { value: string; mode: "safe" }');
+    const records = expectOk(await readInterfaceReviewRecords({ project, version: VERSION_ID, snapshot: changed }), "qualify after the used type changed").records;
+    expect(records).toEqual([]);
+    const current = buildContext(changed);
+    const providerOnly = makeSubmission(current);
+    providerOnly.items = [findItem(providerOnly, PROVIDER)];
+    expect(await prepareInterfaceReviewFacts({ project, version: VERSION_ID, snapshot: changed,
+      submission: providerOnly, recordedAt: "2098-01-01T00:00:00.000Z" })).toMatchObject({
+      ok: false, code: "INTERFACE_REVIEW_INVALID", details: { issues: [expect.objectContaining({
+        code: "INTERFACE_REVIEW_TARGET_MISSING", chunk: CONSUMER,
+      })] },
+    });
+  });
+
+  it("inherits original review records across versions despite a changed lower TEST and checks actual dependency changes", { timeout: 60_000 }, async () => {
+    const { project, parent, current } = await crossVersionReviewFixture(true);
+    const { context: originalContext, records: original } = await issueCrossVersionParent(project, parent);
+    const oldTest = parent.chunks.find(({ id }) => id === TDD_TEST);
+    const newTest = current.chunks.find(({ id }) => id === TDD_TEST);
+    if (oldTest === undefined || newTest === undefined) throw new Error("Missing original or revised lower TEST");
+    expect(newTest.source.sha256).not.toBe(oldTest.source.sha256);
+    const currentContext = buildContext(current);
+    const input = { project, version: NEXT_VERSION };
+    const inherited = expectOk(await readInterfaceReviewRecords({ ...input, snapshot: current }), "project real cross-version review records").records;
+    expect(inherited.map(({ target_chunk }) => target_chunk)).toEqual([CONSUMER, PROVIDER]);
+    expect(expectOk(await readInterfaceReviewRecords(input), "read inherited records from the actual source").records).toEqual(inherited);
+    for (const record of inherited) {
+      const issued = reviewRecordFor(original, record.target_chunk);
+      expect(record).toMatchObject({ rule_version: issued.rule_version, reviewer: issued.reviewer,
+        recorded_at: issued.recorded_at, record_fingerprint: issued.record_fingerprint });
+      expect(record.source_fingerprint).toBe(currentContext.targets.find(({ target_chunk }) => target_chunk === record.target_chunk)?.source_fingerprint);
+      const issuedAnchors = [...issued.checks.flatMap(({ anchors }) => anchors), ...issued.scenarios.flatMap(({ basis }) => basis)];
+      const currentAnchors = [...record.checks.flatMap(({ anchors }) => anchors), ...record.scenarios.flatMap(({ basis }) => basis)];
+      expect(currentAnchors).toHaveLength(issuedAnchors.length);
+      for (const [index, prior] of issuedAnchors.entries()) {
+        const anchor = currentAnchors[index];
+        const source = originalContext.sources.find(({ source_id }) => source_id === prior.sourceId);
+        const destination = currentContext.sources.find(({ source_id }) => source_id === anchor?.sourceId);
+        if (anchor === undefined || source === undefined || destination === undefined) throw new Error("An original anchor has no matching source");
+        expect(anchor.sourceId).not.toBe(prior.sourceId);
+        expect(anchor).toMatchObject({ startLine: prior.startLine, endLine: prior.endLine });
+        expect(destination).toMatchObject({ file: source.file, chunk_id: source.chunk_id, content: source.content, hash: source.hash });
+      }
+    }
+
+    const prepared = expectOk(await prepareInterfaceReviewFacts({ ...input, snapshot: current,
+      recordedAt: "2026-11-08T00:30:00.000Z" }), "confirm with the original records from the selected archive");
+    expect(prepared.status).toMatchObject({ state: "valid", valid_targets: [CONSUMER, PROVIDER] });
+    expectOk(await commitWriteSet({ writeSet: prepared.writes }), "save the inherited conclusion");
+    const indexed = expectOk(await readMutationSnapshot({ project, version: current.version, scope: { ids: [], files: [] } }), "read the selected index");
+    expect(indexed.documents).toEqual([]);
+    const facts = expectOk(await readInterfaceReviewFacts({ ...input, snapshot: indexed }), "read indexed inherited facts");
+    expect(facts.status.state).toBe("valid");
+    expect(expectOk(await readInterfaceReviewFacts({ ...input, snapshot: current }), "read full inherited facts")).toEqual(facts);
+    expect(expectOk(await readInterfaceReviewRecords({ ...input, snapshot: current }), "read the persisted inherited conclusion").records).toEqual(inherited);
+
+    const changed = rehashSnapshot({ ...current, dependencyUses: current.dependencyUses.map((use) =>
+      use.consumer === CONSUMER ? { ...use, symbols: ["ProviderInput", "publicCall"] } : use) });
+    const after = expectOk(await readInterfaceReviewRecords({ ...input, snapshot: changed }), "qualify the original reviews after a real dependency change").records;
+    expect(after).toEqual([reviewRecordFor(inherited, PROVIDER)]);
+  });
+
+  it("reads a genuinely issued file-scoped historical review without treating it as a scoped current pass", { timeout: 60_000 }, async () => {
+    const { project, parent, current } = await crossVersionReviewFixture();
+    const historical = expectOk(assembleHistoricalInterfaceReviewContext({ snapshot: parent, existing: [] }), "restore the historical issuance context");
+    const submission = makeSubmission(historical);
+    const { records, recordPath } = await persistRecordsForReview(project, historical, submission, true);
+    const absolute = path.join(project.cwd, recordPath);
+    const before = fs.readFileSync(absolute);
+    expect(records.map(({ target_chunk }) => target_chunk)).toEqual([CONSUMER, PROVIDER]);
+    const ledger = expectOk(await readRecords({ project, version: VERSION_ID, kind: "review" }), "read the genuine pre-scope issuance");
+    expect(ledger.records[0]?.manifest.sources).toContainEqual(expect.objectContaining({
+      kind: "graph", id: `interface-review:${VERSION_ID}`, sha256: historical.request_fingerprint,
+    }));
+    const invalidation = expectOk(proposeInvalidation({ project, records: ledger, ids: [submission.mutationId],
+      reason: "Layer fsd was reopened.", invalidationId: "historical-review-reopen" }), "propose the original reopen marker");
+    expectOk(await commitWriteSet({ writeSet: invalidation }), "save the historical reopen marker");
+    expect(expectOk(await readInterfaceReviewRecords({ project, version: VERSION_ID, snapshot: parent }), "restore the old signature against its original source").records)
+      .toEqual(records);
+    expect(expectOk(await readInterfaceReviewRecords({ project, version: NEXT_VERSION, snapshot: current }), "check the modern qualification of the historical record").records)
+      .toEqual([]);
+    expect(fs.readFileSync(absolute)).toEqual(before);
+  });
+
+  it("does not inherit intact review payloads without proof of the original request", { timeout: 60_000 }, async () => {
+    const { project, parent, current } = await crossVersionReviewFixture();
+    const context = buildContext(parent);
+    const { records } = await persistRecordsForReview(project, context, scopedReviewSubmission(context));
+    expect(expectOk(evaluateInterfaceReview({ context, existing: records }), "validate the original shapes and anchors").status.state)
+      .toBe("valid");
+    const input = { project, version: NEXT_VERSION, snapshot: current };
+    expect(expectOk(await readInterfaceReviewRecords(input), "read across the unproven original request").records).toEqual([]);
+    expect(await prepareInterfaceReviewFacts({ ...input, recordedAt: "2026-11-08T00:30:00.000Z" }))
+      .toMatchObject({ ok: false, code: "INTERFACE_REVIEW_REQUIRED" });
+    expect(await readRecordsForReview(project)).toEqual(records);
+  });
+
+  it("reports a corrupted original anchor from an otherwise valid cross-version ledger fact", { timeout: 60_000 }, async () => {
+    const { project, parent, current } = await crossVersionReviewFixture();
+    const { context } = await issueCrossVersionParent(project, parent);
+    const input = { project, version: NEXT_VERSION, snapshot: current };
+    const prepared = expectOk(await prepareInterfaceReviewFacts({ ...input, recordedAt: "2026-11-08T00:30:00.000Z" }), "qualify the intact cross-version fact");
+    expectOk(await commitWriteSet({ writeSet: prepared.writes }), "save the genuine inherited fact");
+    expect(expectOk(await readInterfaceReviewFacts(input), "read the intact anchors").status.state).toBe("valid");
+    const ledger = expectOk(await readRecords({ project, version: NEXT_VERSION, kind: "review" }), "read the inherited ledger");
+    const [issued] = ledger.records;
+    if (ledger.records.length !== 1 || issued === undefined) throw new Error("The fixture requires one inherited conclusion");
+    const fact = JSON.parse(Buffer.from(issued.payload).toString("utf8")) as {
+      sourceRevision: Protocol.Sha256;
+      anchors: { version: Protocol.VersionId; sourceId: string; hash: Protocol.Sha256 }[];
+    };
+    const consumerAnchor = concreteAnchor(context, CONSUMER);
+    const anchor = fact.anchors.find(({ sourceId }) => sourceId === consumerAnchor.sourceId);
+    if (anchor === undefined) throw new Error("The inherited fact has no original consumer anchor to corrupt");
+    expect(anchor.version).toBe(VERSION_ID);
+    expect(anchor.hash).not.toBe("0".repeat(64));
+    anchor.hash = "0".repeat(64);
+    const recordedAt = "2026-11-09T00:30:00.000Z";
+    const id = `review-fact-${reviewFingerprint({ fact, recordedAt })}`;
+    const payload = Buffer.from(`${canonical(fact)}\n`, "utf8");
+    const manifest = expectOk(bindSources({ policyVersion: "D19/1", sources: [{ kind: "graph", view: "current", projection: "record",
+      version: { kind: "version", id: NEXT_VERSION }, id, state: "loaded", sha256: fact.sourceRevision }],
+    }), "bind a structurally valid ledger fact with the single bad original anchor");
+    const writes = expectOk(proposeRecord({ project, existing: ledger, record: { ...issued,
+      id, recordedAt, payload, payloadHash: sha256(payload), manifest },
+    }), "insert the anchor corruption without breaking other evidence structure");
+    expectOk(await commitWriteSet({ writeSet: writes }), "persist the corrupted anchor fixture");
+    const corrupted = expectOk(await readRecords({ project, version: NEXT_VERSION, kind: "review" }), "verify structural ledger integrity");
+    const failure = await readInterfaceReviewFacts(input);
+    expect(failure).toMatchObject({ ok: false, code: "SOURCE_INVALID",
+      error: expect.stringContaining(`${CONSUMER} has an invalid original anchor`),
+    });
+    expect(await readInterfaceReviewRecords(input)).toEqual(failure);
+    expect(expectOk(await readRecords({ project, version: NEXT_VERSION, kind: "review" }), "verify no read repaired the payload")).toEqual(corrupted);
   });
 });

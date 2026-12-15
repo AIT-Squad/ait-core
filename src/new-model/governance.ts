@@ -22,6 +22,7 @@ import type { LayerAcceptedSource, LayerWorkingCapture, LayerWorkingState } from
 import { IndexManager } from "../indexing/index-manager.js";
 import { combinedView } from "../specgraph/graph-model.js";
 import { directArtifactFacts } from "../specgraph/model-queries.js";
+import { sameConsumedContracts } from "../specgraph/queries.js";
 import { readActiveVersionIdentity, readMutationSnapshot, readSpecSnapshot } from "../specgraph/snapshot.js";
 import {
   buildInterfaceReviewContext,
@@ -700,6 +701,22 @@ async function acceptedLayerImpactIssues(input: {
   for (const file of state.acceptedFiles) {
     if (file.layer !== stage) continue;
     let original: Specs.Snapshot | undefined;
+    const unchanged = async (parent: Protocol.ChunkId | undefined, root: Protocol.ChunkId,
+      target: Protocol.ChunkId, source: Protocol.ChunkId): Protocol.AsyncResult<boolean> => {
+      if (original === undefined) {
+        const { readLayerSource, layerFileDesignFingerprint } = await import("../versioning/version-manager.js");
+        const saved = await readLayerSource({ project: input.view.project, version: state.version, source: file.source },
+          input.captured ?? input.view);
+        if (!saved.ok) return saved;
+        if (layerFileDesignFingerprint(saved.data, file.file) !== file.designFingerprint) {
+          const message = "Saved source differs from its accepted file design";
+          return governanceFailure("SOURCE_INVALID", message, [{ code: "SOURCE_INVALID", message, severity: "block",
+            file: file.file, chunk: target, field: "confirmationSources" }]);
+        }
+        original = saved.data;
+      }
+      return unchangedFsdParentBinding(original, input.view, input.captured?.semantic, parent, root, target, source);
+    };
     for (const evidence of file.confirmationSources ?? []) {
       const { target, source, confirmationId, parentBatchId } = evidence;
       // Older receipts never identified a writable target.
@@ -750,21 +767,20 @@ async function acceptedLayerImpactIssues(input: {
             laterBatch.validation.stage === "fsd" && layerBatchOwnsSource(laterBatch, parent.id, "fsd"));
           parentEffective = false;
           if (!superseded) {
-            if (original === undefined) {
-              const { readLayerSource, layerFileDesignFingerprint } = await import("../versioning/version-manager.js");
-              const saved = await readLayerSource({ project: input.view.project, version: state.version, source: file.source },
-                input.captured ?? input.view);
-              if (!saved.ok) return saved;
-              if (layerFileDesignFingerprint(saved.data, file.file) !== file.designFingerprint) {
-                return malformed(file.file, target, "Saved source differs from its accepted file design");
-              }
-              original = saved.data;
-            }
-            parentEffective = unchangedFsdParentBinding(original, input.view, parent.id, root, target, source);
+            const binding = await unchanged(parent.id, root, target, source);
+            if (!binding.ok) return binding;
+            parentEffective = binding.data;
           }
         }
         if (valid && !parentEffective) awaited = "parent responsibility " + parent.id + " in batch " + parentBatchId;
         valid &&= parentEffective;
+      } else if (reopenedFsd && valid) {
+        const root = roots.get(file.file);
+        if (root === undefined) return malformed(file.file, target, "Accepted target has no current FSD root", "SOURCE_MISSING");
+        const binding = await unchanged(parents.get(root), root, target, source);
+        if (!binding.ok) return binding;
+        if (!binding.data) awaited = "current FSD design inputs";
+        valid = binding.data;
       }
       const key = JSON.stringify([file.file, target, source]);
       const order: RecordedOrder = [recorded.index, parentBatchId === undefined ? -1 : orderByBatch.get(parentBatchId)!];
@@ -783,40 +799,86 @@ async function acceptedLayerImpactIssues(input: {
   }) };
 }
 
-function unchangedFsdParentBinding(saved: Specs.Snapshot, current: IndexedView, parent: Protocol.ChunkId,
-  childRoot: Protocol.ChunkId, target: Protocol.ChunkId, upstream: Protocol.ChunkId): boolean {
-  if (saved.graphSchema !== current.graph.graphSchema) return false;
+/** Locate contract bodies that an indexed comparison may need from the current view. */
+function fsdContractSourceIds(saved: Specs.Snapshot, graph: Graph,
+  owners: ReadonlySet<Protocol.ChunkId>): ReadonlySet<Protocol.ChunkId> {
+  const sources = new Set<Protocol.ChunkId>();
+  for (const facts of [saved, graph]) {
+    const consumers = new Set(owners);
+    const addBoundary = (boundary: Protocol.ChunkId): void => {
+      sources.add(boundary);
+      // Declarations at this boundary can provide required types for named contracts.
+      for (const { definition } of facts.interfaceExports.filter((record) => record.boundary === boundary)) {
+        sources.add(definition);
+        consumers.add(definition);
+      }
+    };
+    for (const { rel, src, dst } of facts.edges) {
+      if (rel === "depends_on" && owners.has(src)) addBoundary(dst);
+    }
+    for (const consumer of consumers) {
+      for (const { provider, boundaryProvider, symbols } of facts.dependencyUses.filter((use) => use.consumer === consumer)) {
+        sources.add(provider);
+        consumers.add(provider);
+        addBoundary(boundaryProvider);
+        // A declaration named directly can also be published at its ancestor boundary.
+        if (provider === boundaryProvider) {
+          for (const { boundary } of facts.interfaceExports.filter((record) =>
+            record.definition === provider && symbols.includes(record.symbol))) addBoundary(boundary);
+        }
+      }
+    }
+  }
+  return sources;
+}
+
+async function unchangedFsdParentBinding(saved: Specs.Snapshot, current: IndexedView, captured: Specs.Snapshot | undefined,
+  parent: Protocol.ChunkId | undefined, childRoot: Protocol.ChunkId, target: Protocol.ChunkId,
+  upstream: Protocol.ChunkId): Protocol.AsyncResult<boolean> {
+  const { graph } = current;
+  if (saved.graphSchema !== graph.graphSchema) return { ok: true, data: false };
+  const savedChunks = new Map(saved.chunks.map((chunk) => [chunk.id, chunk] as const));
+  const currentNodes = new Map(graph.nodes.map((node) => [node.id, node] as const));
+  const index = new Map(current.index.chunks.map((chunk) => [chunk.id, chunk] as const));
   const sameChunk = (id: Protocol.ChunkId): boolean => {
-    const original = saved.chunks.find((chunk) => chunk.id === id);
-    const observed = current.graph.nodes.find((node) => node.id === id);
-    const indexed = current.index.chunks.find((chunk) => chunk.id === id);
+    const original = savedChunks.get(id);
+    const observed = currentNodes.get(id);
+    const indexed = index.get(id);
     return original !== undefined && observed !== undefined && indexed !== undefined &&
       original.file === observed.file && original.layer === observed.layer && original.role === observed.role &&
       original.containingChunk === observed.containingChunk && indexed.file === observed.file &&
       original.source.sha256 === indexed.range.sha256;
   };
-  if (![parent, target, upstream].every(sameChunk) || !saved.edges.some(({ src, dst, rel }) =>
-    rel === "decomposes" && src === parent && dst === childRoot)) return false;
+  const acceptedParent = saved.edges.find(({ rel, dst }) => rel === "decomposes" && dst === childRoot)?.src;
+  if (acceptedParent !== parent || !sameChunk(target) || !sameChunk(upstream) || parent !== undefined && !sameChunk(parent)) {
+    return { ok: true, data: false };
+  }
+  const owners = new Set(parent === undefined ? [target] : [parent, target]);
+  if (captured !== undefined) return { ok: true, data: sameConsumedContracts(saved, captured, owners) };
 
-  const owners = new Set([parent, target]);
-  const sorted = (rows: unknown[][]): string => JSON.stringify(rows.map((row) => JSON.stringify(row)).sort(compare));
-  const bindings = (graph: Pick<Graph, "edges" | "dependencyUses" | "interfaceExports">) => {
-    const edges = graph.edges.filter(({ src, dst, rel }) => rel === "depends_on" ? owners.has(src) :
-      (rel === "decomposes" || rel === "derives") && owners.has(dst));
-    const uses = graph.dependencyUses.filter(({ consumer }) => owners.has(consumer));
-    const symbols = new Set(uses.flatMap(({ boundaryProvider, symbols }) =>
-      symbols.map((symbol) => JSON.stringify([boundaryProvider, symbol]))));
-    const exports = graph.interfaceExports.filter(({ boundary, symbol }) => symbols.has(JSON.stringify([boundary, symbol])));
-    return [
-      sorted(edges.map(({ rel, src, dst }) => [rel, src, dst])),
-      sorted(uses.map(({ consumer, provider, boundaryConsumer, boundaryProvider, symbols }) =>
-        [consumer, provider, boundaryConsumer, boundaryProvider, [...symbols].sort(compare)])),
-      sorted(exports.map(({ boundary, symbol, definition, implementation, contractSha256, projectPublic }) =>
-        [boundary, symbol, definition, implementation, contractSha256, projectPublic === true])),
-    ];
-  };
-  const observed = bindings(current.graph);
-  return bindings(saved).every((rows, i) => rows === observed[i]);
+  // The query can reuse the recorded body when its indexed chunk bytes still match.
+  const contents = new Map<Protocol.ChunkId, string>();
+  const documents = new Map(current.documents.map(({ file, content }) => [file, Buffer.from(content, "utf8")] as const));
+  const missing: Protocol.ChunkId[] = [];
+  for (const id of fsdContractSourceIds(saved, graph, owners)) {
+    const original = savedChunks.get(id);
+    const indexed = index.get(id);
+    if (original === undefined || indexed === undefined || original.source.sha256 === indexed.range.sha256) continue;
+    const document = documents.get(indexed.file);
+    if (document === undefined) missing.push(id);
+    else contents.set(id, document.subarray(indexed.range.startByte, indexed.range.endByte).toString("utf8"));
+  }
+  if (missing.length > 0) {
+    const selected = await readMutationSnapshot({ project: current.project, version: current.version,
+      selection: { files: [], chunks: missing.sort(compare) }, expectedMutationRevision: current.mutationRevision });
+    if (!selected.ok) return selected;
+    for (const { source, content } of selected.data.sections) contents.set(source.chunk, content);
+  }
+  const chunks = graph.nodes.map((node) => {
+    const range = index.get(node.id)?.range;
+    return { ...node, content: contents.get(node.id), source: range === undefined ? undefined : { sha256: range.sha256 } };
+  });
+  return { ok: true, data: sameConsumedContracts(saved, { ...graph, chunks }, owners) };
 }
 
 function sameAcceptedOrigin(left: LayerAcceptedSource, right: LayerAcceptedSource): boolean {

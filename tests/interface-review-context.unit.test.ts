@@ -21,7 +21,12 @@ import {
   type ReviewAnchor,
   type ReviewScenario,
 } from "../src/evidence/interface-review.js";
-import { buildInterfaceReviewContext, modelInterfaceReviewContext } from "../src/evidence/interface-review-context.js";
+import {
+  assembleHistoricalInterfaceReviewContext,
+  assembleInterfaceReviewContext,
+  buildInterfaceReviewContext,
+  modelInterfaceReviewContext,
+} from "../src/evidence/interface-review-context.js";
 import { bindSources, proposeRecord, readRecords } from "../src/evidence/registry.js";
 import { commitWriteSet } from "../src/foundation/io.js";
 import type * as Protocol from "../src/protocol/types.js";
@@ -38,6 +43,8 @@ const REQUIREMENT = "[PRD]-review_product:interface_contract";
 const FSD_ROOT = "[FSD]-review_product";
 const CONSUMER = "[FSD]-review_product:consumer";
 const PROVIDER = "[FSD]-review_product:provider";
+const SCOPED_INPUT = "[FSD]-review_product:shared_input";
+const SCOPED_SIBLING = "[FSD]-review_product:sibling";
 const EMPTY_INTERFACE = "[FSD]-review_product:internal_only";
 const MODULE_TEST = "[FSD]-review_product:TEST";
 const DOWNSTREAM_TEST_TDD_FILE = "tdd/[TDD]-review_product_tests.md";
@@ -555,6 +562,8 @@ function targetApi(target: Protocol.ChunkId): string {
   if (target === CHILD_CONSUMER) return "childCall";
   if (target === CONSUMER) return "consumerCall";
   if (target === PROVIDER) return "publicCall";
+  if (target === SCOPED_INPUT) return "ReadInput";
+  if (target === SCOPED_SIBLING) return "siblingCall";
   throw new Error(`No fixture API for ${target}`);
 }
 
@@ -1157,6 +1166,212 @@ describe("unit_interface_review | v028_context_selection", () => {
     );
   }
 
+  function reviewProject(cwd: string): Protocol.ProjectContext {
+    const docsRoot = path.join(cwd, "project-docs", "docs");
+    const metaRoot = path.join(cwd, "project-docs", ".meta");
+    fs.mkdirSync(docsRoot, { recursive: true });
+    fs.mkdirSync(metaRoot, { recursive: true });
+    return { cwd, docsRoot, metaRoot };
+  }
+
+  async function saveReviews(
+    snapshot: Specs.Snapshot,
+    context: InterfaceReviewContext,
+    submission = makeSubmission(context),
+  ): Promise<InterfaceReviewRecord[]> {
+    const recordedAt = "2026-11-07T00:30:00.000Z";
+    const { project, version } = snapshot;
+    const evaluated = expectOk(evaluateInterfaceReview({ context, existing: [], submission }), "validate original review submission");
+    expect(evaluated.status).toMatchObject({ state: "valid", issues: [] });
+    expect(evaluated.accepted).toEqual(submission.items);
+    const ledger = expectOk(await readRecords({ project, version: context.version, kind: "review" }), "read the review ledger");
+    const manifest = expectOk(bindSources({
+      policyVersion: context.rule_version,
+      sources: context.sources.map((source) => ({
+        kind: "chunk", view: "current", projection: "content", version,
+        id: source.source_id, state: "loaded", sha256: source.hash,
+      })),
+    }), "bind delivered review sources");
+    const payload = Buffer.from(JSON.stringify(submission, null, 2) + "\n", "utf8");
+    const writeSet = expectOk(proposeRecord({
+      project, existing: ledger, record: {
+        id: submission.mutationId, kind: "review", schema: "review/1", version: context.version,
+        recordedAt, payload, payloadHash: sha256(payload), manifest,
+      },
+    }), "propose the original review record");
+    expectOk(await commitWriteSet({ writeSet }), "save original review records");
+    const { records } = expectOk(await readInterfaceReviewRecords({ project, version: context.version }), "read saved review records");
+    expect(records.map(({ target_chunk, source_fingerprint, recorded_at }) => ({ target_chunk, source_fingerprint, recorded_at })))
+      .toEqual(context.targets.map(({ target_chunk, source_fingerprint }) => ({ target_chunk, source_fingerprint, recorded_at: recordedAt })));
+    return records;
+  }
+
+  it("keeps ordinary /2 reviews scoped to each same-file responsibility and its actual contracts", async ({ onTestFinished }) => {
+    const cwd = fs.mkdtempSync(path.join(TEMP_ROOT, "ait-scoped-review-"));
+    onTestFinished(() => fs.rmSync(cwd, { force: true, recursive: true }));
+    const project = reviewProject(cwd);
+
+    const consumerSymbol = "publicCall";
+    const siblingSymbol = "readStatus";
+    const typeSymbol = "Reviews.ReadInput";
+    const consumerSignature = "export function publicCall(input: Reviews.ReadInput): string;";
+    const siblingSignature = "export function readStatus(id: string): string;";
+    const selfSignature = "export function consumerCall(value: string): string;";
+    const typeDeclaration = "export interface ReadInput { readonly value: string; }";
+    const common = "共同约束：保留调用标识 🧪。\n\n";
+    const clause = (symbol: string, declaration: string, behavior: string) => [
+      "#### `" + symbol + "`", "| 项目 | 规约 |", "| --- | --- |",
+      "| 完整声明 | `" + declaration + "` |", "| 行为 | " + behavior + " |", "",
+    ].join("\n");
+    const ownInterface = clause("consumerCall", selfSignature, "返回消费结果。");
+    const siblingInterface = clause("siblingCall", "export function siblingCall(id: string): string;", "返回状态结果。");
+    const providerConsumerClause = clause(consumerSymbol, consumerSignature, "保留输入值。");
+    const providerSiblingClause = clause(siblingSymbol, siblingSignature, "返回当前状态。");
+    const providerInterface = common + providerSiblingClause + providerConsumerClause;
+    const typeInterface = clause(typeSymbol, typeDeclaration, "输入值必填。");
+    const base = makeReviewSnapshot(project);
+    const definition = (id: Protocol.ChunkId, text: string): ChunkDefinition => ({
+      id, layer: "fsd", containingChunk: FSD_ROOT, role: "responsibility",
+      raw: chunkRaw(id, id, "### 对外接口\n" + text),
+    });
+    const document = fixtureDocument(FSD_FILE, VERSION_REF, "# Review module\n\n", [
+      ...[FSD_ROOT, EMPTY_INTERFACE, MODULE_TEST].map((id): ChunkDefinition => {
+        const { layer, containingChunk, role, content } = base.chunks.find((chunk) => chunk.id === id)!;
+        return { id, layer, containingChunk, role, raw: content };
+      }),
+      definition(CONSUMER, ownInterface), definition(SCOPED_SIBLING, siblingInterface),
+      definition(PROVIDER, providerInterface), definition(SCOPED_INPUT, typeInterface),
+    ]);
+    const depends = (src: Protocol.ChunkId, dst: Protocol.ChunkId): Specs.Edge => ({ src, dst, rel: "depends_on" });
+    const uses = (consumer: Protocol.ChunkId, provider: Protocol.ChunkId, symbol: string): Specs.Snapshot["dependencyUses"][number] =>
+      ({ consumer, provider, boundaryConsumer: consumer, boundaryProvider: provider, symbols: [symbol] });
+    function withExports(snapshot: Specs.Snapshot): Specs.Snapshot {
+      const published = [[PROVIDER, consumerSymbol], [PROVIDER, siblingSymbol], [SCOPED_INPUT, typeSymbol]] as const;
+      const interfaceExports = published.map(([boundary, symbol]) => {
+        const result = expectOk(readChunk({ snapshot, chunk: boundary, projection: "public-interface" }), "read fixture export");
+        if (result.state !== "present") throw new Error("Expected a complete fixture export for " + symbol);
+        return { boundary, symbol, definition: boundary, implementation: boundary, contractSha256: sha256(result.content) };
+      });
+      return rehashSnapshot({ ...snapshot, interfaceExports });
+    }
+    const before = withExports(rehashSnapshot({
+      ...base, graphSchema: "ait-specgraph/2",
+      chunks: [...base.chunks.filter(({ file }) => file !== FSD_FILE), ...document.chunks],
+      documents: base.documents.map((entry) => entry.file === FSD_FILE ? document.document : entry),
+      edges: [...base.edges.filter(({ src }) => src !== REQUIREMENT),
+        depends(SCOPED_SIBLING, PROVIDER), depends(PROVIDER, SCOPED_INPUT)],
+      dependencyUses: [uses(CONSUMER, PROVIDER, consumerSymbol), uses(SCOPED_SIBLING, PROVIDER, siblingSymbol),
+        uses(PROVIDER, SCOPED_INPUT, typeSymbol)],
+    }));
+    const targets = [CONSUMER, PROVIDER, SCOPED_INPUT, SCOPED_SIBLING];
+    const assembled = new Map<Protocol.ChunkId, Sources.Bundle>();
+    const full = expectOk(assembleInterfaceReviewContext({ snapshot: before, existing: [] }, assembled), "assemble all review closures");
+    expect([...assembled.keys()]).toEqual(targets);
+    expect(full.targets.map(({ target_chunk }) => target_chunk)).toEqual(targets);
+    const single = new Map<Protocol.ChunkId, Sources.Bundle>();
+    const initialConsumer = expectOk(assembleInterfaceReviewContext({ snapshot: before, existing: [], targetChunks: [CONSUMER] }, single), "assemble one review closure");
+    expect([...single.keys()]).toEqual([CONSUMER]);
+    expect(single.get(CONSUMER)).toEqual(assembled.get(CONSUMER));
+    const originalSource = initialConsumer.sources.find(({ content }) => content.includes(consumerSignature))!;
+    const line = originalSource.content.split("\n").findIndex((text) => text.includes(consumerSignature)) + 1;
+    expect(line).toBeGreaterThan(0);
+    const anchor: ReviewAnchor = { sourceId: originalSource.source_id, startLine: line, endLine: line };
+    const submission = makeSubmission(full);
+    findItem(submission, CONSUMER).checks.find(({ criterion }) => criterion === "D19.03")!.anchors = [anchor];
+    const records = await saveReviews(before, full, submission);
+    const savedAnchor = records.find(({ target_chunk }) => target_chunk === CONSUMER)!
+      .checks.find(({ criterion }) => criterion === "D19.03")!.anchors[0]!;
+    expect(savedAnchor).toEqual(anchor);
+
+    function expectSingleMatchesFull(snapshot: Specs.Snapshot, all: InterfaceReviewContext) {
+      return new Map(targets.map((target) => {
+        const selected = selectContext(snapshot, [target], records);
+        expect(selected.targets).toEqual(all.targets.filter(({ target_chunk }) => target_chunk === target));
+        for (const item of selected.sources) {
+          expect(all.sources.find(({ source_id }) => source_id === item.source_id)).toEqual(item);
+        }
+        return [target, selected] as const;
+      }));
+    }
+    const selected = expectSingleMatchesFull(before, full);
+    const consumer = selected.get(CONSUMER)!;
+    const sibling = selected.get(SCOPED_SIBLING)!;
+    expect(consumer.sources).toEqual(expect.arrayContaining([
+      expect.objectContaining({ file: PRD_FILE, content: before.documents.find(({ file }) => file === PRD_FILE)!.content }),
+      expect.objectContaining({ chunk_id: CONSUMER, content: ownInterface }),
+      expect.objectContaining({ chunk_id: SCOPED_INPUT, content: typeInterface }),
+    ]));
+    expect(consumer.sources.some(({ chunk_id, content }) => chunk_id === SCOPED_SIBLING || content.includes(siblingSignature))).toBe(false);
+    expect(sibling.sources.some(({ content }) => content.includes(siblingSignature))).toBe(true);
+    expect(sibling.sources.some(({ chunk_id, content }) => chunk_id === CONSUMER || chunk_id === SCOPED_INPUT || content.includes(consumerSignature))).toBe(false);
+    expect(selected.get(PROVIDER)!.sources).toContainEqual(expect.objectContaining({ chunk_id: PROVIDER, content: providerInterface }));
+
+    function changeText(previous: string, next: string): Specs.Snapshot {
+      expect(document.document.content).toContain(previous);
+      return withExports(replaceFixtureDocument(before, FSD_FILE, document.document.content.replace(previous, next)));
+    }
+    const changedSibling = changeText(siblingSignature, 'export function readStatus(id: string, format?: "short"): string;');
+    expect(changedSibling.interfaceExports.find(({ symbol }) => symbol === siblingSymbol)!.contractSha256)
+      .not.toBe(before.interfaceExports.find(({ symbol }) => symbol === siblingSymbol)!.contractSha256);
+    const unchanged = selectContext(changedSibling, [CONSUMER], records);
+    expect(unchanged).toEqual(consumer);
+    const retainedSource = unchanged.sources.find(({ source_id }) => source_id === savedAnchor.sourceId)!;
+    expect(retainedSource.content.split("\n")[savedAnchor.startLine - 1]).toContain(consumerSignature);
+
+    const resolver = expectOk(createSourceResolver({ before, current: changedSibling }), "capture before and current selections");
+    const comparison = expectOk(resolver.resolve({ profile: "interface-review", target: FSD_FILE, discussionTargets: [CONSUMER] }), "resolve the selected responsibility in both views");
+    const starts = ([["before", before], ["current", changedSibling]] as const).map(([view, snapshot]) => {
+      const provider = expectOk(readChunk({ snapshot, chunk: PROVIDER, projection: "public-interface" }), "read original provider bytes");
+      if (provider.state !== "present") throw new Error("Expected the provider's original interface");
+      const item = comparison.items.find((source) => source.view === view && source.source.chunk === PROVIDER && source.text.includes(consumerSignature))!;
+      const ranges = item.ranges!;
+      const bytes = Buffer.from(provider.content, "utf8");
+      expect(item.source).toEqual(provider.source);
+      expect(Buffer.concat(ranges.map(([start, end]) => bytes.subarray(start, end))).toString("utf8")).toBe(originalSource.content);
+      return ranges[0]![0];
+    });
+    expect(starts[1]).toBeGreaterThan(starts[0]!);
+
+    const changedUse = rehashSnapshot({ ...before, dependencyUses: before.dependencyUses.map((use) =>
+      use.consumer === CONSUMER ? uses(CONSUMER, PROVIDER, siblingSymbol) : use) });
+    const removedRelation = rehashSnapshot({ ...before,
+      edges: before.edges.filter(({ rel, src }) => rel !== "depends_on" || src !== CONSUMER),
+      dependencyUses: before.dependencyUses.filter(({ consumer: owner }) => owner !== CONSUMER),
+    });
+    const changes = [
+      { snapshot: changedSibling, stale: [PROVIDER, SCOPED_SIBLING] },
+      { snapshot: changeText(selfSignature, "export function consumerCall(value: string): number;"), stale: [CONSUMER] },
+      { snapshot: changeText(typeDeclaration, "export interface ReadInput { readonly value: string; mode?: boolean; }"), stale: [CONSUMER, PROVIDER, SCOPED_INPUT] },
+      { snapshot: changeText(consumerSignature, "export function publicCall(input: Reviews.ReadInput): number;"), stale: [CONSUMER, PROVIDER] },
+      { snapshot: changedUse, stale: [CONSUMER] },
+      { snapshot: removedRelation, stale: [CONSUMER] },
+    ];
+    for (const { snapshot, stale } of changes) {
+      const current = buildContext(snapshot, records);
+      const individual = expectSingleMatchesFull(snapshot, current);
+      const valid = targets.filter((target) => !stale.includes(target));
+      expect(current.targets.filter((target) => target.source_fingerprint !== full.targets.find(({ target_chunk }) => target_chunk === target.target_chunk)!.source_fingerprint)
+        .map(({ target_chunk }) => target_chunk)).toEqual(stale);
+      expect(expectOk(evaluateInterfaceReview({ context: current, existing: records }), "evaluate saved reviews after a contract change").status)
+        .toMatchObject({ state: "stale", valid_targets: valid });
+      for (const [target, context] of individual) {
+        const existing = records.filter(({ target_chunk }) => target_chunk === target);
+        expect(expectOk(evaluateInterfaceReview({ context, existing }), "evaluate a saved single review").status.state)
+          .toBe(stale.includes(target) ? "stale" : "valid");
+      }
+    }
+
+    const history = new Map<Protocol.SpecFile, Sources.Bundle>();
+    const originalReview = expectOk(assembleHistoricalInterfaceReviewContext({ snapshot: before, existing: [], targetChunks: [CONSUMER] }, history), "reconstruct the issued file-level review");
+    expect([...history.keys()]).toEqual([FSD_FILE]);
+    expect(originalReview.targets.map(({ target_chunk }) => target_chunk)).toEqual([CONSUMER]);
+    expect(originalReview.sources).toEqual(expect.arrayContaining([
+      expect.objectContaining({ chunk_id: PROVIDER, content: providerInterface }),
+      expect.objectContaining({ chunk_id: SCOPED_SIBLING, content: siblingInterface }),
+    ]));
+    expect(originalReview.targets[0]!.source_fingerprint).not.toBe(consumer.targets[0]!.source_fingerprint);
+  });
+
   it("keeps omitted selection complete and binds empty, partial, and full requests to their actual targets", () => {
     const snapshot = makeScopedSnapshot();
     const full = buildContext(snapshot);
@@ -1439,41 +1654,7 @@ describe("unit_interface_review | v028_context_selection", () => {
     onTestFinished(() => fs.rmSync(root, { force: true, recursive: true }));
 
     function fixtureProject(name: string): Protocol.ProjectContext {
-      const cwd = path.join(root, name);
-      const docsRoot = path.join(cwd, "project-docs", "docs");
-      const metaRoot = path.join(cwd, "project-docs", ".meta");
-      fs.mkdirSync(docsRoot, { recursive: true });
-      fs.mkdirSync(metaRoot, { recursive: true });
-      return { cwd, docsRoot, metaRoot };
-    }
-
-    async function saveReviews(snapshot: Specs.Snapshot, context: InterfaceReviewContext): Promise<InterfaceReviewRecord[]> {
-      const recordedAt = "2026-11-07T00:30:00.000Z";
-      const submission = makeSubmission(context);
-      const { project, version } = snapshot;
-      const evaluated = expectOk(evaluateInterfaceReview({ context, existing: [], submission }), "validate original review submission");
-      expect(evaluated.status).toMatchObject({ state: "valid", issues: [] });
-      expect(evaluated.accepted).toEqual(submission.items);
-      const ledger = expectOk(await readRecords({ project, version: context.version, kind: "review" }), "read the review ledger");
-      const manifest = expectOk(bindSources({
-        policyVersion: context.rule_version,
-        sources: context.sources.map((source) => ({
-          kind: "chunk", view: "current", projection: "content", version,
-          id: source.source_id, state: "loaded", sha256: source.hash,
-        })),
-      }), "bind delivered review sources");
-      const payload = Buffer.from(JSON.stringify(submission, null, 2) + "\n", "utf8");
-      const writeSet = expectOk(proposeRecord({
-        project, existing: ledger, record: {
-          id: submission.mutationId, kind: "review", schema: "review/1", version: context.version,
-          recordedAt, payload, payloadHash: sha256(payload), manifest,
-        },
-      }), "propose the original review record");
-      expectOk(await commitWriteSet({ writeSet }), "save original review records");
-      const { records } = expectOk(await readInterfaceReviewRecords({ project, version: context.version }), "read saved review records");
-      expect(records.map(({ target_chunk, source_fingerprint, recorded_at }) => ({ target_chunk, source_fingerprint, recorded_at })))
-        .toEqual(context.targets.map(({ target_chunk, source_fingerprint }) => ({ target_chunk, source_fingerprint, recorded_at: recordedAt })));
-      return records;
+      return reviewProject(path.join(root, name));
     }
 
     function providerContractHash(snapshot: Specs.Snapshot): string {

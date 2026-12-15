@@ -1,5 +1,12 @@
 import type { ModelInterfaceReviewContext } from "../api/types.js";
-import { buildModelInput, createSourceResolver, materializeSources, type Bundle as SourceBundle } from "../context/sources.js";
+import {
+  buildModelInput,
+  createSourceResolver,
+  historicalProviderEvidenceResolver,
+  materializeSources,
+  type Bundle as SourceBundle,
+  type Item as SourceItem,
+} from "../context/sources.js";
 import { createChunkReader, type ChunkReader } from "../doc-model/chunk-parser.js";
 import { hashSnapshot, SpecsSnapshotSchema, type Specs } from "../doc-model/schemas.js";
 import type * as Protocol from "../protocol/types.js";
@@ -8,6 +15,7 @@ import {
   PROTOCOL,
   RULE_VERSION,
   VERSION_PATTERN,
+  canonical,
   compareText,
   denseArray,
   failure,
@@ -48,27 +56,43 @@ function sourceIdentity(source: Protocol.Source): {
   };
 }
 
+function coveredSourceIdentities(item: SourceItem) {
+  return item.coveredChunks.map((source) => ({ ...sourceIdentity(source), sha256: source.sha256 }));
+}
+
+/** Identify the selected review text independently of the source document's layout. */
+export function reviewItemSourceId(item: SourceItem, scoped: boolean): string {
+  if (!scoped) return item.key;
+  return reviewFingerprint({
+    view: item.view,
+    source: sourceIdentity(item.source),
+    projection: item.projection,
+    covered_chunks: coveredSourceIdentities(item),
+    text_sha256: sha256(item.text),
+  });
+}
+
 /**
  * Bind only the complete source closure selected by the shared resolver.
  * Bundle.fingerprint and materialized bundle bytes intentionally include the
  * snapshot revision, so they are delivery identities rather than review
  * freshness identities.
  */
-function reviewSourceFingerprint(bundle: SourceBundle): Protocol.Sha256 {
+function reviewSourceFingerprint(bundle: SourceBundle, scoped: boolean): Protocol.Sha256 {
+  const items = bundle.items.map((item) => ({
+    view: item.view,
+    source: sourceIdentity(item.source),
+    projection: item.projection,
+    covered_chunks: coveredSourceIdentities(item),
+    text_sha256: sha256(Buffer.from(item.text, "utf8")),
+    text_bytes: Buffer.byteLength(item.text, "utf8"),
+    origins: item.origins,
+    roles: item.roles,
+  }));
+  // Projection keys include the original source hash and ranges. An unused
+  // clause can move these keys without changing the selected contract text.
   return reviewFingerprint({
-    items: bundle.items.map((item) => ({
-      view: item.view,
-      source: sourceIdentity(item.source),
-      projection: item.projection,
-      covered_chunks: item.coveredChunks.map((source) => ({
-        ...sourceIdentity(source),
-        sha256: source.sha256,
-      })),
-      text_sha256: sha256(Buffer.from(item.text, "utf8")),
-      text_bytes: Buffer.byteLength(item.text, "utf8"),
-      origins: item.origins,
-      roles: item.roles,
-    })),
+    items: scoped ? items.map(canonical).sort(compareText) : items,
     edges: bundle.edges,
   });
 }
@@ -126,10 +150,11 @@ function requiredScenarioKinds(content: string): ReviewScenarioKind[] {
   return kinds;
 }
 
-export function assembleInterfaceReviewContext(
+function assembleReviewContext(
   input: InterfaceReviewInput,
-  bundles?: Map<Protocol.SpecFile, SourceBundle>,
-  reader?: ChunkReader,
+  bundles: Map<Protocol.ChunkId | Protocol.SpecFile, SourceBundle> | undefined,
+  reader: ChunkReader | undefined,
+  historical: boolean,
 ): ReviewResult<InterfaceReviewContext> {
   const object = ownRecord(input, ["snapshot", "existing"], ["targetChunks"], "input", "USAGE_ERROR");
   if (!object.ok) return object;
@@ -138,6 +163,8 @@ export function assembleInterfaceReviewContext(
   const existing = parseRecords(object.data.existing, "input.existing", "INTERFACE_REVIEW_INVALID");
   if (!existing.ok) return existing;
 
+  const direct = snapshot.data.graphSchema === "ait-specgraph/2";
+  const scopedReview = direct && snapshot.data.migration === undefined && !historical;
   let selectedTargets: Set<Protocol.ChunkId> | undefined;
   let selectedFiles: Set<Protocol.SpecFile> | undefined;
   if (object.data.targetChunks !== undefined) {
@@ -160,7 +187,8 @@ export function assembleInterfaceReviewContext(
   }
 
   const fsdChunks = snapshot.data.chunks
-    .filter((chunk) => chunk.layer === "fsd" && (selectedFiles === undefined || selectedFiles.has(chunk.file)))
+    .filter((chunk) => chunk.layer === "fsd" && (selectedTargets === undefined
+      || (scopedReview ? selectedTargets.has(chunk.id) : selectedFiles?.has(chunk.file))))
     .sort((left, right) => compareText(left.id, right.id));
   const interfaces = new Map<Protocol.ChunkId, Specs.InterfaceText>();
   const nonEmptyFiles = new Set<Protocol.SpecFile>();
@@ -176,7 +204,7 @@ export function assembleInterfaceReviewContext(
       ]);
     }
     interfaces.set(chunk.id, projected.data);
-    if (projected.data.state === "present") nonEmptyFiles.add(chunk.file);
+    if (!scopedReview && projected.data.state === "present") nonEmptyFiles.add(chunk.file);
   }
 
   const checkInterfaces = (required?: ReadonlySet<Protocol.ChunkId>): ReviewResult<null> => {
@@ -215,30 +243,37 @@ export function assembleInterfaceReviewContext(
   }
 
   const sourcesById = new Map<string, InterfaceReviewSource>();
-  const closureByFile = new Map<Protocol.SpecFile, Protocol.Sha256>();
-  const requiredChunks = new Set(fsdChunks.map((chunk) => chunk.id));
+  const closureFingerprints = new Map<Protocol.ChunkId | Protocol.SpecFile, Protocol.Sha256>();
+  const legacyRequiredChunks = new Set(fsdChunks.map((chunk) => chunk.id));
   // Validate the graph even when the selection has no consumable interface.
-  // Only selected files and their required closure are projected in scoped mode.
-  const sourceResolver = createSourceResolver({ current: snapshot.data });
+  const sourceResolver = historical && direct
+    ? historicalProviderEvidenceResolver(snapshot.data)
+    : createSourceResolver({ current: snapshot.data });
   if (!sourceResolver.ok) return sourceResolver;
-  for (const file of [...nonEmptyFiles].sort(compareText)) {
+  const requests: { file: Protocol.SpecFile; chunk?: Protocol.ChunkId }[] = scopedReview
+    ? fsdChunks.filter((chunk) => interfaces.get(chunk.id)?.state === "present")
+      .map(({ file, id }) => ({ file, chunk: id }))
+    : [...nonEmptyFiles].sort(compareText).map((file) => ({ file }));
+  for (const { file, chunk } of requests) {
     const resolved = sourceResolver.data.resolve({
       profile: "interface-review",
       target: file,
+      ...(chunk === undefined ? {} : { discussionTargets: [chunk] }),
     });
     if (!resolved.ok) return resolved;
     const materialized = materializeSources({ bundle: resolved.data });
     if (!materialized.ok) return materialized;
-    bundles?.set(file, resolved.data);
-    closureByFile.set(file, reviewSourceFingerprint(resolved.data));
+    const key = chunk ?? file;
+    bundles?.set(key, resolved.data);
+    closureFingerprints.set(key, reviewSourceFingerprint(resolved.data, scopedReview));
     for (const item of resolved.data.items) {
       if (item.view !== "current") continue;
-      if (selectedTargets !== undefined) {
-        requiredChunks.add(item.source.chunk);
-        for (const source of item.coveredChunks) requiredChunks.add(source.chunk);
+      if (!scopedReview && selectedTargets !== undefined) {
+        legacyRequiredChunks.add(item.source.chunk);
+        for (const source of item.coveredChunks) legacyRequiredChunks.add(source.chunk);
       }
       const source: InterfaceReviewSource = {
-        source_id: item.key,
+        source_id: reviewItemSourceId(item, scopedReview),
         chunk_id: item.source.chunk,
         file: item.source.file,
         hash: sha256(Buffer.from(item.text, "utf8")),
@@ -254,9 +289,9 @@ export function assembleInterfaceReviewContext(
       sourcesById.set(source.source_id, source);
     }
   }
-  if (selectedTargets !== undefined) {
+  if (!scopedReview && selectedTargets !== undefined) {
     for (const chunk of snapshot.data.chunks) {
-      if (chunk.layer !== "fsd" || !requiredChunks.has(chunk.id) || interfaces.has(chunk.id)) continue;
+      if (chunk.layer !== "fsd" || !legacyRequiredChunks.has(chunk.id) || interfaces.has(chunk.id)) continue;
       chunkReader ??= createChunkReader({ snapshot: snapshot.data });
       if (!chunkReader.ok) return chunkReader;
       const projected = chunkReader.data.read(chunk.id, "public-interface");
@@ -268,7 +303,7 @@ export function assembleInterfaceReviewContext(
       }
       interfaces.set(chunk.id, projected.data);
     }
-    const checked = checkInterfaces(requiredChunks);
+    const checked = checkInterfaces(legacyRequiredChunks);
     if (!checked.ok) return checked;
   }
 
@@ -277,7 +312,7 @@ export function assembleInterfaceReviewContext(
     if (selectedTargets !== undefined && !selectedTargets.has(chunk.id)) continue;
     const projected = interfaces.get(chunk.id);
     if (projected?.state !== "present") continue;
-    const closureFingerprint = closureByFile.get(chunk.file);
+    const closureFingerprint = closureFingerprints.get(scopedReview ? chunk.id : chunk.file);
     if (closureFingerprint === undefined) {
       return failure("SOURCE_MISSING", `No complete source bundle was resolved for ${chunk.id}.`, [
         issue("SOURCE_MISSING", `No complete source bundle was resolved for ${chunk.id}.`, "sources", chunk.id),
@@ -310,6 +345,23 @@ export function assembleInterfaceReviewContext(
     targets,
     sources,
   });
+}
+
+export function assembleInterfaceReviewContext(
+  input: InterfaceReviewInput,
+  bundles?: Map<Protocol.ChunkId | Protocol.SpecFile, SourceBundle>,
+  reader?: ChunkReader,
+): ReviewResult<InterfaceReviewContext> {
+  return assembleReviewContext(input, bundles, reader, false);
+}
+
+/** Reconstruct previously issued file-level review evidence against its original snapshot. */
+export function assembleHistoricalInterfaceReviewContext(
+  input: InterfaceReviewInput,
+  bundles?: Map<Protocol.SpecFile, SourceBundle>,
+  reader?: ChunkReader,
+): ReviewResult<InterfaceReviewContext> {
+  return assembleReviewContext(input, bundles, reader, true);
 }
 
 export function buildInterfaceReviewContext(input: InterfaceReviewInput): ReviewResult<InterfaceReviewContext> {

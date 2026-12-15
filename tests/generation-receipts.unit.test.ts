@@ -1764,11 +1764,47 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
         content: chunk.content.replace(previous, replacement), reason: generationRequest });
       await applyGenerationDesign(project, layer, scope, changes);
     }
+    const acceptFsdContractImpact = async (version: Protocol.VersionRef, source: Protocol.ChunkId,
+      reviews: ReadonlyArray<{ scope: typeof parentScope | typeof leafScope; targets: readonly Protocol.ChunkId[] }>) => {
+      const { history } = e3Data(await readMutationSnapshot({ project, version }), "read the actual FSD contract change batch");
+      const batch = history?.batches.at(-1);
+      if (batch === undefined || version.kind !== "version") throw new Error("Expected a recorded FSD contract change");
+      expect(batch.validation).toMatchObject({ stage: "fsd", pendingAllowed: true });
+      expect(batch.changes.decisions.some(({ id }) => id === source) ||
+        batch.changes.graph.interfaceExports.set.some(({ boundary }) => boundary === source)).toBe(true);
+      const pending = async () => {
+        const working = e3Data(await readLayerWorkingState({ project, version: version.id }), "read the FSD contract obligations");
+        if (working === null) throw new Error("Expected the current FSD working state");
+        return working.state.pending.filter(({ code, field }) => code === "IMPACT_PENDING" && field?.startsWith("contractImpact:"))
+          .map(({ file, chunk, field }) => ({ file, chunk, field }));
+      };
+      const field = `contractImpact:${batch.id}:${source}`;
+      const expected = reviews.flatMap(({ scope, targets }) => targets.map(chunk => ({ file: scope.file, chunk, field })));
+      const initial = await pending();
+      expect(initial).toHaveLength(expected.length);
+      expect(initial).toEqual(expect.arrayContaining(expected));
+      let remaining = expected;
+      for (const { scope, targets } of reviews) {
+        const discussion = e3Data(await reviewLayer({ project, layer: "fsd", request: generationRequest, scope }),
+          "discuss the recorded FSD contract change for " + scope.file);
+        expect(discussion.input.requiredDecisions).toEqual(expect.arrayContaining([...targets]));
+        expect(discussion.input.upstreamChanges.filter(change => change.batchId === batch.id && change.source === source))
+          .toEqual([expect.objectContaining({ confirmationId: null, batchIds: [batch.id], targetChunks: [...targets].sort() })]);
+        const accepted = e3Data(await applyLayerDecision({ project, layer: "fsd", request: generationRequest,
+          contextToken: discussion.contextToken, changes: emptyGenerationChanges() }), "accept the scoped FSD contract review");
+        expect(accepted).toMatchObject({ changed: [], retained: [] });
+        remaining = remaining.filter(item => item.file !== scope.file);
+        const actual = await pending();
+        expect(actual).toHaveLength(remaining.length);
+        expect(actual).toEqual(expect.arrayContaining(remaining));
+      }
+    };
     const tddCriterion = "1. WHEN 输入零 THEN 单测 SHALL 核对 stage:0。";
     const fsdInterface = "\n\n### 对外接口\n";
     const formatDeclaration = "export function format(value: string): " + (typedContract ? "FormatResult;" : "string;");
     const resultType = "export type FormatResult = " + (projectionGeneration ? "FormatLabel;" : "string;");
-    const resultClause = "#### `Display.FormatResult`\n" + resultType + "\nThe formatted stage value.\n\n";
+    const resultClause = "#### `Display.FormatResult`\n" + resultType + "\nThe formatted stage value." +
+      (projectionGeneration ? " 雪 🧪." : "") + "\n\n";
     const issuedProviderType = "export type FormatLabel = string;";
     const issuedProviderClause = "#### `Display.FormatLabel`\n" + issuedProviderType + "\nThe original label.\n";
     const aliasLine = "`export type FormatInput = string;` (Alias: `Display.FormatInput`)";
@@ -1850,6 +1886,11 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
         definition: widthDuty, implementation: widthDuty });
       await changeChunk(E3_WORKING, "fsd", parentScope, parentDuty, "子模块提供显示值。", "子模块提供显示值并拒绝 null 输入。", exposure);
       const leafChanges = emptyGenerationChanges();
+      if (projectionGeneration) {
+        leafChanges.graph.interfaceExports.set = ["format", "FormatResult"].map(symbol => ({
+          boundary: leafDuty, symbol, definition: leafDuty, implementation: leafDuty,
+        }));
+      }
       if (scopedAncestor) {
         const snapshot = await readDesign(E3_WORKING);
         const document = snapshot.documents.find(({ file }) => file === leafFile)!;
@@ -1901,6 +1942,9 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
         roles: [...new Set(roles.map(role => role === "type" ? "dependency" : role))].sort(), sha256: sha256(text) }));
       return sha256(JSON.stringify(projected.sort()));
     };
+    const providerRangeHash = (items: SourceSelection.Item[]) => sha256(JSON.stringify(items.map(({ roles, source, text, ranges }) =>
+      JSON.stringify({ file: source.file, originalSha256: source.sha256, ranges,
+        roles: [...new Set(roles.map(role => role === "type" ? "dependency" : role))].sort(), sha256: sha256(text) })).sort()));
     const selectionMarker = "generation-source-selection/1";
     const rangeRecord = (chunk: string, projection: "content" | "public-interface") =>
       "generation-source-ranges:" + JSON.stringify([chunk, projection]);
@@ -1931,22 +1975,29 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
         "select the published calls and their signature types");
       return sources.items.filter(item => item.view === "current" && item.projection === "public-interface" && item.source.chunk === leafDuty);
     };
-    const withIssuedScopedRule = async <T>(snapshot: Specs.Snapshot, run: () => Promise<T>): Promise<T> => {
-      const historical = e3Data(SourceSelection.historicalScopedEvidenceResolver(snapshot), "open the issued scoped rule");
-      const isIssuedTest = (request: SourceSelection.SourcesRequest) => request.profile === "generation" &&
-        request.owner === parentTest && request.target === parentFile;
+    const providerOwners = [implementation, unitTest];
+    const ownsProviderContract = (owner: string | undefined) => owner !== undefined && providerOwners.includes(owner);
+    const withIssuedGenerationRules = async <T>(snapshot: Specs.Snapshot, run: () => Promise<T>): Promise<T> => {
+      const scoped = e3Data(SourceSelection.historicalScopedEvidenceResolver(snapshot), "open the issued scoped rule");
+      const provider = e3Data(SourceSelection.historicalProviderEvidenceResolver(snapshot), "open the issued provider rule");
+      const issuedResolver = (request: SourceSelection.SourcesRequest) => {
+        if (request.profile !== "generation") return undefined;
+        if (request.owner === parentTest && request.target === parentFile) return scoped;
+        if (ownsProviderContract(request.owner) && request.target === tddFile) return provider;
+        return undefined;
+      };
       const resolve = SourceSelection.resolveSources;
       const resolveWithIssuedRule = (input: SourceSelection.ResolveInput | SourceSelection.GenerationReadInput) => {
         if (!("current" in input)) return resolve(input);
         const { current: _current, before: _before, ...request } = input;
-        return isIssuedTest(request) ? historical.resolve(request) : resolve(input);
+        return issuedResolver(request)?.resolve(request) ?? resolve(input);
       };
       const resolveSpy = vi.spyOn(SourceSelection, "resolveSources").mockImplementation(resolveWithIssuedRule as typeof resolve);
       const create = SourceSelection.createSourceResolver;
       const createSpy = vi.spyOn(SourceSelection, "createSourceResolver").mockImplementation(input => {
         const result = create(input);
         if (!result.ok) return result;
-        return { ok: true, data: { resolve: request => isIssuedTest(request) ? historical.resolve(request) : result.data.resolve(request) } };
+        return { ok: true, data: { resolve: request => (issuedResolver(request) ?? result.data).resolve(request) } };
       });
       try {
         return await run();
@@ -1955,65 +2006,85 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
         resolveSpy.mockRestore();
       }
     };
+    const projectionCapture = projectionGeneration
+      ? e3Data(await readMutationSnapshot({ project, version: E3_WORKING }), "capture the project at historical issuance") : undefined;
+    const issuedDesign = projectionCapture?.semantic;
+    const issuedPrdChanges = projectionCapture === undefined ? [] : e3Data(
+      await readLayerConfirmations({ project, version: E3_VERSION, layer: "prd" }), "read PRD sources at old issuance").flatMap(confirmation => {
+      const batches = (projectionCapture.history?.batches ?? []).filter(({ id }) => confirmation.batchIds.includes(id));
+      return confirmation.changedChunks.flatMap(chunk => {
+        const before = confirmation.before.chunks.find(candidate => candidate.id === chunk) ?? null;
+        const after = confirmation.after.chunks.find(candidate => candidate.id === chunk);
+        const batchId = [...batches].reverse().find(batch => batch.changes.decisions.some(decision => decision.id === chunk &&
+          (decision.action === "add" || decision.action === "modify")))?.id;
+        return after?.layer === "prd" && after.source.sha256 !== before?.source.sha256 && batchId !== undefined
+          ? [{ chunk, before, after, confirmationId: confirmation.id, batchId }] : [];
+      });
+    });
+    const ownedProviderItems = (items: SourceSelection.Item[]) => items.filter(item =>
+      item.source.chunk === leafDuty && item.view === "current" && item.projection === "public-interface");
     let parentToken = "", leafToken = "";
-    let issuedDesign: Specs.Snapshot | undefined;
     let pendingConfig: { request: Parameters<typeof completeGeneration>[0]; absolute: string; bytes: string } | undefined;
     const issueOrder = lateDiscovery ? [...artifacts.filter(({ owner }) => owner !== widthTest),
       ...artifacts.filter(({ owner }) => owner === widthTest)] : artifacts;
     for (const { owner, ownerFile, target, bytes } of issueOrder) {
       if (fsdReopen && owner !== leafTest) continue;
-      if (projectionGeneration && owner === parentTest) {
-        const capture = e3Data(await readMutationSnapshot({ project, version: E3_WORKING }), "capture the project at historical issuance");
-        const snapshot = capture.semantic;
-        issuedDesign = snapshot;
-        const request = { profile: "generation" as const, owner, target: parentFile, prdChanges: [] };
-        const historical = e3Data(SourceSelection.historicalScopedEvidenceResolver(snapshot), "open the issued scope");
-        const previous = e3Data(historical.resolve(request), "resolve the original scoped TEST");
-        const latest = e3Data(SourceSelection.resolveSources({ ...request, current: snapshot }), "resolve the current scoped TEST");
-        const hasNewType = (item: SourceSelection.Item) => item.source.chunk === leaf && item.text.includes(issuedProviderType);
-        expect(previous.items.some(hasNewType)).toBe(false);
-        const added = latest.items.filter(hasNewType);
-        expect(added).toHaveLength(1);
-        const original = e3Data(ChunkParsing.readChunk({ snapshot, chunk: leaf, projection: "public-interface" }),
-          "read the actual definition of the newly selected type");
-        if (original.state !== "present") throw new Error("Expected the current provider's entire public interface");
-        expect(added[0]).toMatchObject({ source: original.source, projection: "public-interface", text: original.content });
-        const provider = e3Data(ChunkParsing.readChunk({ snapshot, chunk: leafDuty, projection: "public-interface" }),
-          "read the original provider of the format and result declarations");
-        if (provider.state !== "present") throw new Error("Expected the original provider's public interface");
-        const providerBytes = Buffer.from(provider.content, "utf8");
-        for (const declaration of [formatDeclaration, resultType]) {
-          const locate = (items: SourceSelection.Item[]) => items.find(item => item.source.chunk === leafDuty && item.text.includes(declaration));
-          const issued = locate(previous.items);
-          const selected = locate(latest.items);
-          if (issued?.ranges === undefined) throw new Error("Expected the original provider's UTF-8 range for " + declaration);
-          expect(issued.source).toEqual(provider.source);
-          expect(selected).toMatchObject({ source: issued.source, ranges: issued.ranges, text: issued.text });
-          expect(Buffer.concat(issued.ranges.map(([start, end]) => providerBytes.subarray(start, end))))
-            .toEqual(Buffer.from(issued.text, "utf8"));
+      if (issuedDesign !== undefined && (owner === parentTest || ownsProviderContract(owner))) {
+        const snapshot = issuedDesign;
+        const request = { profile: "generation" as const, owner, target: ownerFile, prdChanges: [] };
+        const historical = e3Data(owner === parentTest ? SourceSelection.historicalScopedEvidenceResolver(snapshot)
+          : SourceSelection.historicalProviderEvidenceResolver(snapshot), "open the original signing scope");
+        const previous = e3Data(historical.resolve(request), "resolve the original scoped design");
+        const latest = e3Data(SourceSelection.resolveSources({ ...request, current: snapshot }), "resolve the same design under today's rule");
+        if (owner === parentTest) {
+          const hasNewType = (item: SourceSelection.Item) => item.source.chunk === leaf && item.text.includes(issuedProviderType);
+          expect(previous.items.some(hasNewType)).toBe(false);
+          const added = latest.items.filter(hasNewType);
+          expect(added).toHaveLength(1);
+          const original = e3Data(ChunkParsing.readChunk({ snapshot, chunk: leaf, projection: "public-interface" }),
+            "read the actual definition of the newly selected type");
+          if (original.state !== "present") throw new Error("Expected the current provider's entire public interface");
+          expect(added[0]).toMatchObject({ source: original.source, projection: "public-interface", text: original.content });
+          const provider = e3Data(ChunkParsing.readChunk({ snapshot, chunk: leafDuty, projection: "public-interface" }),
+            "read the original provider of the format and result declarations");
+          if (provider.state !== "present") throw new Error("Expected the original provider's public interface");
+          const providerBytes = Buffer.from(provider.content, "utf8");
+          for (const declaration of [formatDeclaration, resultType]) {
+            const locate = (items: SourceSelection.Item[]) => items.find(item => item.source.chunk === leafDuty && item.text.includes(declaration));
+            const issued = locate(previous.items);
+            const selected = locate(latest.items);
+            if (issued?.ranges === undefined) throw new Error("Expected the original provider's UTF-8 range for " + declaration);
+            expect(issued.source).toEqual(provider.source);
+            expect(selected).toMatchObject({ source: issued.source, ranges: issued.ranges, text: issued.text });
+            expect(Buffer.concat(issued.ranges.map(([start, end]) => providerBytes.subarray(start, end))))
+              .toEqual(Buffer.from(issued.text, "utf8"));
+          }
+        } else {
+          expect(ownedProviderItems(previous.items).some(({ text }) => text.includes(resultType))).toBe(false);
+          const added = ownedProviderItems(latest.items).find(({ text }) => text.includes(resultType));
+          const original = e3Data(ChunkParsing.readChunk({ snapshot, chunk: leafDuty, projection: "public-interface" }),
+            "read the implementation's actual contract owner");
+          if (added?.ranges === undefined || original.state !== "present") throw new Error("Expected the owned declaration's original ranges");
+          expect(added.source).toEqual(original.source);
+          expect(added.roles).toContain("type");
+          const raw = Buffer.from(original.content, "utf8");
+          expect(Buffer.concat(added.ranges.map(([start, end]) => raw.subarray(start, end)))).toEqual(Buffer.from(added.text, "utf8"));
+          expect(added.text).not.toContain("siblingOnly");
         }
-
-        const confirmed = e3Data(await readLayerConfirmations({ project, version: E3_VERSION, layer: "prd" }), "read PRD sources at old issuance");
-        const prdChanges = confirmed.flatMap(confirmation => {
-          const batches = (capture.history?.batches ?? []).filter(({ id }) => confirmation.batchIds.includes(id));
-          return confirmation.changedChunks.flatMap(chunk => {
-            const before = confirmation.before.chunks.find(candidate => candidate.id === chunk) ?? null;
-            const after = confirmation.after.chunks.find(candidate => candidate.id === chunk);
-            const batchId = [...batches].reverse().find(batch => batch.changes.decisions.some(decision => decision.id === chunk &&
-              (decision.action === "add" || decision.action === "modify")))?.id;
-            return after?.layer === "prd" && after.source.sha256 !== before?.source.sha256 && batchId !== undefined
-              ? [{ chunk, before, after, confirmationId: confirmation.id, batchId }] : [];
-          });
-        });
-        await withIssuedScopedRule(snapshot, async () => {
-          const context = e3Data(buildGenerationContext({ snapshot, owner, prdChanges, artifact: { state: "absent", target } }),
+        await withIssuedGenerationRules(snapshot, async () => {
+          const testedArtifact = owner === unitTest
+            ? e3Data(await inspectArtifact({ project, target: implementationTarget }), "read the actual tested implementation") : undefined;
+          if (testedArtifact !== undefined) expect(testedArtifact).toMatchObject({ state: "loaded", target: implementationTarget });
+          const context = e3Data(buildGenerationContext({ snapshot, owner, prdChanges: issuedPrdChanges,
+            artifact: { state: "absent", target }, ...(testedArtifact === undefined ? {} : { testedArtifact }) }),
             "build delivery with the original scoped declarations");
           const prepared = e3Data(await planDeliveryRegistration({ snapshot, context }), "plan the original scoped delivery");
           await e3Apply([prepared.writes], "register the original scoped delivery");
-          parentToken = prepared.token;
+          if (owner === parentTest) parentToken = prepared.token;
           const absolute = path.join(workspace.root, target);
+          fs.mkdirSync(path.dirname(absolute), { recursive: true });
           fs.writeFileSync(absolute, bytes);
-          const receipt = await e3PlanReceipt(workspace, snapshot, parentToken, { id: owner, file: ownerFile, target, marker: "root TEST" });
+          const receipt = await e3PlanReceipt(workspace, snapshot, prepared.token, { id: owner, file: ownerFile, target, marker: "original projection" });
           const registered = e3Data(await recordGenerationResult({ prepared: receipt }), "sign the original scoped receipt");
           expect(registered).toMatchObject({ owner, ownerFile, target, deliveryId: prepared.record.id,
             artifactAction: "write", artifactSha256: sha256(bytes) });
@@ -2474,6 +2545,7 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       const currentContract = "Throws TypeError when the value is null, before concatenating.";
       e3Data(await reopenLayer({ project, layer: "fsd" }), "reopen the confirmed interface");
       await changeChunk(E3_WORKING, "fsd", leafScope, leafDuty, oldContract, currentContract);
+      await acceptFsdContractImpact(E3_WORKING, leafDuty, [{ scope: leafScope, targets: [leafTest] }]);
       await applyGenerationDesign(project, "fsd", parentScope, emptyGenerationChanges());
       await confirmGenerationLayer(project, "fsd");
       await applyGenerationDesign(project, "tdd", tddScope, emptyGenerationChanges());
@@ -2635,6 +2707,7 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       scopeChange.graph.interfaceExports.set.push({ boundary: parentDuty, symbol: "siblingOnly", definition: leafDuty,
         implementation: leafDuty });
       await applyGenerationDesign(project, "fsd", parentScope, scopeChange);
+      await acceptFsdContractImpact(successor, parentDuty, [{ scope: parentScope, targets: [parentTest] }]);
       await applyGenerationDesign(project, "fsd", leafScope, emptyGenerationChanges());
       await confirmGenerationLayer(project, "fsd");
       await applyGenerationDesign(project, "tdd", tddScope, emptyGenerationChanges());
@@ -2682,6 +2755,9 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
         await applyGenerationDesign(project, "prd", prdScope, emptyGenerationChanges());
         await confirmGenerationLayer(project, "prd");
         await applyGenerationDesign(project, "fsd", parentScope, changes);
+        if (changes.graph.interfaceExports.set.some(({ projectPublic }) => projectPublic === true)) {
+          await acceptFsdContractImpact({ kind: "version", id: version }, parentDuty, [{ scope: parentScope, targets: [parentTest] }]);
+        }
         await applyGenerationDesign(project, "fsd", leafScope, emptyGenerationChanges());
         await confirmGenerationLayer(project, "fsd");
         await applyGenerationDesign(project, "tdd", tddScope, emptyGenerationChanges());
@@ -2786,18 +2862,39 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
         expect(manifest.sources.some(({ kind, id, projection }) => kind === "chunk" && id === leaf &&
           projection === "public-interface")).toBe(false);
       }
+      const providerReceipts = artifacts.filter(({ owner }) => ownsProviderContract(owner)).map(spec => {
+        const receipt = original.receipts.find(({ owner }) => owner === spec.owner);
+        const evidence = original.ledger.records.find(({ id }) => id === receipt?.id);
+        const delivery = original.ledger.records.find(({ id }) => id === receipt?.deliveryId);
+        if (receipt?.artifactAction !== "write" || evidence === undefined || delivery === undefined) {
+          throw new Error("Expected the signed provider receipt and delivery for " + spec.owner);
+        }
+        expect(receipt).toMatchObject({ version: E3_WORKING, owner: spec.owner, ownerFile: spec.ownerFile,
+          target: spec.target, artifactSha256: sha256(spec.bytes), active: true });
+        for (const { manifest } of [delivery, evidence]) {
+          expect(manifest.sources).toContainEqual(expect.objectContaining({ id: selectionMarker, version: E3_WORKING }));
+          expect(manifest.sources).toContainEqual(expect.objectContaining({ kind: "chunk", id: leafDuty,
+            projection: "content", version: E3_WORKING }));
+          if (spec.owner === unitTest) expect(manifest.sources).toContainEqual({ kind: "artifact", id: implementationTarget,
+            view: "current", projection: "raw", version: E3_WORKING, state: "loaded",
+            sha256: sha256(fs.readFileSync(path.join(workspace.root, implementationTarget))) });
+          expect(manifest.sources.some(isProviderProjection)).toBe(false);
+        }
+        return { ...spec, receipt, evidence };
+      });
+      expect(providerReceipts).toHaveLength(2);
       if (issuedDesign === undefined) throw new Error("Expected the actual original issuance snapshot");
       const indexed = async (version: Protocol.VersionRef) => {
         const { view } = e3Data(await readMutationSnapshot({ project, version, selection: { files: [], chunks: [] } }), "capture the mixed projection index");
         return e3Data(await readIndexedAcceptanceGeneration(view), "verify the indexed projections");
       };
-      await withIssuedScopedRule(issuedDesign, async () => {
+      await withIssuedGenerationRules(issuedDesign, async () => {
         expect(await indexed(E3_WORKING)).toMatchObject({ check: { passed: true, issues: [] }, receipts: original.receipts });
       });
       const runs = ([[unitCoverage, unitTarget], [leafCoverage, leafTarget], [parentCoverage, parentTarget]] as const)
         .map(([row, target]) => ({ id: row.requiredRuns[0]!.id, testChunkId: row.test, after: [], timeoutMs: 10_000,
           command: '"' + process.execPath + '" "' + target + '"' }));
-      await withIssuedScopedRule(issuedDesign, async () => {
+      await withIssuedGenerationRules(issuedDesign, async () => {
         const configuration = e3Data(await Acceptance.configureAcceptance({ project, command: "node",
           publicPlan: { protocol: "spec-evolution/1", version: E3_VERSION, runs } }), "configure the predecessor's actual TESTs");
         expect(configuration.check.passed).toBe(true);
@@ -2817,10 +2914,16 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       await applyGenerationDesign(project, "tdd", tddScope, emptyGenerationChanges());
       const successorDesign = await readDesign(successor);
       const signedRange = rangeRecord(leafDuty, "public-interface");
+      const wrongRange = sha256("different original provider interval");
       const damagedLedger = { ...original.ledger, records: original.ledger.records.map(record => {
-        if (!rootPair.some(({ id }) => id === record.id)) return record;
-        const sources = record.manifest.sources.map(entry => entry.id === signedRange
-          ? { ...entry, sha256: sha256("different original provider interval") } : entry);
+        let sources = record.manifest.sources;
+        if (rootPair.some(({ id }) => id === record.id)) {
+          sources = sources.map(entry => entry.id === signedRange ? { ...entry, sha256: wrongRange } : entry);
+        } else if (providerReceipts.some(({ receipt }) => record.id === receipt.id || record.id === receipt.deliveryId)) {
+          const claimedRange: Evidence.SourceEntry = { kind: "graph", view: "current", projection: "record",
+            id: signedRange, version: E3_WORKING, state: "loaded", sha256: wrongRange };
+          sources = [...sources, claimedRange];
+        } else return record;
         return { ...record, manifest: e3Data(Evidence.bindSources({ policyVersion: record.manifest.policyVersion, sources }),
           "bind matching delivery and receipt with an incorrect original range") };
       }) };
@@ -2833,6 +2936,13 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
         expect(plan.records.some(({ owner }) => owner === parentTest)).toBe(false);
         expect(plan.targets?.find(({ owner }) => owner === parentTest)).toMatchObject({ target: parentTarget,
           issue: expect.objectContaining({ file: parentFile }) });
+        for (const { owner, target } of providerReceipts) {
+          expect(plan.records.some(item => item.owner === owner)).toBe(false);
+          const proposed = plan.targets?.find(item => item.owner === owner);
+          expect(proposed).toMatchObject({ owner, target });
+          expect(proposed?.state).not.toBe("reuse");
+        }
+        expect(plan.writes.changes).toEqual([]);
       } finally {
         damaged.mockRestore();
       }
@@ -2888,6 +2998,28 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       expect(full.check).toMatchObject({ passed: true, issues: [] });
       expect(full.reuses.find(({ owner }) => owner === parentTest)).toMatchObject({ target: parentTarget,
         source: { version: E3_VERSION, owner: parentTest, restoredScopedDesign: expect.stringMatching(/^[a-f0-9]{64}$/u) } });
+      expect(full.deliveries).toEqual([]);
+      expect(full.receipts).toEqual([]);
+      for (const { owner, ownerFile, target, bytes, receipt, evidence } of providerReceipts) {
+        const providerItems = (snapshot: Specs.Snapshot) => ownedProviderItems(e3Data(SourceSelection.resolveSources({
+          current: snapshot, profile: "generation", owner, target: ownerFile, prdChanges: [],
+        }), "read the actual provider contract for " + owner).items);
+        const selected = providerItems(successorDesign);
+        expect(selected.map(({ text, roles }) => ({ text, roles }))).toEqual(
+          providerItems(issuedDesign).map(({ text, roles }) => ({ text, roles })));
+        expect(selected.some(({ text }) => text.includes(resultType))).toBe(true);
+        const reuse = full.reuses.find(item => item.owner === owner);
+        expect(reuse).toMatchObject({ owner, ownerFile, target, version: successor.id, active: true,
+          beforeSha256: receipt.artifactSha256, artifactSha256: receipt.artifactSha256,
+          source: { owner, ownerFile, target, version: E3_VERSION, designFingerprint: evidence.manifest.fingerprint,
+            artifactFingerprint: receipt.artifactSha256, restoredScopedDesign: expect.stringMatching(/^[a-f0-9]{64}$/u) } });
+        expect(full.ledger.records.find(({ id }) => id === reuse?.id)?.manifest.sources).toEqual(expect.arrayContaining([
+          expect.objectContaining({ kind: "chunk", id: leafDuty, projection: "public-interface", version: successor,
+            sha256: providerProjectionHash(selected) }),
+          expect.objectContaining({ id: signedRange, version: successor, sha256: providerRangeHash(selected) }),
+        ]));
+        expect(fs.readFileSync(path.join(workspace.root, target))).toEqual(Buffer.from(bytes));
+      }
       const inherited = full.reuses.find(({ owner }) => owner === leafTest);
       expect(inherited).toMatchObject({ version: successor.id, owner: leafTest, target: leafTarget, artifactSha256: moduleReceipt.artifactSha256,
         source: { version: E3_VERSION, owner: leafTest, target: leafTarget, artifactFingerprint: moduleReceipt.artifactSha256,
@@ -2902,20 +3034,26 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
         "verify the actual merged origin through the receipt gate")).toMatchObject({ passed: true, issues: [] });
       const moduleFile = path.join(workspace.root, leafTarget);
       const originalBytes = fs.readFileSync(moduleFile);
+      const unitPath = path.join(workspace.root, unitTarget);
+      const originalUnitBytes = fs.readFileSync(unitPath);
       fs.appendFileSync(moduleFile, "// Different TEST bytes.\r\n");
+      fs.appendFileSync(unitPath, "// Different unit TEST bytes.\r\n");
       try {
         const drifted = await indexed(successor);
         expect(drifted.check).toMatchObject({ passed: false, issues: expect.arrayContaining([
           expect.objectContaining({ code: "GENERATION_ARTIFACT_CHANGED", file: leafTarget, chunk: leafTest }),
+          expect.objectContaining({ code: "GENERATION_ARTIFACT_CHANGED", file: unitTarget, chunk: unitTest }),
         ]) });
         const currentDrift = await readSuccessorRecords();
         expect(currentDrift.check).toMatchObject({ passed: false, issues: expect.arrayContaining([
           expect.objectContaining({ code: "GENERATION_ARTIFACT_CHANGED", file: leafTarget }),
+          expect.objectContaining({ code: "GENERATION_ARTIFACT_CHANGED", file: unitTarget }),
         ]) });
         expect(currentDrift.check.issues.some(({ file }) => file === parentFile || file === parentTarget)).toBe(false);
         expect(currentDrift.ledger).toEqual(full.ledger);
       } finally {
         fs.writeFileSync(moduleFile, originalBytes);
+        fs.writeFileSync(unitPath, originalUnitBytes);
       }
       const historical = e3Data(await readGenerationRecords({ project, version: E3_WORKING, mode: "historical" }), "read the original mixed ledger");
       expect(historical.ledger.records).toEqual(original.ledger.records);
@@ -2961,6 +3099,29 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       }
       expect(e3Data(await readGenerationRecords({ ...selection, mode: "historical" }), "read immutable current ledger records").ledger)
         .toEqual(current.ledger);
+      e3Data(await reopenLayer({ project, layer: "fsd" }), "reopen the provider to change a consumed declaration");
+      await applyGenerationDesign(project, "fsd", parentScope, emptyGenerationChanges());
+      await changeChunk(successor, "fsd", leafScope, leafDuty, resultType, "export type FormatResult = FormatLabel | number;");
+      await acceptFsdContractImpact(successor, leafDuty, [
+        { scope: leafScope, targets: [leafTest] }, { scope: parentScope, targets: [parentTest] },
+      ]);
+      await confirmGenerationLayer(project, "fsd");
+      const changed = await readDesign(successor);
+      const changedPlan = e3Data(await planArtifactReuses({ snapshot: changed, mutationId: "receipt-changed-owned-declaration",
+        recordedAt: "2026-12-12T12:00:00.000Z" }), "reject unchanged files when their actual provider declaration changes");
+      expect(changedPlan.writes.changes).toEqual([]);
+      const changedIndex = await indexed(successor);
+      expect(changedIndex.check.passed).toBe(false);
+      for (const { owner, target, bytes } of providerReceipts) {
+        expect(changedPlan.records.some(item => item.owner === owner)).toBe(false);
+        expect(changedPlan.targets).toContainEqual(expect.objectContaining({ owner, target,
+          state: "blocked", issue: expect.objectContaining({ code: "GENERATION_INVALID", file: tddFile }) }));
+        expect(changedIndex.check.issues).toContainEqual(expect.objectContaining({
+          code: "GENERATION_INVALID", file: target, chunk: owner }));
+        expect(fs.readFileSync(path.join(workspace.root, target))).toEqual(Buffer.from(bytes));
+      }
+      expect(e3Data(await readGenerationRecords({ project, version: E3_WORKING, mode: "historical" }),
+        "read the original provider records after a current declaration change").ledger).toEqual(historical.ledger);
       return;
     }
 
@@ -3575,14 +3736,15 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
         current: snapshot, profile: "generation", owner, target: widthFile, prdChanges: [],
       }), "read the real width dependency projection").items
         .filter(item => item.source.chunk === leafDuty && item.projection === "public-interface").map(({ text }) => text).sort();
-      const editProvider = async (previous: string, replacement: string) => {
+      const editProvider = async (previous: string, replacement: string, targets: readonly Protocol.ChunkId[]) => {
         expect(e3Data(await reopenLayer({ project, layer: "fsd" }), "reopen the provider interface").phase).toBe("fsd-creating");
         await applyGenerationDesign(project, "fsd", parentScope, emptyGenerationChanges());
         await changeChunk(next, "fsd", leafScope, leafDuty, previous, replacement);
+        await acceptFsdContractImpact(next, leafDuty, targets.length === 0 ? [] : [{ scope: leafScope, targets }]);
         await confirmGenerationLayer(project, "fsd");
         return readDesign(next);
       };
-      const scopedSibling = await editProvider("siblingOnly(value: string)", "siblingOnly(value: number)");
+      const scopedSibling = await editProvider("siblingOnly(value: string)", "siblingOnly(value: number)", []);
       const boundaryHashes = (snapshot: Specs.Snapshot) => [...new Set(snapshot.interfaceExports
         .filter(({ boundary }) => boundary === leafDuty).map(({ contractSha256 }) => contractSha256))];
       expect(boundaryHashes(designAtDelivery)).toHaveLength(1);
@@ -3628,7 +3790,7 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       expect(fullScopedRecords.ledger).toEqual(scopedRecords.ledger);
       expect(captureListings()).toEqual(successorListings);
       const revisedWidthType = "export type WidthInput = number;";
-      const changedType = await editProvider(widthDependencyType, revisedWidthType);
+      const changedType = await editProvider(widthDependencyType, revisedWidthType, [widthDuty]);
       const typePlan = e3Data(await planArtifactReuses({ snapshot: changedType, mutationId: "receipt-used-type-declaration",
         recordedAt: "2026-12-09T12:00:00.000Z" }), "reject the earlier design after changing the actually consumed type");
       for (const [owner, target] of widthTargets) {

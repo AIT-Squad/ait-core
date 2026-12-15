@@ -4893,6 +4893,261 @@ describe("unit_model_manager", () => {
     expect(await e25Working(fixture)).toEqual(stored);
   });
 
+  it.each(["details", "decompose"] as const)("settles actual exported definition impacts during FSD review before TDD (%s)",
+    { timeout: 300_000 }, async (consumerMode) => {
+      const reviewContracts = (context: InterfaceReviewContext): InterfaceReviewSubmission => {
+        const sources = [...context.sources].sort((left, right) =>
+          Number(right.content.includes("export function")) - Number(left.content.includes("export function")));
+        const submission = e4BirthReview({ ...context, sources });
+        for (const item of submission.items) {
+          if (!sources.some(({ chunk_id, content }) => chunk_id === item.targetChunk && content.includes("input: V089Input"))) continue;
+          for (const scenario of item.scenarios) if (scenario.kind !== "invalid_input") {
+            scenario.inputJson = JSON.stringify({ request: "sample" });
+          }
+        }
+        return submission;
+      };
+      const fixture = await v048CreateFsdFixture("details", {
+        parent: "export function orchestrate(input: string): Promise<string>;",
+        child: "export function runLayer(input: string): Promise<string>;",
+        review: reviewContracts,
+      });
+      const boundary = E2_FSD_RESPONSIBILITY;
+      const definition = E2_CHILD_RESPONSIBILITY;
+      const moduleTest = E2_CHILD_TEST;
+      const consumer = V050_AUDIT_PARENT;
+      const childDuty = `${V050_AUDIT_ROOT}:engine`;
+      const childTest = `${V050_AUDIT_ROOT}:TEST`;
+      const childScope = { kind: "decompose", file: V050_AUDIT_FILE, childRoot: V050_AUDIT_ROOT, parent: consumer } as const;
+      const childEdge: Specs.Edge = { src: consumer, dst: V050_AUDIT_ROOT, rel: "decomposes" };
+      const inherited = consumerMode === "decompose" ? [V050_AUDIT_ROOT, childDuty].sort() : [];
+      const dependency: Specs.Edge = { src: consumer, dst: boundary, rel: "depends_on" };
+      const decomposition: Specs.Edge = { src: boundary, dst: E2_CHILD_FSD_ROOT, rel: "decomposes" };
+      const { project, request, version } = fixture;
+      const discuss = async (scope: SpecScope) => e2Data(await reviewLayer({ project, request, layer: "fsd", scope }),
+        `discuss ${scope.file} in the open FSD`);
+      const settle = (discussion: Discussion) => applyLayerDecision({ project, request, layer: "fsd",
+        contextToken: discussion.contextToken, changes: { graph: e2EmptyGraphDelta(), decisions: [] } });
+      const contractIssues = (issues: readonly Protocol.Issue[]) => issues
+        .filter(({ code, field }) => code === "IMPACT_PENDING" && field?.startsWith("contractImpact:"))
+        .map(({ file, chunk, field }) => ({ file, chunk, field })).sort((a, b) => String(a.chunk).localeCompare(String(b.chunk)));
+      const bodyOf = (snapshot: Specs.MutationSnapshot, owner: Protocol.ChunkId): string => {
+        const chunk = snapshot.semantic.chunks.find(({ id }) => id === owner);
+        if (chunk === undefined) throw new Error(`Missing the accepted body of ${owner}`);
+        return chunk.content;
+      };
+      const provider = (snapshot: Specs.MutationSnapshot) => bodyOf(snapshot, definition);
+      const editProvider = (snapshot: Specs.MutationSnapshot, content: string) => e2ReviewAndApply({
+        fixture, layer: "fsd", scope: C21_CHILD_SCOPE, changes: (discussion) => ({ graph: e2EmptyGraphDelta(),
+          decisions: e2SparseDecisions({ discussion, snapshot: snapshot.semantic, modifications: { [definition]: content } }) }),
+      });
+
+      expect((await v028Current(fixture)).semantic).toMatchObject({ graphSchema: "ait-specgraph/2" });
+      e2Data(await reopenLayer({ project, layer: "prd" }), "reopen PRD for an empty confirmation");
+      expect(e2Data(await confirmLayer({ project, layer: "prd" }), "reconfirm the unchanged PRD").phase).toBe("prd-confirm");
+      const definitionBefore = await v028Current(fixture);
+      const declaration = "export type V089Input = { request: string };";
+      const typeClause = (symbol: string, source: string) => [
+        "#### `" + symbol + "`",
+        "| 项目 | 规约 |",
+        "| --- | --- |",
+        "| 完整声明 | `" + source + "` |",
+      ].join("\n");
+      const seed = await editProvider(definitionBefore, [provider(definitionBefore),
+        "export function storeAudit(input: V089Input): Promise<string>;",
+        typeClause("V089Input", declaration), "",
+      ].join("\n"));
+      expect(seed.applied.changed).toEqual([definition]);
+      await confirmChangedRequirement(fixture, "审计模块公开真实输入类型，供批次协调职责使用");
+      const design = await v028Current(fixture);
+      const graph = e2EmptyGraphDelta();
+      graph.interfaceExports.set.push({ boundary, symbol: "V089Input",
+        definition, implementation: definition });
+      graph.add.push(dependency);
+      graph.dependencyUses.set.push({ consumer, provider: definition, symbols: ["V089Input"],
+        boundaryConsumer: consumer, boundaryProvider: boundary });
+      await e2ReviewAndApply({ fixture, layer: "fsd", scope: C21_ROOT_SCOPE, changes: (discussion) => ({
+        graph, decisions: e2SparseDecisions({ discussion, snapshot: design.semantic, modifications: {
+          [consumer]: `${bodyOf(design, consumer)}\nexport function recordAudit(input: V089Input): Promise<string>;\n`,
+          [boundary]: bodyOf(design, boundary).replace("input: string", "input: V089Input"),
+        } }),
+      }) });
+      const current = await v028Current(fixture);
+      const content = provider(current).replace("### 对外接口", "Accept requests at the recorded module boundary.\n### 对外接口");
+      await editProvider(current, content);
+      await c21DecideFile({ fixture, layer: "fsd", scope: C21_CHILD_SCOPE });
+      if (consumerMode === "decompose") {
+        const parentCoverage = (await v028Current(fixture)).semantic.testCoverage.find(({ test }) => test === E2_FSD_TEST);
+        if (parentCoverage === undefined) throw new Error("Missing the root module TEST coverage");
+        const childGraph = e2EmptyGraphDelta();
+        childGraph.nodes.set.push(e2Node(V050_AUDIT_ROOT, V050_AUDIT_FILE, "fsd", null, "root"),
+          e2Node(childDuty, V050_AUDIT_FILE, "fsd", V050_AUDIT_ROOT, "responsibility"),
+          e2Node(childTest, V050_AUDIT_FILE, "fsd", V050_AUDIT_ROOT, "test"));
+        childGraph.add.push(childEdge);
+        childGraph.artifactBindings.set.push({ owner: childTest, target: "tests/e2-audit-module.test.ts" });
+        childGraph.testCoverage.set.push({ ...parentCoverage, childTests: [...parentCoverage.childTests, childTest] }, {
+          test: childTest, kind: "module", subjects: [childDuty], childTests: [], unitTargets: [], testTdds: [],
+          requiredRuns: [{ id: "v050_audit_module", scenario: null }],
+        });
+        await e2ReviewAndApply({ fixture, layer: "fsd", scope: childScope, changes: { graph: childGraph, decisions: [
+          e2AddDecision(V050_AUDIT_ROOT, V050_AUDIT_FILE, e2FsdChunk(V050_AUDIT_ROOT, "审计模块", "细化独立的审计职责。"),
+            null, "按实际父职责分解模块"),
+          e2AddDecision(childDuty, V050_AUDIT_FILE, e2FsdChunk(childDuty, "审计记录", "保留原始批次标识。",
+            "export function writeAudit(input: string): Promise<string>;"), V050_AUDIT_ROOT, "承接已受理的批次审计职责"),
+          e2AddDecision(childTest, V050_AUDIT_FILE, e2FsdChunk(childTest, "TEST", "验证为已存在批次写入审计记录时返回原批次标识，非法输入被拒绝且不写入。"),
+            childDuty, "登记直接模块验收判据"),
+        ] } });
+        await c21DecideFile({ fixture, layer: "fsd", scope: childScope });
+        await c21DecideFile({ fixture, layer: "fsd", scope: C21_ROOT_SCOPE });
+        const working = await e25Working(fixture);
+        const parent = working.acceptedFiles.find(({ file }) => file === E2_FSD_FILE);
+        const childSources = working.acceptedFiles.find(({ file }) => file === V050_AUDIT_FILE)?.confirmationSources ?? [];
+        const parentOrigins = (parent?.confirmationSources ?? []).filter(({ target }) => target === consumer);
+        for (const target of inherited) {
+          expect(childSources.some((source) => source.target === target && parentOrigins.some((origin) =>
+            origin.confirmationId === source.confirmationId && origin.source === source.source))).toBe(true);
+        }
+      }
+      const establishedReview = reviewContracts((await e2ReviewContext(fixture)).context);
+      expect(e2Data(await confirmLayer({ project, layer: "fsd", review: establishedReview }), "confirm the exported type and its use").phase)
+        .toBe("fsd-confirm");
+      e2Data(await reopenLayer({ project, layer: "fsd" }), "reopen the accepted /2 contracts");
+      expect(contractIssues(await c21Impacts(fixture))).toEqual([]);
+      const initial = await v028Current(fixture);
+      const independent = await discuss(C21_ROOT_SCOPE);
+      const original = provider(initial);
+      expect(original).toContain(declaration);
+      const privateEdit = original.replace("### 对外接口", "Private implementation notes for the provider.\n### 对外接口");
+      const harmless = await editProvider(initial, `${privateEdit}\n${typeClause("V089Unused", "export type V089Unused = string;")}\n`);
+      expect(harmless.applied.changed).toEqual([definition]);
+      expect(contractIssues(harmless.applied.pending)).toEqual([]);
+      expect(contractIssues(await c21Impacts(fixture))).toEqual([]);
+      expect(e2Data(await settle(independent), "settle the consumer with the token from before the harmless changes"))
+        .toMatchObject({ changed: [], retained: [] });
+
+      const stale = await discuss(C21_ROOT_SCOPE);
+      const before = await v028Current(fixture);
+      expect(provider(before)).toContain("Private implementation notes for the provider.");
+      expect(provider(before)).toContain("export type V089Unused = string;");
+      const change = await editProvider(before, provider(before).replace(declaration,
+        "export type V089Input = { request: string, approved?: boolean };"));
+      expect(change.applied.changed).toEqual([definition]);
+      const after = await v028Current(fixture);
+      const batch = after.history?.batches.at(-1);
+      if (batch === undefined) throw new Error("The provider edit must have a real recorded batch");
+      expect(batch.validation).toMatchObject({ stage: "fsd", pendingAllowed: true });
+      const field = `contractImpact:${batch.id}:${definition}`;
+      const expected = [
+        { file: E2_FSD_FILE, chunk: consumer, field },
+        { file: E2_CHILD_FSD_FILE, chunk: moduleTest, field },
+        ...inherited.map((chunk) => ({ file: V050_AUDIT_FILE, chunk, field: `${field}|${consumer}` })),
+      ].sort((a, b) => a.chunk.localeCompare(b.chunk));
+      expect(contractIssues(change.applied.pending)).toEqual(expected);
+      expect(contractIssues(await c21Impacts(fixture))).toEqual(expected);
+      const lifecycle = e2Data(await readLayerLifecycleView({ project, version }), "read the contract obligations in FSD");
+      expect(contractIssues(lifecycle.pending)).toEqual(expected);
+      for (const { file, chunk } of expected) {
+        expect(lifecycle.targetStates).toContainEqual(expect.objectContaining({ id: chunk, file, sources: expect.arrayContaining([
+          expect.objectContaining({ source_id: definition, batch_id: batch.id, confirmation_id: null }),
+        ]) }));
+      }
+
+      for (const id of inherited) {
+        expect(lifecycle.targetStates).toContainEqual(expect.objectContaining({ id, state: "blocked", blocked_by: [consumer],
+          sources: [expect.objectContaining({ source_id: definition, batch_id: batch.id, confirmation_id: null,
+            reasons: [expect.objectContaining({ from: consumer, to: V050_AUDIT_ROOT, relation: "decomposes" })] })],
+        }));
+      }
+
+      const { context } = await e2ReviewContext(fixture);
+      const review = reviewContracts(context);
+      const beforeConfirm = treeSnapshot(fixture.root);
+      const blocked = e2Failure(await confirmLayer({ project, layer: "fsd", review }), "SPEC_INVALID");
+      expect(contractIssues(blocked.details?.issues ?? [])).toEqual(expected);
+      expect(blocked.details?.issues.filter((issue) => expected.some(({ field }) => field === issue.field)).map((issue) => issue.severity))
+        .toEqual(expected.map(() => "block"));
+      expect(treeSnapshot(fixture.root)).toEqual(beforeConfirm);
+
+      const expectSource = (discussion: Discussion, targets: Protocol.ChunkId[], relations: Specs.Edge[]) => {
+        expect(discussion.input.requiredDecisions).toEqual(expect.arrayContaining(targets));
+        expect(discussion.input.upstreamChanges.filter(({ batchId, source }) => batchId === batch.id && source === definition))
+          .toEqual([expect.objectContaining({ confirmationId: null, batchIds: [batch.id], targetChunks: targets,
+            beforeRevision: before.semantic.revision, afterRevision: after.semantic.revision,
+            before: expect.objectContaining({ content: provider(before) }),
+            after: expect.objectContaining({ content: provider(after) }),
+            relations: expect.arrayContaining(relations) })]);
+      };
+      const beforeStale = treeSnapshot(fixture.root);
+      e2Failure(await settle(stale), "CONTEXT_TOKEN_STALE");
+      expect(treeSnapshot(fixture.root)).toEqual(beforeStale);
+      const consumerDiscussion = await discuss(C21_ROOT_SCOPE);
+      const acceptance = await discuss(C21_CHILD_SCOPE);
+      expectSource(consumerDiscussion, [consumer], [dependency]);
+      expectSource(acceptance, [moduleTest], [decomposition]);
+      if (consumerMode === "decompose") {
+        const waiting = await discuss(childScope);
+        expect(waiting.input.requiredDecisions.some((id) => inherited.includes(id))).toBe(false);
+        expect(waiting.input.targetStates).toEqual(expect.arrayContaining(inherited.map((id) =>
+          expect.objectContaining({ id, state: "blocked", blocked_by: [consumer] }))));
+      }
+      expect(consumerDiscussion.input.upstreamChanges.some(({ batchId, targetChunks }) =>
+        batchId === batch.id && targetChunks.includes(E2_FSD_TEST))).toBe(false);
+      expect(e2Data(await settle(acceptance), "settle the direct module TEST")).toMatchObject({ changed: [], retained: [] });
+      expect(contractIssues(await c21Impacts(fixture))).toEqual(expected.filter(({ chunk }) => chunk !== moduleTest));
+      expect(e2Data(await settle(consumerDiscussion), "settle the consumer without refreshing its independent token"))
+        .toMatchObject({ changed: [], retained: [] });
+      if (consumerMode === "decompose") {
+        const remaining = expected.filter(({ chunk }) => inherited.includes(chunk));
+        expect(contractIssues(await c21Impacts(fixture))).toEqual(remaining);
+        const beforeChildConfirmation = treeSnapshot(fixture.root);
+        const stillBlocked = e2Failure(await confirmLayer({ project, layer: "fsd", review }), "SPEC_INVALID");
+        expect(contractIssues(stillBlocked.details?.issues ?? [])).toEqual(remaining);
+        expect(treeSnapshot(fixture.root)).toEqual(beforeChildConfirmation);
+        const child = await discuss(childScope);
+        expect(child.input.targetStates).toEqual(expect.arrayContaining(inherited.map((id) =>
+          expect.objectContaining({ id, state: "ready", blocked_by: [] }))));
+        expectSource(child, inherited, [dependency, childEdge]);
+        expect(child.input.upstreamChanges.some(({ batchId, targetChunks }) =>
+          batchId === batch.id && targetChunks.includes(childTest))).toBe(false);
+        expect(e2Data(await settle(child), "settle the inherited child responsibilities")).toMatchObject({ changed: [], retained: [] });
+        expect((await discuss(childScope)).input.upstreamChanges.some(({ batchId }) => batchId === batch.id)).toBe(false);
+      }
+      expect(contractIssues(await c21Impacts(fixture))).toEqual([]);
+      expect((await discuss(C21_CHILD_SCOPE)).input.upstreamChanges.some(({ batchId }) => batchId === batch.id)).toBe(false);
+
+      expect(e2Data(await confirmLayer({ project, layer: "fsd", review }), "confirm the fully analyzed FSD").phase).toBe("fsd-confirm");
+      e2Data(await reopenLayer({ project, layer: "fsd" }), "reopen the resolved FSD without changing its contracts");
+      expect(contractIssues(await c21Impacts(fixture))).toEqual([]);
+      expect((await discuss(C21_ROOT_SCOPE)).input.upstreamChanges.some(({ batchId }) => batchId === batch.id)).toBe(false);
+      const reopenedReview = reviewContracts((await e2ReviewContext(fixture)).context);
+      expect(e2Data(await confirmLayer({ project, layer: "fsd", review: reopenedReview }), "reconfirm the unchanged FSD").phase)
+        .toBe("fsd-confirm");
+
+      const expectNoFsdObligations = async () => {
+        expect((await c21Impacts(fixture)).filter(({ file }) => file?.startsWith("fsd/"))).toEqual([]);
+      };
+      await expectNoFsdObligations();
+      const plans: E4BirthPlan[] = [];
+      const auditImplementation = consumerMode === "details" ? [consumer, E2_FSD_TEST, "audit"] as const
+        : [childDuty, childTest, "audit"] as const;
+      for (const [parent, owner, key] of [[definition, moduleTest, "provider"], auditImplementation] as const) {
+        const plan = await v048MigrationFilePlan(fixture, `[TDD]-contract_${key}`, parent, `src/contract-${key}.ts`, 2);
+        const coverage = (await v028Current(fixture)).semantic.testCoverage.find(({ test }) => test === owner);
+        if (coverage === undefined) throw new Error(`Missing the confirmed module coverage for ${owner}`);
+        plan.changes.graph.testCoverage.set = plan.changes.graph.testCoverage.set.map((entry) => entry.kind === "module"
+          ? { ...coverage, unitTargets: [...coverage.unitTargets, plan.test] } : entry);
+        const { discussion } = await e4ApplyBirth(fixture, plan);
+        expect(discussion.input.upstreamChanges.some(({ batchId, confirmationId }) =>
+          batchId === batch.id && confirmationId === null)).toBe(false);
+        plans.push(plan);
+      }
+      await expectNoFsdObligations();
+      await e4AcceptUnchangedFiles(fixture, plans);
+      expect(await c21Impacts(fixture)).toEqual([]);
+      expect(e2Data(await confirmLayer({ project, layer: "tdd" }), "confirm the normal TDD designs with all FSD obligations settled").phase)
+        .toBe("tdd-confirm");
+    });
+
   it("projects ordinary unresolved impact in VersionState instead of dropping it after apply", { timeout: 30_000 }, async () => {
     const fixture = await e2OpenFixture();
     const ledgerPath = path.join(fixture.project.metaRoot, "spec-lifecycle", `${fixture.version}.json`);
@@ -5635,23 +5890,16 @@ describe("unit_model_manager | module TEST discussion and child correction", () 
 
     const ancestor = full.current.semantic.chunks.find(({ id }) => id === E2_FSD_RESPONSIBILITY)!;
     expect(ancestor.content).toContain(externalDeclaration);
-    const ancestorBytes = Buffer.from(ancestor.content, "utf8");
-    const ancestorSection = (discussion: Discussion, view: "before" | "current") => {
-      const item = discussion.input.items.find((candidate) => candidate.source.chunk === ancestor.id &&
-        candidate.view === view && candidate.roles.includes("ancestor"));
-      if (item?.ranges === undefined) throw new Error("Missing the scoped ancestor ranges");
-      expect(item.source).toEqual(ancestor.source);
-      expect(item.content).toContain(sharedRule);
-      expect(item.content).not.toContain(externalDeclaration);
-      expect(discussion.input.items.some((source) => source.view === view && source.content.includes(externalDeclaration))).toBe(false);
-      expect(Buffer.concat(item.ranges.map(([from, to]) => ancestorBytes.subarray(from, to))).toString("utf8")).toBe(item.content);
-      const { source, content, ranges, roles, reasons } = item;
-      return { source, content, ranges, roles, reasons };
-    };
-    const currentAncestor = ancestorSection(indexedDiscussion, "current");
-    expect(ancestorSection(fullDiscussion, "current")).toEqual(currentAncestor);
-    expect(ancestorSection(indexedDiscussion, "before")).toEqual(currentAncestor);
-    expect(ancestorSection(fullDiscussion, "before")).toEqual(currentAncestor);
+    for (const discussion of [indexedDiscussion, fullDiscussion]) {
+      for (const view of ["before", "current"] as const) {
+        const ownContract = discussion.input.items.filter((item) => item.view === view &&
+          item.source.chunk === ancestor.id && item.roles.includes("ancestor"));
+        expect(ownContract).toEqual([expect.objectContaining({
+          source: ancestor.source, view, projection: "full", content: ancestor.content,
+          roles: ["ancestor"], reasons: [`structural ancestor ${ancestor.id}`],
+        })]);
+      }
+    }
   });
 
   it("restores qualified alias owners after empty and modified top-level and recursive FSD module TEST decisions", { timeout: 180_000 }, async () => {
@@ -6633,7 +6881,7 @@ async function e4CompleteBirths(fixture: E4BirthFixture): Promise<E4BirthPlan[]>
   return plans;
 }
 
-async function e4AcceptUnchangedFiles(fixture: E4BirthFixture, plans: E4BirthPlan[]): Promise<void> {
+async function e4AcceptUnchangedFiles(fixture: E2Fixture, plans: E4BirthPlan[]): Promise<void> {
   for (const plan of plans) {
     const accepted = await c21DecideFile({ fixture, layer: "tdd", scope: plan.scope });
     expect(accepted.input.changes).toEqual({ graph: e2EmptyGraphDelta(), decisions: [] });

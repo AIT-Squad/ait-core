@@ -2,11 +2,12 @@ import path from "node:path";
 import { TextDecoder } from "node:util";
 
 import type { Bundle as SourceBundle } from "../context/sources.js";
-import { createChunkReader, parseSpecDocument, type ChunkReader } from "../doc-model/chunk-parser.js";
+import { createChunkReader, parseSpecDocument, readContractOccurrences, readNamedContractSections, type ChunkReader } from "../doc-model/chunk-parser.js";
 import { hashSnapshot, type IndexedView, type Specs } from "../doc-model/schemas.js";
 import type * as Foundation from "../foundation/types.js";
 import type * as Protocol from "../protocol/types.js";
 import { readMutationSnapshot, readSpecSnapshot, readVersionIdentity } from "../specgraph/snapshot.js";
+import { assembleHistoricalInterfaceReviewContext, reviewItemSourceId } from "./interface-review-context.js";
 import {
   MUTATION_ID_PATTERN,
   PROTOCOL,
@@ -198,64 +199,206 @@ function reviewSourceKey(item: SourceBundle["items"][number]): string {
   });
 }
 
+type ReviewBundles = Map<Protocol.ChunkId | Protocol.SpecFile, SourceBundle>;
+
+function isScopedReview(snapshot: Pick<Specs.Snapshot, "graphSchema" | "migration">): boolean {
+  return snapshot.graphSchema === "ait-specgraph/2" && snapshot.migration === undefined;
+}
+
+function reviewBundle(bundles: Readonly<ReviewBundles>, target: Protocol.ChunkId, file: Protocol.SpecFile | undefined): SourceBundle | undefined {
+  return bundles.get(target) ?? (file === undefined ? undefined : bundles.get(file));
+}
+
+/** Compare the actual declaration owners and uses of the selected contract text. */
+function scopedReviewRelations(snapshot: Specs.Snapshot, target: Protocol.ChunkId, bundle: SourceBundle) {
+  const subjects = new Set<Protocol.ChunkId>([target]);
+  const contracts = new Map<Protocol.ChunkId, Set<string>>();
+  const normalized = (symbol: string): string => symbol.replace(/^ait(?:\.cmd|\.exe)?[ \t]+/iu, "").split("<", 1)[0]!;
+  for (const item of bundle.items) {
+    if (item.view !== "current") continue;
+    if (item.roles.includes("ancestor")) subjects.add(item.source.chunk);
+    if (item.projection !== "public-interface" && !item.roles.includes("ancestor")) continue;
+    const occurrences = readContractOccurrences(item.text);
+    const sections = readNamedContractSections(item.text);
+    const names = contracts.get(item.source.chunk) ?? new Set<string>();
+    if (occurrences.ok) for (const { symbol, aliases } of occurrences.data) {
+      names.add(normalized(symbol));
+      for (const alias of aliases) names.add(normalized(alias));
+    }
+    if (sections.ok) for (const { symbol } of sections.data) names.add(normalized(symbol));
+    contracts.set(item.source.chunk, names);
+  }
+  const includesSymbol = (owner: Protocol.ChunkId, symbol: string): boolean => {
+    const name = normalized(symbol);
+    const localName = name.split(".").at(-1)!;
+    const names = contracts.get(owner);
+    return names?.has(name) === true || names?.has(localName) === true;
+  };
+  const edges = new Map<Protocol.ChunkId, Set<Protocol.ChunkId>>();
+  for (const { view, edge } of bundle.edges) if (view === "current" && edge.rel === "depends_on") {
+    const providers = edges.get(edge.src) ?? new Set<Protocol.ChunkId>();
+    providers.add(edge.dst);
+    edges.set(edge.src, providers);
+  }
+  const whole = new Set<Protocol.ChunkId>([target]);
+  const named = new Map<Protocol.ChunkId, Set<string>>();
+  const uses: Specs.Snapshot["dependencyUses"] = [];
+  for (const use of snapshot.dependencyUses) {
+    if (!edges.get(use.boundaryConsumer)?.has(use.boundaryProvider)) continue;
+    const direct = subjects.has(use.consumer);
+    const boundaryUse = use.consumer === use.boundaryConsumer;
+    if (!direct && !boundaryUse && !contracts.has(use.consumer)) continue;
+    const symbols = use.symbols.filter((symbol) => direct || includesSymbol(use.provider, symbol) || includesSymbol(use.boundaryProvider, symbol));
+    if (symbols.length === 0 && (use.symbols.length !== 0 || (!direct && !boundaryUse))) continue;
+    const visible = named.get(use.boundaryProvider) ?? new Set<string>();
+    for (const symbol of symbols) visible.add(symbol);
+    named.set(use.boundaryProvider, visible);
+    uses.push({ ...use, symbols: symbols.sort(compareText) });
+  }
+  for (const [consumer, providers] of edges) for (const provider of providers) {
+    const forEdge = (use: Specs.Snapshot["dependencyUses"][number]): boolean =>
+      use.boundaryConsumer === consumer && use.boundaryProvider === provider;
+    if (!snapshot.dependencyUses.some(forEdge) || (uses.some((use) => forEdge(use) && use.symbols.length === 0)
+      && !uses.some((use) => forEdge(use) && use.symbols.length !== 0))) whole.add(provider);
+  }
+  const exports = snapshot.interfaceExports.filter((entry) => whole.has(entry.boundary)
+    || named.get(entry.boundary)?.has(entry.symbol)
+    || (contracts.has(entry.boundary) && (includesSymbol(entry.definition, entry.symbol) || includesSymbol(entry.boundary, entry.symbol)))
+    || (includesSymbol(entry.definition, entry.symbol) && uses.some((use) => use.provider === entry.definition
+      && use.symbols.includes(entry.symbol))))
+    // Registered aggregate hashes are validated by the resolver. Freshness here is bound to the delivered clause bytes.
+    .map(({ contractSha256: _contractSha256, ...entry }) => entry);
+  return { exports, uses };
+}
+
 /** Compare both complete selections, including newly added dependencies. */
 function semanticReviewBases(
   snapshot: Specs.Snapshot,
   context: InterfaceReviewContext,
-  bundles: ReadonlyMap<Protocol.SpecFile, SourceBundle>,
+  bundles: Readonly<ReviewBundles>,
 ): Map<Protocol.ChunkId, Protocol.Sha256> {
-  const byFile = new Map<Protocol.SpecFile, Protocol.Sha256>();
   const sorted = (values: unknown[]): string[] => values.map(canonical).sort(compareText);
-  for (const [file, bundle] of bundles) {
-    const ids = new Set<Protocol.ChunkId>();
-    for (const chunk of snapshot.chunks) if (chunk.file === file) ids.add(chunk.id);
-    for (const item of bundle.items) {
-      ids.add(item.source.chunk);
-      for (const source of item.coveredChunks) ids.add(source.chunk);
-    }
-    byFile.set(file, reviewFingerprint({
-      items: sorted(bundle.items.map((item) => ({
-        source: reviewSourceKey(item), origins: [...item.origins].sort(compareText),
-        roles: [...item.roles].sort(compareText),
-      }))),
-      edges: sorted(bundle.edges.filter(({ edge }) => edge.rel !== "details").map(({ view, edge }) => ({ view, edge }))),
-      nodes: sorted(snapshot.chunks.filter((chunk) => ids.has(chunk.id) && chunk.layer !== "tdd")
-        .map(({ id, file: chunkFile, layer, containingChunk, role }) =>
-          ({ id, file: chunkFile, layer, containingChunk, role }))),
-      exports: sorted(snapshot.interfaceExports.filter((entry) => ids.has(entry.boundary))),
-      uses: sorted(snapshot.dependencyUses.filter((entry) => ids.has(entry.consumer) || ids.has(entry.boundaryConsumer))
-        .map((entry) => ({ ...entry, symbols: [...entry.symbols].sort(compareText) }))),
-    }));
-  }
   const chunks = new Map(snapshot.chunks.map((chunk) => [chunk.id, chunk] as const));
+  const byFile = new Map<Protocol.SpecFile, Protocol.Sha256>();
   const bases = new Map<Protocol.ChunkId, Protocol.Sha256>();
   for (const target of context.targets) {
-    const chunk = chunks.get(target.target_chunk);
-    const basis = chunk === undefined ? undefined : byFile.get(chunk.file);
-    if (basis !== undefined) bases.set(target.target_chunk, reviewFingerprint({
-      target: target.target_chunk, rule: context.rule_version, criteria: target.criteria,
+    const id = target.target_chunk;
+    const file = chunks.get(id)?.file;
+    const bundle = reviewBundle(bundles, id, file);
+    if (bundle === undefined || file === undefined) continue;
+    const scoped = bundles.has(id);
+    let basis = scoped ? undefined : byFile.get(file);
+    if (basis === undefined) {
+      const ids = new Set<Protocol.ChunkId>();
+      if (scoped) ids.add(id);
+      else for (const chunk of snapshot.chunks) if (chunk.file === file) ids.add(chunk.id);
+      for (const item of bundle.items) {
+        ids.add(item.source.chunk);
+        for (const source of item.coveredChunks) ids.add(source.chunk);
+      }
+      const edges = bundle.edges.filter(({ edge }) => edge.rel !== "details");
+      if (scoped) for (const { edge } of edges) {
+        ids.add(edge.src);
+        ids.add(edge.dst);
+      }
+      const { exports, uses } = scoped ? scopedReviewRelations(snapshot, id, bundle) : {
+        exports: snapshot.interfaceExports.filter((entry) => ids.has(entry.boundary)),
+        uses: snapshot.dependencyUses.filter((entry) => ids.has(entry.consumer) || ids.has(entry.boundaryConsumer))
+          .map((entry) => ({ ...entry, symbols: [...entry.symbols].sort(compareText) })),
+      };
+      basis = reviewFingerprint({
+        items: sorted(bundle.items.map((item) => ({
+          source: reviewSourceKey(item), origins: [...item.origins].sort(compareText),
+          roles: [...item.roles].sort(compareText),
+        }))),
+        edges: sorted(edges.map(({ view, edge }) => ({ view, edge }))),
+        nodes: sorted([...ids].flatMap((nodeId) => {
+          const chunk = chunks.get(nodeId);
+          if (chunk === undefined || chunk.layer === "tdd") return [];
+          const { id, file, layer, containingChunk, role } = chunk;
+          return [{ id, file, layer, containingChunk, role }];
+        })),
+        exports: sorted(exports),
+        uses: sorted(uses),
+      });
+      if (!scoped) byFile.set(file, basis);
+    }
+    bases.set(id, reviewFingerprint({
+      target: id, rule: context.rule_version, criteria: target.criteria,
       scenarios: target.required_scenario_kinds, basis,
     }));
   }
   return bases;
 }
 
-function identicalReviewSources(
-  before: InterfaceReviewContext,
-  beforeBundles: ReadonlyMap<Protocol.SpecFile, SourceBundle>,
-  current: InterfaceReviewContext,
-  currentBundles: ReadonlyMap<Protocol.SpecFile, SourceBundle>,
-): Map<string, string> {
-  const currentSources = new Map(current.sources.map((source) => [source.source_id, source] as const));
+/** Compare a proved conversion's final graph and its successor under the same target selection rule. */
+function matchingConvertedReviewTargets(before: Specs.Snapshot, current: Specs.Snapshot,
+  targets: ReadonlySet<Protocol.ChunkId>, beforeBases: ReadonlyMap<Protocol.ChunkId, Protocol.Sha256>,
+  currentBases: ReadonlyMap<Protocol.ChunkId, Protocol.Sha256>, fact: StoredInterfaceReviewFact): ReviewResult<Set<Protocol.ChunkId>> {
+  const matches = new Set<Protocol.ChunkId>();
+  if (!isScopedReview(current) || before.migration?.sourceGraphSchema !== "ait-specgraph/1"
+    || before.migration.targetGraphSchema !== "ait-specgraph/2") return success(matches);
+  const candidates = fact.items.filter(({ targetChunk, basisFingerprint }) => targets.has(targetChunk)
+    && currentBases.has(targetChunk) && beforeBases.get(targetChunk) === basisFingerprint);
+  if (candidates.length === 0) return success(matches);
+  // The original file-scoped basis was checked above. Only the comparison uses the converted graph without migration state.
+  const { migration: _migration, revision: _revision, ...converted } = before;
+  const revision = hashSnapshot(converted);
+  if (!revision.ok) return revision;
+  const scopedParent = { ...converted, revision: revision.data };
+  const bundles: ReviewBundles = new Map();
+  const context = assembleInterfaceReviewContext({ snapshot: scopedParent, existing: [],
+    targetChunks: candidates.map(({ targetChunk }) => targetChunk) }, bundles);
+  if (!context.ok) return context;
+  const convertedBases = semanticReviewBases(scopedParent, context.data, bundles);
+  for (const { targetChunk } of candidates) {
+    if (convertedBases.get(targetChunk) === currentBases.get(targetChunk)) matches.add(targetChunk);
+  }
+  return success(matches);
+}
+
+interface ReviewSelection {
+  context: InterfaceReviewContext;
+  bundle: SourceBundle;
+  bundles: ReviewBundles;
+  scoped: boolean;
+}
+
+function reviewSelection(context: InterfaceReviewContext, bundles: ReviewBundles, target: Protocol.ChunkId,
+  file: Protocol.SpecFile | undefined): ReviewSelection | undefined {
+  const bundle = reviewBundle(bundles, target, file);
+  if (bundle === undefined) return undefined;
+  const scoped = bundles.has(target);
+  return { context, bundle, bundles, scoped };
+}
+
+function historicalReviewSelection(snapshot: Specs.Snapshot, targetChunks?: Protocol.ChunkId[], reader?: ChunkReader) {
+  const bundles = new Map<Protocol.SpecFile, SourceBundle>();
+  const context = assembleHistoricalInterfaceReviewContext({ snapshot, existing: [],
+    ...(targetChunks === undefined ? {} : { targetChunks }) }, bundles, reader);
+  return context.ok ? success({ context: context.data, bundles }) : context;
+}
+
+function sameReviewSelection(before: SourceBundle, current: SourceBundle): boolean {
+  const identity = (bundle: SourceBundle): string => canonical({
+    items: bundle.items.map((item) => canonical({ source: reviewSourceKey(item),
+      origins: [...item.origins].sort(compareText), roles: [...item.roles].sort(compareText) })).sort(compareText),
+    edges: bundle.edges.filter(({ edge }) => edge.rel !== "details").map(canonical).sort(compareText),
+  });
+  return identity(before) === identity(current);
+}
+
+function identicalReviewSources(before: ReviewSelection, current: ReviewSelection): Map<string, string> {
+  const currentSources = new Map(current.context.sources.map((source) => [source.source_id, source] as const));
   const candidates = new Map<string, InterfaceReviewSource>();
-  for (const bundle of currentBundles.values()) for (const item of bundle.items) {
-    const source = currentSources.get(item.key);
+  for (const bundle of current.scoped ? [current.bundle] : current.bundles.values()) for (const item of bundle.items) {
+    const source = currentSources.get(reviewItemSourceId(item, current.scoped));
     if (item.view === "current" && source !== undefined) candidates.set(reviewSourceKey(item), source);
   }
-  const beforeSources = new Map(before.sources.map((source) => [source.source_id, source] as const));
+  const beforeSources = new Map(before.context.sources.map((source) => [source.source_id, source] as const));
   const mapping = new Map<string, string>();
-  for (const bundle of beforeBundles.values()) for (const item of bundle.items) {
-    const source = beforeSources.get(item.key);
+  for (const bundle of before.scoped ? [before.bundle] : before.bundles.values()) for (const item of bundle.items) {
+    const source = beforeSources.get(reviewItemSourceId(item, before.scoped));
     const currentSource = candidates.get(reviewSourceKey(item));
     if (item.view === "current" && source !== undefined && currentSource !== undefined
       && source.chunk_id === currentSource.chunk_id && source.file === currentSource.file
@@ -266,21 +409,17 @@ function identicalReviewSources(
   return mapping;
 }
 
-function hasReviewSourceProof(
-  entry: DecodedReview,
-  record: InterfaceReviewRecord,
-  context: InterfaceReviewContext,
-  bundle: SourceBundle | undefined,
-): boolean {
-  if (bundle === undefined) return false;
+function hasReviewSourceProof(entry: DecodedReview, record: InterfaceReviewRecord,
+  selection: ReviewSelection | undefined): boolean {
+  if (selection === undefined || entry.origin.version !== selection.context.version) return false;
+  const { context, bundle, scoped } = selection;
   const belongsToVersion = (source: DecodedReview["manifest"]["sources"][number]): boolean =>
     source.version?.kind === "version" && source.version.id === context.version;
   if (!entry.manifest.sources.some((source) => source.kind === "graph" && source.view === "current"
     && source.projection === "record" && source.id === `interface-review:${context.version}`
     && belongsToVersion(source) && source.state === "loaded" && source.sha256 === entry.requestFingerprint)) return false;
-  const required = new Set(bundle.items.filter((item) => item.view === "current").map((item) => item.key));
-  for (const check of record.checks) for (const anchor of check.anchors) required.add(anchor.sourceId);
-  for (const scenario of record.scenarios) for (const anchor of scenario.basis) required.add(anchor.sourceId);
+  const required = new Set(bundle.items.filter((item) => item.view === "current").map((item) => reviewItemSourceId(item, scoped)));
+  for (const { sourceId } of recordAnchors(record)) required.add(sourceId);
   const sources = new Map(context.sources.map((source) => [source.source_id, source] as const));
   for (const id of required) {
     const original = sources.get(id);
@@ -409,7 +548,7 @@ async function readReviewProjection(
   // The caller already assembles its normal complete review context. Current
   // evidence is returned cheaply unless there is something real to qualify.
   if (!qualificationNeeded) return success(sortedReviewRecords(records));
-  const bundles = new Map<Protocol.SpecFile, SourceBundle>();
+  const bundles: ReviewBundles = new Map();
   const context = assembleInterfaceReviewContext({ snapshot, existing: records }, bundles, reader);
   if (!context.ok) return context;
   if (capture !== undefined) {
@@ -419,14 +558,28 @@ async function readReviewProjection(
   const files = new Map(snapshot.chunks.map((chunk) => [chunk.id, chunk.file] as const));
   if (requalifyReopened) {
     const unchanged = new Map(context.data.sources.map((source) => [source.source_id, source.source_id] as const));
+    let historical: ReturnType<typeof historicalReviewSelection> | undefined;
+    let historicalIdentity: Map<string, string> | undefined;
     for (const entry of decoded) {
       if (entry.active || !entry.reopenedOnly) continue;
       for (const record of entry.records) {
         if (activeTargets.has(record.target_chunk)) continue;
         const file = files.get(record.target_chunk);
-        if (!hasReviewSourceProof(entry, record, context.data, file === undefined ? undefined : bundles.get(file))) continue;
-        const projected = projectReviewRecord(record, context.data, context.data, unchanged);
-        if (projected !== undefined) records.push(projected);
+        const selected = reviewSelection(context.data, bundles, record.target_chunk, file);
+        const projected = hasReviewSourceProof(entry, record, selected)
+          ? projectReviewRecord(record, context.data, context.data, unchanged) : undefined;
+        if (projected !== undefined) {
+          records.push(projected);
+          continue;
+        }
+        if (capture !== undefined || !isScopedReview(snapshot)) continue;
+        historical ??= historicalReviewSelection(snapshot, undefined, reader);
+        if (!historical.ok) continue;
+        const original = reviewSelection(historical.data.context, historical.data.bundles, record.target_chunk, file);
+        if (!hasReviewSourceProof(entry, record, original)) continue;
+        const originalContext = historical.data.context;
+        historicalIdentity ??= new Map(originalContext.sources.map(({ source_id }) => [source_id, source_id] as const));
+        if (projectReviewRecord(record, originalContext, originalContext, historicalIdentity) !== undefined) records.push(record);
       }
     }
   }
@@ -463,15 +616,47 @@ async function readReviewProjection(
     // New-model ancestors still need comparison even with an empty ledger:
     // their valid review may itself come from an earlier merged version.
     if (oldSnapshot.data.profile === "legacy-v019") break;
-    const oldBundles = new Map<Protocol.SpecFile, SourceBundle>();
+    const oldBundles: ReviewBundles = new Map();
     const oldContext = assembleInterfaceReviewContext({ snapshot: oldSnapshot.data, existing: [] }, oldBundles);
     if (!oldContext.ok) return oldContext;
     const oldBases = semanticReviewBases(oldSnapshot.data, oldContext.data, oldBundles);
-    const mapping = identicalReviewSources(oldContext.data, oldBundles, context.data, bundles);
+    const prior = oldSnapshot.data.migration?.sourceGraphSchema === "ait-specgraph/1"
+      ? latestReviewFact(oldRecords.data.facts) : undefined;
+    const convertedRecords = new Map<Protocol.ChunkId, InterfaceReviewRecord>();
+    const originals: ReviewPreparationCapture["origins"] = new Map();
+    const inheritedAnchors = new Map(prior?.fact.anchors.map((anchor) => [anchorIdentity(anchor.version, anchor.sourceId), anchor] as const));
+    if (prior !== undefined && (prior.active || prior.reopenedOnly)
+      && reviewSourceRevision(oldSnapshot.data) === prior.fact.sourceRevision) {
+      const converted = matchingConvertedReviewTargets(oldSnapshot.data, snapshot, pending, oldBases, bases, prior.fact);
+      if (!converted.ok) return converted;
+      if (converted.data.size !== 0) {
+        const saved = await readSavedReviewFacts(oldSnapshot.data, history.data, oldRecords.data, false, originals);
+        if (!saved.ok) return saved;
+        if (saved.data.status.state === "valid") for (const record of saved.data.records) {
+          if (converted.data.has(record.target_chunk)) convertedRecords.set(record.target_chunk, record);
+        }
+      }
+    }
     const oldFiles = new Map(oldSnapshot.data.chunks.map((chunk) => [chunk.id, chunk.file] as const));
+    let historical: ReturnType<typeof historicalReviewSelection> | undefined;
     for (const target of pending) {
       if (oldBases.get(target) === undefined || oldBases.get(target) !== bases.get(target)) {
         pending.delete(target);
+        const record = convertedRecords.get(target);
+        if (record === undefined || fingerprints.has(record.record_fingerprint)) continue;
+        const before = reviewSelection(oldContext.data, oldBundles, target, oldFiles.get(target));
+        const current = reviewSelection(context.data, bundles, target, files.get(target));
+        if (before === undefined || current === undefined) continue;
+        const original = requiredOriginalReviewRecord(record, originals);
+        if (!original.ok) return original;
+        const projected = projectSavedReviewRecord(record, original.data, before, current, previous,
+          oldRecords.data.submissions, inheritedAnchors);
+        if (!projected.ok) return projected;
+        if (projected.data !== undefined) {
+          records.push(projected.data);
+          fingerprints.add(record.record_fingerprint);
+          capture?.origins.set(record.record_fingerprint, original.data);
+        }
         continue;
       }
       const relevant = oldRecords.data.submissions.filter((entry) => entry.records.some((record) => record.target_chunk === target));
@@ -479,11 +664,23 @@ async function readReviewProjection(
       const active = relevant.filter((entry) => entry.active);
       const candidates = active.length === 0 ? relevant.filter((entry) => entry.reopenedOnly) : active;
       pending.delete(target);
+      const before = reviewSelection(oldContext.data, oldBundles, target, oldFiles.get(target));
+      const current = reviewSelection(context.data, bundles, target, files.get(target));
+      if (before === undefined || current === undefined) continue;
+      const mapping = identicalReviewSources(before, current);
       for (const entry of candidates) for (const record of entry.records) {
         if (record.target_chunk !== target || fingerprints.has(record.record_fingerprint)) continue;
-        const file = oldFiles.get(target);
-        if (!hasReviewSourceProof(entry, record, oldContext.data, file === undefined ? undefined : oldBundles.get(file))) continue;
-        const projected = projectReviewRecord(record, oldContext.data, context.data, mapping);
+        let projected: InterfaceReviewRecord | undefined;
+        if (hasReviewSourceProof(entry, record, before)) {
+          projected = projectReviewRecord(record, before.context, current.context, mapping);
+        } else if (before.scoped) {
+          historical ??= historicalReviewSelection(oldSnapshot.data);
+          if (!historical.ok) continue;
+          const original = reviewSelection(historical.data.context, historical.data.bundles, target, oldFiles.get(target));
+          if (original === undefined || !sameReviewSelection(original.bundle, before.bundle)
+            || !hasReviewSourceProof(entry, record, original)) continue;
+          projected = projectReviewRecord(record, original.context, current.context, identicalReviewSources(original, current));
+        }
         if (projected !== undefined) {
           records.push(projected);
           fingerprints.add(record.record_fingerprint);
@@ -513,7 +710,7 @@ function recordedItemFingerprint(
 
 interface ReviewPreparationCapture {
   context?: InterfaceReviewContext;
-  bundles?: Map<Protocol.SpecFile, SourceBundle>;
+  bundles?: ReviewBundles;
   origins: Map<Protocol.Sha256, { origin: ReviewOrigin; record: InterfaceReviewRecord }>;
 }
 
@@ -725,24 +922,41 @@ export async function readInterfaceReviewRecords(input: {
   if (!ledger.ok) return ledger;
   const decoded = decodeReviewLedger(ledger.data);
   if (!decoded.ok) return decoded;
-  if (input.snapshot !== undefined && decoded.data.facts.some(({ active }) => active)) {
-    const snapshot = validateSnapshot(input.snapshot);
+  const latest = latestReviewFact(decoded.data.facts);
+  let source = input.snapshot;
+  let mergedReopen = false;
+  if (latest?.active === false && latest.reopenedOnly && latest.fact.items.length !== 0) {
+    const { project, version } = ledger.data;
+    const identity = await readVersionIdentity({ project, version });
+    if (!identity.ok && identity.code !== "VERSION_NOT_FOUND" && identity.code !== "PROJECT_NOT_READY") return identity;
+    mergedReopen = identity.ok && identity.data.version === version && identity.data.merged && identity.data.phase === "merged";
+    if (mergedReopen && source === undefined) {
+      const captured = await readSpecSnapshot({ project, version: { kind: "version", id: version } });
+      if (!captured.ok) return captured;
+      source = captured.data;
+    }
+  }
+  if (source !== undefined && (latest?.active === true || mergedReopen)) {
+    const snapshot = validateSnapshot(source);
     if (!snapshot.ok) return snapshot;
     if (snapshot.data.version.kind !== "version" || snapshot.data.version.id !== ledger.data.version
       || !sameReviewProject(snapshot.data.project, ledger.data.project)) {
       return failure("SOURCE_INVALID", "Review snapshot belongs to a different project or version.");
     }
-    const saved = await readSavedReviewFacts(snapshot.data, ledger.data, decoded.data);
-    if (!saved.ok) return saved;
-    if (saved.data.status.state === "valid") {
-      const records = new Map(saved.data.records.map((record) => [record.record_fingerprint, record] as const));
-      for (const entry of decoded.data.submissions) if (entry.active) for (const record of entry.records) {
-        records.set(record.record_fingerprint, record);
+    // A merged version already names the evidence it verified, including inherited records.
+    if (latest?.active === true || latest?.fact.sourceRevision === reviewSourceRevision(snapshot.data)) {
+      const saved = await readSavedReviewFacts(snapshot.data, ledger.data, decoded.data);
+      if (!saved.ok) return saved;
+      if (saved.data.status.state === "valid") {
+        const records = new Map(saved.data.records.map((record) => [record.record_fingerprint, record] as const));
+        for (const entry of decoded.data.submissions) if (entry.active) for (const record of entry.records) {
+          records.set(record.record_fingerprint, record);
+        }
+        return success(sortedReviewRecords([...records.values()]));
       }
-      return success(sortedReviewRecords([...records.values()]));
     }
   }
-  return readReviewProjection(input, ledger.data, decoded.data.submissions);
+  return readReviewProjection(source === undefined ? input : { snapshot: source }, ledger.data, decoded.data.submissions);
 }
 
 function buildReviewRecord(input: {
@@ -761,17 +975,46 @@ function buildReviewRecord(input: {
 
 /** Build a review-only snapshot from complete documents chosen for the review. */
 function reviewSnapshotFromDocuments(snapshot: Pick<Specs.Snapshot,
-  "project" | "version" | "profile" | "graphSchema" | "edges" | "interfaceExports" | "dependencyUses">,
+  "project" | "version" | "profile" | "graphSchema" | "edges" | "interfaceExports" | "dependencyUses" | "migration" | "artifacts">,
   chunks: Specs.Chunk[], documents: Specs.DocumentSnapshot[]): ReviewResult<Specs.Snapshot> {
   const ids = new Set(chunks.map(({ id }) => id));
   const body = { project: snapshot.project, version: snapshot.version, profile: snapshot.profile, chunks, documents,
     ...(snapshot.graphSchema === undefined ? {} : { graphSchema: snapshot.graphSchema }),
+    ...(snapshot.migration === undefined ? {} : { migration: snapshot.migration }),
     edges: snapshot.edges.filter(({ src, dst }) => ids.has(src) && ids.has(dst)),
     interfaceExports: snapshot.interfaceExports.filter(({ boundary }) => ids.has(boundary)),
     dependencyUses: snapshot.dependencyUses.filter(({ consumer, boundaryConsumer }) => ids.has(consumer) || ids.has(boundaryConsumer)),
-    artifacts: [], testCoverage: [], retiring: [] };
+    artifacts: snapshot.artifacts.filter(({ owner }) => ids.has(owner) && chunks.some(({ id, layer, role }) =>
+      id === owner && layer === "tdd" && role === "root")), testCoverage: [], retiring: [] };
   const revision = hashSnapshot(body);
   return revision.ok ? success({ ...body, revision: revision.data }) : revision;
+}
+
+function requiredOriginalReviewRecord(record: InterfaceReviewRecord, originals: ReviewPreparationCapture["origins"]):
+  ReviewResult<{ origin: ReviewOrigin; record: InterfaceReviewRecord }> {
+  const original = originals.get(record.record_fingerprint);
+  return original === undefined ? failure("SOURCE_INVALID", "Inherited review is missing its original record.") : success(original);
+}
+
+function projectSavedReviewRecord(record: InterfaceReviewRecord, original: { origin: ReviewOrigin; record: InterfaceReviewRecord },
+  before: ReviewSelection, current: ReviewSelection, parentVersion: Protocol.VersionId,
+  submissions: DecodedReview[], inheritedAnchors: ReadonlyMap<string, ReviewFactAnchor>,
+): ReviewResult<InterfaceReviewRecord | undefined> {
+  if (original.origin.version === parentVersion) {
+    const entry = submissions.find(({ origin }) => origin.recordId === original.origin.recordId);
+    if (entry === undefined || !hasReviewSourceProof(entry, record, before)) {
+      return failure("SOURCE_INVALID", "Inherited review does not bind its original source manifest.");
+    }
+  } else {
+    const sourceHashes = new Map(before.context.sources.map(({ source_id, hash }) => [source_id, hash] as const));
+    for (const { sourceId } of recordAnchors(original.record)) {
+      const anchor = inheritedAnchors.get(anchorIdentity(original.origin.version, sourceId));
+      if (anchor === undefined || sourceHashes.get(anchor.currentId) !== anchor.hash) {
+        return failure("SOURCE_INVALID", "Inherited review anchor does not match the parent's actual source.");
+      }
+    }
+  }
+  return success(projectReviewRecord(record, before.context, current.context, identicalReviewSources(before, current)));
 }
 
 /** Qualify against the direct merged parent's verified conclusion, following only its named original records. */
@@ -795,19 +1038,15 @@ async function projectInheritedReviewForConfirmation(snapshot: Specs.Snapshot, l
   const prior = latestReviewFact(parentDecoded.data.facts);
   if (prior === undefined || prior.fact.items.length === 0 || (!prior.active && !prior.reopenedOnly)) return success({ records: [] });
 
-  const definitions = new Set(snapshot.interfaceExports.map(({ definition }) => definition));
-  const currentFiles = new Set(snapshot.chunks.filter(({ id, layer }) => layer !== "tdd" || definitions.has(id)).map(({ file }) => file));
-  const current = reviewSnapshotFromDocuments(snapshot, snapshot.chunks.filter(({ file }) => currentFiles.has(file)),
-    snapshot.documents.filter(({ file }) => currentFiles.has(file)));
-  if (!current.ok) return current;
-  const bundles = new Map<Protocol.SpecFile, SourceBundle>();
-  const context = assembleInterfaceReviewContext({ snapshot: current.data, existing: [] }, bundles);
+  const bundles: ReviewBundles = new Map();
+  const context = assembleInterfaceReviewContext({ snapshot, existing: [] }, bundles);
   if (!context.ok) return context;
   capture.context = context.data;
   capture.bundles = bundles;
-  const bases = semanticReviewBases(current.data, context.data, bundles);
-  const targets = new Set(prior.fact.items.filter(({ targetChunk, basisFingerprint }) =>
-    bases.get(targetChunk) === basisFingerprint).map(({ targetChunk }) => targetChunk));
+  const bases = semanticReviewBases(snapshot, context.data, bundles);
+  const issuedBases = new Map(prior.fact.items.map(({ targetChunk, basisFingerprint }) => [targetChunk, basisFingerprint] as const));
+  const targets = new Set([...issuedBases].filter(([target, basis]) => bases.has(target)
+    && (bases.get(target) === basis || isScopedReview(snapshot))).map(([target]) => target));
   if (targets.size === 0) return success({ records: [] });
 
   const parentRef = { kind: "version" as const, id: parentVersion };
@@ -825,13 +1064,38 @@ async function projectInheritedReviewForConfirmation(snapshot: Specs.Snapshot, l
   }
   if (saved.data.status.state !== "valid") return success({ records: [] });
 
-  const files = new Set<Protocol.SpecFile>();
-  for (const chunk of current.data.chunks) if (targets.has(chunk.id)) {
-    files.add(chunk.file);
-    for (const item of bundles.get(chunk.file)?.items ?? []) files.add(item.source.file);
-  }
+  const currentFilesByTarget = new Map(snapshot.chunks.map(({ id, file }) => [id, file] as const));
   const parentFiles = new Set(head.data.index.documents.map(({ file }) => file));
-  if ([...files].some((file) => !parentFiles.has(file))) return success({ records: [] });
+  const files = new Set<Protocol.SpecFile>();
+  const selectedNodes = new Set<Protocol.ChunkId>();
+  for (const target of targets) {
+    const file = currentFilesByTarget.get(target);
+    const bundle = reviewBundle(bundles, target, file);
+    if (file === undefined || bundle === undefined || !parentFiles.has(file)
+      || bundle.items.some((item) => !parentFiles.has(item.source.file))) {
+      targets.delete(target);
+      continue;
+    }
+    files.add(file);
+    selectedNodes.add(target);
+    for (const item of bundle.items) {
+      selectedNodes.add(item.source.chunk);
+      files.add(item.source.file);
+    }
+    for (const { edge } of bundle.edges) {
+      selectedNodes.add(edge.src);
+      selectedNodes.add(edge.dst);
+    }
+  }
+  if (targets.size === 0) return success({ records: [] });
+  // Public type aliases may resolve through an ordinary implementation owner.
+  for (const { boundary, definition, implementation } of head.data.graph.interfaceExports) {
+    if (selectedNodes.has(boundary) && selectedNodes.has(definition)) selectedNodes.add(implementation);
+  }
+  for (const { rel, src, dst } of head.data.graph.edges) {
+    if (rel === "details" && selectedNodes.has(src)) selectedNodes.add(dst);
+  }
+  for (const { id, file } of head.data.graph.nodes) if (selectedNodes.has(id)) files.add(file);
   const captured = await readMutationSnapshot({ project, version: parentRef, scope: { ids: [], files: [...files].sort(compareText) },
     expectedMutationRevision: head.data.mutationRevision });
   if (!captured.ok) return captured;
@@ -847,39 +1111,52 @@ async function projectInheritedReviewForConfirmation(snapshot: Specs.Snapshot, l
     chunks.push({ ...node, ...row, source: { version: parent.version, chunk: row.id, file: row.file, sha256: range.sha256 },
       content: bytes.subarray(range.startByte, range.endByte).toString("utf8") });
   }
-  const old = reviewSnapshotFromDocuments({ ...parent.graph, project, version: parent.version, profile: parent.profileState.view }, chunks, parent.documents);
+  const old = reviewSnapshotFromDocuments({ ...parent.graph, project, version: parent.version, profile: parent.profileState.view,
+    ...parent.business }, chunks, parent.documents);
   if (!old.ok) return old;
-  const oldBundles = new Map<Protocol.SpecFile, SourceBundle>();
+  const oldBundles: ReviewBundles = new Map();
   const oldContext = assembleInterfaceReviewContext({ snapshot: old.data, existing: [], targetChunks: [...targets] }, oldBundles);
   if (!oldContext.ok) return oldContext;
   const oldBases = semanticReviewBases(old.data, oldContext.data, oldBundles);
-  const oldSourceHashes = new Map(oldContext.data.sources.map(({ source_id, hash }) => [source_id, hash] as const));
+  const converted = matchingConvertedReviewTargets(old.data, snapshot, targets, oldBases, bases, prior.fact);
+  if (!converted.ok) return converted;
   const inheritedAnchors = new Map(prior.fact.anchors.map((anchor) => [anchorIdentity(anchor.version, anchor.sourceId), anchor] as const));
-  const mapping = identicalReviewSources(oldContext.data, oldBundles, context.data, bundles);
   const oldFiles = new Map(chunks.map(({ id, file }) => [id, file] as const));
+  const historicalByFile = new Map<Protocol.SpecFile, { context: InterfaceReviewContext; bundles: ReviewBundles;
+    bases: ReturnType<typeof semanticReviewBases> } | null>();
   const records: InterfaceReviewRecord[] = [];
   for (const record of saved.data.records) {
-    if (!targets.has(record.target_chunk) || oldBases.get(record.target_chunk) !== bases.get(record.target_chunk)) continue;
-    const original = originals.get(record.record_fingerprint);
-    if (original === undefined) return failure("SOURCE_INVALID", "Inherited review is missing its original record.");
-    if (original.origin.version === parentVersion) {
-      const entry = parentDecoded.data.submissions.find(({ origin }) => origin.recordId === original.origin.recordId);
-      const file = oldFiles.get(record.target_chunk);
-      if (entry === undefined || file === undefined || !hasReviewSourceProof(entry, record, oldContext.data, oldBundles.get(file))) {
-        return failure("SOURCE_INVALID", "Inherited review does not bind its original source manifest.");
+    const target = record.target_chunk;
+    const currentBasis = bases.get(target);
+    if (!targets.has(target) || currentBasis === undefined) continue;
+    const issuedDuringConversion = converted.data.has(target);
+    if (!issuedDuringConversion && oldBases.get(target) !== currentBasis) continue;
+    const file = oldFiles.get(target);
+    let before = reviewSelection(oldContext.data, oldBundles, target, file);
+    const current = reviewSelection(context.data, bundles, target, currentFilesByTarget.get(target));
+    if (before === undefined || current === undefined) continue;
+    if (!issuedDuringConversion && issuedBases.get(target) !== currentBasis) {
+      if (!before.scoped || file === undefined) continue;
+      let historical = historicalByFile.get(file);
+      if (historical === undefined) {
+        const restored = historicalReviewSelection(old.data, [...targets].filter((id) => oldFiles.get(id) === file));
+        historical = restored.ok ? { ...restored.data,
+          bases: semanticReviewBases(old.data, restored.data.context, restored.data.bundles) } : null;
+        historicalByFile.set(file, historical);
       }
-    } else {
-      for (const { sourceId } of recordAnchors(original.record)) {
-        const anchor = inheritedAnchors.get(anchorIdentity(original.origin.version, sourceId));
-        if (anchor === undefined || oldSourceHashes.get(anchor.currentId) !== anchor.hash) {
-          return failure("SOURCE_INVALID", "Inherited review anchor does not match the parent's actual source.");
-        }
-      }
+      if (historical === null || historical.bases.get(target) !== issuedBases.get(target)) continue;
+      const issued = reviewSelection(historical.context, historical.bundles, target, file);
+      if (issued === undefined || !sameReviewSelection(issued.bundle, before.bundle)) continue;
+      before = issued;
     }
-    const projected = projectReviewRecord(record, oldContext.data, context.data, mapping);
-    if (projected !== undefined) {
-      records.push(projected);
-      capture.origins.set(record.record_fingerprint, original);
+    const original = requiredOriginalReviewRecord(record, originals);
+    if (!original.ok) return original;
+    const projected = projectSavedReviewRecord(record, original.data, before, current, parentVersion,
+      parentDecoded.data.submissions, inheritedAnchors);
+    if (!projected.ok) return projected;
+    if (projected.data !== undefined) {
+      records.push(projected.data);
+      capture.origins.set(record.record_fingerprint, original.data);
     }
   }
   return success(sortedReviewRecords(records));
@@ -903,21 +1180,27 @@ export async function prepareInterfaceReviewFacts(input: {
       !sameReviewProject(input.snapshot.project, ledger.data.project))) {
     return failure("SOURCE_INVALID", "Review snapshot belongs to a different project or version.");
   }
+  let reconsiderReopened = false;
   if (indexedConfirmation && (decoded.data.submissions.length !== 0 || decoded.data.facts.some(({ fact }) => fact.items.length !== 0))) {
     const saved = await readSavedReviewFacts(input.snapshot, ledger.data, decoded.data, true);
     if (!saved.ok) return saved;
     const { status } = saved.data;
-    if (status.state !== "valid") return reviewStatusFailure(status);
-    if (status.required_targets.length !== 0) {
+    if (status.state === "valid" && status.required_targets.length !== 0) {
       return success({ status, writes: { scope: { root: input.project.cwd }, changes: [] } });
     }
+    if (status.state !== "valid") {
+      const previous = latestReviewFact(decoded.data.facts);
+      reconsiderReopened = status.state !== "blocked" && previous?.reopenedOnly === true
+        && isScopedReview(input.snapshot);
+      if (!reconsiderReopened) return reviewStatusFailure(status);
+    }
   }
-  const projected = indexedConfirmation
+  const projected = indexedConfirmation && !reconsiderReopened
     ? await projectInheritedReviewForConfirmation(input.snapshot, ledger.data, capture)
     : await readReviewProjection(input, ledger.data, decoded.data.submissions, capture);
   if (!projected.ok) return projected;
   const records = projected.data.records;
-  const bundles = capture.bundles ?? new Map<Protocol.SpecFile, SourceBundle>();
+  const bundles: ReviewBundles = capture.bundles ?? new Map();
   const context = capture.context === undefined
     ? assembleInterfaceReviewContext({ snapshot: input.snapshot, existing: records }, bundles)
     : success(capture.context);
@@ -987,7 +1270,7 @@ export async function prepareInterfaceReviewFacts(input: {
     if (origin.version === input.version) {
       const entry = submissionsById.get(origin.recordId);
       const file = files.get(target.target_chunk);
-      if (entry === undefined || file === undefined || !hasReviewSourceProof(entry, record, context.data, bundles.get(file))) {
+      if (entry === undefined || !hasReviewSourceProof(entry, record, reviewSelection(context.data, bundles, target.target_chunk, file))) {
         return failure("SOURCE_INVALID", `Original review for ${target.target_chunk} has no matching source manifest.`);
       }
     } else {

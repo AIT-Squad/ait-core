@@ -7,7 +7,10 @@ import { buildDiscussionInput, buildGenerationContext, buildGenerationContentRef
 import type * as Protocol from "../src/protocol/types.js";
 import { projectHistoricalSpecChange, proposeSpecChange, readTestScope } from "../src/specgraph/model.js";
 import { validateSpec } from "../src/new-model/validator.js";
-import { analyzeImpact, queryConfirmedImpact, queryImpact, traceImpact } from "../src/specgraph/queries.js";
+import {
+  analyzeImpact, contractImpactTargets, queryConfirmedImpact, queryImpact, sameConsumedContracts, traceImpact,
+  type ConfirmedImpactGraph,
+} from "../src/specgraph/queries.js";
 
 const VERSION: Protocol.VersionRef = { kind: "version", id: "v0.21" };
 
@@ -2247,6 +2250,7 @@ describe("unit_graph_queries | direct TEST graph edges", () => {
     graph.interfaceExports.set = [exported];
     const impact = expectOk(queryImpact({ before, after, changes: { decisions: [], graph } }),
       "query project visibility delta");
+    expect(contractImpactTargets(before, after)).toEqual([{ source: DIRECT_TOP_PARENT, target: ROOT_TEST }]);
     expect(impact.beforeEdges).toEqual(impact.afterEdges);
     expect(impact.affected).toHaveLength(1);
     const [root] = impact.affected;
@@ -2334,6 +2338,81 @@ describe("unit_graph_queries | direct TEST graph edges", () => {
         from: PRIVATE_TEST, to: ROOT_TEST, view, relation: "details",
       }));
     }
+  });
+});
+
+describe("unit_graph_queries | historical PRD confirmation projections", () => {
+  function confirmationFixture() {
+    const root: FixtureChunkDefinition = {
+      id: PRD_ROOT, layer: "prd", role: "root", containingChunk: null,
+      raw: chunkRaw(PRD_ROOT, "Product", "Coordinate the product requirements."),
+    };
+    const requirement = (id: string, title: string, body: string): FixtureChunkDefinition => ({
+      id, layer: "prd", role: "responsibility", containingChunk: PRD_ROOT,
+      raw: chunkRaw(id, title, body),
+    });
+    const firstRequirement = requirement(ISOLATION_A, "First requirement", "Confirm the first product capability.");
+    const laterRequirement = requirement(ISOLATION_B, "Later requirement", "Confirm the second product capability.");
+    const initialPrd = fixtureDocument(PRD_FILE, VERSION, "# Requirements\n", [root, firstRequirement]);
+    const latestPrd = fixtureDocument(PRD_FILE, VERSION, "# Requirements\n", [root, firstRequirement, laterRequirement]);
+    const appended = latestPrd.chunks.find(({ id }) => id === ISOLATION_B);
+    if (appended === undefined) throw new Error("Missing the later confirmed requirement");
+    const fsd = fixtureDocument(ROOT_FSD_FILE, VERSION, "# Design\n", [{
+      id: FSD_ROOT, layer: "fsd", role: "root", containingChunk: null,
+      raw: chunkRaw(FSD_ROOT, "Product design", "Design the confirmed product capabilities."),
+    }]);
+    const empty: ConfirmedImpactGraph = {
+      graphSchema: "ait-specgraph/2", chunks: [], edges: [], testCoverage: [], interfaceExports: [], dependencyUses: [],
+    };
+    const derives: Specs.Edge = { src: PRD_ROOT, dst: FSD_ROOT, rel: "derives" };
+    const current: ConfirmedImpactGraph = { ...empty, chunks: [...latestPrd.chunks, ...fsd.chunks], edges: [derives] };
+    const first = {
+      before: empty,
+      after: { ...empty, chunks: initialPrd.chunks },
+      capturedIds: [PRD_ROOT, ISOLATION_A],
+      sources: [PRD_ROOT, ISOLATION_A].map((source_id) => ({ source_id, confirmation_id: "prd-first", batch_id: "initial-prd" })),
+    };
+    const laterSource = { source_id: ISOLATION_B, confirmation_id: "prd-second", batch_id: "append-requirement" };
+    const second = {
+      before: empty,
+      after: { ...empty, chunks: [appended] },
+      capturedIds: [ISOLATION_B],
+      sources: [laterSource],
+    };
+    return { current, first, second, derives, laterSource };
+  }
+
+  it("keeps the later requirement out of the preceding empty historical view", () => {
+    const { current, first, second, derives, laterSource } = confirmationFixture();
+    const impact = expectOk(queryConfirmedImpact({ current, layer: "fsd", batches: [first, second] }),
+      "query two consecutive PRD confirmations");
+    const reason = { origin: ISOLATION_B, from: PRD_ROOT, to: FSD_ROOT, view: "current", relation: "derives" };
+    expect(impact.targets).toEqual([{
+      id: FSD_ROOT, file: ROOT_FSD_FILE, state: "ready", blocked_by: [],
+      sources: [{ ...laterSource, reasons: [reason] }],
+    }]);
+    expect(impact.batches).toEqual([
+      { sources: first.sources, beforeEdges: [], afterEdges: [], reasons: [] },
+      { sources: second.sources, beforeEdges: [], afterEdges: [derives], reasons: [reason] },
+    ]);
+  });
+
+  it.each([
+    { side: "before", file: PRD_FILE, field: "before.chunks.containingChunk" },
+    { side: "after", file: "prd/[PRD]-other.md", field: "current.chunks.containingChunk" },
+  ] as const)("rejects malformed captured ownership in the $side view", ({ side, file, field }) => {
+    const { current, first, second } = confirmationFixture();
+    const captured = first.after.chunks.find(({ id }) => id === ISOLATION_A);
+    if (captured === undefined) throw new Error("Missing the first confirmed requirement");
+    const view = first[side];
+    const broken = { ...first, [side]: {
+      ...view, chunks: [...view.chunks.filter(({ id }) => id !== captured.id), { ...captured, file }],
+    } };
+    const failure = expectFailure(queryConfirmedImpact({ current, layer: "fsd", batches: [broken, second] }),
+      "query a confirmation containing a malformed captured requirement");
+    expect(failure).toMatchObject({ code: "SPEC_INVALID", details: { issues: [{
+      chunk: ISOLATION_A, field, severity: "block",
+    }] } });
   });
 });
 
@@ -2520,5 +2599,231 @@ describe("unit_graph_queries | confirmed contract sources", () => {
     expect(currentScope.targets).toMatchObject([{ id: transportTest, targetFile: "tests/impact-transport.test.ts",
       requiredRuns: [{ id: "impact_transport_unit", scenario: null }] }]);
     expect(currentScope.pending).toEqual([]);
+  });
+
+  describe("fine-grained FSD contract impact", () => {
+    const queryBoundary = CONSUMER;
+    const queryModule = queryTypes;
+    const queryModuleTest = queryModule + ":TEST";
+    const signatures = queryModule + ":signatures";
+    const filterTypes = queryModule + ":types";
+    const transportModule = FSD_ROOT + "-transport";
+    const transportModuleTest = transportModule + ":TEST";
+    const readAdapter = transportModule + ":read";
+    const listAdapter = transportModule + ":list";
+    const fallback = `${FSD_ROOT}:fallback`;
+    const useFallback: Specs.Edge = { src: monitor, dst: fallback, rel: "depends_on" };
+
+    type Edit = "read" | "list" | "health" | "nested type" | "unused type" | "common clause" |
+      "private text" | "declaration order" | "child TEST" | "provider switch";
+
+    function snapshot(edit?: Edit): Specs.Snapshot {
+      const declaration = {
+        readQuery: "export function readQuery(filter: QueryFilter): " + (edit === "read" ? "number;" : "string;"),
+        listQueries: "export function listQueries(filter: QueryFilter): " + (edit === "list" ? "number[];" : "string[];"),
+        getQueryHealth: "export function getQueryHealth(): " + (edit === "health" ? "string;" : "boolean;"),
+        QueryFilter: "export interface QueryFilter { readonly window: QueryWindow }",
+      };
+      const queryInterface = [
+        edit === "common clause" ? "Every call uses the last confirmed snapshot." : "Every call uses the active snapshot.",
+        "Published contracts are readQuery, listQueries, getQueryHealth and QueryFilter.",
+        "",
+      ].join("\n");
+      const fallbackInterface = "export function getQueryHealth(): boolean;\n";
+      const methods = [declaration.readQuery, declaration.listQueries, declaration.getQueryHealth];
+      const typeInterface = [
+        declaration.QueryFilter,
+        "export interface QueryWindow { readonly limit: " + (edit === "nested type" ? "string" : "number") + " }",
+        "export interface QueryDebug { readonly trace: " + (edit === "unused type" ? "boolean" : "string") + " }",
+        "",
+      ].join("\n");
+      const fsdChunk = (id: string, owner: string | null, text: string, contract = ""): FixtureChunkDefinition => ({
+        id, layer: "fsd", containingChunk: owner, role: owner === null ? "root" : "responsibility",
+        raw: chunkRaw(id, id, text + "\n### 对外接口\n" + contract),
+      });
+      const moduleTest = (owner: string, text: string): FixtureChunkDefinition => ({
+        id: owner + ":TEST", layer: "fsd", containingChunk: owner, role: "test",
+        raw: chunkRaw(owner + ":TEST", "TEST", text),
+      });
+      const moduleCoverage = (test: string, subjects: string[], childTests: string[] = []): Specs.TestCoverage => ({
+        test, kind: "module", subjects, childTests, unitTargets: [], testTdds: [],
+        requiredRuns: [{ id: test + "_run", scenario: test }],
+      });
+      const monitorProvider = edit === "provider switch" ? fallback : queryBoundary;
+      return snapshotFromParts({
+        graphSchema: "ait-specgraph/2", project: defaultProject(), version: VERSION,
+        documents: [
+          fixtureDocument(PRD_FILE, VERSION, "# Product requirements\n", [{
+            id: PRD_ROOT, layer: "prd", containingChunk: null, role: "root",
+            raw: chunkRaw(PRD_ROOT, "Product", "Provide query and monitoring capabilities."),
+          }]),
+          fixtureDocument(ROOT_FSD_FILE, VERSION, "# Product module\n", [
+            fsdChunk(FSD_ROOT, null, "Coordinate query services."),
+            fsdChunk(queryBoundary, FSD_ROOT, "Provide the query API.", queryInterface),
+            fsdChunk(transport, FSD_ROOT, "Adapt public query operations for callers."),
+            fsdChunk(monitor, FSD_ROOT, "Monitor availability."),
+            fsdChunk(fallback, FSD_ROOT, "Report availability from cached observations.", fallbackInterface),
+            moduleTest(FSD_ROOT, "Exercise the public read operation."),
+          ]),
+          fixtureDocument("fsd/" + queryModule + ".md", VERSION, "# Query module\n", [
+            fsdChunk(queryModule, null, "Own the query interface's definitions."),
+            fsdChunk(signatures, queryModule, edit === "private text" ? "Memoize internal keys within each call." :
+              "Read internal keys in insertion order.",
+              [...(edit === "declaration order" ? [declaration.getQueryHealth, declaration.readQuery, declaration.listQueries] : methods), ""].join("\n")),
+            fsdChunk(filterTypes, queryModule, "Define query filters and their nested fields.", typeInterface),
+            moduleTest(queryModule, edit === "child TEST" ? "Exercise one additional internal assertion." : "Exercise the published queries."),
+          ]),
+          fixtureDocument("fsd/" + transportModule + ".md", VERSION, "# Transport module\n", [
+            fsdChunk(transportModule, null, "Own transport adapters."),
+            fsdChunk(readAdapter, transportModule, "Call readQuery for one result."),
+            fsdChunk(listAdapter, transportModule, "Call listQueries for a collection."),
+            moduleTest(transportModule, "Exercise both transport adapters."),
+          ]),
+        ],
+        edges: [
+          { src: PRD_ROOT, dst: FSD_ROOT, rel: "derives" }, { src: queryBoundary, dst: queryModule, rel: "decomposes" },
+          { src: transport, dst: transportModule, rel: "decomposes" }, useQueries,
+          edit === "provider switch" ? useFallback : useHealth,
+        ],
+        artifacts: [
+          { owner: ROOT_TEST, target: "tests/impact-product-module.test.ts" },
+          { owner: queryModuleTest, target: "tests/impact-query-module.test.ts" },
+          { owner: transportModuleTest, target: "tests/impact-transport-module.test.ts" },
+        ],
+        testCoverage: [
+          moduleCoverage(ROOT_TEST, [queryBoundary, transport, monitor, fallback], [queryModuleTest, transportModuleTest]),
+          moduleCoverage(queryModuleTest, [signatures, filterTypes]),
+          moduleCoverage(transportModuleTest, [readAdapter, listAdapter]),
+        ],
+        interfaceExports: [
+          ...Object.keys(declaration).map((symbol): Specs.Snapshot["interfaceExports"][number] => {
+            const definition = symbol === "QueryFilter" ? filterTypes : signatures;
+            return { boundary: queryBoundary, symbol, definition, implementation: definition,
+              contractSha256: sha256(queryInterface), ...(symbol === "readQuery" ? { projectPublic: true as const } : {}) };
+          }),
+          { boundary: fallback, symbol: "getQueryHealth", definition: fallback, implementation: fallback,
+            contractSha256: sha256(fallbackInterface) },
+        ],
+        dependencyUses: [
+          { consumer: readAdapter, provider: signatures, boundaryConsumer: transport, boundaryProvider: queryBoundary, symbols: ["readQuery"] },
+          { consumer: listAdapter, provider: signatures, boundaryConsumer: transport, boundaryProvider: queryBoundary, symbols: ["listQueries"] },
+          { consumer: monitor, provider: edit === "provider switch" ? fallback : signatures, boundaryConsumer: monitor,
+            boundaryProvider: monitorProvider, symbols: ["getQueryHealth"] },
+        ],
+      });
+    }
+
+    const cases: { edit: Edit; source: string; targets: string[]; changedConsumers: string[] }[] = [
+      { edit: "read", source: signatures, targets: [readAdapter, queryModuleTest, ROOT_TEST], changedConsumers: [readAdapter] },
+      { edit: "list", source: signatures, targets: [listAdapter, queryModuleTest], changedConsumers: [listAdapter] },
+      { edit: "health", source: signatures, targets: [monitor, queryModuleTest], changedConsumers: [monitor] },
+      { edit: "nested type", source: filterTypes, targets: [readAdapter, listAdapter, queryModuleTest, ROOT_TEST], changedConsumers: [readAdapter, listAdapter] },
+      { edit: "unused type", source: filterTypes, targets: [], changedConsumers: [] },
+      { edit: "common clause", source: queryBoundary, targets: [readAdapter, listAdapter, monitor, queryModuleTest, ROOT_TEST],
+        changedConsumers: [readAdapter, listAdapter, monitor] },
+      { edit: "private text", source: signatures, targets: [], changedConsumers: [] },
+      { edit: "declaration order", source: signatures, targets: [], changedConsumers: [] },
+      { edit: "child TEST", source: queryModuleTest, targets: [], changedConsumers: [] },
+    ];
+
+    function graphProjection(full: Specs.Snapshot, bodyIds: ReadonlySet<string>): ConfirmedImpactGraph {
+      const { graphSchema, edges, dependencyUses, interfaceExports, testCoverage } = full;
+      return { graphSchema, edges, dependencyUses, interfaceExports, testCoverage,
+        chunks: full.chunks.map(({ id, file, layer, role, containingChunk, source, content }) => ({
+          id, file, layer, role, containingChunk, source, ...(bodyIds.has(id) ? { content } : {}),
+        })),
+      };
+    }
+
+    it.each(cases)("selects exact FSD responsibilities and module TESTs for $edit", ({ edit, source, targets, changedConsumers }) => {
+      const before = snapshot();
+      const after = snapshot(edit);
+      expect(chunkSourceRef(before, source).range.sha256).not.toBe(chunkSourceRef(after, source).range.sha256);
+      const bodyIds = new Set([queryBoundary, signatures, filterTypes]);
+      const projectedBefore = graphProjection(before, bodyIds);
+      const projectedAfter = graphProjection(after, bodyIds);
+      const expected = [...targets].sort().map((target) => ({ source, target }));
+      expect(contractImpactTargets(before, after)).toEqual(expected);
+      expect(contractImpactTargets(projectedBefore, projectedAfter)).toEqual(expected);
+      for (const consumer of [readAdapter, listAdapter, monitor]) {
+        const same = !changedConsumers.includes(consumer);
+        expect(sameConsumedContracts(before, after, new Set([consumer])), consumer).toBe(same);
+        expect(sameConsumedContracts(projectedBefore, projectedAfter, new Set([consumer])), consumer).toBe(same);
+      }
+    });
+
+    it("falls back to the boundary's actual users when the graph contains only shared contract summaries", () => {
+      const before = snapshot();
+      const after = snapshot("common clause");
+      const bodies = new Set<string>();
+      const targets = [readAdapter, listAdapter, monitor, queryModuleTest, ROOT_TEST].sort();
+      expect(contractImpactTargets(graphProjection(before, bodies), graphProjection(after, bodies)))
+        .toEqual(targets.map((target) => ({ source: queryBoundary, target })));
+    });
+
+    it("requires the changed definition when consumed contract evidence is incomplete", () => {
+      const before = snapshot();
+      const after = snapshot("private text");
+      const owners = new Set([readAdapter]);
+      expect(sameConsumedContracts(before, after, owners)).toBe(true);
+      const bodyIds = new Set([queryBoundary, filterTypes]);
+      expect(sameConsumedContracts(graphProjection(before, bodyIds), graphProjection(after, bodyIds), owners)).toBe(false);
+    });
+
+    it("keeps a nested type's actual source and both consumers in confirmed and ordinary impact", () => {
+      const before = snapshot();
+      const after = snapshot("nested type");
+      const selected = select(before, after, "fsd", [filterTypes], [queryBoundary]);
+      for (const id of [readAdapter, listAdapter]) {
+        expect(selected.targets.find((target) => target.id === id)).toMatchObject({
+          state: "blocked", blocked_by: [queryBoundary], sources: [{ source_id: filterTypes }],
+        });
+      }
+      const content = after.chunks.find(({ id }) => id === filterTypes)?.content;
+      if (content === undefined) throw new Error("Missing updated query filter definitions");
+      const impact = expectOk(queryImpact({ before, after, changes: {
+        decisions: [{ id: filterTypes, action: "modify", before: chunkSourceRef(before, filterTypes), content,
+          reason: "Change the limit in the nested query window type" }],
+        graph: emptyGraphDelta(),
+      } }), "query nested type impact");
+      const reasonsFor = (target: string) => impact.affected.find(({ chunk }) => chunk === target)?.reasons
+        .map((reason) => JSON.parse(reason));
+      for (const view of ["before", "current"]) {
+        for (const adapter of [readAdapter, listAdapter]) {
+          expect(reasonsFor(transportModuleTest)).toContainEqual({
+            origin: PRD_ROOT, from: adapter, to: transportModuleTest, view, kind: "test-coverage",
+          });
+        }
+        expect(reasonsFor(queryModuleTest))
+          .toContainEqual({ origin: PRD_ROOT, from: filterTypes, to: queryModuleTest, view, kind: "module-contract" });
+        expect(reasonsFor(ROOT_TEST))
+          .toContainEqual({ origin: PRD_ROOT, from: filterTypes, to: ROOT_TEST, view, kind: "project-public" });
+      }
+      expect(impact.affected.map(({ chunk }) => chunk)).toEqual(expect.arrayContaining([readAdapter, listAdapter]));
+      expect(impact.affected.map(({ chunk }) => chunk)).not.toContain(monitor);
+    });
+
+    it("uses the old and current provider at a rewired edge and blocks only on the new provider", () => {
+      const before = snapshot();
+      const after = snapshot("provider switch");
+      expect(after.documents).toEqual(before.documents);
+      expect(contractImpactTargets(before, after)).toEqual([]);
+      expect(sameConsumedContracts(before, after, new Set([monitor]))).toBe(false);
+      expect(sameConsumedContracts(before, after, new Set([readAdapter, listAdapter]))).toBe(true);
+      const selected = select(before, after, "fsd", [monitor], [queryBoundary, fallback]);
+      expect(selected.targets).toEqual([{
+        id: monitor, file: ROOT_FSD_FILE, state: "blocked", blocked_by: [fallback], sources: [{
+          source_id: monitor, confirmation_id: "confirmed-queries", batch_id: "query-changes",
+          reasons: [
+            { origin: monitor, from: queryBoundary, to: monitor, view: "before", relation: "depends_on" },
+            { origin: monitor, from: fallback, to: monitor, view: "current", relation: "depends_on" },
+          ],
+        }],
+      }]);
+      expect(selected.batches[0]).toMatchObject({ beforeEdges: [useHealth], afterEdges: [useFallback] });
+      expect(select(before, after, "fsd", [monitor], [queryBoundary]).targets).toMatchObject([
+        { id: monitor, state: "ready", blocked_by: [] },
+      ]);
+    });
   });
 });

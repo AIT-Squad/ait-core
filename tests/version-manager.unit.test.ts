@@ -2176,6 +2176,293 @@ describe("unit_version_manager | current lifecycle and ordinary state", () => {
     });
   });
 
+  it("reconfirms ordinary /2 batches against the clauses they consume and the real parent responsibilities", { timeout: 240_000 }, async () => {
+    await withVersionWorkspace(async (base) => {
+      const { context: project } = e4Data(await initializeProject({ cwd: base, name: "contract_source_reconfirmation",
+        entrypoint: versioningEntrypoint() }), "initialize an ordinary contract project");
+      const root = { cwd: base, root: path.dirname(project.docsRoot), docs: project.docsRoot, meta: project.metaRoot };
+      const version = { kind: "version", id: e3VERSION } as const;
+      const selection = { project, version: version.id };
+      const boundaries = e4SiblingBoundaries();
+      const [module, alpha, beta] = boundaries;
+      if (module === undefined || alpha?.implementation == null || beta?.implementation == null) throw new Error("Missing sibling designs");
+      const alphaImpl = alpha.implementation, betaImpl = beta.implementation;
+      const provider = beta.parent, consumer = alpha.parent;
+      const definition = beta.responsibilities[0], alphaResponsibility = alpha.responsibilities[0];
+      if (definition === undefined || alphaResponsibility === undefined) throw new Error("Missing leaf responsibilities");
+      const prdScope = { kind: "prd", file: e4SiblingPrdFile } as const;
+      const fsdScope = e4SiblingFsdScope(module), alphaScope = e4SiblingFsdScope(alpha), betaScope = e4SiblingFsdScope(beta);
+      const alphaTdd = { kind: "tdd", file: alphaImpl.file, parent: alphaResponsibility } as const;
+      const betaTdd = { kind: "tdd", file: betaImpl.file, parent: definition } as const;
+      const snapshot = async () => e4Data(await readMutationSnapshot({ project, version }), "current ordinary /2 design");
+      const readAccepted = async (file: string) => {
+        const capture = e4Data(await readLayerWorkingState(selection), "read actual accepted design");
+        const entry = capture?.state.acceptedFiles.find((accepted) => accepted.file === file);
+        if (entry === undefined) throw new Error("No accepted design for " + file);
+        return entry;
+      };
+      const currentChunk = (view: Specs.MutationSnapshot, id: string) => {
+        const chunk = view.semantic.chunks.find((entry) => entry.id === id);
+        if (chunk === undefined) throw new Error("Missing actual chunk " + id);
+        return chunk;
+      };
+      const replace = (view: Specs.MutationSnapshot, id: string, oldText: string, newText: string): Specs.Decision => {
+        const chunk = currentChunk(view, id);
+        const document = view.semantic.documents.find(({ file }) => file === chunk.file);
+        const range = document?.chunks.find((entry) => entry.id === id);
+        if (document === undefined || range === undefined || !chunk.content.includes(oldText)) {
+          throw new Error("Missing indexed contract source " + id + " for " + oldText);
+        }
+        return { id, action: "modify", reason: "Revise an identified contract source",
+          before: { file: document.file, documentSha256: document.sha256, range }, content: chunk.content.replace(oldText, newText) };
+      };
+      const accept = (layer: Protocol.Layer, scope: Parameters<typeof reviewLayer>[0]["scope"]) =>
+        e4ReviewApply(project, layer, scope, { decisions: [], graph: e3EmptyGraph() });
+      const confirmFsd = async () => {
+        const { semantic } = await snapshot();
+        const { records } = e4Data(await readInterfaceReviewRecords(selection), "actual interface review records");
+        const context = e4Data(buildInterfaceReviewContext({ snapshot: semantic, existing: records }), "review actual contracts");
+        const sources = [...context.sources].sort((left, right) =>
+          Number(right.content.includes("export function")) - Number(left.content.includes("export function")));
+        const review = e3ReviewSubmission({ ...context, sources });
+        for (const item of review.items) {
+          if (item.targetChunk !== definition) continue;
+          for (const scenario of item.scenarios) if (scenario.api === "loadBeta" && scenario.kind !== "invalid_input") {
+            scenario.inputJson = JSON.stringify({ key: "sample" });
+          }
+        }
+        return confirmLayer({ project, layer: "fsd", review });
+      };
+      const use = { consumer, provider, symbols: ["loadBeta"], boundaryConsumer: consumer, boundaryProvider: provider };
+      const shared = "Shared constraint: all requests use the project key.";
+      const coverage = (member: E4SiblingBoundary): Specs.TestCoverage => ({ test: member.test, kind: "module",
+        subjects: member.responsibilities, testTdds: [], childTests: [], unitTargets: [],
+        requiredRuns: [{ id: "module_sibling_" + member.name, scenario: null }] });
+      const addFsd = async (member: E4SiblingBoundary, childTests?: string[]) => {
+        const design = e4SiblingFsdBirth(member, boundaries);
+        design.graph.add = design.graph.add.filter(({ rel, dst }) => rel !== "derives" || dst === module.root);
+        if (member === module) {
+          const exported = design.decisions.find(({ id }) => id === provider);
+          if (exported?.action !== "add") throw new Error("Missing real publication boundary");
+          exported.content += "\n" + shared + "\nThe loadBeta and resetBeta operations use the published BetaRequest contract.\n";
+          design.graph.add.push({ src: consumer, dst: provider, rel: "depends_on" });
+          design.graph.dependencyUses.set.push(use);
+        }
+        const target = "tests/sibling_" + member.name + ".test.ts";
+        const test = design.decisions.find(({ id }) => id === member.test);
+        if (test?.action !== "add") throw new Error("Missing module TEST " + member.test);
+        test.content = e3TddChunk(member.test, "Sibling module TEST", target, true) +
+          "### 对外接口\nexport function verifySibling" + member.name + "(input: string): Promise<string>;\n";
+        if (member === beta) {
+          const body = design.decisions.find(({ id }) => id === definition);
+          if (body?.action !== "add") throw new Error("Missing real declaration owner");
+          const clause = (symbol: string, declaration: string) => [
+            "#### `" + symbol + "`", "| 项目 | 规约 |", "| --- | --- |", "| 完整声明 | `" + declaration + "` |", "",
+          ].join("\n");
+          body.content += "\n" + [
+            clause("loadBeta", "export function loadBeta(input: BetaRequest): Promise<string>;"),
+            clause("resetBeta", "export function resetBeta(input: string): Promise<string>;"),
+            clause("BetaRequest", "export type BetaRequest = { key: string };"),
+          ].join("\n");
+        }
+        design.graph.artifactBindings.set = [{ owner: member.test, target }];
+        design.graph.testCoverage.set = [coverage(member), ...(childTests === undefined ? [] : [{ ...coverage(module), childTests }])];
+        await e4ReviewApply(project, "fsd", e4SiblingFsdScope(member), design);
+      };
+      const addTdd = async (scope: typeof alphaTdd, impl: typeof alphaImpl, moduleTest: string) => {
+        const moduleCoverage = (await snapshot()).semantic.testCoverage.find(({ test }) => test === moduleTest);
+        if (moduleCoverage?.kind !== "module") throw new Error("Missing a real module TEST for " + impl.root);
+        const graph = e3EmptyGraph(), testTarget = "tests/sibling_" + impl.api + ".unit.test.ts";
+        graph.nodes.set = [e3Node(impl.root, impl.file, "tdd", null, "root"), e3Node(impl.unit, impl.file, "tdd", impl.root, "test")];
+        graph.add = [{ src: scope.parent, dst: impl.root, rel: "details" }];
+        graph.artifactBindings.set = [{ owner: impl.root, target: impl.target }, { owner: impl.unit, target: testTarget }];
+        graph.testCoverage.set = [{ test: impl.unit, kind: "unit", subjects: [impl.root], testTdds: [], childTests: [],
+          unitTargets: [], requiredRuns: [{ id: "unit_sibling_" + impl.api, scenario: null }] }, { ...moduleCoverage, unitTargets: [impl.unit] }];
+        await e4ReviewApply(project, "tdd", scope, { decisions: [
+          e3Add(impl.root, impl.file, e3TddChunk(impl.root, impl.api + " implementation", impl.target), null, "Detail the actual leaf"),
+          e3Add(impl.unit, impl.file, e3TddChunk(impl.unit, impl.api + " unit TEST", testTarget, true), impl.root, "Cover the implementation"),
+        ], graph });
+      };
+
+      e4Data(await openVersion(selection), "open without a migration");
+      await e4ReviewApply(project, "prd", prdScope, e4SiblingPrdBirth());
+      e4Data(await confirmLayer({ project, layer: "prd" }), "confirm the shared PRD");
+      await addFsd(module);
+      await addFsd(beta, [beta.test]);
+      await addFsd(alpha, [alpha.test, beta.test]);
+      e4Data(await confirmFsd(), "confirm the initial module hierarchy");
+      e4Data(await reopenLayer({ project, layer: "prd" }), "open the PRD for the cross-module contract");
+      const request = await snapshot();
+      const criterion = "1. WHEN 本模块收到合法输入 THEN 系统 SHALL 返回 ok 并保留独立失败和恢复边界。";
+      await e4ReviewApply(project, "prd", prdScope, { graph: e3EmptyGraph(), decisions: [
+        replace(request, e4SiblingPrdRoot + ":beta", criterion, criterion + "\n2. WHEN Alpha 调用 Beta THEN 系统 SHALL 校验项目键。"),
+      ] });
+      e4Data(await confirmLayer({ project, layer: "prd" }), "confirm the cross-module requirement");
+      const links = e3EmptyGraph();
+      links.interfaceExports.set = ["loadBeta", "resetBeta", "BetaRequest"].map(symbol =>
+        ({ boundary: provider, symbol, definition, implementation: definition }));
+      await e4ReviewApply(project, "fsd", fsdScope, { graph: links, decisions: [replace(await snapshot(), provider, shared,
+        "Shared constraint: validate every request against the project key.")] });
+      await accept("fsd", fsdScope);
+      await e4ReviewApply(project, "fsd", betaScope, { graph: e3EmptyGraph(), decisions: [
+        replace(await snapshot(), definition, "负责真实生成生命周期边界。", "负责真实生成生命周期边界并校验项目键。"),
+      ] });
+      await accept("fsd", betaScope);
+      await accept("fsd", alphaScope);
+      e4Data(await confirmFsd(), "confirm the registered cross-module contract");
+      await addTdd(betaTdd, betaImpl, beta.test);
+      await addTdd(alphaTdd, alphaImpl, alpha.test);
+      const confirmTdd = () => confirmLayer({ project, layer: "tdd" });
+      await accept("tdd", betaTdd);
+      await accept("tdd", alphaTdd);
+      e4Data(await confirmTdd(), "confirm both actual TDD batches");
+      e4Data(await reopenLayer({ project, layer: "fsd" }), "refresh module TEST acceptance after TDD coverage is attached");
+      await accept("fsd", fsdScope);
+      await accept("fsd", betaScope);
+      await accept("fsd", alphaScope);
+      e4Data(await confirmFsd(), "confirm the accepted module TEST coverage");
+      await accept("tdd", betaTdd);
+      await accept("tdd", alphaTdd);
+      e4Data(await confirmTdd(), "confirm the ordinary graph and its current module TEST analysis");
+      const originalFsd = await readAccepted(alpha.file), originalTdd = await readAccepted(alphaImpl.file);
+      const originalSources = e4Data(await readLayerSource({ ...selection, source: originalTdd.source }), "read the accepted contract source");
+      expect(originalSources).toMatchObject({ graphSchema: "ait-specgraph/2" });
+      expect(originalSources.dependencyUses).toContainEqual(use);
+      expect(originalSources.chunks.find(({ id }) => id === definition)?.file).toBe(beta.file);
+      const originalTddBatch = (await snapshot()).history?.batches.find(({ changes }) =>
+        changes.decisions.some(({ id, action }) => id === alphaImpl.root && action === "add"));
+      if (originalTddBatch === undefined) throw new Error("Missing original implementation batch");
+
+      for (const { name, scope, owner, from, to, affectsConsumer, changedContract } of [
+        { name: "independent clause", scope: betaScope, owner: definition, affectsConsumer: false, changedContract: true,
+          from: "resetBeta(input: string)", to: "resetBeta(input: string, retry?: boolean)" },
+        { name: "consumed clause", scope: betaScope, owner: definition, affectsConsumer: true, changedContract: true,
+          from: "loadBeta(input: BetaRequest)", to: "loadBeta(input: BetaRequest, strict?: boolean)" },
+        { name: "required type", scope: betaScope, owner: definition, affectsConsumer: true, changedContract: true,
+          from: "BetaRequest = { key: string }", to: "BetaRequest = { key: string; trace?: boolean }" },
+        { name: "shared constraint", scope: fsdScope, owner: provider, affectsConsumer: true, changedContract: true,
+          from: "Shared constraint: validate every request against the project key.", to: "Shared constraint: all requests use the current project key." },
+        { name: "parent responsibility", scope: fsdScope, owner: consumer, affectsConsumer: true, changedContract: false,
+          from: "负责真实生成生命周期边界。", to: "负责真实生成生命周期边界并保持本职责的独立失败结果。" },
+      ]) {
+        if (scope === fsdScope) {
+          e4Data(await reopenLayer({ project, layer: "prd" }), "open the governing PRD for " + name);
+          const current = await snapshot();
+          const id = e4SiblingPrdRoot + (owner === provider ? ":beta" : ":alpha");
+          const requirement = currentChunk(current, id).content.trimEnd();
+          await e4ReviewApply(project, "prd", prdScope, { graph: e3EmptyGraph(), decisions: [
+            replace(current, id, requirement, requirement + "\n3. WHEN 本模块处理请求 THEN 系统 SHALL 按当前约定返回结果。"),
+          ] });
+          e4Data(await confirmLayer({ project, layer: "prd" }), "confirm the governing requirement for " + name);
+        } else {
+          e4Data(await reopenLayer({ project, layer: "fsd" }), "reopen for " + name);
+        }
+        const before = await snapshot();
+        await e4ReviewApply(project, "fsd", scope, { decisions: [replace(before, owner, from, to)], graph: e3EmptyGraph() });
+        const after = await snapshot();
+        const batch = after.history?.batches.at(-1);
+        if (batch === undefined) throw new Error("The accepted edit has no real history batch");
+        expect(batch.changes.decisions.map(({ id }) => id), name).toEqual([owner]);
+        const pending = e4Data(await readLayerLifecycleView(selection), "inspect exact FSD impact for " + name);
+        const contractField = "contractImpact:" + batch.id + ":" + owner;
+        expect(pending.pending.some(({ chunk, field }) => chunk === consumer && field === contractField), name)
+          .toBe(affectsConsumer && changedContract);
+
+        if (scope === fsdScope) {
+          await accept("fsd", fsdScope);
+          const body = currentChunk(await snapshot(), definition).content.trimEnd();
+          await e4ReviewApply(project, "fsd", betaScope, { graph: e3EmptyGraph(), decisions: [
+            replace(await snapshot(), definition, body, body.replace("### 对外接口",
+              "The provider observes the current project requirements for " + name + ".\n### 对外接口")),
+          ] });
+        }
+        await accept("fsd", betaScope);
+        if (affectsConsumer) {
+          const unchanged = managedSnapshot(root);
+          const refusal = e4Failure(await confirmFsd());
+          expect(["SPEC_INVALID", "IMPACT_UNRESOLVED"]).toContain(refusal.code);
+          expect(refusal.details).toMatchObject({ effect: "none", issues: expect.arrayContaining([
+            expect.objectContaining({ file: scope === fsdScope ? alpha.file : module.file, severity: "block" }),
+          ]) });
+          expectManagedUnchanged(root, unchanged);
+          if (changedContract) await accept("fsd", fsdScope);
+          else {
+            const child = await snapshot();
+            const body = currentChunk(child, alphaResponsibility).content.trimEnd();
+            await e4ReviewApply(project, "fsd", alphaScope, { graph: e3EmptyGraph(), decisions: [
+              replace(child, alphaResponsibility, body, body.replace("### 对外接口",
+                "Keep the parent responsibility’s newly defined independent failure result.\n### 对外接口")),
+            ] });
+          }
+          await accept("fsd", alphaScope);
+        }
+        const confirmedDesign = await snapshot();
+        const firstBatch = after.history?.batches.findIndex(({ id }) => id === batch.id);
+        if (firstBatch === undefined || firstBatch < 0) throw new Error("Missing batch in actual FSD history");
+        const intervalBatches = confirmedDesign.history?.batches.slice(firstBatch).map(({ id }) => id);
+        e4Data(await confirmFsd(), "confirm accepted FSD sources after " + name);
+        if (!affectsConsumer) expect(await readAccepted(alpha.file)).toMatchObject({
+          source: originalFsd.source, confirmationSources: originalFsd.confirmationSources, designFingerprint: originalFsd.designFingerprint,
+        });
+        const indexed = e4Data(await readMutationSnapshot({ project, version, scope: { ids: [], files: [] } }), "current source index");
+        const graph = e4Data(await readLayerConfirmations({ ...selection, layer: "fsd", projection: "graph" }, indexed, true),
+          "read the real FSD confirmation interval").at(-1);
+        if (graph === undefined) throw new Error("No effective FSD confirmation for " + name);
+        expect(graph).toMatchObject({ batchIds: intervalBatches, changedChunks: expect.arrayContaining([owner]) });
+        if (changedContract) {
+          for (const [side, view] of [[graph.before, before], [graph.after, confirmedDesign]] as const) {
+            for (const id of new Set([owner, definition, provider])) {
+              const expected = currentChunk(view, id);
+              expect(side.chunks.find((chunk) => chunk.id === id), name)
+                .toMatchObject({ file: expected.file, content: expected.content, source: expected.source });
+              expect(e3Sha256(expected.content)).toBe(expected.source.sha256);
+            }
+          }
+          expect(indexed.index.chunks.find(({ id }) => id === owner)?.range.sha256).toBe(currentChunk(after, owner).source.sha256);
+        }
+
+        await accept("tdd", betaTdd);
+        const confirmationProposal = async () => {
+          const current = await snapshot();
+          return prepareVersionProgress({ ...selection, before: current, working: current, layer: "tdd",
+            expectedPhase: "tdd-creating", nextPhase: "tdd-confirm", commit: "pending" });
+        };
+        if (affectsConsumer) {
+          const unchanged = managedSnapshot(root);
+          const refusal = e4Failure(await confirmationProposal(), "IMPACT_UNRESOLVED");
+          const discussion = e4Data(await reviewLayer({ project, layer: "tdd", request: e3REQUEST, scope: alphaTdd }),
+            "inspect the consumer before its TDD is reaccepted");
+          expect(discussion.input.targetStates, name).toEqual(expect.arrayContaining([
+            expect.objectContaining({ id: alphaImpl.root, file: alphaImpl.file }),
+          ]));
+          expect(refusal.details).toMatchObject({ effect: "none", issues: expect.arrayContaining([
+            expect.objectContaining({ file: alphaImpl.file, chunk: alphaImpl.root }),
+          ]) });
+          expectManagedUnchanged(root, unchanged);
+          await accept("tdd", alphaTdd);
+        } else {
+          expect(await readAccepted(alphaImpl.file)).toMatchObject({ source: originalTdd.source,
+            confirmationSources: originalTdd.confirmationSources, designFingerprint: originalTdd.designFingerprint });
+        }
+        const progress = e4Data(await confirmationProposal(), "resolve actual TDD inputs after " + name);
+        expect(progress).toMatchObject({ phase: "tdd-confirm", changes: expect.arrayContaining([originalTddBatch.id]) });
+        expect((await snapshot()).history).toEqual(confirmedDesign.history);
+        e4Data(await confirmTdd(), "apply the complete TDD confirmation after " + name);
+      }
+      const anchor = originalTdd.source.selection;
+      if (anchor === undefined) throw new Error("Expected the original retained TDD selection");
+      const current = e4Data(await readMutationSnapshot({ project, version, scope: { files: [], ids: [] } }),
+        "current index for the original accepted contract");
+      const historical = e4Data(await readVersionChangeSource({ ...selection, current, revision: anchor.sourceRevision,
+        files: [beta.file, alphaImpl.file] }), "read the original contract at the accepted TDD source revision");
+      for (const id of [definition, alphaImpl.root]) {
+        const original = originalSources.chunks.find((chunk) => chunk.id === id);
+        expect(original).toBeDefined();
+        expect(historical.chunks.find((chunk) => chunk.id === id)).toEqual(original);
+      }
+    });
+  });
+
   it("selects the real active version and rejects open conflicts without decoding a merged plan payload, while fully validating selected metadata", { timeout: 180_000 }, async () => {
     await withVersionWorkspace(async (base) => {
       const { root } = makeEnv(base);

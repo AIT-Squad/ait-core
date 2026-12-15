@@ -995,6 +995,19 @@ async function confirmedDeliveryFixture({ spec, beforeTddConfirm, includeRepeate
     e3Data(await reopenLayer({ project, layer: "fsd" }), "review the module's actual unit coverage");
   }
   await apply("fsd", fsdScope, fsdUpdate);
+  if (verifyProviderDefinition) {
+    const provider = providers[0];
+    const review = e3Data(await reviewLayer({ project, layer: "fsd", request, scope: fsdScope }),
+      "discuss the consumer affected by the provider definition change");
+    expect(review.input.upstreamChanges).toContainEqual(expect.objectContaining({
+      confirmationId: null,
+      source: provider,
+      after: expect.objectContaining({ source: expect.objectContaining({ file: fsdFile, chunk: provider }) }),
+      targetChunks: expect.arrayContaining([responsibility]),
+    }));
+    e3Data(await applyLayerDecision({ project, layer: "fsd", request, changes: empty(), contextToken: review.contextToken }),
+      "accept the consumer design after reviewing the changed provider definition");
+  }
   await confirm("fsd");
   for (const scope of [...providerScopes, tddScope]) await apply("tdd", scope, empty());
   await beforeTddConfirm?.(project, version);
