@@ -3569,7 +3569,20 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       const confirmTdd = () => confirmLayer({ project, layer: "tdd" });
       const history = () => readGenerationRecords({ project, version: next, mode: "historical" });
       const revisedWidthDesign = widthDesignBody + " An empty input measures zero without a fallback.";
-      await changeChunk(next, "tdd", widthScope, width, widthDesignBody, revisedWidthDesign);
+      const widthTestPath = path.join(workspace.root, widthTestTarget);
+      const widthTestBytes = fs.readFileSync(widthTestPath);
+      const widthTestMode = fs.statSync(widthTestPath).mode & 0o777;
+      // Leave the direct TEST outside the root discussion's usable materials.
+      fs.unlinkSync(widthTestPath);
+      try {
+        await changeChunk(next, "tdd", widthScope, width, widthDesignBody, revisedWidthDesign);
+      } finally {
+        fs.writeFileSync(widthTestPath, widthTestBytes, { mode: widthTestMode });
+      }
+      const incompleteDesign = e3Data(await readLayerWorkingState({ project, version: next.id }), "read the uncovered width TEST obligation");
+      expect(incompleteDesign?.state.pending).toContainEqual(expect.objectContaining({
+        code: "IMPACT_PENDING", file: widthFile, chunk: widthTest,
+      }));
       const beforeIncompleteDesign = e3Data(await history(), "read the ledger with an unreviewed width unit design");
       const incomplete = e3Data(await planArtifactReuses({ snapshot: await readDesign(next),
         mutationId: "receipt-design-before-listing", recordedAt: "2026-12-09T12:00:00.000Z" }),
@@ -4121,8 +4134,9 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       }
       const discussion = e3Data(await reviewLayer({ project, layer, request: generationRequest, scope }), "review " + scope.file);
       if (verifyLeafInterface && scope.kind === "fsd") expect(discussion.input.requiredDecisions).toContain(parentDuty);
-      e3Data(await applyLayerDecision({ project, layer, request: generationRequest, changes,
+      const applied = e3Data(await applyLayerDecision({ project, layer, request: generationRequest, changes,
         contextToken: discussion.contextToken }), "accept " + scope.file);
+      return { before: snapshot, discussion, applied };
     };
 
     fs.writeFileSync(parentPath, parentBytes);
@@ -4296,16 +4310,37 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       confirmationSources: expect.arrayContaining([expect.objectContaining({ source: leafDuty, target: implementation })]),
     });
     expect(retained?.source.selection?.files).not.toContain(widthFile);
-    await reviseDesign("tdd", widthScope, [{ id: width, before: widthDesignBody,
-      after: widthDesignBody + " An empty string has width zero." }]);
+    const widthTestPath = path.join(workspace.root, widthTestTarget);
+    const widthTestBytes = fs.readFileSync(widthTestPath);
+    const revisedWidth = widthDesignBody + " An empty string has width zero.";
+    const { before: widthBefore, discussion, applied } = await reviseDesign("tdd", widthScope,
+      [{ id: width, before: widthDesignBody, after: revisedWidth }]);
+    expect(discussion.input.testArtifact).toEqual({ state: "loaded", target: widthTestTarget,
+      content: widthTestBytes.toString("utf8"), sha256: sha256(widthTestBytes) });
+    expect(discussion.input.requiredDecisions).toEqual(expect.arrayContaining([width, widthTest]));
+    const reviewedWidth = discussion.input.upstreamChanges.find(({ source }) => source === widthDuty);
+    expect(reviewedWidth).toMatchObject({ confirmationId: expect.any(String), targetChunks: expect.arrayContaining([width, widthTest]) });
+    expect(applied).toMatchObject({ changed: [width], retained: [] });
+    const widthAfter = await readDesign(next);
+    expect(widthAfter.chunks.find(({ id }) => id === width)?.content).toContain(revisedWidth);
+    const unchangedBodies = (snapshot: Specs.Snapshot) => snapshot.chunks.filter(({ id }) => id !== width)
+      .map(({ id, content }) => ({ id, content }));
+    expect(unchangedBodies(widthAfter)).toEqual(unchangedBodies(widthBefore));
+    expect(widthAfter.testCoverage).toEqual(widthBefore.testCoverage);
+    expect(widthAfter.artifacts).toEqual(widthBefore.artifacts);
+    expect(fs.readFileSync(widthTestPath)).toEqual(widthTestBytes);
+
     const afterWidthWrite = await workingState();
-    expect(afterWidthWrite.acceptedFiles.find(({ file }) => file === widthFile)).toMatchObject({ layer: "tdd", batchId: expect.any(String) });
-    expect(afterWidthWrite.acceptedFiles.find(({ file }) => file === tddFile)).toEqual(retained);
+    expect(afterWidthWrite.acceptedFiles.find(({ file }) => file === widthFile)).toMatchObject({
+      layer: "tdd", batchId: expect.any(String),
+      confirmationSources: expect.arrayContaining([width, widthTest].map(target => ({
+        confirmationId: reviewedWidth?.confirmationId, source: widthDuty, target,
+      }))),
+    });
+    expect(afterWidthWrite.acceptedFiles.filter(({ file }) => file !== widthFile))
+      .toEqual(beforeWidthWrite.acceptedFiles.filter(({ file }) => file !== widthFile));
     expect(afterWidthWrite.epochs.tdd).toBe(beforeWidthWrite.epochs.tdd + 1);
-    expect(afterWidthWrite.pending).toContainEqual(expect.objectContaining({ code: "IMPACT_PENDING", file: widthFile, chunk: widthTest }));
-    await applyGenerationDesign(project, "tdd", widthScope, emptyGenerationChanges());
-    expect((await workingState()).pending.some(({ code, file, chunk }) =>
-      code === "IMPACT_PENDING" && file === widthFile && chunk === widthTest)).toBe(false);
+    expect(afterWidthWrite.pending.filter(({ file, chunk }) => file === widthFile || chunk === widthTest)).toEqual([]);
     await confirmGenerationLayer(project, "tdd");
     const confirmedTdd = await workingState();
     expect(confirmedTdd.epochs.tdd).toBe(afterWidthWrite.epochs.tdd);
@@ -4352,6 +4387,10 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
     const readRetainedIndex = () => withoutGenerationSpecReads(project, () => readIndexedAcceptanceGeneration(retainedView));
     const retainedIndex = await readRetainedIndex();
     const signed = e3Data(retainedIndex.result, "verify both artifacts using the retained, signed analysis");
+    expect(signed.check.issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: "GENERATION_INVALID", file: widthTarget, chunk: width }),
+      expect.objectContaining({ code: "GENERATION_INVALID", file: widthTestTarget, chunk: widthTest }),
+    ]));
     expect(signed.check.issues.filter(({ chunk, file }) => chunk === implementation || chunk === unitTest ||
       file === tddFile || file === implementationTarget || file === unitTarget)).toEqual([]);
     const proofs = [implementation, unitTest].map(owner => {

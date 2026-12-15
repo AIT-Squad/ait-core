@@ -1269,6 +1269,7 @@ describe("unit_layer_discussion", () => {
     const { project, request, version } = fixture;
     const receipt = "[TDD]-e2-receipt";
     const auditDesign = "[TDD]-e2-audit";
+    const receiptTest = receipt + ":TEST", auditTest = auditDesign + ":TEST";
     const scope = { kind: "tdd", file: "tdd/" + receipt + ".md", parent: E2_FSD_RESPONSIBILITY } as const;
     const auditScope = { kind: "tdd", file: "tdd/" + auditDesign + ".md", parent: audit } as const;
     const opening = (await v028Current(fixture)).semantic;
@@ -1301,9 +1302,13 @@ describe("unit_layer_discussion", () => {
     const current = (await v028Current(fixture)).semantic;
     expect((await e25Working(fixture)).acceptedFiles.some(({ file }) => file === scope.file)).toBe(false);
 
+    const unitTarget = "tests/e2-receipt.cjs";
+    const unitPath = e2ProjectPath(fixture, unitTarget);
+    const unitBytes = fs.readFileSync(unitPath);
     const discuss = async (expectedReads: readonly string[], includeChunks?: string[]) => {
       const tree = treeSnapshot(fixture.root), pending = await c21Impacts(fixture);
       const reads = vi.spyOn(fsDefault.promises, "readFile");
+      const selected = vi.spyOn(discussionSources, "selectDiscussionSourceFiles");
       try {
         const discussion = e2Data(await reviewLayer({ project, request, layer: "tdd", scope,
           ...(includeChunks === undefined ? {} : { includeChunks }) }), "review the actual indexed TDD design");
@@ -1314,10 +1319,33 @@ describe("unit_layer_discussion", () => {
         const designFiles = new Set(reads.mock.calls.map(([file]) => String(file).replaceAll("\\", "/"))
           .flatMap((file) => [scope.file, auditScope.file, E2_ARCHIVE_FILE].filter((candidate) => file.endsWith("/" + candidate))));
         expect(designFiles).toEqual(new Set(expectedReads));
+        const receiptSelections = selected.mock.calls.map(([selection]) => selection)
+          .filter(({ scope: selectedScope }) => selectedScope.file === scope.file);
+        for (const view of ["before", "current"] as const) {
+          const rounds = receiptSelections.filter((selection) => selection.view === view);
+          expect(rounds.length, view).toBeGreaterThan(0);
+          // A new set of material can reveal another provider. The same material needs only one walk for this file.
+          expect(new Set(rounds.map(({ material }) => material)).size, view).toBe(rounds.length);
+          for (const { targetChunks } of rounds) expect([...targetChunks].sort(), view).toEqual([receipt, receiptTest]);
+        }
+        expect(discussion.input.testArtifact).toEqual({ state: "loaded", target: unitTarget,
+          content: unitBytes.toString("utf8"), sha256: createHash("sha256").update(unitBytes).digest("hex") });
+        expect(fs.readFileSync(unitPath)).toEqual(unitBytes);
         expect(treeSnapshot(fixture.root)).toEqual(tree);
         expect(await c21Impacts(fixture)).toEqual(pending);
         return discussion;
-      } finally { reads.mockRestore(); }
+      } finally { selected.mockRestore(); reads.mockRestore(); }
+    };
+    const expectReceiptDocument = (discussion: Discussion, view: "before" | "current", snapshot: Specs.Snapshot) => {
+      const document = snapshot.documents.find(({ file }) => file === scope.file)!;
+      const items = discussion.input.items.filter((item) => item.view === view && item.source.file === scope.file &&
+        item.projection === "document");
+      expect(items).toEqual([expect.objectContaining({
+        content: document.content,
+        source: expect.objectContaining({ chunk: receipt, sha256: document.sha256 }),
+      })]);
+      expect(items[0]!.coveredChunks.map(({ chunk, sha256 }) => ({ chunk, sha256 }))).toEqual(document.chunks
+        .map(({ id, sha256 }) => ({ chunk: id, sha256 })));
     };
     const expectContract = (discussion: Discussion, view: "before" | "current", snapshot: Specs.Snapshot, id: string, signature: string) => {
       const source = snapshot.chunks.find((chunk) => chunk.id === id)!.source;
@@ -1337,7 +1365,15 @@ describe("unit_layer_discussion", () => {
 
     const first = await discuss([scope.file, E2_ARCHIVE_FILE]);
     expect(first.input.revision).toBe(current.revision);
-    expect(first.input.requiredDecisions).toContain(receipt);
+    expect(first.input.requiredDecisions).toEqual([receipt, receiptTest]);
+    expectReceiptDocument(first, "before", opening);
+    expectReceiptDocument(first, "current", current);
+    const currentResponsibility = current.chunks.find(({ id }) => id === E2_FSD_RESPONSIBILITY)!;
+    expect(first.input.upstreamChanges.filter(({ source }) => source === E2_FSD_RESPONSIBILITY)).toEqual([
+      expect.objectContaining({ confirmationId: expect.any(String), targetChunks: expect.arrayContaining([receipt]),
+        before: expect.objectContaining({ content: receiptResponsibility.content }),
+        after: expect.objectContaining({ content: currentResponsibility.content }) }),
+    ]);
     expectProvider(first, "before", opening, audit);
     expectProvider(first, "current", current, E2_ARCHIVE_PROVIDER);
     expectContract(first, "before", opening, audit, receiptProviderContract("audit"));
@@ -1348,11 +1384,24 @@ describe("unit_layer_discussion", () => {
     expect(first.input.items.some((item) => e2ItemCovers(item, auditDesign) || e2ItemCovers(item, E2_FSD_ROOT) ||
       item.view === "before" && e2ItemCovers(item, E2_ARCHIVE_DESIGN))).toBe(false);
 
-    const explicit = await discuss([scope.file, E2_ARCHIVE_FILE, auditScope.file], [auditDesign]);
+    const explicitChunks = [receipt, auditDesign];
+    const explicit = await discuss([scope.file, E2_ARCHIVE_FILE, auditScope.file], explicitChunks);
     expectProvider(explicit, "before", opening, audit);
     expectProvider(explicit, "current", current, E2_ARCHIVE_PROVIDER);
+    e25ExpectDiscussionSource(explicit, "before", opening, auditDesign);
     e25ExpectDiscussionSource(explicit, "current", current, auditDesign);
     expect(explicit.input.requiredDecisions).toEqual(first.input.requiredDecisions);
+    const beforeReadOnlyAttempt = treeSnapshot(fixture.root), pendingBeforeReadOnlyAttempt = await c21Impacts(fixture);
+    const readOnlyBody = current.chunks.find(({ id }) => id === auditDesign)!.content;
+    const readOnlyWrite = e2Failure(await applyLayerDecision({ project, request, layer: "tdd",
+      contextToken: explicit.contextToken, includeChunks: explicitChunks, changes: { graph: emptyGraph(), decisions: [{
+        id: auditDesign, action: "modify", before: e2SourceRef(current, auditDesign),
+        content: readOnlyBody.trimEnd() + "\n\nChange the read-only audit design.\n", reason: "Attempt to write an explicitly selected source",
+      }] },
+    }), "SPEC_INVALID");
+    expect(readOnlyWrite.details).toMatchObject({ effect: "none", issues: [expect.objectContaining({ chunk: auditDesign })] });
+    expect(treeSnapshot(fixture.root)).toEqual(beforeReadOnlyAttempt);
+    expect(await c21Impacts(fixture)).toEqual(pendingBeforeReadOnlyAttempt);
 
     const reviewTdd = async (targetScope: SpecScope) => e2Data(await reviewLayer({ project, request, layer: "tdd", scope: targetScope }),
       "review " + targetScope.file);
@@ -1371,51 +1420,63 @@ describe("unit_layer_discussion", () => {
         sources: expect.arrayContaining([expect.objectContaining({ source_id: source })]),
       }));
     };
+    const expectUnchangedCriterion = (snapshot: Specs.Snapshot, id: string) => {
+      const before = current.chunks.find((chunk) => chunk.id === id)!;
+      expect(snapshot.chunks.find((chunk) => chunk.id === id)).toMatchObject({ content: before.content, source: before.source });
+    };
     const auditDiscussion = await reviewTdd(auditScope);
     expectReady(first, scope.file, receipt, E2_FSD_RESPONSIBILITY);
     expectReady(auditDiscussion, auditScope.file, auditDesign, audit);
+    const pendingForBoth = async () => (await c21Impacts(fixture)).filter(({ file }) => file === scope.file || file === auditScope.file);
+    const pendingBeforeReceipt = await pendingForBoth();
+    const auditPending = pendingBeforeReceipt.filter(({ file }) => file === auditScope.file);
+    expect(pendingBeforeReceipt).toContainEqual(expect.objectContaining({ file: scope.file, chunk: receipt }));
+    expect(auditPending).toContainEqual(expect.objectContaining({ chunk: auditDesign }));
+
     expect(e2Data(await appendTdd(first, current, receipt, "按归档契约保留实际回执。"), "accept the receipt design").changed)
       .toEqual([receipt]);
     const accepted = (await v028Current(fixture)).semantic;
     expect(accepted.revision).not.toBe(current.revision);
+    expectUnchangedCriterion(accepted, receiptTest);
+    expect(await pendingForBoth()).toEqual(auditPending);
     const receiptAcceptance = (await e25Working(fixture)).acceptedFiles.find(({ file }) => file === scope.file);
     expect(receiptAcceptance).toMatchObject({ layer: "tdd", source: { path: expect.stringMatching(/^project-docs\/\.meta\/changes\//) } });
     expect(e2Data(await appendTdd(auditDiscussion, current, auditDesign, "独立审计新增已记录事件的计数说明。"),
       "accept the audit design using its original discussion").changed).toEqual([auditDesign]);
     const latest = (await v028Current(fixture)).semantic;
+    expectUnchangedCriterion(latest, auditTest);
+    expect(latest.testCoverage).toEqual(current.testCoverage);
+    expect(await pendingForBoth()).toEqual([]);
     expect((await e25Working(fixture)).acceptedFiles.find(({ file }) => file === scope.file)).toEqual(receiptAcceptance);
 
     const historical = await discuss([scope.file, E2_ARCHIVE_FILE, auditScope.file], [auditDesign]);
     expect(historical).toMatchObject({ version, input: { revision: latest.revision } });
-    expect(historical.input.requiredDecisions).toEqual([receipt + ":TEST"]);
+    expect(historical.input.requiredDecisions).toEqual([receipt, receiptTest]);
+    expectReceiptDocument(historical, "before", accepted);
+    expectReceiptDocument(historical, "current", latest);
+    expect(historical.input.upstreamChanges.filter(({ source }) => source === receipt)).toEqual([]);
     expectProvider(historical, "before", accepted, E2_ARCHIVE_PROVIDER);
     expectProvider(historical, "current", latest, E2_ARCHIVE_PROVIDER);
     expectContract(historical, "before", accepted, E2_ARCHIVE_DESIGN, E2_ARCHIVE_RECEIPT);
     expectContract(historical, "current", latest, E2_ARCHIVE_DESIGN, E2_ARCHIVE_RECEIPT);
     e25ExpectDiscussionSource(historical, "before", accepted, receipt);
+    e25ExpectDiscussionSource(historical, "before", accepted, auditDesign);
     e25ExpectDiscussionSource(historical, "current", latest, auditDesign);
-
-    const receiptTest = receipt + ":TEST", auditTest = auditDesign + ":TEST";
-    const receiptTestDiscussion = await reviewTdd(scope);
-    const auditTestDiscussion = await reviewTdd(auditScope);
-    expectReady(receiptTestDiscussion, scope.file, receiptTest, receipt);
-    expectReady(auditTestDiscussion, auditScope.file, auditTest, auditDesign);
-    const pendingForBoth = async () => (await c21Impacts(fixture)).filter(({ file }) => file === scope.file || file === auditScope.file);
-    const testPending = await pendingForBoth();
-    expect(new Set(testPending.map(({ chunk }) => chunk))).toEqual(new Set([receiptTest, auditTest]));
-    const preTestAcceptance = await v028Current(fixture);
-    expect(e2Data(await submitTdd(receiptTestDiscussion), "accept the receipt test design without a text change"))
+    const receiptRetention = await reviewTdd(scope);
+    const auditCriteriaDiscussion = await reviewTdd(auditScope);
+    const beforeEmpty = await v028Current(fixture);
+    expect(e2Data(await submitTdd(receiptRetention), "accept the receipt file without a text change"))
       .toMatchObject({ changed: [], retained: [] });
     const afterEmpty = await v028Current(fixture);
-    expect(afterEmpty.semantic.documents).toEqual(preTestAcceptance.semantic.documents);
-    expect(afterEmpty.history?.batches).toEqual(preTestAcceptance.history?.batches);
-    expect(await pendingForBoth()).toEqual(testPending.filter(({ chunk }) => chunk === auditTest));
-    const retainedReceiptTest = (await e25Working(fixture)).acceptedFiles.find(({ file }) => file === scope.file);
-    expect(retainedReceiptTest).toMatchObject({ layer: "tdd", batchId: null });
-    expect(e2Data(await appendTdd(auditTestDiscussion, latest, auditTest, "验证空清单的审计计数为零。"),
-      "accept the audit test design using its original discussion")).toMatchObject({ changed: [auditTest], retained: [] });
+    expect(afterEmpty.semantic.documents).toEqual(beforeEmpty.semantic.documents);
+    expect(afterEmpty.history?.batches).toEqual(beforeEmpty.history?.batches);
     expect(await pendingForBoth()).toEqual([]);
-    expect((await e25Working(fixture)).acceptedFiles.find(({ file }) => file === scope.file)).toEqual(retainedReceiptTest);
+    const retainedReceipt = (await e25Working(fixture)).acceptedFiles.find(({ file }) => file === scope.file);
+    expect(retainedReceipt).toMatchObject({ layer: "tdd", batchId: null });
+    expect(e2Data(await appendTdd(auditCriteriaDiscussion, latest, auditTest, "验证空清单的审计计数为零。"),
+      "edit the audit test criterion using its original discussion")).toMatchObject({ changed: [auditTest], retained: [] });
+    expect(await pendingForBoth()).toEqual([]);
+    expect((await e25Working(fixture)).acceptedFiles.find(({ file }) => file === scope.file)).toEqual(retainedReceipt);
 
     const expectStale = async (discussion: Discussion) => {
       const stable = treeSnapshot(fixture.root), pending = await c21Impacts(fixture);
@@ -1423,8 +1484,8 @@ describe("unit_layer_discussion", () => {
       expect(treeSnapshot(fixture.root)).toEqual(stable);
       expect(await c21Impacts(fixture)).toEqual(pending);
     };
-    await expectStale(receiptTestDiscussion);
-    await expectStale(auditTestDiscussion);
+    await expectStale(receiptRetention);
+    await expectStale(auditCriteriaDiscussion);
 
     const beforeProviderChange = await reviewTdd(scope);
     const archiveScope = { kind: "tdd", file: E2_ARCHIVE_FILE, parent: E2_ARCHIVE_PROVIDER } as const;

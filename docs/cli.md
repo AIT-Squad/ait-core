@@ -713,6 +713,7 @@ ait tdd create <id> [--parent <chunk>] [--evolution-file <path>] [--context-toke
 | model 成功结果 | `mode:"discussion-context-model"`，保留 `version`、`layer`、`id`、`parent`、`context_token` 和 `evolution`。直接将 `model_input.text` 交给模型。`content_ref` 及非空的 `before_ref`、`after_ref` 指向该次 `model_input.sources` 中从零起算的索引。字段和调用示例见 [模型阅读载体](#模型阅读载体)。 |
 | 目标就绪 | 普通讨论从 `data.evolution.pending[].targets` 读取每个目标的 `id`、`state`、`blocked_by` 和 `sources`。`required_decisions` 列本次可受理的已有目标。完整正文还包含只读依据。越序提交 `blocked` 目标返回 `SPEC_INVALID`，其 `details.effect` 为 `none`。 |
 | /2 文件属主 | 同一 TDD 的普通根绑定普通制品，`role:"test"` 的 TEST 绑定单测文件。分别在 `graph.artifacts.set` 提交自己的 `owner_chunk` 和 `target_file`。兼容 `tdd_root` 仅指实际普通根。单测覆盖通过 `graph.tests.set` 声明。启用共享运行器时，`runs[].execution` 使用整文件或分组选择，见 [acceptance set](#acceptance-set)。 |
+| 同一次讨论修改普通根 | 已有普通 `/2` TDD 的 analyze 可同时取得根设计、同文件直接 TEST 的判据、该 TEST 实际绑定文件的现行原文及两者各自所需的来源。内联正文中的 `现行测试文件` 段保留路径与原文，引用模式从 `background_refs` 还原该段。模型模式的 `evolution.test_artifact` 给出 `target` 和 `state`；`loaded` 分支另有 `sha256` 和 `content_ref`。与现有绑定、覆盖及关系均相同且实际仅改根时，沿用本次令牌提交根的完整新正文，`graph` 的各变更数组为空。AIT 按提交后的设计核对根和单测各自的依据。读 `data.evolution.decisions` 和 `data.evolution.pending`，再查当前待办。判据仍适用且依据已覆盖时一次结清。缺失或新增依据仍须重新讨论。见[仅修改已有普通 TDD 的根](#仅修改已有普通-tdd-的根)。 |
 | 转换的旧制品处置 | `migration.artifacts` 给出原路径、原摘要和 `old_tdd_root`。`migration.artifact_sources` 提供本次选择的完整旧字节。向 `/2` 转换的处置使用 `target_owner_chunk`；`reuse` 和 `regenerate` 写实际新属主，`retire` 写 `null`。与旧 `target_tdd_root` 互斥。 |
 | 普通 analyze 的上游来源 | `data.evolution.upstream_changes` 必有，字段和空值规则同 [fsd create](#fsd-create)。`/1` 的测试 TDD 沿 `details` 从已确认 FSD 的模块 TEST 取得本文件所需的确认变化；普通 TDD 从已确认的实际实现职责取得。`/2` 按每个具体功能 chunk 分别判断去向。同一个职责不能同时分解子 FSD 并细化普通 TDD。模块 TEST 直接拥有验收文件，无须创建测试 TDD。讨论上溯需求和祖先，并提供完整目标设计、依赖公开接口与类型。原图的测试 TDD 还可取得已绑定测试制品的实际路径和正文。引用分支还原 `background_refs` 后可读同一段。确无相关确认变化为 `[]`。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
@@ -720,6 +721,8 @@ ait tdd create <id> [--parent <chunk>] [--evolution-file <path>] [--context-toke
 | 副作用/错误/重试 | 仅活动版本，且 FSD 已确认。继承 PRD 原始诉求，禁止另传 userRequest。analyze 只读，apply 只提交实际增改或空差异。未确认时报 `FSD_NOT_CONFIRMED`。来源或目标绑定缺坏按实际诊断拒绝。新格式 `--evolution-file` 与旧正文及 `--skip-context` 等选项互斥。 通用输入错误为 `USAGE_ERROR`；来源损坏保留实际 code 和定位；失败先核对公开业务状态与 details，再决定后续调用。 |
 
 originId取同版本公开pending_origins[].id。分析包含整份原文件、`required_decisions`、原 PRD 链、依赖、TEST 与当前 PRD。提交使用 `originResolution` 显式处置该原来源，并仅在 `decisions` 中填写实际增改。原父已delete可用于原闭包讨论；retain/modify恢复current须有真正current父。context_token 绑定本次完整来源和意图；跨调用来源改变须重新分析。来源缺坏或歧义拒绝，不解析私有 token 或替换 hash。
+
+已绑定的单测文件缺失时，模型载体报告 `state:"absent"`，默认或引用正文无该文件原文。缺失文件不能作为同次结清的依据，按实际待办补讨论并完成所需制品交付。不可读的绑定文件按实际 `READ_FAILED` 诊断处理。相关设计、来源、提供方或测试文件跨调用发生变化而使令牌失效时，按 `CONTEXT_TOKEN_STALE` 拒绝，使用同一目标重新分析。受阻目标继续等待实际提供方，模块 TEST 与旧图中的测试 TDD 仍依各自的来源和待办处理。
 
 #### 纠正误登记的测试输入
 
@@ -911,7 +914,7 @@ ait tdd confirm
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
 | 副作用/错误/重试 | 确认全部现行规格处置、每个文件的实际唯一属主、单元 TEST 和模块 TEST 设计。启用共享运行器时，单测须完成当版的运行定义。本层尚有待办、来源或属主不合法时按实际错误阻断确认。成功进入 `tdd-confirm`，再用 `codegen prepare` 为每个有效目标取得独立交付。经过本层确认且仍有效的继承 TDD 与本版修改的 TDD 同样可交付。`version confirm` 在生成回执核验后执行实际验收。 |
 
-确认前用`ait version status <version> --inspect`核对`evolution.pending`及`pending_origins`。正文修改后出现的本文件 TEST 待办须用最新来源重新 analyze。判据仍适用时提交空差异，需要修改时只提交实际 `modify`。处理真实待办后才confirm，不以重复confirm或无条件revert消除待办。
+确认前用 `ait version status <version> --inspect` 核对 `evolution.pending` 和 `pending_origins`。已有普通 `/2` TDD 的根单独修改后，如果同一次有效讨论已覆盖单测对候选根的影响、判据仍适用且当前单测待办已结清，可继续确认，无需再提交空差异。仍有本文件 TEST 待办时，用当前有效来源重新 analyze。判据仍适用时，以新令牌提交空差异承接实际待办。确需修改判据时，只提交真实的 TEST `modify`。`IMPACT_UNRESOLVED` 表示仍有需处置的来源，按实际定位处理。设计确认保留单测与模块 TEST 各自的生成、回执和最终验收要求。
 
 | 迁移确认与真实复用 | 规则 |
 | --- | --- |
@@ -1744,7 +1747,7 @@ ait repos show
 
 普通生成取得目标 TDD 全文，模块验收与文件单测使用各自的 TEST 设计和文件绑定。叶模块、父模块和根模块各按自身对外能力做黑盒验收，从公开调用验证组合行为、接口和失败边界，并保存各自实际执行的结果。根模块的项目公开符号按顶层职责的实际接口登记取源。`child_tests` 与 `unit_targets` 指定执行前置，`subjects` 描述本 TEST 要验证的能力。见 [codegen prepare](#codegen-prepare) 的完整输入。
 
-FSD和TDD正文提交后，应按公开结果及`version status <version> --inspect`中的真实同层pending逐文件再审，包括修改后自身TEST的新待办。重新取得当前完整 analyze 上下文，为实际变化提交新决定。已有设计仍满足本次来源时，使用当前令牌提交空差异。一次只遍历实际取得的有限待办集合；若又产生未关闭设计待办，先停止并分析原因，不无限自动循环。
+FSD 和 TDD 提交后，按受理结果及 `version status <version> --inspect` 中仍有的同层待办逐文件再审。普通 `/2` TDD 的根修改和同文件单测可以在本次有效讨论已覆盖时一起结清。修改后出现的实际待办使用最新完整讨论，仍适用的设计可用本次令牌和空差异承接，确有变化时才提交实际的修改。一次只遍历取得的有限待办集合。若又产生未关闭设计待办，先分析实际原因。
 
 ### JSON 的完整字段与结果分支
 
@@ -2376,7 +2379,7 @@ function Review-CurrentPending([string]$Layer) {
     if ($null -eq $initial.evolution) { throw '缺少完整演进待办' }
     $work=@($initial.evolution.pending | Where-Object { $_.layer -eq $Layer } | Group-Object file | ForEach-Object { $_.Group[0] })
     $index=0
-    # 只遍历已取得的有限集合；每个文件在正文修改后取得fresh完整context。
+    # 只遍历仍有实际待办的文件，为每个待办文件取得新的完整讨论。
     foreach ($pending in $work) {
         $latest=Invoke-Ait @('version','status',$Version,'--inspect')
         if (-not @($latest.evolution.pending | Where-Object { $_.layer -eq $Layer -and $_.file -ceq $pending.file }).Count) { continue }
@@ -2445,7 +2448,9 @@ foreach ($task in $tddTasks) {
     $stageArgs=@('tdd','create',$task.id)
     if ($task.parent) { $stageArgs+=@('--parent',$task.parent) }
     if ($task.file) { $stageArgs+=@('--file',$task.file) }
-    $null=Apply-Spec $stageArgs $task.proposalFile $false $task.originId $task.includeChunkIds
+    $accepted=Apply-Spec $stageArgs $task.proposalFile $false $task.originId $task.includeChunkIds
+    $accepted.evolution.pending | Where-Object { $_.layer -ceq 'tdd' -and $_.file -ceq $accepted.file } |
+        Select-Object root_id,file,causes,reason | Write-Host
 }
 $null=Review-CurrentPending 'tdd'
 $tddConfirmed=Invoke-Ait @('tdd','confirm')
@@ -2519,7 +2524,7 @@ $merged
 
 采用项目运行器的第一轮在开版后使用 `RunnerFile`，按[配置项目运行器并绑定 TEST](#配置项目运行器并绑定-test)的整文件和分组示例提交运行定义。回执核验后，`acceptance show` 取得当版清单，随后直接进入首轮最终确认。`AcceptanceCommand` 分支保留旧显式流程。第一轮用新版本新增实际设计，按普通 TDD 根、FSD TEST 和 TDD TEST 分别绑定制品。旧图沿用原普通或测试 TDD 的根。第二轮同样从 `version create` 和完整 PRD analyze 开始，沿用唯一现行 PRD 根。可用 `ait baseline-summary --scope prd --format json` 取得已有根 ID。后续只提交实际 `modify` 与必要 `add`，未改文件可以用空差异承接真实影响。`context_token`、`revision`、`generation_token` 和预览 `fingerprint` 均取自对应公开响应。普通修改可省略 `before_hash`。显式填写时使用本次讨论返回的真实值。审阅 submission 的 `mutationId` 是普通审阅记录 ID。
 
-开版后的 `opening-graph.json` 来自该工作版的完整有效图，可用其中的 URI 端点定位继承模块和 TDD。`Review-CurrentPending` 重新取得当前有效文件的实际同层待办。遇到阻塞项时，按 [fsd create](#fsd-create) 的逐目标示例先受理提供方，再为剩余目标取得新讨论。调用方须依据刚返回的`current-context.json`生成新的对应`*-pending-*-apply.json`，依据最新来源提交实际修改或空差异。原来源由 task 中的真实 `originId` 单独处理，仍有本层待办时先完成其分析和处置。
+开版后的 `opening-graph.json` 来自该工作版的完整有效图，可用其中的 URI 端点定位继承模块和 TDD。修改已有普通 `/2` TDD 根时，完整读取 `current-context.json` 中的根、同文件 TEST 和实际测试文件，按[仅修改已有普通 TDD 的根](#仅修改已有普通-tdd-的根)判断候选根对单测的影响。TDD 提交返回剩余待办。`Review-CurrentPending` 再查当前状态，只为仍列有待办的文件取得新讨论。遇到阻塞项时，按 [fsd create](#fsd-create) 的逐目标示例先受理提供方，再为剩余目标取得新讨论。调用方须依据刚返回的`current-context.json`生成新的对应`*-pending-*-apply.json`，依据最新来源提交实际修改或空差异。原来源由 task 中的真实 `originId` 单独处理，仍有本层待办时先完成其分析和处置。
 
 `delivery-tasks.json` 是调用方清单，每项的 `id` 是真实文件属主。从同版图的 `artifact_binding.owner` 选择普通根、模块验收或单测，结合核验发现判断需生成的文件。普通写入省略 `artifactAction`，仅已批准的旧绑定显式使用 `"delete"`。列出本轮实际需要生成的实现与测试制品；经现行依据核验可复用的制品使用复用记录。无需生成或删除时清单为 `[]`，最终仍核验全部回执及 TEST。
 
@@ -2599,6 +2604,76 @@ Write-JsonUtf8 $proposal $ProposalFile
 ```
 
 仅边变更时 `decisions:[]`，返回的 `evolution.decisions` 仍为空。通过写入结果、对应版本的 `specgraph query` 与 inspect 待办观察实际的关系与影响。新写入拒绝旧 `keep`、`delete`、同文 `modify`、非空 `nodes.remove`、替换现有 ID 或移除最后合法结构、属主、TEST 绑定的提案。同批合法修改也不会提交。
+
+### 仅修改已有普通 TDD 的根
+
+在普通 `ait-specgraph/2` 工作版完成 FSD 确认后，从当前图选择已有普通根。本片段可替换完整模板中此文件的一次 `Apply-Spec` 调用。复用上文的 `Invoke-Ait`、`Write-JsonUtf8`、`New-EmptyGraphChanges`、`Read-AitModelSource`、`Write-AitModelText` 和 `Get-AitSha256`。使用本轮 `$fsdConfirmed.version` 与已有草稿目录 `$DraftRoot`。宿主完整阅读模型正文，并用候选根核对现行 TEST 的判据和实际断言。下面只提交一条真实的根修改，适用于本次判断单测判据仍适用的情况。如果已知需要调整判据，按同次讨论允许的范围提交真实的 TEST 修改。
+
+~~~powershell
+$Version = $fsdConfirmed.version
+$policy = Invoke-Ait @('version', 'status', '--capabilities')
+$status = Invoke-Ait @('version', 'status', $Version)
+if ($policy.capabilities.model_input -ne 1 -or $status.graph_schema -cne 'ait-specgraph/2') {
+    throw '本例需要 /2 工作版的模型讨论能力'
+}
+$graph = Invoke-Ait @('specgraph', 'export', '--version', $Version)
+$roots = @($graph.specs | Where-Object { $_.type -ceq 'tdd' -and $_.metadata.role -ceq 'root' -and
+    $_.metadata.artifact_binding.owner -ceq $_.chunk_id })
+$roots | Select-Object chunk_id,file,@{Name='target';Expression={$_.metadata.artifact_binding.target}}
+$rootId = Read-Host '选择现有普通 TDD 根 ID'
+$root = @($roots | Where-Object { $_.chunk_id -ceq $rootId })
+if ($root.Count -ne 1) { throw '请选择唯一的普通根' }
+$test = @($graph.specs | Where-Object { $_.file -ceq $root[0].file -and $_.type -ceq 'tdd' -and
+    $_.metadata.role -ceq 'test' -and $_.metadata.containingChunk -ceq $rootId -and
+    $_.metadata.artifact_binding.owner -ceq $_.chunk_id })
+if ($test.Count -ne 1) { throw '缺少同文件的唯一直接 TEST 及其绑定' }
+
+$tddArgs = @('tdd', 'create', $rootId, '--file', $root[0].file)
+$analyzeFile = Join-Path $DraftRoot 'tdd-root-analyze.json'
+Write-JsonUtf8 @{protocol='spec-evolution/1';kind='analyze';contentMode='model'} $analyzeFile
+$discussion = Invoke-Ait ($tddArgs + @('--evolution-file', $analyzeFile))
+$artifact = $discussion.evolution.test_artifact
+if ($discussion.mode -cne 'discussion-context-model' -or $discussion.version -cne $Version -or
+    $discussion.evolution.scope.root_id -cne $rootId -or $discussion.evolution.scope.file -cne $root[0].file -or
+    $rootId -cnotin $discussion.evolution.required_decisions.id -or
+    $artifact.target -cne $test[0].metadata.artifact_binding.target -or $artifact.state -cne 'loaded') {
+    throw '本例需要当前可受理的根和真实可读的单测文件，查看当前来源和待办'
+}
+$localSources = @($discussion.evolution.sources | Where-Object { $_.view -ceq 'current' -and
+    $_.file -ceq $root[0].file -and $_.projection -cin @('document', 'content') })
+$discussedIds = @($localSources.id) + @($localSources.covered_chunks.id)
+if ($rootId -cnotin $discussedIds -or $test[0].chunk_id -cnotin $discussedIds) {
+    throw '本次讨论须实际提供现行根和直接 TEST 的正文'
+}
+$testText = Read-AitModelSource $discussion.model_input $artifact.content_ref
+$utf8 = [Text.UTF8Encoding]::new($false, $true)
+if ((Get-AitSha256 ($utf8.GetBytes($testText))) -cne $artifact.sha256) { throw '单测来源摘要不符' }
+$modelFile = Join-Path $DraftRoot 'tdd-root-model.md'
+Write-AitModelText $discussion.model_input $modelFile
+$bodyPath = Read-Host "完整阅读 $modelFile，核对根和 $($test[0].chunk_id) 后输入候选根的 Markdown 草稿路径"
+$reason = Read-Host '说明本次真实的根修改及单测判据仍适用的依据'
+$applyFile = Join-Path $DraftRoot 'tdd-root-apply.json'
+Write-JsonUtf8 @{
+    protocol='spec-evolution/1';kind='apply';graph=(New-EmptyGraphChanges)
+    decisions=@(@{id=$rootId;action='modify';reason=$reason
+        content=(Get-Content -LiteralPath $bodyPath -Raw -Encoding utf8)})
+} $applyFile
+$written = Invoke-Ait ($tddArgs + @('--evolution-file', $applyFile, '--context-token', $discussion.context_token))
+$accepted = @($written.evolution.decisions)
+if ($written.mode -cne 'written' -or $accepted.Count -ne 1 -or
+    $accepted[0].id -cne $rootId -or $accepted[0].action -cne 'modify') { throw '受理结果缺少实际根修改' }
+$written.evolution.pending | Where-Object { $_.layer -ceq 'tdd' -and $_.file -ceq $written.file } |
+    Select-Object root_id,file,causes,reason
+$current = Invoke-Ait @('version', 'status', $Version, '--inspect')
+$remaining = @($current.evolution.pending | Where-Object { $_.layer -ceq 'tdd' -and $_.file -ceq $written.file })
+if ($remaining.Count) {
+    $remaining | Select-Object root_id,file,targets,causes,reason
+} else {
+    Write-Host '该文件的设计待办已结清'
+}
+~~~
+
+本次已覆盖候选根对单测的影响、判据仍适用且查询显示该文件待办已结清时，无需再提交。仍有待办时，从 `targets`、`causes` 和 `reason` 定位实际缺口，先处置 `blocked_by` 列出的提供方。对该文件再讨论时，可调用 `Apply-Spec $tddArgs (Join-Path $DraftRoot 'tdd-test-followup-apply.json')`。此调用会先保存新的 `current-context.json`，随后用这次讨论返回的令牌提交草稿。判据仍适用时用空 `decisions` 和空图差异承接本次分析，确需改变判据时才用 TEST 的实际 ID 提交 `modify`。完成其余真实待办后继续 `tdd confirm`。同次结清属于设计受理，生成、回执和实际 TEST 结果仍按各自命令取得。
 
 ### 从两次确认取得下层讨论
 

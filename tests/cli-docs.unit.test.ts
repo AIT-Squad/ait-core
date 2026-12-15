@@ -142,6 +142,54 @@ function checkDocumentedLayerConfirmations(file: typeof CLI_DOC): void {
 }
 
 
+function checkDocumentedSameFileTdd(file: typeof CLI_DOC): void {
+  const create = documentedMethodRow(file, "tdd create", "同一次讨论修改普通根");
+  expect(create).toMatch(/普通 \/2 TDD 的 analyze[^。]*根设计[^。]*同文件直接 TEST 的判据[^。]*实际绑定文件的现行原文/u);
+  expect(create).toMatch(/现行测试文件[^。]*background_refs/u);
+  expect(create).toMatch(/evolution\.test_artifact[^。]*target[^。]*state[^。]*loaded[^。]*sha256[^。]*content_ref/u);
+  const createSection = documentedMethodSection(file, "tdd create");
+  expect(createSection).toMatch(/已绑定的单测文件缺失[^。\n]*state:"absent"[^。\n]*。缺失文件不能作为同次结清的依据/u);
+  expect(createSection).toMatch(/不可读的绑定文件[^。\n]*READ_FAILED[^。\n]*。[^。\n]*测试文件跨调用[^。\n]*CONTEXT_TOKEN_STALE[^。\n]*重新分析/u);
+
+  const confirm = documentedMethodSection(file, "tdd confirm");
+  expect(confirm).toMatch(/已覆盖单测对候选根的影响[^。\n]*判据仍适用[^。\n]*待办已结清[^。\n]*无需再提交空差异/u);
+  expect(confirm).toMatch(/仍有本文件 TEST 待办[^。\n]*重新 analyze。[^。\n]*新令牌提交空差异[^。\n]*。[^。\n]*真实的 TEST [^。\n]*modify/u);
+  expect(confirm).toMatch(/设计确认保留单测与模块 TEST 各自的生成、回执和最终验收/u);
+
+  const section = document(file).split("\n### 仅修改已有普通 TDD 的根\n")[1]?.split("\n### ")[0];
+  if (section === undefined) throw new Error("Missing the same-file TDD discussion example");
+  const examples = fences(section).filter(({ language }) => language === "powershell");
+  expect(examples).toHaveLength(1);
+  const example = examples[0]!.text;
+  for (const step of [
+    "$Version = $fsdConfirmed.version",
+    "'specgraph', 'export', '--version', $Version",
+    "$_.file -ceq $root[0].file",
+    "$_.metadata.containingChunk -ceq $rootId",
+    "$_.metadata.artifact_binding.owner -ceq $_.chunk_id",
+    "$tddArgs = @('tdd', 'create', $rootId, '--file', $root[0].file)",
+    "kind='analyze';contentMode='model'",
+    "$discussion = Invoke-Ait ($tddArgs + @('--evolution-file', $analyzeFile))",
+    "$artifact = $discussion.evolution.test_artifact",
+    "$rootId -cnotin $discussion.evolution.required_decisions.id",
+    "$artifact.target -cne $test[0].metadata.artifact_binding.target",
+    "$artifact.state -cne 'loaded'",
+    "$rootId -cnotin $discussedIds",
+    "$test[0].chunk_id -cnotin $discussedIds",
+    "Read-AitModelSource $discussion.model_input $artifact.content_ref",
+    "(Get-AitSha256 ($utf8.GetBytes($testText))) -cne $artifact.sha256",
+    "Write-AitModelText $discussion.model_input $modelFile",
+    "Invoke-Ait ($tddArgs + @('--evolution-file', $applyFile, '--context-token', $discussion.context_token))",
+  ]) expect(example, step).toContain(step);
+  expect(example).toMatch(/kind='apply';graph=\(New-EmptyGraphChanges\)\s+decisions=@\(@\{id=\$rootId;action='modify'[^\n]*\s+content=\(Get-Content[^\n]*-Encoding utf8\)\}\)/u);
+  expect(example).toMatch(/\$accepted = @\(\$written\.evolution\.decisions\)[\s\S]*?\$accepted\.Count -ne 1[\s\S]*?\$accepted\[0\]\.id -cne \$rootId/u);
+  expect(example).toMatch(/\$written\.evolution\.pending[^\n]*\$written\.file[\s\S]*?'version', 'status', \$Version, '--inspect'\)\s+\$remaining = @\(\$current\.evolution\.pending[^\n]*\$written\.file/u);
+  expect(example).toMatch(/if \(\$remaining\.Count\) \{\s+\$remaining \| Select-Object root_id,file,targets,causes,reason/u);
+  expect(section).toMatch(/已覆盖候选根对单测的影响[^。\n]*判据仍适用[^。\n]*待办已结清时[^。\n]*无需再提交/u);
+  expect(section).toMatch(/仍有待办时[^。\n]*blocked_by[^。\n]*。[^。\n]*Apply-Spec \$tddArgs/u);
+  expect(section).toMatch(/新的[^。\n]*current-context\.json[^。\n]*这次讨论返回的令牌/u);
+}
+
 function objectLiteral(node: ts.Node | undefined, label: string): ts.ObjectLiteralExpression {
   if (node === undefined || !ts.isObjectLiteralExpression(node)) throw new Error("Missing " + label);
   return node;
@@ -916,6 +964,7 @@ describe("unit_cli_docs", () => {
     checkDocumentedRoutes(file);
     checkDocumentedLayerConfirmations(file);
     checkDocumentedGeneration(file);
+    checkDocumentedSameFileTdd(file);
     for (const command of ["prd create", "fsd create", "fsd decompose", "tdd create"]) {
       const mode = documentedMethodRow(file, command, "analyze JSON 的 contentMode");
       expect(mode).toMatch(/默认.*inline.*references.*model.*model_input/u);

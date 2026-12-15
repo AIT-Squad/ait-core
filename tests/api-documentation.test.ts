@@ -881,11 +881,52 @@ describe("unit_api_docs", () => {
     expect(coverage).toMatch(/新图\s*testTdds\s*为\s*\[\][^。]*省略[^。]*testTdd/u);
     expect(coverage).toMatch(/subjects[^。]*childTests[^。]*unitTargets[^。]*requiredRuns/u);
     const testDiscussion = documentedMethodRow(NODE_REFERENCE, "core.tdd.create", "普通测试制品现状");
+    expect(testDiscussion).toMatch(/一次\s*analyze[^。]*根设计[^。]*同文件直接单测判据[^。]*来源/u);
     expect(testDiscussion).toMatch(/实际路径[^。]*完整 UTF-8 正文/u);
-    expect(testDiscussion).toMatch(/图自动定位/u);
-    expect(testDiscussion).toMatch(/background_refs[^。]*同一段/u);
+    expect(testDiscussion).toMatch(/图(?:自动)?定位/u);
+    expect(testDiscussion).toMatch(/background_refs[^。]*还原(?:同一|该)段/u);
+    expect(testDiscussion).toMatch(/test_artifact[^。]*loaded[^。]*absent[^。]*content_ref[^。]*完整原文/u);
     expect(testDiscussion).toMatch(/不存在[^。；]*省略/u);
-    expect(testDiscussion).toMatch(/不可读[^。]*失败/u);
+    expect(testDiscussion).toMatch(/不可读[^。]*READ_FAILED[^。]*文件定位/u);
+    expect(testDiscussion).toMatch(/\/1[^。]*旧测试 TDD[^。]*原规则/u);
+
+    const rootOnly = documentedMethodRow(NODE_REFERENCE, "core.tdd.create", "/2 仅改既有普通根");
+    expect(rootOnly).toMatch(/同一次讨论的原令牌[^。]*根的\s*modify/u);
+    expect(rootOnly).toMatch(/根与单测[^。]*就绪[^。]*测试文件已读[^。]*依据已经覆盖[^。]*判据[^。]*同次受理/u);
+    expect(rootOnly).toMatch(/evolution\.decisions\s*只列实际修改的根/u);
+    expect(rootOnly).toMatch(/仍缺依据[^。]*阻塞[^。]*测试文件缺失[^。]*待办/u);
+
+    const rootRevisionSignature = "export async function reviseTddRoot(";
+    const rootRevision = exampleContaining(rootRevisionSignature);
+    expect(rootRevision.match(/core\.tdd\.create\s*\(/gu)).toHaveLength(2);
+    expect(rootRevision).toMatch(/kind:\s*"analyze",\s*contentMode:\s*"model"/u);
+    expect(rootRevision).toMatch(/binding\.target_file\s*===\s*testArtifact\.target/u);
+    const readerName = /const testText\s*=\s*testArtifact\.state\s*===\s*"loaded"\s*\?\s*([a-zA-Z_$][\w$]*)\(discussion\.model_input,\s*testArtifact\.content_ref\)\s*:\s*null/u.exec(rootRevision)?.[1];
+    if (readerName === undefined) throw new Error("The example must read the loaded unit test from the original discussion");
+    const rootRevisionExports: Record<string, unknown> = {};
+    loadNodeExample(rootRevisionExports, rootRevisionSignature, `\nexports.readUnitTest = ${readerName};`);
+    const readUnitTest = rootRevisionExports.readUnitTest as (input: ModelInput, index: number) => string;
+    const carrier: ModelInput = { mode: "model-input", text: "前单测😀后", sources: [
+      { id: "design", view: "current", roles: ["target"], ranges: [[0, 3]] },
+      { id: "unit-test", view: "current", roles: ["test"], ranges: [[9, 13], [3, 9]] },
+    ] };
+    expect(readUnitTest(carrier, 1)).toBe("😀单测");
+    expect(rootRevision).toMatch(/proposeRoot\(discussion,\s*testArtifact\.target,\s*testText\)/u);
+    expect(rootRevision).toMatch(/change\.id\s*!==\s*scope\.root_id/u);
+    expect(rootRevision).toMatch(/id:\s*scope\.root_id,\s*file:\s*scope\.file,\s*contextToken:\s*discussion\.context_token,\s*evolution:\s*\{[^}]*kind:\s*"apply",\s*decisions:\s*\[change\]/u);
+    expect(rootRevision).toMatch(/core\.version\.inspect\(\{\s*version:\s*discussion\.version\s*\}\)/u);
+    expect(rootRevision).toMatch(/current\.evolution\.pending\.filter\(item\s*=>\s*item\.layer\s*===\s*"tdd"\s*&&\s*item\.file\s*===\s*written\.file\s*&&\s*item\.root_id\s*===\s*written\.id/u);
+
+    const rootPending = documentedMethodRow(NODE_REFERENCE, "core.version.inspect", "同文件单测待办");
+    expect(rootPending).toMatch(/written\.evolution\.pending[^。]*当前状态[^。]*。[^。]*file[^。]*root_id[^。]*targets\[\]\.id/u);
+    expect(rootPending).toMatch(/已覆盖的单测来源退出[^。]*仍缺的来源和阻塞方继续列出/u);
+    expect(rootPending).toMatch(/设计处置[^。]*运行证据[^。]*acceptance/u);
+    const rootNotes = text.split("#### 在一次讨论后只修改既有 TDD 根")[1]?.split(/^#### /mu)[0];
+    expect(rootNotes).toMatch(/判据仍适用[^。]*待办已结清[^。]*无需[^。]*重提[^。]*空差异[^。]*。[^。]*真实 TEST 计划执行/u);
+    expect(rootNotes).toMatch(/待办仍指向[^。]*testId[^。]*targets[^。]*state[^。]*blocked_by[^。]*sources/u);
+    expect(rootNotes).toMatch(/重新调用[^。]*analyze[^。]*最新[^。]*令牌[^。]*。需要改判据时[^。]*testId[^。]*modify/u);
+    expect(rootNotes).toMatch(/正文与图均无需改变[^。]*新[^。]*context_token[^。]*decisions:\[\][^。]*空图差异/u);
+    expect(rootNotes).toMatch(/令牌失效报\s*`CONTEXT_TOKEN_STALE`[^。]*重新讨论/u);
     for (const capability of ["chunk_readiness", "context_references", "direct_test_artifacts", "model_input", "graph_test_execution"]) {
       expect(documentedMethodRow(NODE_REFERENCE, "core.governance.getPolicy", "data.capabilities." + capability)).toMatch(/1.*可省略/u);
     }

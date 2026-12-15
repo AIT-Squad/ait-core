@@ -174,10 +174,8 @@ async function loadDiscussionSourceFiles<T extends DiscussionMaterial>(input: {
 }): Protocol.AsyncResult<T> {
   const { snapshot, scope, view } = input;
   const plans: Pick<DiscussionFileSelection, "scope" | "targetChunks">[] = [];
-  const targetIds = new Set(snapshot.chunks.filter(({ file }) => file === scope.file).map(({ id }) => id));
-  if (view === "current" || targetIds.size !== 0) {
-    plans.push({ scope, targetChunks: view === "current" ? input.targetChunks : input.targetChunks.filter((id) => targetIds.has(id)) });
-  }
+  const targetNodes = snapshot.chunks.filter(({ file }) => file === scope.file);
+  const targetIds = new Set(targetNodes.map(({ id }) => id));
   const fixedFiles = new Set<Protocol.SpecFile>();
   if (view === "current" && snapshot.graphSchema === "ait-specgraph/2" && scope.kind === "fsd") {
     for (const chunk of snapshot.chunks) if (chunk.layer === "prd" && chunk.role === "root") fixedFiles.add(chunk.file);
@@ -194,6 +192,25 @@ async function loadDiscussionSourceFiles<T extends DiscussionMaterial>(input: {
     const included = includedByFile.get(node.file) ?? [];
     included.push(node);
     includedByFile.set(node.file, included);
+  }
+  if (view === "current" || targetIds.size !== 0) {
+    const targets = view === "current" ? input.targetChunks : input.targetChunks.filter((id) => targetIds.has(id));
+    const sameFile = snapshot.graphSchema === "ait-specgraph/2" && scope.kind === "tdd"
+      ? includedByFile.get(scope.file) : undefined;
+    if (sameFile === undefined) {
+      plans.push({ scope, targetChunks: targets });
+    } else {
+      // Share the target's source walk with the same-file TEST coverage and explicit read-only selections.
+      const seeds = new Set(targets);
+      if (!targets.some((id) => targetIds.has(id))) {
+        // Preserve the normal root fallback when only read-only sources were selected.
+        const root = targetNodes.find(({ role, containingChunk }) => role === "root" && containingChunk === null);
+        if (root !== undefined) seeds.add(root.id);
+      }
+      for (const { id } of sameFile) seeds.add(id);
+      plans.push({ scope, targetChunks: [...seeds] });
+      includedByFile.delete(scope.file);
+    }
   }
   for (const [file, included] of includedByFile) {
     const first = included[0]!;

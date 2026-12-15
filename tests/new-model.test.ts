@@ -5540,7 +5540,7 @@ describe("unit_model_manager | module TEST discussion and child correction", () 
   });
 
   it("retains module acceptance sources after a child TEST-only edit and settles each TDD across FSD reconfirmation", { timeout: 180_000 }, async () => {
-    const fixture = await v048CreateFsdFixture();
+    const fixture = await v048CreateFsdFixture("details");
     const { cwd } = fixture.project;
     const tdd = e2TddChanges();
     const graph = v048Graph();
@@ -5574,9 +5574,21 @@ describe("unit_model_manager | module TEST discussion and child correction", () 
       decisions: [{ id: siblingRoot, action: "add" }, { id: siblingTest, action: "add" }],
     } });
 
+    const independent = await v048MigrationFilePlan(fixture, "[TDD]-e2_audit", V050_AUDIT_PARENT, "src/e2-audit.ts", 2);
+    await e4ApplyBirth(fixture, independent);
+
     const rootScript = "export const moduleAcceptance = '组合验收';\r\n";
     const childScript = "export const childAcceptance = '子模块验收';\r\n";
-    const unitScript = "export const engineUnit = '文件单元验收';\r\n";
+    const unitScript = [
+      "import { expect, it } from 'vitest';",
+      "import { readReceipt } from '../src/e2-engine.js';",
+      "it('保留回执的原始标识', () => {",
+      "  expect(readReceipt('original-id')).toBe('original-id');",
+      "});",
+      "",
+    ].join("\r\n");
+    fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, E2_ARTIFACT), "export const readReceipt = (id: string) => id;\n", "utf8");
     fs.mkdirSync(path.join(cwd, "tests"));
     for (const [file, content] of [[V048_ROOT_TEST_FILE, rootScript], [V048_LEAF_TEST_FILE, childScript], [V048_UNIT_TEST_FILE, unitScript]] as const) {
       fs.writeFileSync(path.join(cwd, file), content, "utf8");
@@ -5653,11 +5665,27 @@ describe("unit_model_manager | module TEST discussion and child correction", () 
       expect(providerChanges(discussion)).toEqual([expect.objectContaining({ ...change, target_ids: [target, `${target}:TEST`] })]);
     const pendingFor = ({ evolution }: EvolutionDiscussionResult, file: string) => evolution.pending.filter((entry) => entry.file === file);
 
+    // Observe the real graph query in each operation, with the independent audit design in the same graph.
+    const withOneConfirmedImpact = async <T>(operation: () => Promise<T>): Promise<T> => {
+      const trace = vi.spyOn(specQueries, "queryConfirmedImpact");
+      try {
+        const result = await operation();
+        const tddCalls = trace.mock.calls.filter(([input]) => input.layer === "tdd");
+        expect(tddCalls).toHaveLength(1);
+        expect(tddCalls[0]![0].current.chunks.map(({ id }) => id)).toContain(independent.root);
+        return result;
+      } finally {
+        trace.mockRestore();
+      }
+    };
     const original = await reviseProvider("The receipt retains its original identifier.");
     const originalConfirmation = await confirmFsd();
     expect(originalConfirmation.batchIds).toContain(original.batch_id);
-    const lifecycle = e2Data(await readLayerLifecycleView({ project: fixture.project, version: fixture.version }),
-      "read existing TDD obligations as soon as FSD opens the layer");
+    const lifecycle = e2Data(await withOneConfirmedImpact(() =>
+      readLayerLifecycleView({ project: fixture.project, version: fixture.version })),
+    "read existing TDD obligations as soon as FSD opens the layer");
+    expect(lifecycle.pending.filter(({ file }) => file === independent.file)).toEqual([]);
+    expect(lifecycle.targetStates?.some(({ file }) => file === independent.file)).toBe(false);
     for (const { file, id } of [V048_TDD_SCOPE, sibling]) {
       expect(lifecycle.pending).toContainEqual(expect.objectContaining({ code: "IMPACT_PENDING", file, chunk: id,
         message: expect.stringContaining(E2_CHILD_RESPONSIBILITY) }));
@@ -5665,7 +5693,7 @@ describe("unit_model_manager | module TEST discussion and child correction", () 
         sources: expect.arrayContaining([expect.objectContaining({ source_id: E2_CHILD_RESPONSIBILITY,
           confirmation_id: originalConfirmation.id, batch_id: original.batch_id })]) }));
     }
-    const first = await discuss(V048_TDD_SCOPE);
+    const first = await withOneConfirmedImpact(() => discuss(V048_TDD_SCOPE));
     expectSource(first, E2_TDD_ROOT, original);
     const siblingBeforeAcceptance = await discuss(sibling);
     expectSource(siblingBeforeAcceptance, siblingRoot, original);
@@ -5674,6 +5702,28 @@ describe("unit_model_manager | module TEST discussion and child correction", () 
     expect(writtenImpacts.filter(({ file }) => file === sibling.file))
       .toEqual(lifecycle.pending.filter(({ file }) => file === sibling.file));
     expect(writtenImpacts.filter(({ file }) => file === E2_TDD_FILE)).toEqual([]);
+    const correction = await discuss(V048_TDD_SCOPE);
+    expect(pendingFor(correction, E2_TDD_FILE)).toEqual([]);
+    expect(providerChanges(correction)).toEqual([]);
+    expect(correction.evolution.required_decisions.map(({ id }) => id)).toEqual([E2_TDD_ROOT, E2_TDD_TEST]);
+    expect(correction.background).toContain(V048_CHILD_DEVIATION);
+    expect(correction.background).toContain(unitScript);
+    const beforeCorrection = await v028Current(fixture);
+    const acceptedBeforeCorrection = (await e25Working(fixture)).acceptedFiles.find(({ file }) => file === E2_TDD_FILE);
+    if (acceptedBeforeCorrection === undefined) throw new Error("Expected a recorded acceptance before correcting the root");
+    const rootBeforeCorrection = beforeCorrection.semantic.chunks.find(({ id }) => id === E2_TDD_ROOT)!;
+    const testBeforeCorrection = beforeCorrection.semantic.chunks.find(({ id }) => id === E2_TDD_TEST)!;
+    const correctedRoot = rootBeforeCorrection.content + "\nAlways preserve the original receipt identifier.\n";
+    expect(await v048Apply(fixture, "tdd.create", V048_TDD_SCOPE, correction, [v048Modify(correction, E2_TDD_ROOT, correctedRoot)]))
+      .toMatchObject({ mode: "written", file: E2_TDD_FILE, chunks: [E2_TDD_ROOT] });
+    const corrected = await v028Current(fixture);
+    expect(corrected.semantic.chunks.find(({ id }) => id === E2_TDD_ROOT)?.content).toBe(correctedRoot);
+    expect(corrected.semantic.chunks.find(({ id }) => id === E2_TDD_TEST))
+      .toMatchObject({ content: testBeforeCorrection.content, source: testBeforeCorrection.source });
+    e4ExpectRevisionStructure(beforeCorrection.semantic, corrected.semantic, E2_TDD_FILE);
+    const correctedAcceptance = (await e25Working(fixture)).acceptedFiles.find(({ file }) => file === E2_TDD_FILE);
+    expect(correctedAcceptance).toMatchObject({ batchId: corrected.history?.batches.at(-1)?.id,
+      confirmationSources: acceptedBeforeCorrection.confirmationSources });
     expect(pendingFor(await discuss(V048_TDD_SCOPE), E2_TDD_FILE)).toEqual([]);
     const siblingAfterAcceptance = await discuss(sibling);
     expectSource(siblingAfterAcceptance, siblingRoot, original);
@@ -5715,7 +5765,8 @@ describe("unit_model_manager | module TEST discussion and child correction", () 
     expect(await executeOperation(cwd, "fsd.revert", {})).toMatchObject({ phase: "fsd-creating" });
     const latest = await reviseProvider("The original identifier must also be returned after a failed retry.");
     expect(latest.before).toBe(original.after);
-    expect(await confirmFsd()).toMatchObject({ batchIds: [latest.batch_id], changedChunks: [E2_CHILD_RESPONSIBILITY] });
+    const latestConfirmation = await confirmFsd();
+    expect(latestConfirmation).toMatchObject({ batchIds: [latest.batch_id], changedChunks: [E2_CHILD_RESPONSIBILITY] });
     const engineDiscussion = await discuss(V048_TDD_SCOPE), siblingDiscussion = await discuss(sibling);
     expectSource(engineDiscussion, E2_TDD_ROOT, latest);
     expectSource(siblingDiscussion, siblingRoot, latest);
@@ -5724,27 +5775,62 @@ describe("unit_model_manager | module TEST discussion and child correction", () 
       .rejects.toMatchObject({ code: "CONTEXT_TOKEN_STALE", details: { effect: "none" } });
     expect(treeSnapshot(fixture.root)).toEqual(beforeStale);
 
+    const beforeEngineApply = await v028Current(fixture);
+    const independentAcceptance = (await e25Working(fixture)).acceptedFiles.find(({ file }) => file === independent.file);
+    expect(independentAcceptance).toBeDefined();
+    const originalEngineTest = beforeEngineApply.semantic.chunks.find(({ id }) => id === E2_TDD_TEST)!;
+    const engineRoot = beforeEngineApply.semantic.chunks.find(({ id }) => id === E2_TDD_ROOT)!;
+    const engineBody = engineRoot.content + "\nReturn the original receipt identifier after a failed retry.\n";
+    const engineEdit = [v048Modify(engineDiscussion, E2_TDD_ROOT, engineBody)];
     const unitPath = path.join(cwd, V048_UNIT_TEST_FILE);
     const revisedScript = unitScript + "// The current test file has changed.\r\n";
     fs.writeFileSync(unitPath, revisedScript, "utf8");
     try {
-      await expect(v048Apply(fixture, "tdd.create", V048_TDD_SCOPE, engineDiscussion, []))
-        .rejects.toMatchObject({ code: "CONTEXT_TOKEN_STALE", details: { effect: "none" } });
+      for (const decisions of [[], engineEdit]) {
+        await expect(v048Apply(fixture, "tdd.create", V048_TDD_SCOPE, engineDiscussion, decisions))
+          .rejects.toMatchObject({ code: "CONTEXT_TOKEN_STALE", details: { effect: "none" } });
+      }
       expect(treeSnapshot(fixture.root)).toEqual(beforeStale);
       expect(fs.readFileSync(unitPath, "utf8")).toBe(revisedScript);
     } finally {
       fs.writeFileSync(unitPath, unitScript, "utf8");
     }
 
-    await v048Apply(fixture, "tdd.create", V048_TDD_SCOPE, engineDiscussion, []);
-    const acceptedEngine = (await e25Working(fixture)).acceptedFiles.find(({ file }) => file === E2_TDD_FILE);
-    expect(acceptedEngine?.confirmationSources).toContainEqual(expect.objectContaining({
-      source: E2_CHILD_RESPONSIBILITY, target: E2_TDD_ROOT,
-    }));
+    expect(await withOneConfirmedImpact(() => v048Apply(fixture, "tdd.create", V048_TDD_SCOPE, engineDiscussion, engineEdit)))
+      .toMatchObject({ mode: "written", file: E2_TDD_FILE, chunks: [E2_TDD_ROOT] });
+    const engineApplied = await v028Current(fixture);
+    e4ExpectRevisionStructure(beforeEngineApply.semantic, engineApplied.semantic, E2_TDD_FILE);
+    expect(engineApplied.semantic.chunks.find(({ id }) => id === E2_TDD_ROOT)?.content).toBe(engineBody);
+    expect(engineApplied.semantic.chunks.find(({ id }) => id === E2_TDD_TEST)).toMatchObject({
+      content: originalEngineTest.content, source: originalEngineTest.source,
+    });
+    expect(fs.readFileSync(unitPath, "utf8")).toBe(unitScript);
+    const engineWorking = await e25Working(fixture);
+    const acceptedEngine = engineWorking.acceptedFiles.find(({ file }) => file === E2_TDD_FILE);
+    if (acceptedEngine === undefined) throw new Error("The root edit did not record the accepted file");
+    expect(acceptedEngine.batchId).toBe(engineApplied.history?.batches.at(-1)?.id);
+    const acceptedEngineSource = e2Data(await readLayerSource({ project: fixture.project, version: fixture.version,
+      source: acceptedEngine.source }, engineApplied), "read the applied root and its unchanged TEST from the accepted source");
+    expect(acceptedEngineSource.documents.find(({ file }) => file === E2_TDD_FILE))
+      .toEqual(engineApplied.semantic.documents.find(({ file }) => file === E2_TDD_FILE));
+    expect(acceptedEngine.confirmationSources?.filter(({ confirmationId }) => confirmationId === latestConfirmation.id))
+      .toEqual([E2_TDD_ROOT, E2_TDD_TEST].map((target) => ({ confirmationId: latestConfirmation.id,
+        source: E2_CHILD_RESPONSIBILITY, target })));
+    expect(engineWorking.pending.filter(({ code, file }) => code === "IMPACT_PENDING" && file === E2_TDD_FILE)).toEqual([]);
+    expect(engineWorking.acceptedFiles.find(({ file }) => file === independent.file)).toEqual(independentAcceptance);
+    const acceptedDiscussion = await discuss(V048_TDD_SCOPE);
+    expect(pendingFor(acceptedDiscussion, E2_TDD_FILE)).toEqual([]);
+    expect(providerChanges(acceptedDiscussion)).toEqual([]);
+    expect(acceptedDiscussion.evolution.sources).toContainEqual(expect.objectContaining({ file: E2_TDD_FILE,
+      view: "current", projection: "document", content: expect.stringContaining(engineBody) }));
+    const afterEngine = treeSnapshot(fixture.root);
+    await expect(v048Apply(fixture, "tdd.create", V048_TDD_SCOPE, engineDiscussion, engineEdit))
+      .rejects.toMatchObject({ code: "CONTEXT_TOKEN_STALE", details: { effect: "none" } });
+    expect(treeSnapshot(fixture.root)).toEqual(afterEngine);
     const beforeSiblingApply = await v028Current(fixture);
     const siblingBody = siblingAfter + "\nReturn the original identifier after a failed retry.\n";
     const siblingEdit = [v048Modify(siblingDiscussion, siblingRoot, siblingBody)];
-    expect(await v048Apply(fixture, "tdd.create", sibling, siblingDiscussion, siblingEdit))
+    expect(await withOneConfirmedImpact(() => v048Apply(fixture, "tdd.create", sibling, siblingDiscussion, siblingEdit)))
       .toMatchObject({ mode: "written", file: sibling.file, chunks: [siblingRoot] });
     const acceptedSibling = await v028Current(fixture);
     expect(acceptedSibling.history?.batches.at(-1)).toMatchObject({ baseRevision: beforeSiblingApply.revision });
@@ -5760,11 +5846,72 @@ describe("unit_model_manager | module TEST discussion and child correction", () 
 
     await v048Apply(fixture, "tdd.create", sibling, await discuss(sibling), []);
     expect(await c21Impacts(fixture)).toEqual([]);
+
+    await executeOperation(cwd, "fsd.revert", {});
+    const followup = await reviseProvider("Return the original identifier when a delayed recovery completes.");
+    const followupConfirmation = await confirmFsd();
+    expect(followupConfirmation.batchIds).toContain(followup.batch_id);
+    const activeTargets = (discussion: EvolutionDiscussionResult, file: string) =>
+      pendingFor(discussion, file).flatMap(({ targets }) => targets ?? []).map(({ id }) => id).sort();
+    const followupEngine = await discuss(V048_TDD_SCOPE);
+    expectSource(followupEngine, E2_TDD_ROOT, followup);
+    const beforeTestOnly = await v028Current(fixture);
+    const engineTestBody = beforeTestOnly.semantic.chunks.find(({ id }) => id === E2_TDD_TEST)!.content;
+    const testOnlyBody = engineTestBody + "\nWhen recovery completes later, verify the initial identifier.\n";
+    expect(await v048Apply(fixture, "tdd.create", V048_TDD_SCOPE, followupEngine, [v048Modify(followupEngine, E2_TDD_TEST, testOnlyBody)]))
+      .toMatchObject({ mode: "written", chunks: [E2_TDD_TEST] });
+    const rootStillPending = await discuss(V048_TDD_SCOPE);
+    expect(activeTargets(rootStillPending, E2_TDD_FILE)).toEqual([E2_TDD_ROOT]);
+    const testOnly = await v028Current(fixture);
+    expect(testOnly.semantic.chunks.find(({ id }) => id === E2_TDD_ROOT))
+      .toEqual(beforeTestOnly.semantic.chunks.find(({ id }) => id === E2_TDD_ROOT));
+    const acceptedTestOnly = (await e25Working(fixture)).acceptedFiles.find(({ file }) => file === E2_TDD_FILE);
+    expect(acceptedTestOnly?.confirmationSources?.filter(({ confirmationId }) => confirmationId === followupConfirmation.id))
+      .toEqual([{ confirmationId: followupConfirmation.id, source: E2_CHILD_RESPONSIBILITY, target: E2_TDD_TEST }]);
+
+    const finalEngineBody = engineBody + "\nPreserve the identifier through delayed recovery.\n";
+    const finalTestBody = testOnlyBody + "\nVerify that a retry does not replace the original identifier.\n";
+    expect(await v048Apply(fixture, "tdd.create", V048_TDD_SCOPE, rootStillPending, [
+      v048Modify(rootStillPending, E2_TDD_ROOT, finalEngineBody),
+      v048Modify(rootStillPending, E2_TDD_TEST, finalTestBody),
+    ])).toMatchObject({ mode: "written", chunks: expect.arrayContaining([E2_TDD_ROOT, E2_TDD_TEST]) });
+    expect(activeTargets(await discuss(V048_TDD_SCOPE), E2_TDD_FILE)).toEqual([]);
+    const acceptedBoth = (await e25Working(fixture)).acceptedFiles.find(({ file }) => file === E2_TDD_FILE);
+    expect(acceptedBoth?.confirmationSources?.filter(({ confirmationId }) => confirmationId === followupConfirmation.id)
+      .map(({ target }) => target)).toEqual([E2_TDD_ROOT, E2_TDD_TEST]);
+
+    const followupSibling = await discuss(sibling);
+    expectSource(followupSibling, siblingRoot, followup);
+    const beforeGraphOnly = await v028Current(fixture);
+    const unitCoverage = v048TestBinding(siblingTest, "unit", siblingRoot, "v066_recovery_unit");
+    const graphOnly = v048Graph();
+    graphOnly.tests.set.push({
+      ...unitCoverage,
+      test_tdd_roots: [],
+      runs: [
+        ...unitCoverage.runs.map(({ id, scenario_chunk }) => ({ id, scenario_chunk })),
+        { id: "v090_delayed_recovery_unit", scenario_chunk: null },
+      ],
+    });
+    await v048Apply(fixture, "tdd.create", sibling, followupSibling, [], graphOnly);
+    const afterGraphOnly = await v028Current(fixture);
+    expect(afterGraphOnly.semantic.documents).toEqual(beforeGraphOnly.semantic.documents);
+    expect(afterGraphOnly.semantic.testCoverage.find(({ test }) => test === siblingTest)?.requiredRuns.map(({ id }) => id))
+      .toEqual(["v066_recovery_unit", "v090_delayed_recovery_unit"]);
+    const settleRemaining = await discuss(sibling);
+    expect(activeTargets(settleRemaining, sibling.file)).toEqual([siblingRoot]);
+    await v048Apply(fixture, "tdd.create", sibling, settleRemaining, []);
+    expect((await v028Current(fixture)).history).toEqual(afterGraphOnly.history);
+    expect(await c21Impacts(fixture)).toEqual([]);
     expect(e2Data(await confirmLayer({ project: fixture.project, layer: "tdd" }), "confirm after accepting the real source gap").phase)
       .toBe("tdd-confirm");
     expect(e2Data(await prepareGeneration({ project: fixture.project, tdd: sibling.file, output: "memory" }),
       "prepare actual generation after accepting the sibling design")).toMatchObject({
       mode: "prepare", delivery: { record: { owner: siblingRoot, tdd: sibling.file, target: "src/e2-recovery.ts" } },
+    });
+    expect(e2Data(await prepareGeneration({ project: fixture.project, owner: E2_TDD_TEST, output: "memory" }),
+      "prepare the real direct unit TEST without a redundant design decision")).toMatchObject({
+      mode: "prepare", delivery: { record: { owner: E2_TDD_TEST, ownerFile: E2_TDD_FILE, target: V048_UNIT_TEST_FILE } },
     });
   });
 
