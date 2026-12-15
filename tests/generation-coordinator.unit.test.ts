@@ -17,6 +17,7 @@ import { NewModelManager, applyLayerDecision, confirmLayer, reviewLayer, reopenL
 import { buildInterfaceReviewContext, readInterfaceReviewRecords, type InterfaceReviewSubmission } from "../src/evidence/interface-review.js";
 import { prepareGeneration, completeGeneration, registerGenerationReceiptForDelivery, verifyConfirmedTdd } from "../src/versioning/generation.js";
 import { planRevert, executeRevert } from "../src/versioning/recovery.js";
+import { readArtifactOriginalBytes } from "../src/orchestration/generation-restore.js";
 import { VersionManager, openVersion, readMigrationPreflight, readVersionSnapshot, confirmVersion, readFinalConfirmation, readLayerOrigin as readLayerLifecycleState, readLayerWorkingState, readLayerSource, listLayerSourcePaths, versionMetadataLayout } from "../src/versioning/version-manager.js";
 import { versionMerge, mergeVersion } from "../src/versioning/merge-engine.js";
 import * as E4Acceptance from "../src/evidence/acceptance.js";
@@ -1648,7 +1649,6 @@ async function e4SiblingConfirmFsd(fixture: E4Fixture, version: string): Promise
 describe("unit_generation_coordinator | E4 unchanged first completion", () => {
   let restoreEnvironment: (() => void) | undefined;
   let fixture: E4Fixture;
-  let delivery: Awaited<ReturnType<typeof e4Prepare>>;
   beforeEach(async () => {
     const workspace = makeGenerationWorkspace();
     restoreEnvironment = useGenerationEnvironment(workspace);
@@ -1659,20 +1659,21 @@ describe("unit_generation_coordinator | E4 unchanged first completion", () => {
     restoreEnvironment?.();
     restoreEnvironment = undefined;
   });
-  beforeEach(async () => {
-    delivery = await e4Prepare(fixture.project);
-    expect(delivery.record.target).toBe(e4IMPL_ARTIFACT);
-    expect(fs.readFileSync(path.join(fixture.base, e4IMPL_ARTIFACT))).toEqual(fixture.startBytes);
-  }, 300_000);
   it("records and verifies the first write receipt for the loaded target's original bytes",
     { timeout: 180_000 }, async () => {
       const { project } = fixture;
       const version = { kind: "version", id: e3VERSION } as const;
       const target = path.join(fixture.base, e4IMPL_ARTIFACT);
-      const bytes = fs.readFileSync(target), mode = fs.statSync(target).mode & 0o7777;
+      expect(fs.readFileSync(target)).toEqual(fixture.startBytes);
+      // This uncommitted LF line follows the tracked CRLF line, so the original needs its own bytes.
+      const bytes = Buffer.concat([fixture.startBytes, Buffer.from("// uncommitted original\n")]);
+      fs.writeFileSync(target, bytes);
+      const mode = fs.statSync(target).mode & 0o7777;
       const sha256 = e3Sha256(bytes);
-      expect(bytes).toEqual(fixture.startBytes);
-      expect(delivery.record.beforeArtifactSha256).toBe(sha256);
+      const delivery = await e4Prepare(project);
+      expect(delivery.record).toMatchObject({ target: e4IMPL_ARTIFACT, beforeArtifactSha256: sha256 });
+      expect(delivery.content).toContain(bytes.toString("utf8"));
+      expect(fs.readFileSync(target)).toEqual(bytes);
       const originals = e4Data(await readVersionArtifacts({ project, version: version.id }),
         "unchanged first completion saved original");
       const [original] = originals.entries;
@@ -1686,6 +1687,20 @@ describe("unit_generation_coordinator | E4 unchanged first completion", () => {
       expect(recordsBefore.receipts).toEqual([]);
       expect(recordsBefore.deliveries.filter((entry) => entry.active && entry.target === e4IMPL_ARTIFACT))
         .toEqual([delivery.record]);
+
+      const unavailableOriginal = originalFile + ".unavailable";
+      fs.renameSync(originalFile, unavailableOriginal);
+      try {
+        const beforeRefusal = treeDigest(fixture.root.root, [".git"]);
+        const refused = e4Failure(await prepareGeneration({ project, tdd: e3IMPL_FILE }), "SOURCE_MISSING");
+        expect(refused.details).toMatchObject({ effect: "none",
+          issues: [expect.objectContaining({ code: "SOURCE_MISSING", file: delivery.record.beforeRestoreRef })] });
+        expectSameDigest(beforeRefusal, treeDigest(fixture.root.root, [".git"]));
+      } finally {
+        fs.renameSync(unavailableOriginal, originalFile);
+      }
+      expect(e4Data(await readGenerationRecords({ project, version }),
+        "a missing original leaves the first delivery active")).toEqual(recordsBefore);
 
       fs.writeFileSync(target, bytes);
       const completed = e4Data(await completeGeneration({ project, generationToken: delivery.token,
@@ -2128,12 +2143,22 @@ console.log('v034 independent assertions completed run=' + runId);
       expect(capturedOriginals.entries).toHaveLength(originals.entries.length + 1);
       expect({ ...capturedOriginals, entries: capturedOriginals.entries.filter((entry) => entry.target !== target) }).toEqual(originals);
       const capturedOriginal = capturedOriginals.entries.find((entry) => entry.target === target);
+      const commit = metadata.code_base;
+      if (commit === null) throw new Error("v034 requires the work version's bound host commit");
+      const blob = git(project.cwd, ["rev-parse", `${commit}:${target}`]);
       expect(capturedOriginal).toEqual({ target, owner: e3IMPL_ROOT, tdd: e3IMPL_FILE,
-        state: "loaded", sha256: e3Sha256(original), mode: originalMode,
-        bytesFile: "originals/" + e3Sha256(target) + ".bin" });
-      if (capturedOriginal?.state !== "loaded") throw new Error("v034 write preparation did not save its actual original bytes");
-      const originalFile = path.join(project.metaRoot, "generation", e3VERSION, capturedOriginal.bytesFile);
-      expect(fs.readFileSync(originalFile)).toEqual(original);
+        state: "git", commit, blob, executable: false, representation: "raw",
+        sha256: e3Sha256(original), mode: originalMode });
+      if (capturedOriginal?.state !== "git") throw new Error("v034 requires the original's Git reference");
+      const originalDirectory = path.join(project.metaRoot, "generation", e3VERSION);
+      const originalRef = `project-docs/.meta/generation/${e3VERSION}/originals.json`;
+      const expectOriginalBytes = async () => {
+        expect(Buffer.from(e3Data(await readArtifactOriginalBytes(project, e3VERSION, capturedOriginal),
+          "v034 read the bound original bytes"))).toEqual(original);
+        expect([...treeDigest(path.join(originalDirectory, "originals")).keys()]).toEqual([]);
+      };
+      expect(firstDelivery.record.beforeRestoreRef).toBe(originalRef);
+      await expectOriginalBytes();
       const pending = await records();
       expect(pending.reuses.find((entry) => entry.id === reuse.id)).toEqual({ ...reuse, active: false });
       expect(pending.receipts.some((entry) => entry.active && entry.target === target)).toBe(false);
@@ -2151,7 +2176,8 @@ console.log('v034 independent assertions completed run=' + runId);
       expect(delivery.record.beforeArtifactSha256).toBe(reuse.artifactSha256);
       expect(fs.readFileSync(absolute)).toEqual(original);
       expect(e3Data(await readVersionArtifacts({ project, version: e3VERSION }), "v034 repeated preparation retains the first original")).toEqual(capturedOriginals);
-      expect(fs.readFileSync(originalFile)).toEqual(original);
+      expect(delivery.record.beforeRestoreRef).toBe(originalRef);
+      await expectOriginalBytes();
       const activeDelivery = await records();
       expect(activeDelivery.deliveries.filter((entry) => entry.active && entry.target === target)).toEqual([delivery.record]);
       expect(activeDelivery.deliveries.find((entry) => entry.id === firstDelivery.record.id)?.active).toBe(false);
@@ -2213,7 +2239,8 @@ console.log('v034 independent assertions completed run=' + runId);
       expect(historical.ledger.records.find((entry) => entry.id === sameBytesReceipt.id)).toEqual(sameBytesEvidence);
       expect(historical.check.passed, JSON.stringify(historical.check.issues)).toBe(true);
       expect(e3Data(await readVersionArtifacts({ project, version: e3VERSION }), "v034 receipt retains the first write original")).toEqual(capturedOriginals);
-      expect(fs.readFileSync(originalFile)).toEqual(original);
+      expect(revisedDelivery.record.beforeRestoreRef).toBe(originalRef);
+      await expectOriginalBytes();
 
       const after = await fixture.snapshot();
       for (const field of ["documents", "chunks", "edges", "artifacts", "testCoverage", "interfaceExports", "dependencyUses", "retiring", "continuation"] as const)
@@ -3084,6 +3111,8 @@ describe("unit_generation_coordinator | direct TEST owner lifecycle", () => {
       })]));
       expect(fs.readFileSync(listingLog, "utf8")).toBe(listedOnce);
 
+      const originals = e4Data(await readVersionArtifacts({ project, version: version.id }), "first originals for the direct TEST owners");
+      expect(originals.entries).toContainEqual({ target: unit.target, owner: unit.owner, ownerFile: unit.ownerFile, state: "absent" });
       const renewed = e4Data(await prepareGeneration({ project, owner: unit.owner, version: version.id }),
         "prepare the same unit TEST under the changed rule");
       if (renewed.mode !== "prepare") throw new Error("Expected a new managed unit TEST delivery");
@@ -3093,6 +3122,8 @@ describe("unit_generation_coordinator | direct TEST owner lifecycle", () => {
         "recheck the unchanged unit TEST with its new token");
       expect(signed).toMatchObject({ repeated: false, receipt: { owner: unit.owner, target: unit.target,
         deliveryId: renewed.delivery.record.id, artifactSha256: e3Sha256(unit.bytes), active: true } });
+      expect(e4Data(await readVersionArtifacts({ project, version: version.id }),
+        "re-delivery retains the first missing-target original")).toEqual(originals);
       expect(fs.readFileSync(listingLog, "utf8")).toBe(listedOnce.repeat(2));
       expect(fs.existsSync(path.join(project.cwd, "e4-process-events.jsonl"))).toBe(false);
       for (const { target, bytes } of files) expect(fs.readFileSync(path.join(project.cwd, target))).toEqual(bytes);

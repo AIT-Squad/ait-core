@@ -1,6 +1,9 @@
 /** First-write artifact originals and selective restoration proposals. */
+import { constants as bufferConstants } from "node:buffer";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as path from "node:path";
+import { promisify } from "node:util";
 import { resolveRetiringSourceProfile } from "../context/sources.js";
 import { ArtifactOriginalsSchema, VersionMetaSchema, hashSnapshot, type ArtifactOriginals, type Specs } from "../doc-model/schemas.js";
 import { proposeInvalidation } from "../evidence/registry.js";
@@ -46,6 +49,8 @@ export interface PreparedVersionArtifacts {
 
 export type ArtifactOriginalIndex = Omit<ArtifactOriginals, "version"> & { version: string };
 type OriginalEntry = ArtifactOriginals["entries"][number];
+type StoredOriginal = Exclude<OriginalEntry, { state: "absent" }>;
+type GitOriginal = Extract<OriginalEntry, { state: "git" }>;
 type OriginalTarget = Pick<OriginalEntry, "target" | "owner" | "tdd" | "ownerFile">;
 type GenerationSlot = Omit<OriginalTarget, "owner"> & { owner?: Protocol.ChunkId };
 
@@ -114,6 +119,9 @@ function sortedUniqueStrings(value: unknown, field: string): Protocol.Result<str
 function digest(bytes: string | Uint8Array): Protocol.Sha256 {
   return createHash("sha256").update(bytes).digest("hex");
 }
+
+const gitObjectId = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/u;
+const execGit = promisify(execFile);
 
 function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
@@ -186,24 +194,212 @@ export async function readOriginals(
     return failure("SOURCE_INVALID", "Artifact originals belong to another round or have invalid data", { file: indexPath });
   }
   const index = ArtifactOriginalsSchema.safeParse(version === "baseline" ? { ...value, version: "v0.0" } : value);
-  if (!index.success || index.data.entries.some((entry) => entry.state === "loaded" && entry.mode > 0o777)) {
+  if (!index.success || index.data.entries.some((entry) => entry.state !== "absent" && entry.mode > 0o777)) {
     return failure("SOURCE_INVALID", "Artifact originals belong to another round or have invalid data", { file: indexPath });
   }
   return success({ originals: { ...index.data, version }, before: { state: "loaded", sha256: state.data.sha256 } });
 }
 
-async function readOriginalBytes(
+async function readOriginalGit(project: Protocol.ProjectContext, args: readonly string[]): Promise<Buffer | undefined> {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    GIT_ALLOW_PROTOCOL: "",
+    GIT_NO_LAZY_FETCH: "1",
+    GIT_OPTIONAL_LOCKS: "0",
+    GIT_TERMINAL_PROMPT: "0",
+  };
+  for (const key of ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_ATTR_SOURCE"] as const) {
+    delete env[key];
+  }
+  try {
+    const { stdout } = await execGit("git", ["--no-replace-objects", "--literal-pathspecs", ...args], {
+      cwd: project.cwd, env, encoding: "buffer", maxBuffer: bufferConstants.MAX_LENGTH, timeout: 120_000, windowsHide: true,
+    });
+    return stdout;
+  } catch {
+    return undefined;
+  }
+}
+
+async function readOriginalCodeBase(project: Protocol.ProjectContext, version: string): Protocol.AsyncResult<string | null> {
+  if (version === "baseline") return success(null);
+  const layout = versionMetadataLayout({ version });
+  if (!layout.ok) return layout;
+  const file = layout.data.projectPath;
+  const raw = await readBytes({ scope: { root: project.cwd }, path: file });
+  if (!raw.ok) return raw;
+  if (raw.data.state === "absent") return failure("SOURCE_MISSING", "Version metadata is missing", { file });
+  if (raw.data.state === "unreadable") return failure("READ_FAILED", raw.data.issue.message, { file }, raw.data.issue);
+  const decoded = decodeRecord({ format: "yaml", bytes: raw.data.bytes });
+  if (!decoded.ok) return decoded;
+  const meta = VersionMetaSchema.safeParse(decoded.data.value);
+  if (!meta.success || meta.data.version !== version) {
+    return failure("SOURCE_INVALID", "Artifact originals require their actual version metadata", { file });
+  }
+  const commit = meta.data.code_base;
+  if (commit === null || !gitObjectId.test(commit)) return success(null);
+  const verified = await verifyOriginalCommit(project, commit);
+  return verified.ok ? success(commit) : failure(verified.code, verified.error, { file });
+}
+
+type ReadOriginalCodeBase = () => Protocol.AsyncResult<string | null>;
+
+function originalCodeBaseReader(project: Protocol.ProjectContext, version: string): ReadOriginalCodeBase {
+  let bound: ReturnType<ReadOriginalCodeBase> | undefined;
+  return () => bound ??= readOriginalCodeBase(project, version);
+}
+
+async function verifyOriginalCommit(project: Protocol.ProjectContext, commit: string): Protocol.AsyncResult<null> {
+  // The empty prefix proves the command resolved from the host repository root.
+  const resolved = await readOriginalGit(project, ["rev-parse", "--show-prefix", "--verify", commit + "^{commit}"]);
+  if (resolved === undefined) return failure("SOURCE_MISSING", "The bound Git commit is unavailable");
+  return resolved.equals(Buffer.from("\n" + commit + "\n", "ascii")) ? success(null) :
+    failure("SOURCE_INVALID", "The code base does not identify the exact host commit");
+}
+
+async function readOriginalTreeFile(
+  project: Protocol.ProjectContext,
+  commit: string,
+  target: Protocol.ProjectPath,
+): Protocol.AsyncResult<Pick<GitOriginal, "blob" | "executable">> {
+  const tree = await readOriginalGit(project, ["ls-tree", "--full-tree", "-z", commit, "--", target]);
+  if (tree === undefined) return failure("SOURCE_MISSING", "The bound Git tree is unavailable", { file: target });
+  const separator = tree.indexOf(0x09);
+  const header = /^(100644|100755) blob ([0-9a-f]{40}(?:[0-9a-f]{24})?)$/u
+    .exec(separator < 0 ? "" : tree.subarray(0, separator).toString("latin1"));
+  if (header === null || !tree.subarray(separator + 1).equals(Buffer.from(target + "\0", "utf8"))) {
+    return failure("SOURCE_INVALID", "The bound Git tree does not contain one ordinary file at the selected path", { file: target });
+  }
+  return success({ blob: header[2]!, executable: header[1] === "100755" });
+}
+
+async function readOriginalBlob(project: Protocol.ProjectContext, blob: string, target: string): Protocol.AsyncResult<Buffer> {
+  const bytes = await readOriginalGit(project, ["cat-file", "blob", blob]);
+  if (bytes === undefined) return failure("SOURCE_MISSING", "The bound Git blob is unavailable", { file: target });
+  const actual = createHash(blob.length === 40 ? "sha1" : "sha256")
+    .update("blob " + bytes.length + "\0").update(bytes).digest("hex");
+  return actual === blob ? success(bytes) : failure("SOURCE_INVALID", "The returned Git blob bytes differ from the bound object", { file: target });
+}
+
+function crlfFromLf(bytes: Buffer): Buffer | undefined {
+  if (bytes.includes(0x0d) || bytes.includes(0x00)) return undefined;
+  let lineFeeds = 0;
+  for (const byte of bytes) if (byte === 0x0a) lineFeeds += 1;
+  if (lineFeeds === 0) return undefined;
+  const converted = Buffer.allocUnsafe(bytes.length + lineFeeds);
+  let offset = 0;
+  for (const byte of bytes) {
+    if (byte === 0x0a) converted[offset++] = 0x0d;
+    converted[offset++] = byte;
+  }
+  return converted;
+}
+
+function hasMixedLineEndings(bytes: Uint8Array): boolean {
+  let ending: "lf" | "crlf" | "cr" | undefined;
+  for (let index = 0; index < bytes.length; index += 1) {
+    const byte = bytes[index];
+    if (byte !== 0x0d && byte !== 0x0a) continue;
+    const current = byte === 0x0a ? "lf" : bytes[index + 1] === 0x0a ? "crlf" : "cr";
+    if (ending !== undefined && ending !== current) return true;
+    if (current === "crlf") index += 1;
+    ending = current;
+  }
+  return false;
+}
+
+async function originalAttributesAreSafe(project: Protocol.ProjectContext, commit: string, target: string): Promise<boolean> {
+  // Refuse content conversion before asking Git for its effective checkout bytes.
+  for (const selection of [["--source=" + commit], []]) {
+    const attributes = await readOriginalGit(project, ["check-attr", "-z", ...selection, "--all", "--", target]);
+    if (attributes === undefined) return false;
+    const text = attributes.toString("utf8");
+    if (!Buffer.from(text, "utf8").equals(attributes)) return false;
+    const fields = text.split("\0");
+    if (fields.length % 3 !== 1 || fields.at(-1) !== "") return false;
+    for (let offset = 0; offset < fields.length - 1; offset += 3) {
+      if (fields[offset] !== target || ["filter", "ident", "working-tree-encoding"].includes(fields[offset + 1]!)) return false;
+    }
+  }
+  return true;
+}
+
+async function planGitOriginal(
+  project: Protocol.ProjectContext,
+  target: OriginalTarget,
+  fact: Extract<RawArtifactFact, { state: "loaded" }>,
+  readCodeBase: ReadOriginalCodeBase,
+): Promise<GitOriginal | undefined> {
+  if (hasMixedLineEndings(fact.bytes) || Buffer.from(target.target, "utf8").toString("utf8") !== target.target) return undefined;
+  const bound = await readCodeBase();
+  if (!bound.ok || bound.data === null) return undefined;
+  const commit = bound.data;
+  const tree = await readOriginalTreeFile(project, commit, target.target);
+  if (!tree.ok || tree.data.executable !== Boolean(fact.mode & 0o100)) return undefined;
+  if (!await originalAttributesAreSafe(project, commit, target.target)) return undefined;
+  const raw = await readOriginalBlob(project, tree.data.blob, target.target);
+  if (!raw.ok) return undefined;
+  const entry = { ...target, ...tree.data, state: "git" as const, commit, mode: fact.mode, sha256: fact.sha256 };
+  if (raw.data.equals(fact.bytes)) return { ...entry, representation: "raw" };
+  const converted = crlfFromLf(raw.data);
+  if (converted === undefined || !converted.equals(fact.bytes)) return undefined;
+  const checkout = await readOriginalGit(project, ["cat-file", "--filters", "--path=" + target.target, tree.data.blob]);
+  return checkout?.equals(converted) ? { ...entry, representation: "crlf" } : undefined;
+}
+
+async function readStoredOriginalBytes(
   project: Protocol.ProjectContext,
   directory: string,
-  entry: Extract<OriginalEntry, { state: "loaded" }>,
+  entry: StoredOriginal,
+  readCodeBase: ReadOriginalCodeBase,
 ): Protocol.AsyncResult<Uint8Array> {
-  const file = `${directory}/${entry.bytesFile}`;
+  const target = canonicalTarget(project, entry.target);
+  if (!target.ok) return target;
+  if (!Number.isInteger(entry.mode) || entry.mode < 0 || entry.mode > 0o777) {
+    return failure("SOURCE_INVALID", "The saved original has an invalid file mode", { file: entry.target });
+  }
+  if (entry.state === "git") {
+    if (!gitObjectId.test(entry.commit) || !gitObjectId.test(entry.blob) ||
+        entry.executable !== Boolean(entry.mode & 0o100) || Buffer.from(entry.target, "utf8").toString("utf8") !== entry.target) {
+      return failure("SOURCE_INVALID", "The saved original has an invalid Git source", { file: entry.target });
+    }
+    const bound = await readCodeBase();
+    if (!bound.ok) return bound;
+    if (bound.data !== entry.commit) return failure("SOURCE_INVALID", "The saved original names a different code base", { file: entry.target });
+    const tree = await readOriginalTreeFile(project, entry.commit, entry.target);
+    if (!tree.ok) return tree;
+    if (tree.data.blob !== entry.blob || tree.data.executable !== entry.executable) {
+      return failure("SOURCE_INVALID", "The saved original differs from the bound Git tree entry", { file: entry.target });
+    }
+    const raw = await readOriginalBlob(project, entry.blob, entry.target);
+    if (!raw.ok) return raw;
+    const bytes = entry.representation === "raw" ? raw.data : entry.representation === "crlf" ? crlfFromLf(raw.data) : undefined;
+    if (bytes === undefined || digest(bytes) !== entry.sha256) {
+      return failure("SOURCE_INVALID", "Selected original bytes differ", { file: entry.target });
+    }
+    return success(bytes);
+  }
+  if (entry.bytesFile !== "originals/" + digest(entry.target) + ".bin") {
+    return failure("SOURCE_INVALID", "The saved original file differs from its target binding", { file: entry.target });
+  }
+  const file = directory + "/" + entry.bytesFile;
   const state = await readBytes({ scope: { root: project.cwd }, path: file });
   if (!state.ok) return state;
-  if (state.data.state === "absent") return failure("SOURCE_MISSING", `Source is not readable: ${file}`, { file });
-  if (state.data.state === "unreadable") return failure("READ_FAILED", `Source is not readable: ${file}`, { file }, state.data.issue);
+  if (state.data.state === "absent") return failure("SOURCE_MISSING", "Source is not readable: " + file, { file });
+  if (state.data.state === "unreadable") return failure("READ_FAILED", "Source is not readable: " + file, { file }, state.data.issue);
   if (state.data.sha256 !== entry.sha256) return failure("SOURCE_INVALID", "Selected original bytes differ", { file: entry.target });
   return success(state.data.bytes);
+}
+
+export async function readArtifactOriginalBytes(
+  project: Protocol.ProjectContext,
+  version: string,
+  entry: StoredOriginal,
+): Protocol.AsyncResult<Uint8Array> {
+  const directory = generationDirectory(project, version);
+  if (!directory.ok) return directory;
+  return readStoredOriginalBytes(project, directory.data, entry, originalCodeBaseReader(project, version));
 }
 
 /** Call only for the actual selected write/delete targets. Known facts are the delivery's observations. */
@@ -220,6 +416,7 @@ export async function planOriginals(
   const entries = new Map(saved.data.originals.entries.map((entry) => [entry.target, entry]));
   const changes: Foundation.Write[] = [];
   const seen = new Map<string, OriginalTarget>();
+  const readCodeBase = originalCodeBaseReader(project, version);
   for (const target of targets) {
     const normalized = canonicalTarget(project, target.target);
     if (!normalized.ok) return normalized;
@@ -241,8 +438,8 @@ export async function planOriginals(
       if (original.owner !== target.owner || recordSpecFile(original) !== file) {
         return failure("TARGET_NOT_UNIQUE", "Artifact original has another selected owner", { file: target.target });
       }
-      if (original.state === "loaded") {
-        const bytes = await readOriginalBytes(project, directory.data, original);
+      if (original.state !== "absent") {
+        const bytes = await readStoredOriginalBytes(project, directory.data, original, readCodeBase);
         if (!bytes.ok) return bytes;
       }
       continue;
@@ -254,6 +451,11 @@ export async function planOriginals(
     if (fact.data.target !== target.target) return failure("SOURCE_INVALID", "Artifact observation belongs to another target", { file: target.target });
     if (fact.data.state === "absent") {
       entries.set(target.target, { ...target, state: "absent" });
+      continue;
+    }
+    const git = await planGitOriginal(project, target, fact.data, readCodeBase);
+    if (git !== undefined) {
+      entries.set(target.target, git);
       continue;
     }
     const bytesFile = `originals/${digest(target.target)}.bin`;
@@ -423,7 +625,7 @@ async function verifyCorrectionRestoreScope(input: {
     const withdrawn = new Set(batch.changes.graph.nodes.remove);
     const originalTargets = new Set([inputFile, testFile].map(pathKey));
     if (!effectiveIds.has(batch.id) || !confirmedBatches.has(batch.id) || paths.has(testFile) ||
-        file === undefined || original?.state !== "loaded" || original.owner !== testOwner ||
+        file === undefined || original === undefined || original.state === "absent" || original.owner !== testOwner ||
         original.tdd !== undefined || original.ownerFile !== file || original.sha256 !== testSha256 ||
         view.data.graph.nodes.some(node => node.file === file || withdrawn.has(node.id)) ||
         view.data.graph.artifacts.some(binding => binding.owner === testOwner || binding.owner === correction.owner ||
@@ -494,6 +696,7 @@ export async function planArtifactRestore(input: {
   const directory = generationDirectory(project, version.id);
   if (!directory.ok) return directory;
   const savedByTarget = new Map(originals.data.entries.map((entry) => [entry.target, entry]));
+  const readCodeBase = originalCodeBaseReader(project, version.id);
   const records = await readGenerationRecords({ project, version, mode: "historical" });
   if (!records.ok) return records;
   const corrections = await verifyCorrectionRestoreScope({ project, version, originals: originals.data, targets: targets.data, records: records.data });
@@ -507,14 +710,14 @@ export async function planArtifactRestore(input: {
     const current = await inspectRawArtifactFact(project, target);
     if (!current.ok) return current;
     if (corrections.data.has(target) && current.data.state === "loaded" &&
-        (entry.state !== "loaded" || current.data.sha256 !== entry.sha256 || current.data.mode !== entry.mode)) {
+        (entry.state === "absent" || current.data.sha256 !== entry.sha256 || current.data.mode !== entry.mode)) {
       return failure("STALE_INPUT", "The outer TEST differs from both its deletion and its saved original", { file: target });
     }
     const before: Foundation.Before = current.data.state === "absent" ? { state: "absent" } : { state: "loaded", sha256: current.data.sha256 };
     if (entry.state === "absent") {
       changes.push({ path: target, before, action: "delete" });
     } else {
-      const bytes = await readOriginalBytes(project, directory.data, entry);
+      const bytes = await readStoredOriginalBytes(project, directory.data, entry, readCodeBase);
       if (!bytes.ok) return bytes;
       changes.push({ path: target, before, action: "write", bytes: bytes.data, afterMode: entry.mode });
     }

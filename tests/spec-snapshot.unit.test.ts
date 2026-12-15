@@ -41,6 +41,7 @@ import {
   querySpecRelations,
   readMutationSnapshot,
   readSpecSnapshot,
+  withGenerationSourceReads,
 } from "../src/specgraph/snapshot.js";
 import { proposeSpecChange } from "../src/specgraph/model.js";
 import { applyLayerDecision, reviewLayer } from "../src/new-model/model-manager.js";
@@ -1294,6 +1295,12 @@ describe("unit_spec_snapshot | 全量目录、当前 history/config 与 fail-clo
         expect(invalid.markdown).toEqual([]);
         expect(invalid.rangeMarkdown).toEqual([workingPath]);
       }
+      const invalidInScope = await e1ObserveIndexedRead(project, () => withGenerationSourceReads(
+        () => readMutationSnapshot(boundSelection),
+      ));
+      expect(invalidInScope.value).toMatchObject({ ok: false, code: "SOURCE_INVALID", ...location });
+      expect(invalidInScope.markdown).toEqual([]);
+      expect(invalidInScope.rangeMarkdown).toEqual([workingPath]);
       fs.unlinkSync(diskPath);
       const missing = await e1ObserveIndexedRead(project, () => readMutationSnapshot(boundSelection));
       expect(missing.value).toMatchObject({ ok: false, code: "SOURCE_MISSING", ...location });
@@ -1309,8 +1316,12 @@ describe("unit_spec_snapshot | 全量目录、当前 history/config 与 fail-clo
       const originPath = `${e1Layout(parent).documentsRoot}/${file}`;
       const bytes = fs.readFileSync(e1ProjectFile(project, originPath));
       const sha256 = e1Sha256(bytes);
-      const navigation = await e1ObserveIndexedRead(project, () => readMutationSnapshot({ project, version,
-        selection: { files: [], chunks: [] } }));
+      const { navigation, archived } = await withGenerationSourceReads(async () => ({
+        navigation: await e1ObserveIndexedRead(project, () => readMutationSnapshot({ project, version,
+          selection: { files: [], chunks: [] } })),
+        archived: await e1ObserveIndexedRead(project, () => readMutationSnapshot({ project, version,
+          scope: { ids: [], files: [] } })),
+      }));
       expect(navigation.markdown).toEqual([]);
       expect(navigation.rangeMarkdown).toEqual([]);
       const current = e1Data(navigation.value, "navigate the explicit conversion without opening source Markdown");
@@ -1318,8 +1329,6 @@ describe("unit_spec_snapshot | 全量目录、当前 history/config 与 fail-clo
       expect(current.view).toMatchObject({ version, documents: [], graph: { graphSchema: "ait-specgraph/2", nodes: [] },
         business: { migration: { sourceGraphSchema: "ait-specgraph/1", targetGraphSchema: "ait-specgraph/2" } } });
 
-      const archived = await e1ObserveIndexedRead(project, () => readMutationSnapshot({ project, version,
-        scope: { ids: [], files: [] } }));
       expect(archived.markdown).toContain(originPath);
       expect(archived.markdown).not.toContain(`${e1Layout(baseline).documentsRoot}/${file}`);
       expect(archived.markdown).not.toContain(`${e1Layout(version).documentsRoot}/${file}`);
@@ -2654,6 +2663,58 @@ describe("indexed snapshots on a non-monotonic parent chain", () => {
       }]);
       expect(readFileSync(workingDiskPath).subarray(startByte, endByte)).toEqual(Buffer.from(INDEXED_NEIGHBOR_BYTES));
 
+      const request = { project, version: INDEXED_WORK, expectedMutationRevision: selected.mutationRevision };
+      const readNeighbor = () => readMutationSnapshot({ ...request, selection: { files: [], chunks: [INDEXED_PRD_NEIGHBOR] } });
+      const scoped = await e1ObserveIndexedRead(project, () => withGenerationSourceReads(async () => {
+        const metadata = expectOk(await readMutationSnapshot({ ...request, scope: { ids: [], files: [] } }),
+          "open the generation scope with the actual working history");
+        expect(metadata).toMatchObject({ index: selected.index, graph: selected.graph, history: selected.history,
+          revision: selected.revision, mutationRevision: selected.mutationRevision, documents: [], origins: [] });
+
+        const independent = expectOk(rangeRead.value, "read the shifted neighbor independently");
+        expect(expectOk(await readNeighbor(), "read the first selected range")).toEqual(independent);
+        expect(await readMutationSnapshot({ ...request, expectedMutationRevision: before.mutationRevision,
+          selection: { files: [INDEXED_SIBLING_FILE], chunks: [] } })).toMatchObject({ ok: false, code: "STALE_INPUT",
+          details: { retryable: true, issues: [expect.objectContaining({ field: "expectedMutationRevision" })] } });
+
+        const both = expectOk(await withGenerationSourceReads(() => readMutationSnapshot({ ...request,
+          selection: { files: [], chunks: [INDEXED_PRD_NEIGHBOR, INDEXED_PRD_ROOT, INDEXED_PRD_NEIGHBOR] } })),
+          "select one new range and the same neighbor in a nested scope");
+        const rootRange = selected.documents[0]!.chunks[0]!;
+        expect(both.view).toEqual(independent.view);
+        expect(both.sections).toEqual([{
+          source: { file: INDEXED_PRD_FILE, chunk: INDEXED_PRD_ROOT, version: INDEXED_WORK, sha256: rawSha256(content) },
+          originVersion: INDEXED_WORK, originPath: workingPath, range: rootRange, content,
+        }, ...independent.sections]);
+
+        const wholeFile = expectOk(await readMutationSnapshot({ ...request,
+          selection: { files: [INDEXED_PRD_FILE, INDEXED_PRD_FILE], chunks: [INDEXED_PRD_NEIGHBOR] } }),
+          "select the original whole document once");
+        expect(wholeFile.view).toMatchObject({ documents: selected.documents, origins: selected.origins,
+          revision: selected.revision, mutationRevision: selected.mutationRevision });
+        expect(wholeFile.sections).toEqual([]);
+        expect(expectOk(await readMutationSnapshot({ ...request, scope: INDEXED_SCOPE }),
+          "reuse the captured whole file for a non-empty mutation scope")).toEqual(selected);
+        expect(await readMutationSnapshot({ ...request, expectedMutationRevision: before.mutationRevision,
+          scope: { ids: [], files: [INDEXED_SIBLING_FILE] } })).toMatchObject({ ok: false, code: "STALE_INPUT",
+          details: { retryable: true, issues: [expect.objectContaining({ field: "expectedMutationRevision" })] } });
+        expect(expectOk(await readNeighbor(), "narrow the selection after the whole-file read")).toEqual(independent);
+        expect(expectOk(await readMutationSnapshot({ ...request, selection: { files: [], chunks: [] } }),
+          "return to metadata only")).toEqual({ view: metadata, sections: [] });
+      }));
+      const parentLayout = layoutFor(prior);
+      for (const metadataPath of [workingLayout.graphPath, workingLayout.indexPath, workingLayout.historyPath,
+        parentLayout.graphPath, parentLayout.indexPath, ...[INDEXED_WORK, prior].map(({ id }) => `project-docs/.meta/versions/${id}.yaml`)]) {
+        expect(scoped.requests.filter(({ path }) => path === metadataPath), metadataPath ?? "history path").toHaveLength(1);
+      }
+      expect(scoped.markdown).toEqual([workingPath]);
+      expect(scoped.rangeMarkdown).toEqual([workingPath, workingPath]);
+      expect(scoped.requests.filter(({ path }) => path.endsWith(".md"))).toEqual([
+        { path: workingPath, range: { startByte, endByte } },
+        { path: workingPath, range: { startByte: 0, endByte: startByte } },
+        { path: workingPath, range: undefined },
+      ]);
+
       const fullObservation = await observeIndexedWork(project, () => readMutationSnapshot({ project, version: INDEXED_WORK }));
       const full = expectOk(fullObservation.value, "fully read the same working state");
       expect(fullObservation.reads).toContain(siblingPath);
@@ -2874,6 +2935,81 @@ describe("ordinary project snapshot sources", () => {
     expect(repeated.mutationRevision).toBe(indexed.mutationRevision);
     expect(memberBytes()).toEqual(before);
     expect(readFileSync(manifestPath)).toEqual(manifestBefore);
+  });
+
+  it("keeps baseline, merged, complete, and overlapping generation operations independent", async () => {
+    const project = projectAt(resolve(ordinaryProjectRoot()));
+    const chunk = fsd + ":format";
+    const selection = { files: [], chunks: [chunk] };
+    const read = (version: Protocol.VersionRef) => readMutationSnapshot({ project, version, selection });
+    const observed = await e1ObserveIndexedRead(project, () => Promise.all([
+      withGenerationSourceReads(async () => ({
+        archived: expectOk(await read(merged), "read the merged selection"),
+        baseline: expectOk(await read(baseline), "read the baseline selection in the same scope"),
+        complete: expectOk(await readSpecSnapshot({ project, version: merged }), "verify the complete merged source"),
+      })),
+      withGenerationSourceReads(() => read(merged)),
+    ]));
+    const [first, second] = observed.value;
+    const archivedPath = mergedLayout.documentsRoot + "/" + fsdFile;
+    const baselinePath = baselineLayout.documentsRoot + "/" + fsdFile;
+    expect(expectOk(second, "read the merged selection in a concurrent scope")).toEqual(first.archived);
+    expect(first.archived.sections).toEqual([expect.objectContaining({ originPath: archivedPath, originVersion: merged,
+      source: expect.objectContaining({ file: fsdFile, chunk, version: merged }) })]);
+    expect(first.baseline.sections).toEqual([expect.objectContaining({ originPath: baselinePath, originVersion: baseline,
+      source: expect.objectContaining({ file: fsdFile, chunk, version: baseline }) })]);
+    expect(first.baseline.view.mutationRevision).not.toBe(first.archived.view.mutationRevision);
+    expect(first.complete.revision).toBe(first.archived.view.revision);
+    expect(first.complete.documents.map(({ file }) => file)).toEqual(roots.map(({ file }) => file).sort());
+    expect(observed.markdown).toEqual(roots.map(({ file }) => mergedLayout.documentsRoot + "/" + file).sort());
+    expect(observed.rangeMarkdown.sort()).toEqual([archivedPath, archivedPath, baselinePath].sort());
+    for (const metadataPath of [mergedLayout.graphPath, mergedLayout.indexPath]) {
+      expect(observed.requests.filter(({ path }) => path === metadataPath), metadataPath).toHaveLength(3);
+    }
+
+    const afterExit = await e1ObserveIndexedRead(project, () => read(merged));
+    expect(expectOk(afterExit.value, "read after both generation scopes finish")).toEqual(first.archived);
+    expect(afterExit.rangeMarkdown).toEqual([archivedPath]);
+    expect(afterExit.requests.filter(({ path }) => path === mergedLayout.indexPath)).toHaveLength(1);
+  });
+
+  it("reports a missing source in its own project and releases a failed generation scope", async () => {
+    const project = projectAt(resolve(ordinaryProjectRoot()));
+    const isolated = projectAt(mkTmp());
+    mkdirSync(isolated.docsRoot, { recursive: true });
+    const sourcePath = mergedLayout.documentsRoot + "/" + fsdFile;
+    copyOrdinaryProjectFiles(isolated.cwd, [E1_PROFILE_PATH, mergedLayout.graphPath, mergedLayout.indexPath,
+      mergedLayout.retiringPath, "project-docs/.meta/versions/" + merged.id + ".yaml"]);
+    const chunk = fsd + ":format";
+    const read = (project: Protocol.ProjectContext) => readMutationSnapshot({ project, version: merged,
+      selection: { files: [], chunks: [chunk] } });
+    const abort = new Error("generation operation failed");
+    let resume!: () => void;
+    const afterExit = new Promise<void>((resolve) => { resume = resolve; });
+    let deferredRead: ReturnType<typeof read> | undefined;
+    await expect(withGenerationSourceReads(async () => {
+      expect(expectOk(await read(project), "read selected bytes from the intact project").sections).toEqual([
+        expect.objectContaining({ originPath: sourcePath, source: expect.objectContaining({ file: fsdFile, chunk }) }),
+      ]);
+      expect(await read(isolated)).toMatchObject({ ok: false, code: "SOURCE_MISSING",
+        details: { issues: [expect.objectContaining({ file: fsdFile, chunk })] } });
+      // Register the continuation here so it inherits the async context that just observed the failure.
+      deferredRead = afterExit.then(() => read(isolated));
+      throw abort;
+    })).rejects.toBe(abort);
+
+    copyOrdinaryProjectFiles(isolated.cwd, [sourcePath]);
+    const recovered = await e1ObserveIndexedRead(isolated, () => {
+      resume();
+      return deferredRead!;
+    });
+    const { sections, view } = expectOk(recovered.value, "read the restored source after the failed operation");
+    expect(view.project).toEqual(isolated);
+    expect(view.documents).toEqual([]);
+    expect(sections).toEqual([expect.objectContaining({ originPath: sourcePath, originVersion: merged,
+      source: expect.objectContaining({ file: fsdFile, chunk, version: merged }) })]);
+    expect(recovered.rangeMarkdown).toEqual([sourcePath]);
+    expect(recovered.requests.filter(({ path }) => path === mergedLayout.indexPath)).toHaveLength(1);
   });
 
   it.each([

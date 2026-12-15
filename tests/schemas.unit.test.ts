@@ -1866,11 +1866,12 @@ describe("unit_schemas | 普通生命周期/2 与所选制品原态", () => {
       ],
     };
     const parsed: ArtifactOriginals = ArtifactOriginalsSchema.parse(originals);
-    expect(parsed).toEqual(originals);
-    expect(ArtifactOriginalsSchema.parse(JSON.parse(JSON.stringify(parsed)))).toEqual(originals);
+    expect(parsed).toStrictEqual(originals);
+    expect(ArtifactOriginalsSchema.parse(JSON.parse(JSON.stringify(parsed)))).toStrictEqual(originals);
     expect(ArtifactOriginalsSchema.parse({ ...originals, entries: [] }).entries).toEqual([]);
     expect(parsed.entries[0]).not.toHaveProperty("bytesFile");
     expect(parsed.entries[0]).not.toHaveProperty("sha256");
+    const absent = originals.entries[0]!;
     const loaded = originals.entries[1]!;
     for (const entries of [
       [loaded, cloneFixture(loaded)],
@@ -1878,8 +1879,59 @@ describe("unit_schemas | 普通生命周期/2 与所选制品原态", () => {
       [{ ...loaded, sha256: "invalid" }],
       [{ ...loaded, mode: -1 }],
       [{ ...loaded, bytesFile: "originals/" + ZERO_SHA256 + ".bin" }],
-      [{ ...originals.entries[0]!, sha256: ZERO_SHA256 }],
+      [{ ...absent, sha256: ZERO_SHA256 }],
+      [{ ...absent, bytesFile: "originals/" + rawSha256(absent.target) + ".bin" }],
+      [{ ...loaded, commit: "a".repeat(40) }],
     ]) expect(ArtifactOriginalsSchema.safeParse({ ...originals, entries }).success).toBe(false);
+  });
+
+  it("ArtifactOriginals 往返 Git 原态并拒绝跨状态载体、非法对象标识、表示和模式", () => {
+    const git = {
+      target: "tests/model.test.ts",
+      owner: MODEL_MODULE_TEST,
+      ownerFile: "fsd/[FSD]-product-model.md",
+      state: "git",
+      sha256: rawSha256("original bytes\n"),
+      mode: 0,
+      commit: "a".repeat(40),
+      blob: "b".repeat(40),
+      executable: false,
+      representation: "raw",
+    } satisfies ArtifactOriginals["entries"][number];
+    const index = { schema: "ait-artifact-originals/1", version: "v0.1", instanceId: "round-doc-model" } as const;
+    const representations = [
+      { representation: "raw", sha256: git.sha256, mode: 0, executable: false },
+      { representation: "crlf", sha256: rawSha256("original bytes\r\n"), mode: 0o777, executable: true },
+    ] as const;
+
+    for (const length of [40, 64]) {
+      for (const fields of representations) {
+        const input: ArtifactOriginals = { ...index, entries: [{
+          ...git, ...fields, commit: "a".repeat(length), blob: "b".repeat(length),
+        }] };
+        const parsed = ArtifactOriginalsSchema.parse(input);
+        expect(parsed).toStrictEqual(input);
+        expect(ArtifactOriginalsSchema.parse(JSON.parse(JSON.stringify(parsed)))).toStrictEqual(input);
+      }
+    }
+
+    const bytesFile = "originals/" + rawSha256(git.target) + ".bin";
+    const cases = [
+      { name: "loaded byte carrier on a Git entry", field: "bytesFile", patch: { bytesFile } },
+      { name: "truncated commit", field: "commit", patch: { commit: "a".repeat(39) } },
+      { name: "truncated blob", field: "blob", patch: { commit: "a".repeat(64), blob: "b".repeat(63) } },
+      { name: "mixed object ID lengths", field: "blob", patch: { blob: "b".repeat(64) } },
+      { name: "uppercase commit", field: "commit", patch: { commit: "A".repeat(40) } },
+      { name: "non-hex blob", field: "blob", patch: { blob: "g".repeat(40) } },
+      { name: "unknown representation", field: "representation", patch: { representation: "lf" } },
+      { name: "non-boolean executable flag", field: "executable", patch: { executable: "false" } },
+      ...[-1, 0o1000, 1.5, "420"].map((mode) => ({ name: "invalid mode " + mode, field: "mode", patch: { mode } })),
+    ];
+    for (const { name, field, patch } of cases) {
+      const parsed = ArtifactOriginalsSchema.safeParse({ ...index, entries: [{ ...git, ...patch }] });
+      if (parsed.success) throw new Error("Invalid Git artifact original accepted: " + name);
+      expect(unknownFieldPaths(parsed.error), name).toContain("entries.0." + field);
+    }
   });
 });
 

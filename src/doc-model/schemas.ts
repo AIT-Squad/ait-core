@@ -543,6 +543,15 @@ export interface ArtifactOriginals {
   } & (
     | { state: "absent" }
     | { state: "loaded"; sha256: Protocol.Sha256; mode: number; bytesFile: string }
+    | {
+        state: "git";
+        sha256: Protocol.Sha256;
+        mode: number;
+        commit: string;
+        blob: string;
+        executable: boolean;
+        representation: "raw" | "crlf";
+      }
   ))[];
 }
 
@@ -2869,6 +2878,12 @@ const artifactOriginalFields = {
   ).optional(),
 };
 
+const artifactOriginalMode = specsNonNegativeInteger.max(0o777);
+const artifactOriginalGitObjectId = z.string().regex(
+  /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/,
+  "must be a full lowercase Git object ID",
+);
+
 export const ArtifactOriginalsSchema = specsSchema<ArtifactOriginals>(
   strictObj({
     schema: z.literal("ait-artifact-originals/1"),
@@ -2880,8 +2895,18 @@ export const ArtifactOriginalsSchema = specsSchema<ArtifactOriginals>(
         ...artifactOriginalFields,
         state: z.literal("loaded"),
         sha256: specsSha256,
-        mode: specsNonNegativeInteger,
+        mode: artifactOriginalMode,
         bytesFile: z.string().regex(/^originals\/[0-9a-f]{64}\.bin$/),
+      }),
+      strictObj({
+        ...artifactOriginalFields,
+        state: z.literal("git"),
+        sha256: specsSha256,
+        mode: artifactOriginalMode,
+        commit: artifactOriginalGitObjectId,
+        blob: artifactOriginalGitObjectId,
+        executable: z.boolean(),
+        representation: z.enum(["raw", "crlf"]),
       }),
     ])),
   }).superRefine((originals, ctx) => {
@@ -2910,6 +2935,12 @@ export const ArtifactOriginalsSchema = specsSchema<ArtifactOriginals>(
             message: "artifact original bytesFile must match its target path hash",
           });
         }
+      } else if (entry.state === "git" && entry.commit.length !== entry.blob.length) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["entries", index, "blob"],
+          message: "artifact original commit and blob must use the same Git object ID length",
+        });
       }
     });
   }),

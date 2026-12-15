@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isDeepStrictEqual, TextDecoder } from "node:util";
@@ -83,6 +84,18 @@ interface Capture {
   readonly project: Protocol.ProjectContext;
   readonly files: Map<Protocol.ProjectPath, StableFileState>;
   readonly directories: Map<Protocol.ProjectPath, DirectoryObservation>;
+  readonly generation?: GenerationCapture;
+}
+
+interface GenerationCapture {
+  versions: Map<Protocol.VersionId, Protocol.AsyncResult<VersionIdentity>>;
+  sourceIndexes: Map<Protocol.VersionId, Protocol.AsyncResult<Index | null>>;
+  sourceDocuments: Map<Protocol.VersionId, Index["documents"]>;
+  missingSectionFiles: Set<Protocol.ProjectPath>;
+  pendingDocuments: Map<Protocol.ProjectPath, Protocol.AsyncResult<StableFileState>>;
+  documents: Map<Protocol.ProjectPath, StableFileState>;
+  baselineIndex?: Protocol.AsyncResult<Index | null>;
+  sections: Map<string, Protocol.AsyncResult<string | null>>;
 }
 
 interface CapturedDocument {
@@ -143,7 +156,7 @@ interface NewViewSource {
   legacySourceEntries: Specs.StorageEntry[];
   includeMutation: boolean;
   scope?: Scope;
-  generation?: GenerationReadRequest;
+  generation?: GenerationReadMode;
   deferScope?: true;
 }
 
@@ -171,7 +184,31 @@ export type { GenerationReadSelection, SelectedGenerationView } from "../doc-mod
 interface GenerationReadRequest {
   selection: GenerationReadSelection;
   expected: Specs.MutationRevision | undefined;
-  finalConfirmation?: true;
+}
+
+type GenerationReadMode = "scope" | "metadata" | "selected" | "final-confirmation";
+
+interface GenerationSnapshotRead extends IndexedSnapshotRead {
+  migration: boolean;
+  readSelection(request: GenerationReadRequest): Protocol.AsyncResult<SelectedGenerationView>;
+}
+
+interface GenerationSourceReads {
+  first: Protocol.AsyncResult<GenerationSnapshotRead>;
+  byMode: Map<GenerationReadMode, Protocol.AsyncResult<GenerationSnapshotRead>>;
+}
+const generationSourceReads = new AsyncLocalStorage<{ views: Map<string, GenerationSourceReads> | undefined }>();
+
+/** Share captures across nested reads in one operation. Finish reading before writing. */
+export async function withGenerationSourceReads<T>(read: () => Promise<T>): Promise<T> {
+  if (generationSourceReads.getStore()?.views !== undefined) return read();
+  const scope: { views: Map<string, GenerationSourceReads> | undefined } = { views: new Map() };
+  try {
+    return await generationSourceReads.run(scope, read);
+  } finally {
+    scope.views?.clear();
+    scope.views = undefined;
+  }
 }
 
 interface IndexedSnapshotRead {
@@ -179,7 +216,7 @@ interface IndexedSnapshotRead {
   readScope(scope: Scope): Protocol.AsyncResult<IndexedView>;
 }
 
-type SnapshotRead = Specs.Snapshot | Specs.MutationSnapshot | IndexedView | SelectedGenerationView | IndexedSnapshotRead;
+type SnapshotRead = Specs.Snapshot | Specs.MutationSnapshot | IndexedView | GenerationSnapshotRead | IndexedSnapshotRead;
 
 const PROFILE_PATH = "project-docs/.meta/profile.json";
 const DIRECT_GRAPH_SCHEMA = "ait-specgraph/2";
@@ -413,8 +450,16 @@ function absoluteProjectPath(project: Protocol.ProjectContext, relative: Protoco
   return path.join(project.cwd, ...relative.split("/"));
 }
 
-function newCapture(project: Protocol.ProjectContext): Capture {
-  return { project, files: new Map(), directories: new Map() };
+function newCapture(project: Protocol.ProjectContext, shareGenerationReads = false): Capture {
+  return {
+    project,
+    files: new Map(),
+    directories: new Map(),
+    ...(shareGenerationReads ? { generation: {
+      versions: new Map(), sourceIndexes: new Map(), sourceDocuments: new Map(),
+      pendingDocuments: new Map(), documents: new Map(), sections: new Map(), missingSectionFiles: new Set(),
+    } } : {}),
+  };
 }
 
 async function requireProjectSkeleton(
@@ -1648,14 +1693,40 @@ type ParsedMigrationEnvelope = {
   originals?: CapturedMigrationOriginal[];
 };
 
-async function observeVersionIdentity(capture: Capture, version: Protocol.VersionId): Protocol.AsyncResult<VersionIdentity> {
-  const file = versionMetaPath(version);
-  const state = await observeFile(capture, file);
-  return state.ok ? parseVersionIdentity(state.data, file, version) : state;
+function readGenerationSourceOnce<K, T>(
+  sources: Map<K, Protocol.AsyncResult<T>> | undefined,
+  key: K,
+  read: () => Protocol.AsyncResult<T>,
+): Protocol.AsyncResult<T> {
+  const previous = sources?.get(key);
+  if (previous !== undefined) return previous;
+  const pending = read();
+  sources?.set(key, pending);
+  return pending;
+}
+
+function observeVersionIdentity(capture: Capture, version: Protocol.VersionId): Protocol.AsyncResult<VersionIdentity> {
+  return readGenerationSourceOnce(capture.generation?.versions, version, async () => {
+    const file = versionMetaPath(version);
+    const state = await observeFile(capture, file);
+    return state.ok ? parseVersionIdentity(state.data, file, version) : state;
+  });
+}
+
+function readIndexedParentIdentity(capture: Capture, version: Protocol.VersionId): Protocol.AsyncResult<VersionIdentity> {
+  return readGenerationSourceOnce(capture.generation?.versions, version, async () => {
+    const source = await readVersionIdentitySource(capture.project, version);
+    return source.ok ? success(source.data.identity) : source;
+  });
 }
 
 /** Verify the effective source index without loading graph or specification bodies. */
-async function readMigrationSourceIndex(capture: Capture, source: VersionIdentity): Protocol.AsyncResult<Index | null> {
+function readMigrationSourceIndex(capture: Capture, source: VersionIdentity): Protocol.AsyncResult<Index | null> {
+  return readGenerationSourceOnce(capture.generation?.sourceIndexes, source.version,
+    () => readMigrationSourceIndexFromChain(capture, source));
+}
+
+async function readMigrationSourceIndexFromChain(capture: Capture, source: VersionIdentity): Protocol.AsyncResult<Index | null> {
   const chain = [source];
   const seen = new Set([source.version]);
   let current = source;
@@ -2443,17 +2514,17 @@ async function readIndexedDeltaCore(
         file: versionMetaPath(identity.version), field: "dependencies.based_on",
       });
     }
-    const source = await readVersionIdentitySource(capture.project, parent);
+    const source = await readIndexedParentIdentity(capture, parent);
     if (!source.ok) {
       return source.code === "VERSION_NOT_FOUND"
         ? failure("SOURCE_MISSING", "The bound specification parent version is missing", { file: versionMetaPath(parent) })
         : source;
     }
-    if (!source.data.identity.merged) return failure("SOURCE_INVALID", "The bound specification parent was not merged", {
+    if (!source.data.merged) return failure("SOURCE_INVALID", "The bound specification parent was not merged", {
       file: versionMetaPath(parent), field: "phase",
     });
     visited.add(parent);
-    identity = source.data.identity;
+    identity = source.data;
     chain.push(identity);
   }
 
@@ -2462,7 +2533,10 @@ async function readIndexedDeltaCore(
     graph: { nodes: [], edges: [], artifacts: [], testCoverage: [], interfaceExports: [], dependencyUses: [] },
   };
   const documentOwners = new Map<Protocol.SpecFile, Protocol.VersionId>();
-  const readAncestor = (file: Protocol.ProjectPath) => readStableFile(capture.project, file);
+  const readAncestor = (file: Protocol.ProjectPath) => {
+    const observed = capture.generation === undefined ? undefined : capture.files.get(file);
+    return observed === undefined ? readStableFile(capture.project, file) : Promise.resolve(success(observed));
+  };
   for (let cursor = chain.length - 1; cursor >= 0; cursor -= 1) {
     const versionIdentity = chain[cursor]!;
     const version: Protocol.VersionRef = { kind: "version", id: versionIdentity.version };
@@ -2491,6 +2565,7 @@ async function readIndexedDeltaCore(
       const binding = verifyIndexGraphBinding(index.data.index, graph.data);
       if (!binding.ok) return binding;
       effective = { index: index.data.index, graph: graph.data };
+      capture.generation?.sourceDocuments.set(versionIdentity.version, effective.index.documents);
       continue;
     }
 
@@ -2544,6 +2619,7 @@ async function readIndexedDeltaCore(
     }
     for (const file of inherited.keys()) documentOwners.delete(file);
     effective = { index: index.data, graph: graph.data };
+    capture.generation?.sourceDocuments.set(versionIdentity.version, effective.index.documents);
     if (current && history !== undefined) return success({ ...effective, deltaBase: base, documentOwners, history });
   }
   return failure("SOURCE_INVALID", "Selected version has no specification delta identity", { file: versionMetaPath(selected.version) });
@@ -2553,6 +2629,28 @@ interface IndexedSelection {
   documents: ParsedCapturedDocument[];
   origins: Map<Protocol.ProjectPath, Protocol.VersionRef>;
   physical: IndexedPhysical[];
+}
+
+async function observeIndexedDocument(
+  capture: Capture,
+  file: Protocol.ProjectPath,
+): Protocol.AsyncResult<StableFileState> {
+  const sources = capture.generation;
+  if (sources === undefined) return observeFile(capture, file);
+  const previous = sources.documents.get(file) ?? capture.files.get(file);
+  if (previous !== undefined) return success(previous);
+  if (sources.missingSectionFiles.has(file)) return success({ state: "absent" });
+  const pending = sources.pendingDocuments.get(file);
+  if (pending !== undefined) return pending;
+  const read = readStableFile(capture.project, file);
+  sources.pendingDocuments.set(file, read);
+  try {
+    const result = await read;
+    if (result.ok) sources.documents.set(file, result.data);
+    return result;
+  } finally {
+    sources.pendingDocuments.delete(file);
+  }
 }
 
 /** Locate the exact indexed bytes, examining only the selected files along the source chain. */
@@ -2602,7 +2700,7 @@ async function readIndexedDocuments(
       const chunk = selected.get(file) ?? rows[0]?.id;
       const location = { file, ...(chunk === undefined ? {} : { chunk }) };
       if (!isCanonicalSpecFile(file)) return failure("SOURCE_INVALID", "Indexed document path is invalid", location);
-      const read = await observeFile(capture, target);
+      const read = await observeIndexedDocument(capture, target);
       if (!read.ok) return failure(read.code, read.error, location);
       const state = read.data;
       if (own) physical.set(target, physicalBefore(state));
@@ -2684,21 +2782,21 @@ async function readIndexedDocuments(
         return failure("SOURCE_INVALID", "Version inheritance contains an invalid or cyclic parent", { file: layout.indexPath });
       }
       visited.add(previous);
-      const original = preferBoundOrigin ? await readVersionIdentitySource(capture.project, previous) : undefined;
+      const original = preferBoundOrigin ? await readIndexedParentIdentity(capture, previous) : undefined;
       if (original !== undefined) {
         if (!original.ok) return original.code === "VERSION_NOT_FOUND"
           ? failure("SOURCE_MISSING", "Bound document parent version is missing", { file: versionMetaPath(previous) })
           : original;
-        if (!original.data.identity.merged) {
+        if (!original.data.merged) {
           return failure("SOURCE_INVALID", "Bound document parent version was not merged", { file: versionMetaPath(previous) });
         }
       }
       const found = await take({ kind: "version", id: previous }, false);
       if (!found.ok) return found;
       if (pending.size === 0) break;
-      const meta = original ?? await readVersionIdentitySource(capture.project, previous);
+      const meta = original ?? await readIndexedParentIdentity(capture, previous);
       if (!meta.ok) return meta;
-      previous = meta.data.identity.basedOn;
+      previous = meta.data.basedOn;
     }
     if (preferBoundOrigin && pending.size > 0) {
       const baseline = await take({ kind: "baseline" }, false);
@@ -2726,26 +2824,73 @@ async function readSectionAt(
   row: Index["chunks"][number],
 ): Protocol.AsyncResult<SelectedSection | null> {
   const { file, id, range } = row;
-  const location = { file, chunk: id };
   const originPath = projectPath(layoutFor(originVersion, false).documentsRoot, file);
+  const generation = capture.generation;
+  const { startByte, endByte, sha256 } = range;
+  const read = async () => {
+    const observed = generation === undefined ? undefined : generation.documents.get(originPath) ?? capture.files.get(originPath);
+    const pending = observed === undefined ? generation?.pendingDocuments.get(originPath) : undefined;
+    if (pending === undefined) return readVerifiedSection(capture.project, originPath, row, observed);
+    const whole = await pending;
+    return readVerifiedSection(capture.project, originPath, row, whole.ok ? whole.data : undefined);
+  };
+  if (generation?.missingSectionFiles.has(originPath)) return success(null);
+  const content = generation === undefined ? await read() : await readGenerationSourceOnce(
+    generation.sections, JSON.stringify([originPath, startByte, endByte, sha256, id]), read);
+  if (!content.ok) return capture.generation === undefined ? content : structuredClone(content);
+  if (content.data === null) {
+    generation?.missingSectionFiles.add(originPath);
+    return success(null);
+  }
+  return success({
+    source: { file, chunk: id, version: { ...requestedVersion }, sha256 },
+    originVersion: { ...originVersion },
+    originPath,
+    range: { ...range },
+    content: content.data,
+  });
+}
+
+async function readVerifiedSection(
+  project: Protocol.ProjectContext,
+  originPath: Protocol.ProjectPath,
+  row: Index["chunks"][number],
+  observed?: StableFileState,
+): Protocol.AsyncResult<string | null> {
+  const { file, id, range } = row;
+  const location = { file, chunk: id };
   const { startByte, endByte } = range;
-  const read = await readBytes({ scope: { root: capture.project.cwd }, path: originPath, range: { startByte, endByte } });
-  if (!read.ok) return failure(read.code, read.error, location);
-  if (read.data.state === "absent") return success(null);
-  if (read.data.state === "unreadable") {
-    // A truncated source invalidates its indexed range. Other I/O errors keep the reader's diagnostic.
-    const stat = await fs.promises.lstat(absoluteProjectPath(capture.project, originPath)).catch(() => null);
-    if (stat?.isFile() && stat.size < endByte) {
+  let bytes: Uint8Array;
+  let sha256: Protocol.Sha256;
+  if (observed === undefined) {
+    const read = await readBytes({ scope: { root: project.cwd }, path: originPath, range: { startByte, endByte } });
+    if (!read.ok) return failure(read.code, read.error, location);
+    if (read.data.state === "absent") return success(null);
+    if (read.data.state === "unreadable") {
+      // A truncated source invalidates its indexed range. Other I/O errors keep the reader's diagnostic.
+      const stat = await fs.promises.lstat(absoluteProjectPath(project, originPath)).catch(() => null);
+      if (stat?.isFile() && stat.size < endByte) {
+        return failure("SOURCE_INVALID", "Selected chunk extends beyond its original file: " + originPath, location);
+      }
+      return failure("READ_FAILED", read.data.issue.message, location);
+    }
+    ({ bytes, sha256 } = read.data);
+  } else {
+    if (observed.state === "absent") return success(null);
+    if (endByte > observed.bytes.byteLength) {
       return failure("SOURCE_INVALID", "Selected chunk extends beyond its original file: " + originPath, location);
     }
-    return failure("READ_FAILED", read.data.issue.message, location);
+    bytes = observed.bytes.subarray(startByte, endByte);
+    const hash = fingerprint({ bytes, mode: "raw" });
+    if (!hash.ok) return hash;
+    sha256 = hash.data.sha256;
   }
-  if (read.data.bytes.byteLength !== endByte - startByte || read.data.sha256 !== range.sha256) {
+  if (bytes.byteLength !== endByte - startByte || sha256 !== range.sha256) {
     return failure("SOURCE_INVALID", "Selected chunk bytes do not match the index: " + originPath, location);
   }
   let content: string;
   try {
-    content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(read.data.bytes);
+    content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
   } catch {
     return failure("SOURCE_INVALID", "Selected chunk is not valid UTF-8: " + originPath, location);
   }
@@ -2754,13 +2899,24 @@ async function readSectionAt(
   if (marker?.[1] !== id) {
     return failure("SOURCE_INVALID", "Selected section has a different Markdown chunk identity: " + originPath, location);
   }
-  return success({
-    source: { file, chunk: id, version: requestedVersion, sha256: range.sha256 },
-    originVersion,
-    originPath,
-    range: { ...range },
-    content,
-  });
+  return success(content);
+}
+
+function readBaselineSectionIndex(capture: Capture, layout: Specs.LayoutView): Protocol.AsyncResult<Index | null> {
+  const read = async (): Protocol.AsyncResult<Index | null> => {
+    const state = await observeFile(capture, layout.indexPath);
+    if (!state.ok) return state;
+    if (state.data.state === "absent") return success(null);
+    const envelope = decodeJsonEnvelope(state.data, layout.indexPath);
+    if (envelope.ok && envelope.data.schema === "ait-spec-index/1") {
+      const indexed = readIndexEnvelope(state.data, layout.indexPath);
+      return indexed.ok ? success(indexed.data.index) : indexed;
+    }
+    // A legacy index is valid but cannot bind an exact section.
+    const legacy = parseLegacyBaselineIndex(state.data, layout.indexPath);
+    return legacy.ok ? success(null) : legacy;
+  };
+  return capture.generation === undefined ? read() : (capture.generation.baselineIndex ??= read());
 }
 
 async function readIndexedSections(
@@ -2840,7 +2996,7 @@ async function readIndexedSections(
     const own = await take(layout.version, unbound, false);
     if (!own.ok) return own;
   }
-  const matchingFiles = (candidate: Index): Protocol.SpecFile[] => candidate.documents
+  const matchingFiles = (candidate: Index["documents"]): Protocol.SpecFile[] => candidate
     .filter(({ file, sha256 }) => pending.has(file) && digest.get(file) === sha256)
     .map(({ file }) => file);
   const visited = new Set([layout.version.id]);
@@ -2855,30 +3011,25 @@ async function readIndexedSections(
       ? failure("SOURCE_MISSING", "Bound section parent version is missing", { file: versionMetaPath(parent) })
       : identity;
     if (!identity.data.merged) return failure("SOURCE_INVALID", "Bound section parent version was not merged", { file: versionMetaPath(parent) });
-    const indexed = await readMigrationSourceIndex(capture, identity.data);
-    if (!indexed.ok) return indexed;
-    if (indexed.data !== null) {
-      const taken = await take({ kind: "version", id: parent }, matchingFiles(indexed.data), false);
+    let documents = capture.generation?.sourceDocuments.get(parent);
+    if (documents === undefined) {
+      const indexed = await readMigrationSourceIndex(capture, identity.data);
+      if (!indexed.ok) return indexed;
+      documents = indexed.data?.documents;
+    }
+    if (documents !== undefined) {
+      const taken = await take({ kind: "version", id: parent }, matchingFiles(documents), false);
       if (!taken.ok) return taken;
     }
     parent = identity.data.basedOn;
   }
   if (includeBaseline && pending.size > 0) {
     const baseline = layoutFor({ kind: "baseline" }, false);
-    const state = await observeFile(capture, baseline.indexPath);
-    if (!state.ok) return state;
-    if (state.data.state === "loaded") {
-      const envelope = decodeJsonEnvelope(state.data, baseline.indexPath);
-      if (envelope.ok && envelope.data.schema === "ait-spec-index/1") {
-        const indexed = readIndexEnvelope(state.data, baseline.indexPath);
-        if (!indexed.ok) return indexed;
-        const taken = await take(baseline.version, matchingFiles(indexed.data.index), false);
-        if (!taken.ok) return taken;
-      } else {
-        // The legacy index cannot bind an exact section, but it remains a valid baseline format.
-        const legacy = parseLegacyBaselineIndex(state.data, baseline.indexPath);
-        if (!legacy.ok) return legacy;
-      }
+    const indexed = await readBaselineSectionIndex(capture, baseline);
+    if (!indexed.ok) return indexed;
+    if (indexed.data !== null) {
+      const taken = await take(baseline.version, matchingFiles(indexed.data.documents), false);
+      if (!taken.ok) return taken;
     }
   }
   for (const [file, rows] of pending) {
@@ -3183,7 +3334,7 @@ async function readIndexedView(
   graph: GraphEnvelope,
   core: { graph: StableFileState; index: StableFileState; retiring: StableFileState },
   delta: CapturedDeltaCore | undefined,
-): Protocol.AsyncResult<IndexedView | SelectedGenerationView | IndexedSnapshotRead> {
+): Protocol.AsyncResult<IndexedView | GenerationSnapshotRead | IndexedSnapshotRead> {
   if (delta === undefined) {
     if (core.graph.state === "absent" && index.chunks.length > 0) {
       return failure("SOURCE_MISSING", "Required specification graph source is missing", { file: layout.graphPath });
@@ -3274,20 +3425,18 @@ async function readIndexedView(
     ...(input.migrationPrdBindings === undefined ? {} : { migrationPrdSources: input.migrationPrdBindings.map(({ source }) => source) }),
   };
   const { migrationSourceReferences, migrationReferenceChunks } = input;
-  const generationSelection = input.generation?.selection;
-  const metadataOnly = input.graphOnly || (generationSelection !== undefined &&
-    generationSelection.files.length === 0 && generationSelection.chunks.length === 0 &&
-    (generationSelection.migrationPrdChunks?.length ?? 0) === 0);
+  const generation = input.generation !== undefined && input.generation !== "scope";
+  const metadataOnly = input.graphOnly || input.generation === "metadata" || input.generation === "final-confirmation";
   const retiring = await parseRetiringEnvelope(core.retiring, layout.retiringPath, capture, {
     version: input.version,
     basedOn,
     migration: business.migration,
     indexed: true,
-    ...(input.generation === undefined && !input.graphOnly ? {} : {
+    ...(!generation && !input.graphOnly ? {} : {
       ...(basedOn === null || migrationSourceReferences === undefined || migrationReferenceChunks === undefined ? {} : {
         bindSettledDecisions: (value: PlainRecord) => bindSettledMigrationDecisions(
           capture, original, basedOn, migrationSourceReferences, migrationReferenceChunks, metadataOnly,
-          input.generation?.finalConfirmation === true, value, layout.retiringPath),
+          input.generation === "final-confirmation", value, layout.retiringPath),
       }),
       async readMigrationSource(files: ReadonlySet<Protocol.SpecFile>) {
         if (input.version.kind !== "version" || layout.migrationPath === null || input.migrationFile === null) {
@@ -3374,45 +3523,47 @@ async function readIndexedView(
     }
   }
   const view: IndexedView = { ...original, ...revisions.data };
+  const selectScope = async (selectedScope: Scope): Protocol.AsyncResult<IndexedView> => {
+    if (selectedScope.ids.length === 0 && selectedScope.files.length === 0) return success(view);
+    const selected = await readIndexedDocuments(capture, layout, basedOn, index, selectedScope, false, delta?.documentOwners);
+    // The index binds selected source bytes. The revisions describe the same metadata in every scope.
+    return selected.ok ? success(selectIndexedViewDocuments(view, selectedScope, selected.data)) : selected;
+  };
   if (input.deferScope === true) return success({
     view,
     async readScope(requested: Scope) {
       try {
         const normalized = readScope(requested, "scope");
-        if (!normalized.ok) return normalized;
-        const selectedScope = normalized.data;
-        if (selectedScope.ids.length === 0 && selectedScope.files.length === 0) return success(view);
-        const selected = await readIndexedDocuments(capture, layout, basedOn, index, selectedScope, false, delta?.documentOwners);
-        // The index binds selected source bytes. The already checked revisions describe the same metadata in either scope.
-        return selected.ok ? success(selectIndexedViewDocuments(view, selectedScope, selected.data)) : selected;
+        return normalized.ok ? await selectScope(normalized.data) : normalized;
       } catch (error) {
         return fromThrown(error, "INTERNAL_ERROR", "Unable to read the selected indexed snapshot scope");
       }
     },
   });
   if (input.generation === undefined) return success(view);
-  const { selection: request, expected } = input.generation;
-  if (expected !== undefined && expected !== view.mutationRevision) {
-    return failure("STALE_INPUT", "expectedMutationRevision does not match the captured mutation snapshot", {
-      field: "expectedMutationRevision",
-      retryable: true,
-    });
-  }
   const indexedFiles = new Set(index.documents.map(({ file }) => file));
-  for (const file of request.files) {
-    if (!indexedFiles.has(file)) return failure("SOURCE_MISSING", "Selected file is missing from the specification index", { file });
-  }
-  const documentScope: Scope = { ids: [], files: request.files };
-  const selected = await readIndexedDocuments(capture, layout, basedOn, index, documentScope, true, delta?.documentOwners, true);
-  if (!selected.ok) return selected;
-  const sections = await readIndexedSections(capture, layout, basedOn, index, request, delta?.documentOwners);
-  if (!sections.ok) return sections;
-  const migrationPrdSections = await readMigrationPrdSections(capture, input.migrationPrdBindings ?? [], request.migrationPrdChunks ?? []);
-  if (!migrationPrdSections.ok) return migrationPrdSections;
   return success({
-    view: selectIndexedViewDocuments(view, documentScope, selected.data),
-    sections: sections.data,
-    ...(migrationPrdSections.data.length === 0 ? {} : { migrationPrdSections: migrationPrdSections.data }),
+    view,
+    migration: input.migration !== null,
+    readScope: selectScope,
+    async readSelection({ selection: request, expected }: GenerationReadRequest): Protocol.AsyncResult<SelectedGenerationView> {
+      if (expected !== undefined && expected !== view.mutationRevision) return staleMutationRevision();
+      for (const file of request.files) {
+        if (!indexedFiles.has(file)) return failure("SOURCE_MISSING", "Selected file is missing from the specification index", { file });
+      }
+      const documentScope: Scope = { ids: [], files: request.files };
+      const selected = await readIndexedDocuments(capture, layout, basedOn, index, documentScope, true, delta?.documentOwners, true);
+      if (!selected.ok) return selected;
+      const sections = await readIndexedSections(capture, layout, basedOn, index, request, delta?.documentOwners);
+      if (!sections.ok) return sections;
+      const migrationPrdSections = await readMigrationPrdSections(capture, input.migrationPrdBindings ?? [], request.migrationPrdChunks ?? []);
+      if (!migrationPrdSections.ok) return migrationPrdSections;
+      return success({
+        view: selectIndexedViewDocuments(view, documentScope, selected.data),
+        sections: sections.data,
+        ...(migrationPrdSections.data.length === 0 ? {} : { migrationPrdSections: migrationPrdSections.data }),
+      });
+    },
   });
 }
 
@@ -4314,12 +4465,13 @@ async function readSnapshot(
   includeMutation: boolean,
   scope?: Scope,
   graphOnly = false,
-  generation?: GenerationReadRequest,
+  generation?: GenerationReadMode,
   deferScope?: true,
+  shareGenerationReads = false,
 ): Protocol.AsyncResult<SnapshotRead> {
   const skeleton = await requireProjectSkeleton(project);
   if (!skeleton.ok) return skeleton;
-  const capture = newCapture(project);
+  const capture = newCapture(project, shareGenerationReads);
   let versionMeta: VersionMeta | null = null;
   let selectedIdentity: VersionIdentity | null = null;
   if (version.kind === "version") {
@@ -4363,7 +4515,8 @@ async function readSnapshot(
     if (!probed.ok) return probed;
     migrationFile = probed.data;
     const parsedMigration = await parseMigrationEnvelope(capture, version, probed.data, probePath, selectedIdentity ?? undefined,
-      generation !== undefined || graphOnly ? new Set() : undefined, generation !== undefined);
+      (generation !== undefined && generation !== "scope") || graphOnly ? new Set() : undefined,
+      generation !== undefined && generation !== "scope");
     if (!parsedMigration.ok) return parsedMigration;
     if (parsedMigration.data !== null) {
       const validatedMigration = validateMigrationState(project, version, parsedMigration.data.migration, probePath);
@@ -4753,6 +4906,51 @@ export async function openIndexedMutationSnapshot(input: ReadMutationSnapshotInp
   }
 }
 
+function staleMutationRevision<T>(): Protocol.Result<T> {
+  return failure("STALE_INPUT", "expectedMutationRevision does not match the captured mutation snapshot", {
+    field: "expectedMutationRevision",
+    retryable: true,
+  });
+}
+
+async function captureGenerationSnapshot(
+  project: Protocol.ProjectContext,
+  version: Protocol.VersionRef,
+  mode: GenerationReadMode,
+  shareReads: boolean,
+): Protocol.AsyncResult<GenerationSnapshotRead> {
+  const result = await readSnapshot(project, version, true, { ids: [], files: [] }, false, mode, undefined, shareReads);
+  if (!result.ok) return result;
+  return "readSelection" in result.data
+    ? success(result.data)
+    : failure("INTERNAL_ERROR", "Generation selection returned an incompatible snapshot");
+}
+
+async function readGenerationSnapshot(
+  project: Protocol.ProjectContext,
+  version: Protocol.VersionRef,
+  mode: GenerationReadMode,
+): Protocol.AsyncResult<GenerationSnapshotRead> {
+  const scope = generationSourceReads.getStore();
+  const views = scope?.views;
+  if (scope === undefined || views === undefined) return captureGenerationSnapshot(project, version, mode, false);
+  const key = JSON.stringify([project.cwd, project.docsRoot, project.metaRoot, version, mode === "final-confirmation"]);
+  let sources = views.get(key);
+  if (sources === undefined) {
+    const first = captureGenerationSnapshot(project, version, mode, true);
+    sources = { first, byMode: new Map([[mode, first]]) };
+    views.set(key, sources);
+  }
+  const existing = sources.byMode.get(mode);
+  if (existing !== undefined) return existing;
+  const first = await sources.first;
+  if (scope.views === undefined) return captureGenerationSnapshot(project, version, mode, false);
+  if (first.ok && !first.data.migration) return first;
+  // A migration can materialize different historical sources for each read mode.
+  return readGenerationSourceOnce(sources.byMode, mode,
+    () => captureGenerationSnapshot(project, version, mode, true));
+}
+
 export function readMutationSnapshot(input: ReadMutationSnapshotInput & { selection: GenerationReadSelection; finalConfirmation?: true }): Protocol.AsyncResult<SelectedGenerationView>;
 export function readMutationSnapshot(input: ReadMutationSnapshotInput & { scope: Scope }): Protocol.AsyncResult<IndexedView>;
 export function readMutationSnapshot(input: ReadMutationSnapshotInput): Protocol.AsyncResult<Specs.MutationSnapshot>;
@@ -4763,23 +4961,30 @@ export async function readMutationSnapshot(
     const parsed = readApiInput(input, "expectedMutationRevision");
     if (!parsed.ok) return parsed;
     const { project, version, expected, selection, scope, finalConfirmation } = parsed.data;
+    const scoped = generationSourceReads.getStore()?.views !== undefined;
     if (selection !== undefined) {
-      const selected = await readSnapshot(project, version, true, { ids: [], files: [] }, false,
-        { selection, expected, ...(finalConfirmation === undefined ? {} : { finalConfirmation }) });
-      if (!selected.ok) return selected;
-      return "sections" in selected.data
-        ? success(selected.data)
-        : failure("INTERNAL_ERROR", "Generation selection returned an incompatible snapshot");
+      const mode = finalConfirmation === true ? "final-confirmation"
+        : selection.files.length === 0 && selection.chunks.length === 0 && (selection.migrationPrdChunks?.length ?? 0) === 0
+          ? "metadata" : "selected";
+      const captured = await readGenerationSnapshot(project, version, mode);
+      const selected = captured.ok ? await captured.data.readSelection({ selection, expected }) : captured;
+      return scoped ? structuredClone(selected) : selected;
+    }
+    if (scoped && scope !== undefined) {
+      const captured = await readGenerationSnapshot(project, version, "scope");
+      const empty = scope.ids.length === 0 && scope.files.length === 0;
+      if (!captured.ok && empty) return structuredClone(captured);
+      if (captured.ok && (empty || !captured.data.migration)) {
+        if (expected !== undefined && expected !== captured.data.view.mutationRevision) return staleMutationRevision();
+        return structuredClone(await captured.data.readScope(scope));
+      }
     }
     const result = await readSnapshot(project, version, true, scope);
     if (!result.ok) return result;
     const snapshot = result.data as Specs.MutationSnapshot | IndexedView;
     const revision = "mutationRevision" in snapshot ? snapshot.mutationRevision : snapshot.revision;
     if (parsed.data.expected !== undefined && parsed.data.expected !== revision) {
-      return failure("STALE_INPUT", "expectedMutationRevision does not match the captured mutation snapshot", {
-        field: "expectedMutationRevision",
-        retryable: true,
-      });
+      return staleMutationRevision();
     }
     return success(snapshot);
   } catch (error) {
@@ -4982,7 +5187,7 @@ export async function querySpecRelations(
       )) : [];
       return success({ found, edges: sortEdges(edges), revision });
     }
-    if ("semantic" in snapshot.data || "sections" in snapshot.data || "readScope" in snapshot.data) {
+    if ("semantic" in snapshot.data || "readSelection" in snapshot.data || "readScope" in snapshot.data) {
       return failure("INTERNAL_ERROR", "Relation query returned a non-semantic snapshot");
     }
     const queried = queryRelations({

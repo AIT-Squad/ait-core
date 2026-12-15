@@ -32,6 +32,7 @@ import {
   materializeSpecStorage,
   SpecsChangeHistorySchema,
   VersionMetaSchema,
+  type ArtifactOriginals,
   type LayerLifecycleState,
   type Specs,
   type VersionMeta,
@@ -93,6 +94,7 @@ import * as E3Project from "../src/init/repository-history.js";
 import { prepareDelivery, type DeliveryPointer } from "../src/orchestration/context-delivery.js";
 import { registerGenerationReceipt } from "../src/orchestration/generation-receipts.js";
 import { readGenerationRecords, readVersionArtifacts, type Delivery } from "../src/orchestration/generation-receipts.js";
+import { readArtifactOriginalBytes } from "../src/orchestration/generation-restore.js";
 import {
   commitAll as gitCommitAll,
   createLifecycleWorkspace,
@@ -1524,6 +1526,47 @@ async function e4ExpectFreshBaselineRound(project: Protocol.ProjectContext, vers
   expect(current.storage.entries.filter(entry => entry.key.role === "document" &&
     entry.key.version?.kind === "version" && entry.key.version.id === version)).toEqual([]);
   expect(fs.existsSync(path.join(project.metaRoot, "spec-lifecycle", version + ".base.json"))).toBe(false);
+}
+
+async function e4ExpectArtifactOriginal(
+  project: Protocol.ProjectContext,
+  originals: ArtifactOriginals,
+  expected: Pick<ArtifactOriginals["entries"][number], "target" | "owner" | "tdd" | "ownerFile"> & {
+    bytes: Buffer; mode: number; commit: string | null;
+  },
+): Promise<void> {
+  const { target, owner, tdd, ownerFile, bytes, mode, commit } = expected;
+  const entries = originals.entries.filter((entry) => entry.target === target);
+  expect(entries, target).toHaveLength(1);
+  const [original] = entries;
+  if (original === undefined || original.state === "absent" || commit === null) {
+    throw new Error("Expected the saved original and its opening code commit for " + target);
+  }
+  expect(original).toMatchObject({ owner, sha256: e3Sha256(bytes), mode });
+  expect(original.tdd).toBe(tdd);
+  expect(original.ownerFile ?? original.tdd).toBe(ownerFile ?? tdd);
+  expect(e2ReadMeta(project, originals.version).code_base).toBe(commit);
+
+  const tree = e3GitBytes(project.cwd, ["ls-tree", "--full-tree", "-z", commit, "--", target]);
+  const match = /^(100644|100755) blob ([0-9a-f]+)\t([^\0]+)\0$/u.exec(tree.toString("utf8"));
+  const [, fileMode, blob, treePath] = match ?? [];
+  if (blob === undefined) throw new Error("Expected one ordinary Git tree entry for " + target);
+  const executable = (mode & 0o100) !== 0;
+  expect(treePath).toBe(target);
+  expect(fileMode).toBe(executable ? "100755" : "100644");
+  expect(e3GitBytes(project.cwd, ["cat-file", "blob", blob])).toEqual(bytes);
+
+  const bytesFile = "originals/" + e3Sha256(target) + ".bin";
+  const storedBytesPath = path.join(project.metaRoot, "generation", originals.version, bytesFile);
+  if (original.state === "git") {
+    expect(original).toMatchObject({ commit, blob, executable, representation: "raw" });
+    expect(fs.existsSync(storedBytesPath)).toBe(false);
+  } else {
+    expect(original.bytesFile).toBe(bytesFile);
+    expect(fs.readFileSync(storedBytesPath)).toEqual(bytes);
+  }
+  const restored = e4Data(await readArtifactOriginalBytes(project, originals.version, original), "resolve original bytes for " + target);
+  expect(Buffer.from(restored)).toEqual(bytes);
 }
 
 type E4NormalGenerationRead = Pick<Extract<Awaited<ReturnType<typeof readGenerationRecords>>, { ok: true }>["data"],
@@ -3691,15 +3734,18 @@ describe("unit_version_manager | actual TEST and final binding", () => {
       ]));
       expect(oldSource.documents.map(({ file, sha256 }) => ({ file, sha256 }))).toEqual(before.index.documents.filter(({ file }) => file === oldTdd));
 
+      const retiredPath = path.join(base, testFile);
+      const retiredBytes = fs.readFileSync(retiredPath);
+      const retiredMode = fs.statSync(retiredPath).mode & 0o777;
       const delivery = await executeOperation(base, "delivery.prepare", { ownerChunkId: testOwner, version: corrected.id,
         artifactAction: "delete", output: "memory" });
       expect(delivery).toMatchObject({ version: corrected.id, owner_chunk_id: testOwner, owner_file: oldTdd, owner_kind: "tdd-test",
         target_file: testFile, target_state: "loaded", artifact_action: "delete", before_artifact_sha256: testSha256 });
       if (!("generation_token" in delivery) || typeof delivery.generation_token !== "string") throw new Error("Expected a deletion delivery token");
       const retainedPath = path.join(base, inputFile);
-      const retiredPath = path.join(base, testFile);
       expect(fs.readFileSync(retainedPath)).toEqual(inputBytes);
-      expect(e3Sha256(fs.readFileSync(retiredPath))).toBe(testSha256);
+      expect(e3Sha256(retiredBytes)).toBe(testSha256);
+      expect(fs.readFileSync(retiredPath)).toEqual(retiredBytes);
       fs.rmSync(retiredPath);
       const beforeGates = e4ReadEvents(fixture);
       const denied = async () => {
@@ -3712,8 +3758,10 @@ describe("unit_version_manager | actual TEST and final binding", () => {
       expect(await executeOperation(base, "generation.registerReceipt", { generationToken: delivery.generation_token, artifactAction: "delete" }))
         .toMatchObject({ version: corrected.id, owner_chunk_id: testOwner, owner_file: oldTdd, target_file: testFile,
           artifact_action: "delete", artifact_state: "absent", before_artifact_sha256: testSha256 });
-      expect(e4Data(await readVersionArtifacts(selection), "only the deleted TEST stores original artifact bytes").entries)
-        .toEqual([expect.objectContaining({ target: testFile, owner: testOwner, ownerFile: oldTdd, state: "loaded", sha256: testSha256 })]);
+      const originals = e4Data(await readVersionArtifacts(selection), "only the deleted TEST has an original artifact entry");
+      expect(originals.entries).toHaveLength(1);
+      await e4ExpectArtifactOriginal(project, originals, { target: testFile, owner: testOwner, ownerFile: oldTdd,
+        bytes: retiredBytes, mode: retiredMode, commit: originalFinal.binding.hostCommit });
       const correctedRuns = runs.filter(({ id }) => id !== removedRun);
       const plan = await configure(corrected.id, correctedRuns);
       expect(plan.runs.map(({ id }) => id).sort()).toEqual(originalPlan.runs.map(({ id }) => id).filter(id => id !== removedRun).sort());
@@ -4524,6 +4572,7 @@ describe("unit_version_manager_continuity", () => {
       const originalArtifacts = new Map([e4IMPL_ARTIFACT, e4TEST_ARTIFACT].map((target) =>
         [target, fs.readFileSync(path.join(project.cwd, target))]));
       const firstCode = originalArtifacts.get(e4IMPL_ARTIFACT)!;
+      const firstCodeMode = fs.statSync(path.join(project.cwd, e4IMPL_ARTIFACT)).mode & 0o777;
 
       expect(e4Data(await openVersion({ project, version: second }), "open lower numbered second version"))
         .toMatchObject({ basedOn: e3VERSION, binding: { codeBase: firstBinding.hostCommit } });
@@ -4546,8 +4595,10 @@ describe("unit_version_manager_continuity", () => {
       expect(e4Data(await readVersionArtifacts({ project, version: second }), "unchanged artifacts need no backup").entries).toEqual([]);
       const revisedCode = e4Implementation + "exports.secondRevision = true;\n";
       await e4WriteReceipt(project, await e4Prepare(project), revisedCode);
-      expect(e4Data(await readVersionArtifacts({ project, version: second }), "the sole changed artifact keeps its original").entries)
-        .toEqual([expect.objectContaining({ target: e4IMPL_ARTIFACT, state: "loaded", sha256: e3Sha256(firstCode) })]);
+      const secondOriginals = e4Data(await readVersionArtifacts({ project, version: second }), "the sole changed artifact keeps its original");
+      expect(secondOriginals.entries).toHaveLength(1);
+      await e4ExpectArtifactOriginal(project, secondOriginals, { target: e4IMPL_ARTIFACT, owner: e3IMPL_ROOT, tdd: e3IMPL_FILE,
+        bytes: firstCode, mode: firstCodeMode, commit: firstBinding.hostCommit });
       const plan = await e4Configure(fixture, { unit_generation_impl: "controlled" }, e4IMPL_ARTIFACT, second);
       const independent = await e4Run(fixture, plan);
       e4ExpectFullPass(plan, independent, first.acceptance.evidence);
@@ -4805,18 +4856,18 @@ describe("unit_version_manager_continuity", () => {
           if (generated.mode !== "prepare") throw new Error("Expected a live write delivery for " + owner);
           await e4WriteReceipt(project, generated.delivery, content);
         }
+        const retiredFile = path.join(project.cwd, e4TEST_ARTIFACT);
+        const retiredMode = fs.statSync(retiredFile).mode & 0o777;
         const retirement = e4Data(await prepareGeneration({ project, tdd: e3TEST_FILE, artifactAction: "delete" }), "prepare the actual old TEST file for deletion");
         if (retirement.mode !== "prepare") throw new Error("Expected a live delete delivery for the old TDD");
         expect(retirement.delivery.record).toMatchObject({ tdd: e3TEST_FILE, target: e4TEST_ARTIFACT,
           version: conversion, artifactAction: "delete", beforeArtifactSha256: e3Sha256(oldBytes) });
         const originals = e4Data(await readVersionArtifacts({ project, version: conversion.id }), "record the exact retired original");
-        expect(originals.entries.find(({ target }) => target === e4TEST_ARTIFACT)).toMatchObject({
-          owner: e3TEST_ROOT, tdd: e3TEST_FILE, state: "loaded", sha256: e3Sha256(oldBytes),
-        });
-        const retiredFile = path.join(project.cwd, e4TEST_ARTIFACT);
         expect(fs.readFileSync(retiredFile)).toEqual(oldBytes);
         fs.rmSync(retiredFile);
         expect(fs.existsSync(retiredFile)).toBe(false);
+        await e4ExpectArtifactOriginal(project, originals, { target: e4TEST_ARTIFACT, owner: e3TEST_ROOT, tdd: e3TEST_FILE,
+          bytes: oldBytes, mode: retiredMode, commit: firstBinding.hostCommit });
         const conversionRequest = { project, version: conversion.id, accepted: true as const };
         const earlier = e4ReadEvents(fixture);
         const refused = await e4ObserveTestSelection(project, new Map(), () => confirmVersion(conversionRequest));

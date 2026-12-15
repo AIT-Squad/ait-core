@@ -80,6 +80,8 @@ import { writeLocalConfig } from "../src/foundation/config.js";
 
 import * as ConfigurationReads from "../src/foundation/config.js";
 
+import * as FileReads from "../src/foundation/io.js";
+
 import * as Yaml from "../src/foundation/yaml.js";
 
 import type { ProjectRoot } from "../src/foundation/root.js";
@@ -121,8 +123,10 @@ import { planDelivery, prepareDelivery, type PreparedDelivery } from "../src/orc
 
 import * as ArtifactReads from "../src/orchestration/generation-artifact.js";
 
+import { readArtifactOriginalBytes } from "../src/orchestration/generation-restore.js";
+
 import {
-  generationRecordOwner, inspectArtifact, observeGenerationReceipt, planArtifactReuses, planDeliveryRegistration, planGenerationResult, planObservedGenerationResult,
+  decodeGenerationPayload, generationRecordOwner, inspectArtifact, observeGenerationReceipt, planArtifactRestore, planArtifactReuses, planDeliveryRegistration, planGenerationResult, planObservedGenerationResult,
   proposeGenerationInvalidation, readGenerationRecords, readIndexedAcceptanceGeneration, readObservedGenerationRecords, readVersionArtifacts,
   recordGenerationResult, registerGenerationReceipt, resolveGenerationToken, revalidateDeliveryRegistration, verifyGeneration,
   type PreparedGenerationResult,
@@ -1533,15 +1537,33 @@ describe("unit_generation_receipts | indexed migration retirement", () => {
     expect(e3Data(present.result, "reject the recreated retired target").check).toMatchObject({ passed: false,
       issues: expect.arrayContaining([expect.objectContaining({ code: "GENERATION_ARTIFACT_CHANGED", file: retired.target })]) });
     fs.unlinkSync(retiredPath);
-    const original = e3Data(await readVersionArtifacts({ project, version: version.id }), "read the saved original").entries
-      .find(({ target }) => target === retired.target);
-    if (original?.state !== "loaded") throw new Error("Expected the saved retirement bytes");
+    const originals = e3Data(await readVersionArtifacts({ project, version: version.id }), "read the saved original");
+    const original = originals.entries.find(({ target }) => target === retired.target);
+    if (original?.state !== "git") throw new Error("Expected the retirement original in the bound code commit");
+    expect(original).toMatchObject({ owner: retired.owner, ownerFile: retiredFile, sha256: sha256(originalBytes),
+      commit: confirmed.binding.hostCommit, representation: "raw" });
+    expect(delivery.delivery.record.beforeRestoreRef).toBe("project-docs/.meta/generation/" + version.id + "/originals.json");
     const beforePath = path.join(project.cwd, delivery.delivery.record.beforeRestoreRef);
-    fs.writeFileSync(beforePath, "different original bytes\n");
-    const changedSource = await withoutGenerationSpecReads(project, () => readIndexedAcceptanceGeneration(indexed.result.view));
-    expect(e3Data(changedSource.result, "reject a different saved original").check).toMatchObject({ passed: false,
-      issues: expect.arrayContaining([expect.objectContaining({ code: "GENERATION_INVALID", file: retiredFile })]) });
-    fs.writeFileSync(beforePath, originalBytes);
+    expect(fs.existsSync(path.join(path.dirname(beforePath), "originals", sha256(retired.target) + ".bin"))).toBe(false);
+    expect(Buffer.from(e3Data(await readArtifactOriginalBytes(project, version.id, original), "read the committed retirement bytes")))
+      .toEqual(Buffer.from(originalBytes));
+    const indexBytes = fs.readFileSync(beforePath);
+    const changeOriginal = (patch: Partial<typeof original>) => fs.writeFileSync(beforePath,
+      JSON.stringify({ ...originals, entries: originals.entries.map(entry => entry === original ? { ...entry, ...patch } : entry) }) + "\n");
+    try {
+      changeOriginal({ sha256: sha256("different original bytes\n") });
+      const changedSource = await withoutGenerationSpecReads(project, () => readIndexedAcceptanceGeneration(indexed.result.view));
+      expect(e3Data(changedSource.result, "reject a different saved original").check).toMatchObject({ passed: false,
+        issues: expect.arrayContaining([expect.objectContaining({ code: "GENERATION_INVALID", file: retiredFile })]) });
+      changeOriginal({ representation: "crlf" });
+      const changedBytes = await withoutGenerationSpecReads(project, () => readIndexedAcceptanceGeneration(indexed.result.view));
+      expect(changedBytes.result).toMatchObject({ ok: false, code: "SOURCE_INVALID",
+        details: { issues: [expect.objectContaining({ file: retired.target })] } });
+      expect(fs.existsSync(retiredPath)).toBe(false);
+    } finally {
+      fs.writeFileSync(beforePath, indexBytes);
+    }
+    expect(await readGenerationRecords({ project, version, mode: "historical", target: retired.target })).toEqual(historical.result);
     const invalidation = e3Data(proposeGenerationInvalidation({ records: archived, affectedTdds: [retiredFile],
       reason: "Invalidate the original retirement proof" }), "invalidate the actual deletion records");
     await e3Apply([invalidation.writes], "persist the invalidated deletion pair");
@@ -1811,6 +1833,7 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
     const formatContract = "#### `Display.format`\n" + formatDeclaration + "\nReturns the value with the stage prefix.\n" +
       (scopedAncestor ? "\n" + aliasLine + "\nStage prefix notes: 雪 🧪.\n" : "") + "\n";
     const siblingContract = "#### `Display.siblingOnly`\nexport function siblingOnly(value: string): string;\nReturns the input unchanged.";
+    const unusedContract = "#### `Display.internalNote`\nInternal diagnostic guidance.";
     const ancestorCommon = "Shared caller rules: preserve input order 雪 🧪.";
     const widthDependencyType = "export type WidthInput = string;";
     const widthDependency = [ancestorCommon, "#### `Display.format`", "export function format(value: WidthInput): string;",
@@ -1846,7 +1869,8 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       { id: leaf, role: "root", title: "Display leaf", body: "生成显示值。" + fsdInterface + (projectionGeneration ? issuedProviderClause : "") },
       { id: leafDuty, role: "responsibility", title: "Format value",
         body: "拼接阶段前缀。" + fsdInterface + (namedClause
-          ? formatContract + (typedContract ? resultClause : "") + siblingContract : unitExecution ? widthDependency : "") },
+          ? (rootContractFormat ? unusedContract + "\n\n" : "") + formatContract + (typedContract ? resultClause : "") + siblingContract
+          : unitExecution ? widthDependency : "") },
       ...(hasWidth ? [{ id: widthDuty, role: "responsibility" as const, title: "Measure width", body: "测量输入宽度。" + fsdInterface +
         (scopedAncestor ? ancestorSibling : verifyLeafInterface ? widthDeclaration : "") }] : []),
       { id: leafTest, role: "test", title: "TEST leaf module",
@@ -2624,6 +2648,9 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       const amendment = prdConfirmations.find(record => record.changedChunks.includes(requirementId) &&
         record.after.chunks.some(chunk => chunk.id === requirementId && chunk.content.includes("系统 SHALL 抛出 TypeError。")));
       expect(amendment?.batchIds).toEqual(expect.arrayContaining([expect.stringMatching(/^chg-/u)]));
+      const oldLeafItems = await selectedProvider(true);
+      expect(oldLeafItems.length).toBeGreaterThan(0);
+      expect(oldLeafItems.every(({ text, ranges }) => ranges !== undefined && !text.includes(unusedContract))).toBe(true);
       const runs = ([[unitCoverage, unitTarget], [leafCoverage, leafTarget], [parentCoverage, parentTarget]] as const)
         .map(([row, target]) => ({ id: row.requiredRuns[0]!.id, testChunkId: row.test, after: [], timeoutMs: 10_000,
           command: '"' + process.execPath + '" "' + target + '"' }));
@@ -2643,9 +2670,17 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       await applyGenerationDesign(project, "prd", prdScope, emptyGenerationChanges());
       await confirmGenerationLayer(project, "prd");
       await applyGenerationDesign(project, "fsd", parentScope, emptyGenerationChanges());
-      await applyGenerationDesign(project, "fsd", leafScope, emptyGenerationChanges());
+      const unselectedAddition = " Additional unselected guidance 雪 🧪.";
+      await changeChunk(successor, "fsd", leafScope, leafDuty, unusedContract, unusedContract + unselectedAddition);
       await confirmGenerationLayer(project, "fsd");
       await applyGenerationDesign(project, "tdd", tddScope, emptyGenerationChanges());
+      const shiftedLeafItems = await selectedProvider(true, successor);
+      const shift = Buffer.byteLength(unselectedAddition, "utf8");
+      const orderedSelection = (items: SourceSelection.Item[], displacement: number) => items.map(({ text, roles, ranges }) => {
+        if (ranges === undefined) throw new Error("Expected the selected provider's UTF-8 intervals");
+        return { text, roles, ranges: ranges.map(([start, end]) => [start - displacement, end - displacement]) };
+      }).sort((left, right) => left.ranges[0]![0]! - right.ranges[0]![0]!);
+      expect(orderedSelection(shiftedLeafItems, shift)).toEqual(orderedSelection(oldLeafItems, 0));
       const currentClauses = await rootProvider(successor, true);
       expect(currentClauses.map(({ text }) => text).sort()).toEqual((await rootProvider(E3_WORKING, false)).map(({ text }) => text).sort());
       expect(currentClauses).toHaveLength(3);
@@ -2691,15 +2726,45 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
         expect.objectContaining({ id: leafDuty, projection: "public-interface", sha256: providerProjectionHash(currentClauses) }),
       ]));
       expect(sources.find(isProviderProjection)?.sha256).not.toBe(oldProjection?.sha256);
+      const leafWrite = original.receipts.find(({ owner }) => owner === leafTest);
+      const leafEvidence = original.ledger.records.find(({ id }) => id === leafWrite?.id);
+      const leafReuse = registered.reuses.find(({ owner }) => owner === leafTest);
+      if (leafWrite?.artifactAction !== "write" || leafEvidence === undefined || leafReuse === undefined) {
+        throw new Error("Expected the leaf TEST's immutable write and current reuse");
+      }
+      expect(leafReuse).toMatchObject({ owner: leafTest, ownerFile: leafFile, target: leafTarget, active: true,
+        beforeSha256: leafWrite.artifactSha256, artifactSha256: leafWrite.artifactSha256,
+        source: { version: E3_VERSION, owner: leafTest, ownerFile: leafFile, target: leafTarget,
+          designFingerprint: leafEvidence.manifest.fingerprint, artifactFingerprint: leafWrite.artifactSha256 } });
+      const leafSources = registered.ledger.records.find(({ id }) => id === leafReuse.id)?.manifest.sources;
+      expect(leafSources).toContainEqual(expect.objectContaining({ id: rangeRecord(leafDuty, "public-interface"),
+        version: successor, sha256: providerRangeHash(shiftedLeafItems) }));
+      expect(leafSources?.some(({ id }) => id === "generation-accepted-analysis")).toBe(false);
+      expect(leafEvidence.manifest.sources).toContainEqual(expect.objectContaining({ id: rangeRecord(leafDuty, "public-interface"),
+        version: E3_WORKING, sha256: providerRangeHash(oldLeafItems) }));
+      expect(fs.readFileSync(path.join(workspace.root, leafTarget))).toEqual(Buffer.from(leafBytes));
       expect(registered.receipts).toEqual([]);
+      expect(registered.deliveries).toEqual([]);
       expect(e3Data(await Acceptance.readAcceptanceRecords({ project, version: successor.id }), "read before real TEST execution").evidence).toEqual([]);
       // The public operation behind `codegen verify` runs against this checkout's source.
       const publicVerify = () => executeOperation(workspace.root, "generation.verifyReceipts", { version: successor.id });
       expect(await publicVerify()).toMatchObject({ enforcement: "block", passed: true, findings: [] });
       const { view } = e3Data(await readMutationSnapshot({ project, version: successor, selection: { files: [], chunks: [] } }),
         "read the same index used for final acceptance");
-      expect(e3Data(await readIndexedAcceptanceGeneration(view), "verify the registered cross-format reuse in the final index"))
-        .toMatchObject({ check: { passed: true, issues: [] }, reuses: expect.arrayContaining([reuse]) });
+      const read = vi.spyOn(FileReads, "readBytes");
+      try {
+        expect(e3Data(await readIndexedAcceptanceGeneration(view), "verify both module TESTs against the final index"))
+          .toMatchObject({ check: { passed: true, issues: [] }, reuses: expect.arrayContaining([reuse, leafReuse]) });
+        const providerReads = read.mock.calls.map(([request]) => request)
+          .filter(({ path: file, range }) => file === "project-docs/versions/" + successor.id + "/" + leafFile && range !== undefined);
+        const indexedProvider = view.index.chunks.find(({ id }) => id === leafDuty);
+        expect(indexedProvider).toBeDefined();
+        const providerRange = indexedProvider!.range;
+        expect(providerReads.filter(({ range }) => range?.startByte === providerRange.startByte && range?.endByte === providerRange.endByte))
+          .toHaveLength(1);
+      } finally {
+        read.mockRestore();
+      }
       await confirmFixture(successor.id);
 
       e3Data(await reopenLayer({ project, layer: "fsd" }), "reopen the successor to withdraw one published call");
@@ -3941,11 +4006,57 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
         source: { version: E3_VERSION, owner: parentTest, ownerFile: parentFile, target: parentTarget, artifactFingerprint: sha256(parentBytes) } });
       expect(e3Data(await readVersionArtifacts({ project, version: next.id }), "read originals after baseline reuse").entries).toEqual([]);
 
-      const prepared = e3Data(await prepareGeneration({ project, version: next.id, owner: implementation, output: "memory" }),
-        "prepare an ordinary write before reopening TDD");
+      const prepareWrite = () => prepareGeneration({ project, version: next.id, owner: implementation, output: "memory" });
+      const prepared = e3Data(await prepareWrite(), "prepare an ordinary write before reopening TDD");
       if (prepared.mode !== "prepare") throw new Error("Expected an ordinary write delivery");
-      const { token } = prepared.delivery;
-      e3Data(await resolveGenerationToken({ project, generationToken: token }), "resolve the current ordinary write token");
+      const first = prepared.delivery;
+      const selectedOriginals = e3Data(await readVersionArtifacts({ project, version: next.id }), "read the first ordinary original");
+      const [saved] = selectedOriginals.entries;
+      if (saved?.state !== "git") throw new Error("Expected a reference to the original code commit");
+      expect(selectedOriginals.entries).toEqual([expect.objectContaining({ owner: implementation, ownerFile: tddFile,
+        target: implementationTarget, sha256: sha256(implementationBytes), commit: confirmed.binding.hostCommit })]);
+      expect(first.record.beforeRestoreRef).toBe("project-docs/.meta/generation/" + next.id + "/originals.json");
+      expect(first.record.beforeArtifactSha256).toBe(saved.sha256);
+      e3Data(await resolveGenerationToken({ project, generationToken: first.token }), "resolve the first ordinary write token");
+
+      const intermediate = Buffer.concat([implementationBytes, Buffer.from("// Bytes before the next delivery.\r\n")]);
+      fs.writeFileSync(implementationPath, intermediate);
+      const preparedAgain = e3Data(await prepareWrite(), "prepare the same target after an actual byte change");
+      if (preparedAgain.mode !== "prepare") throw new Error("Expected a second ordinary write delivery");
+      const { record: latest, token } = preparedAgain.delivery;
+      expect(latest).toMatchObject({ owner: implementation, ownerFile: tddFile, target: implementationTarget,
+        beforeRestoreRef: first.record.beforeRestoreRef, beforeArtifactSha256: sha256(intermediate) });
+      expect(latest.id).not.toBe(first.record.id);
+      expect(await resolveGenerationToken({ project, generationToken: first.token })).toMatchObject({ ok: false, code: "STALE_INPUT" });
+      const redelivery = e3Data(await readGenerationRecords({ project, version: next, target: implementationTarget,
+        mode: "historical" }), "read the two actual ordinary deliveries");
+      expect(redelivery.deliveries).toEqual(expect.arrayContaining([{ ...first.record, active: false }, latest]));
+      for (const delivery of [first.record, latest]) {
+        const entry = redelivery.ledger.records.find(({ id }) => id === delivery.id);
+        if (entry === undefined) throw new Error("Expected the exact delivery record " + delivery.id);
+        expect(e3Data(decodeGenerationPayload(entry), "read the actual delivery payload")).toMatchObject({ type: "delivery",
+          restoreSha256: saved.sha256, expected: { artifacts: [{ path: implementationTarget, sha256: delivery.beforeArtifactSha256 }] } });
+      }
+      expect(e3Data(await readVersionArtifacts({ project, version: next.id }), "read first originals after redelivery"))
+        .toEqual(selectedOriginals);
+      const wrongTarget = await planArtifactRestore({ project, version: next, targets: [unitTarget] });
+      expect(wrongTarget).toMatchObject({ ok: false, code: "SOURCE_MISSING",
+        details: { issues: [expect.objectContaining({ file: unitTarget })] } });
+      expect(fs.readFileSync(implementationPath)).toEqual(intermediate);
+      const restore = e3Data(await planArtifactRestore({ project, version: next, targets: [implementationTarget] }),
+        "read the recovery plan for the exact saved target");
+      expect(restore.invalidateDeliveryIds).toEqual([latest.id]);
+      const [restored] = restore.writes.changes;
+      expect(restore.writes.changes).toHaveLength(1);
+      if (restored?.action !== "write") throw new Error("Expected the original bytes to be restored");
+      expect(restored).toMatchObject({ path: implementationTarget,
+        before: { state: "loaded", sha256: sha256(intermediate) }, afterMode: saved.mode });
+      expect(Buffer.from(restored.bytes)).toEqual(implementationBytes);
+      // The existing TDD reopen still exercises token invalidation after the file is restored.
+      await e3Apply([restore.writes], "restore the original ordinary artifact bytes");
+      expect(fs.readFileSync(implementationPath)).toEqual(implementationBytes);
+      expect(fs.readFileSync(unitPath)).toEqual(unitBytes);
+      e3Data(await resolveGenerationToken({ project, generationToken: token }), "resolve the latest ordinary write token");
       const beforeReopen = await readRound();
       const designBeforeReopen = await readDesign(next);
       expect(e3Data(await reopenLayer({ project, layer: "tdd" }), "reopen only TDD").phase).toBe("tdd-creating");

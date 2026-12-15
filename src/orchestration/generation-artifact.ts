@@ -280,28 +280,29 @@ async function readSavedMigrationOriginal(
   const decoded = decodeRecord({ format: "json", bytes: index.data.bytes });
   const saved = decoded.ok ? ArtifactOriginalsSchema.safeParse(decoded.data.value) : undefined;
   if (!saved?.success || saved.data.version !== version || saved.data.instanceId !== instanceId
-      || saved.data.entries.some((entry) => entry.state === "loaded" && entry.mode > 0o777)) {
+      || saved.data.entries.some((entry) => entry.state !== "absent" && entry.mode > 0o777)) {
     return failure("SOURCE_INVALID", "Artifact originals belong to another round or have invalid data", { file: indexPath });
   }
+  // The schema enforces unique target paths before selecting the exact migration path.
   const entry = saved.data.entries.find((item) => item.target === source.path);
-  if (entry?.state !== "loaded") {
+  if (entry === undefined || entry.state === "absent") {
     return failure("SOURCE_MISSING", "Selected artifact has no saved migration original", { file: source.path });
   }
   if (entry.sha256 !== source.sha256 || entry.mode !== source.mode) {
     return failure("SOURCE_INVALID", "Saved artifact hash or mode disagrees with the migration baseline", { file: source.path });
   }
-
-  const bytesPath = `${directory.data.relative}/${entry.bytesFile}`;
-  const bytes = await readBytes({ scope, path: bytesPath });
-  if (!bytes.ok) return bytes;
-  if (bytes.data.state === "unreadable") return readFailure(bytes.data.issue);
-  if (bytes.data.state === "absent") {
-    return failure("SOURCE_MISSING", "Saved migration original bytes are missing", { file: bytesPath });
+  if (entry.state === "git" && entry.commit !== reads.migration.observation.hostCommit) {
+    return failure("SOURCE_INVALID", "Saved artifact commit disagrees with the migration baseline", { file: source.path });
   }
-  if (bytes.data.sha256 !== source.sha256 || bytes.data.bytes.byteLength !== source.byteLength) {
+
+  // The restore module also uses artifact inspection. Resolve it only when reading a saved original.
+  const { readArtifactOriginalBytes } = await import("./generation-restore.js");
+  const bytes = await readArtifactOriginalBytes(project, version, entry);
+  if (!bytes.ok) return bytes;
+  if (bytes.data.byteLength !== source.byteLength || createHash("sha256").update(bytes.data).digest("hex") !== source.sha256) {
     return failure("SOURCE_INVALID", "Saved artifact bytes disagree with the migration baseline", { file: source.path });
   }
-  return { ok: true, data: bytes.data.bytes };
+  return bytes;
 }
 
 function sameProject(left: Protocol.ProjectContext, right: Protocol.ProjectContext): boolean {

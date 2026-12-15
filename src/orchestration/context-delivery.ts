@@ -39,7 +39,7 @@ import {
   type Specs,
 } from "../doc-model/schemas.js";
 import { resolveArtifact } from "../specgraph/model.js";
-import { readMutationSnapshot, readSpecSnapshot } from "../specgraph/snapshot.js";
+import { readMutationSnapshot, readSpecSnapshot, withGenerationSourceReads } from "../specgraph/snapshot.js";
 import { applyFileSets } from "../transactions/mutations.js";
 import { readVersionHeader } from "../versioning/version-manager.js";
 import {
@@ -356,8 +356,25 @@ function validateGenerationContext(value: GenerationContext): Protocol.Result<nu
   return success(null);
 }
 
+/** Check the supplied inline context without assembling a second inline body. */
+function matchesInlineContext(context: GenerationContext, referenced: ReferencedGenerationContext): boolean {
+  const { content: supplied, ...identity } = context;
+  const { content: expected, ...rest } = referenced;
+  let offset = 0;
+  for (const { text_index, start_byte, end_byte } of expected.content_refs) {
+    const source = expected.texts[text_index]!;
+    const text = start_byte === 0 && end_byte === Buffer.byteLength(source, "utf8")
+      ? source : Buffer.from(source, "utf8").subarray(start_byte, end_byte).toString("utf8");
+    if (!supplied.startsWith(text, offset)) return false;
+    offset += text.length;
+  }
+  return offset === supplied.length && canonical(identity) === canonical({
+    ...rest, bytes: Buffer.byteLength(supplied, "utf8"), sha256: sha256(supplied),
+  });
+}
+
 function checkedSnapshotContext(input: NewPlanInput, snapshot: Specs.Snapshot,
-  artifactAction: "write" | "delete"): Protocol.Result<GenerationContext> {
+  artifactAction: "write" | "delete"): Protocol.Result<GenerationContext | ModelGenerationContext> {
   const { tdd, owner, ownerFile, target, testedArtifact } = input.context;
   const specFile = ownerFile ?? tdd;
   const before = retirementBefore(snapshot, artifactAction, specFile, target);
@@ -371,24 +388,24 @@ function checkedSnapshotContext(input: NewPlanInput, snapshot: Specs.Snapshot,
     ...(testedArtifact === undefined ? {} : { testedArtifact }),
     ...(input.prdChanges === undefined ? {} : { prdChanges: input.prdChanges }),
   };
+  const mismatch = () => failure("STALE_INPUT", "GenerationContext differs from its complete current sources or target", {
+    ...(specFile === undefined ? {} : { file: specFile }),
+  });
+  if (input.contentMode === "model") {
+    const referenced = buildGenerationContentReferences(source);
+    if (!referenced.ok) return referenced;
+    return matchesInlineContext(input.context, referenced.data) ? buildGenerationModelInput(source) : mismatch();
+  }
   const built = buildGenerationContext(source);
   if (!built.ok) return built;
-  if (canonical(built.data) !== canonical(input.context)) {
-    return failure("STALE_INPUT", "GenerationContext differs from its complete current sources or target", {
-      ...(specFile === undefined ? {} : { file: specFile }),
-    });
-  }
-  if (input.contentMode === "model") {
-    const model = buildGenerationModelInput(source);
-    return model.ok ? success(modelRegistrationContext(model.data)) : model;
-  }
+  if (canonical(built.data) !== canonical(input.context)) return mismatch();
   if (input.contentMode !== "references") return built;
   const referenced = buildGenerationContentReferences(source);
   return referenced.ok ? success(referenceRegistrationContext(referenced.data)) : referenced;
 }
 
 function checkedSelectedContext(input: SelectedPlanInput,
-  artifactAction: "write" | "delete"): Protocol.Result<GenerationContext> {
+  artifactAction: "write" | "delete"): Protocol.Result<GenerationContext | ModelGenerationContext> {
   const { context, selected, correctionBefore, prdChanges } = input;
   const view = plainRecord(selected?.view);
   if (view === null || !versionRef(view.version) || typeof view.revision !== "string" ||
@@ -420,15 +437,15 @@ function checkedSelectedContext(input: SelectedPlanInput,
   }
   const source = { ...selection, selectedSources, owner, prdChanges, artifact, artifactAction,
     ...(testedArtifact === undefined ? {} : { testedArtifact }) };
+  const mismatch = () => failure("SOURCE_INVALID", "GenerationContext differs from the selected owner, sources, or target", { file: ownerFile });
+  if (input.contentMode === "model") {
+    const referenced = buildGenerationContentReferences(source);
+    if (!referenced.ok) return referenced;
+    return matchesInlineContext(context, referenced.data) ? buildGenerationModelInput(source) : mismatch();
+  }
   const built = buildGenerationContext(source);
   if (!built.ok) return built;
-  if (canonical(built.data) !== canonical(context)) {
-    return failure("SOURCE_INVALID", "GenerationContext differs from the selected owner, sources, or target", { file: ownerFile });
-  }
-  if (input.contentMode === "model") {
-    const model = buildGenerationModelInput(source);
-    return model.ok ? success(modelRegistrationContext(model.data)) : model;
-  }
+  if (canonical(built.data) !== canonical(context)) return mismatch();
   if (input.contentMode !== "references") return built;
   const referenced = buildGenerationContentReferences(source);
   return referenced.ok ? success(referenceRegistrationContext(referenced.data)) : referenced;
@@ -474,10 +491,6 @@ async function readTestedArtifact(
 
 function referenceRegistrationContext(context: ReferencedGenerationContext): GenerationContext {
   return { ...context, content: encodeGenerationContentReferences(context.content).toString("utf8") };
-}
-
-function modelRegistrationContext(context: ModelGenerationContext): GenerationContext {
-  return { ...context, content: encodeGenerationModelInput(context.content).toString("utf8") };
 }
 
 function fileCarrier(
@@ -538,7 +551,7 @@ type DeliverySource = { snapshot: Specs.Snapshot } | { selected: SelectedGenerat
 
 /** Read the current project's selection rules for this TEST's own entry points. */
 async function readTestRunnerRules(
-  context: GenerationContext,
+  context: Pick<GenerationContext, "owner" | "tdd">,
   source: DeliverySource,
   action: "write" | "delete",
 ): Protocol.AsyncResult<string | undefined> {
@@ -569,51 +582,59 @@ async function readTestRunnerRules(
 
 const TEST_RUNNER_TITLE = "Current TEST runner selection";
 
-/** Add the same configuration source to the chosen encoding before computing the delivery identity. */
-function withTestRunnerRules(
-  context: GenerationContext,
-  mode: DeliveryPlanOptions["contentMode"],
-  rules: string,
-): GenerationContext {
-  let content: string;
-  if (mode === "model") {
-    const model = JSON.parse(context.content) as GenerationModelInput;
-    const heading = "\n\n## " + JSON.stringify(TEST_RUNNER_TITLE) + " (current, source " +
-      (model.sources.length + 1) + ")\n\nRoles: test\n\n";
-    const start = Buffer.byteLength(model.text, "utf8") + Buffer.byteLength(heading, "utf8");
-    model.text += heading + rules + "\n";
-    model.sources.push({
+/** Add runner rules to the selected model body before encoding the delivery. */
+function modelWithTestRunnerRules(model: GenerationModelInput, rules: string): GenerationModelInput {
+  const heading = "\n\n## " + JSON.stringify(TEST_RUNNER_TITLE) + " (current, source " +
+    (model.sources.length + 1) + ")\n\nRoles: test\n\n";
+  const start = Buffer.byteLength(model.text, "utf8") + Buffer.byteLength(heading, "utf8");
+  return {
+    ...model,
+    text: model.text + heading + rules + "\n",
+    sources: [...model.sources, {
       id: TEST_RUNNER_TITLE,
       view: "current",
       roles: ["test"],
       ranges: [[start, start + Buffer.byteLength(rules, "utf8")]],
-    });
-    content = encodeGenerationModelInput(model).toString("utf8");
-  } else {
-    const section = "\n\n## " + TEST_RUNNER_TITLE + "\n\n" + rules + "\n";
-    if (mode === "references") {
-      const referenced = JSON.parse(context.content) as GenerationContentReferences;
-      let textIndex = referenced.texts.indexOf(section);
-      if (textIndex === -1) {
-        textIndex = referenced.texts.length;
-        referenced.texts.push(section);
-      }
-      referenced.content_refs.push({ text_index: textIndex, start_byte: 0, end_byte: Buffer.byteLength(section, "utf8") });
-      content = encodeGenerationContentReferences(referenced).toString("utf8");
-    } else {
-      content = context.content + section;
-    }
-  }
-  const bytes = Buffer.from(content, "utf8");
-  return { ...context, content, bytes: bytes.length, sha256: sha256(bytes) };
+    }],
+  };
 }
 
-async function planPreparedContext(selectedContext: GenerationContext, source: DeliverySource,
+function registrationContext(
+  context: GenerationContext | ModelGenerationContext,
+  mode: DeliveryPlanOptions["contentMode"],
+  rules: string | undefined,
+): GenerationContext {
+  const { content } = context;
+  if (typeof content !== "string") {
+    const model = rules === undefined ? content : modelWithTestRunnerRules(content, rules);
+    const encoded = encodeGenerationModelInput(model);
+    return { ...context, content: encoded.toString("utf8"), bytes: encoded.length, sha256: sha256(encoded) };
+  }
+  if (rules === undefined) return { ...context, content };
+
+  const section = "\n\n## " + TEST_RUNNER_TITLE + "\n\n" + rules + "\n";
+  let encoded: Buffer;
+  if (mode === "references") {
+    const referenced = JSON.parse(content) as GenerationContentReferences;
+    let textIndex = referenced.texts.indexOf(section);
+    if (textIndex === -1) {
+      textIndex = referenced.texts.length;
+      referenced.texts.push(section);
+    }
+    referenced.content_refs.push({ text_index: textIndex, start_byte: 0, end_byte: Buffer.byteLength(section, "utf8") });
+    encoded = encodeGenerationContentReferences(referenced);
+  } else {
+    encoded = Buffer.from(content + section, "utf8");
+  }
+  return { ...context, content: encoded.toString("utf8"), bytes: encoded.length, sha256: sha256(encoded) };
+}
+
+async function planPreparedContext(selectedContext: GenerationContext | ModelGenerationContext, source: DeliverySource,
   options: DeliveryPlanOptions): Protocol.AsyncResult<PreparedDelivery> {
   const artifactAction = options.artifactAction ?? "write";
   const rules = await readTestRunnerRules(selectedContext, source, artifactAction);
   if (!rules.ok) return rules;
-  const context = rules.data === undefined ? selectedContext : withTestRunnerRules(selectedContext, options.contentMode, rules.data);
+  const context = registrationContext(selectedContext, options.contentMode, rules.data);
   const registration = "selected" in source
     ? await planDeliveryRegistration({ context, selected: source.selected, artifactAction })
     : await planDeliveryRegistration({ context, snapshot: source.snapshot, artifactAction });
@@ -636,7 +657,11 @@ export function planDeliveryFromArtifact(input: ArtifactDeliveryPlanInput & { co
 export function planDeliveryFromArtifact(input: ArtifactDeliveryPlanInput & { contentMode: "references" }): Protocol.AsyncResult<ReferencedPreparedDelivery>;
 export function planDeliveryFromArtifact(input: ArtifactDeliveryPlanInput & { contentMode: "model" }): Protocol.AsyncResult<ModelPreparedDelivery>;
 export function planDeliveryFromArtifact(input: ArtifactDeliveryPlanInput): Protocol.AsyncResult<PreparedDelivery>;
-export async function planDeliveryFromArtifact(input: ArtifactDeliveryPlanInput): Protocol.AsyncResult<PreparedDelivery> {
+export function planDeliveryFromArtifact(input: ArtifactDeliveryPlanInput): Protocol.AsyncResult<PreparedDelivery> {
+  return withGenerationSourceReads(() => planDeliveryFromArtifactInScope(input));
+}
+
+async function planDeliveryFromArtifactInScope(input: ArtifactDeliveryPlanInput): Protocol.AsyncResult<PreparedDelivery> {
   try {
     const object = plainRecord(input);
     if (object === null || !exactKeys(object, ["snapshot", "artifact"],
@@ -671,7 +696,7 @@ export async function planDeliveryFromArtifact(input: ArtifactDeliveryPlanInput)
     };
     if (input.contentMode === "model") {
       const model = buildGenerationModelInput(source);
-      return model.ok ? await planPreparedContext(modelRegistrationContext(model.data), { snapshot: snapshot.data }, input) : model;
+      return model.ok ? await planPreparedContext(model.data, { snapshot: snapshot.data }, input) : model;
     }
     if (input.contentMode !== "references") {
       const context = buildGenerationContext(source);
@@ -689,7 +714,11 @@ export function planDelivery(input: (NewPlanInput | SelectedPlanInput) & { conte
 export function planDelivery(input: (NewPlanInput | SelectedPlanInput) & { contentMode: "references" }): Protocol.AsyncResult<ReferencedPreparedDelivery>;
 export function planDelivery(input: (NewPlanInput | SelectedPlanInput) & { contentMode: "model" }): Protocol.AsyncResult<ModelPreparedDelivery>;
 export function planDelivery(input: NewPlanInput | SelectedPlanInput): Protocol.AsyncResult<PreparedDelivery>;
-export async function planDelivery(input: NewPlanInput | SelectedPlanInput): Protocol.AsyncResult<PreparedDelivery> {
+export function planDelivery(input: NewPlanInput | SelectedPlanInput): Protocol.AsyncResult<PreparedDelivery> {
+  return withGenerationSourceReads(() => planDeliveryInScope(input));
+}
+
+async function planDeliveryInScope(input: NewPlanInput | SelectedPlanInput): Protocol.AsyncResult<PreparedDelivery> {
   try {
     const object = plainRecord(input);
     if (object === null || !validDeliveryOptions(object)) {
@@ -1009,7 +1038,7 @@ async function executePreparedDelivery(input: NewPrepareInput): Protocol.AsyncRe
         return failure("IMPACT_UNRESOLVED", "TDD must be confirmed in an unmerged version before delivery");
       }
     }
-    const valid = await revalidatePreparedDelivery(prepared);
+    const valid = await withGenerationSourceReads(() => revalidatePreparedDelivery(prepared));
     if (!valid.ok) return valid;
     if (prepared.contentMode === "model") {
       const model = checkedModelContent(prepared.context.content);

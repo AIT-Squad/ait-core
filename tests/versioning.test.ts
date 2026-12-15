@@ -142,6 +142,7 @@ import { initializeProject } from "../src/init/init-manager.js";
 import { writeRepositories } from "../src/init/repository-config.js";
 import { prepareDelivery, type DeliveryPointer } from "../src/orchestration/context-delivery.js";
 import { registerGenerationReceipt } from "../src/orchestration/generation-receipts.js";
+import { readArtifactOriginalBytes } from "../src/orchestration/generation-restore.js";
 import { readGenerationRecords, readVersionArtifacts, resolveGenerationToken, readMigrationArtifactSource, type Delivery } from "../src/orchestration/generation-receipts.js";
 import fsForGovernance from "node:fs";
 import fsDefault from "node:fs";
@@ -5674,9 +5675,13 @@ describe("module_versioning_versioning_tests | ordinary migration", () => {
       expect(attemptedWrite.record).toMatchObject({ target: selected, artifactAction: "write",
         beforeArtifactSha256: e3Sha256(original), active: true });
       const preparedOriginals = e3Data(await readVersionArtifacts({ project, version: e3VERSION }), "write preparation saves the selected original");
-      expect(preparedOriginals.entries.find((entry) => entry.target === selected)).toMatchObject({
-        owner: e3IMPL_ROOT, tdd: e3IMPL_FILE, state: "loaded", sha256: e3Sha256(original), mode: originalMode,
+      const preparedOriginal = preparedOriginals.entries.find((entry) => entry.target === selected);
+      if (preparedOriginal === undefined || preparedOriginal.state === "absent") throw new Error("The selected write must retain its original");
+      expect(preparedOriginal).toMatchObject({
+        owner: e3IMPL_ROOT, tdd: e3IMPL_FILE, sha256: e3Sha256(original), mode: originalMode,
       });
+      expect(Buffer.from(e3Data(await readArtifactOriginalBytes(project, e3VERSION, preparedOriginal), "read the selected write original")))
+        .toEqual(original);
       expect({ ...preparedOriginals, entries: preparedOriginals.entries.filter((entry) => entry.target !== selected) }).toEqual(untouchedOriginals);
       // This attempted write has no completion receipt; the user discards its actual changed bytes.
       const pendingBytes = Buffer.concat([original, Buffer.from(" \r\n")]);
@@ -8555,7 +8560,7 @@ async function openHistoricalMigration(project: Protocol.ProjectContext): Promis
     .toEqual(historical);
 }
 
-async function migrationFixture(withSibling = false): Promise<Fixture> {
+async function migrationFixture(withSibling = false, { storeRetiredOriginal = false } = {}): Promise<Fixture> {
   const fixture = await legacyFixture(withSibling), { project } = fixture;
   await openHistoricalMigration(project);
   const catalogPath = path.join(project.metaRoot, "generation", VERSION, "migration-sources.json"), catalogBytes = fs.readFileSync(catalogPath);
@@ -8610,15 +8615,22 @@ async function migrationFixture(withSibling = false): Promise<Fixture> {
   expect(data(await Generation.readVersionArtifacts({ project, version: VERSION }), "reuse needs no new original copies").entries).toEqual([]);
   expect(fs.existsSync(path.join(project.metaRoot, "generation", VERSION, "originals.json"))).toBe(false);
   expect(fs.readFileSync(catalogPath)).toEqual(catalogBytes);
+  if (storeRetiredOriginal) {
+    // The missing-copy regression needs a genuine stored original for this one file.
+    const attributes = path.join(project.cwd, ".git", "info", "attributes");
+    fs.mkdirSync(path.dirname(attributes), { recursive: true });
+    fs.appendFileSync(attributes, "\n/" + RETIRED.target + " ident\n");
+  }
   const delivery = data(await prepareGeneration({ project, tdd: RETIRED.file, artifactAction: "delete" }), "real delete delivery");
   if (delivery.mode !== "prepare") throw new Error("Expected deletion delivery");
   const selectedOriginals = data(await Generation.readVersionArtifacts({ project, version: VERSION }), "only actual deletion saves its original");
   expect(selectedOriginals.entries.map(item => item.target)).toEqual([RETIRED.target]);
   const retiredOriginal = selectedOriginals.entries[0]!;
-  if (retiredOriginal.state !== "loaded") throw new Error("Deletion must retain its real original bytes");
+  if (retiredOriginal.state === "absent") throw new Error("Deletion must retain its real original bytes");
   expect(retiredOriginal.sha256).toBe(sha(fixture.originals.get(RETIRED.target)!));
-  expect(fs.readFileSync(path.join(project.metaRoot, "generation", VERSION, retiredOriginal.bytesFile))).toEqual(fixture.originals.get(RETIRED.target));
   fs.rmSync(path.join(project.cwd, RETIRED.target));
+  expect(Buffer.from(data(await readArtifactOriginalBytes(project, VERSION, retiredOriginal), "read the original of the deleted artifact")))
+    .toEqual(fixture.originals.get(RETIRED.target));
   const withoutReceipt = data(await Generation.verifyGeneration({ project, version: ref, snapshot: (await snapshot(project)).semantic, changedFiles: [] }), "delete without receipt");
   expect(withoutReceipt.passed).toBe(false);
   const deleted = data(await completeGeneration({ project, generationToken: delivery.delivery.token, changedFiles: [RETIRED.target], artifactAction: "delete" }), "actual delete receipt");
@@ -8910,7 +8922,9 @@ describe("module_versioning_migration_reopen_tests", () => {
     }
     expect(previous.evidence.map(row => row.runId).sort()).toEqual([CONVERSION_MODULE_RUN, OWNED.run, TEST.run].sort());
     const oldCode = fs.readFileSync(path.join(project.cwd, OWNED.target));
-    const oldTest = fs.readFileSync(path.join(project.cwd, TEST.target));
+    const oldTestPath = path.join(project.cwd, TEST.target);
+    const oldTest = fs.readFileSync(oldTestPath);
+    const oldTestMode = fs.statSync(oldTestPath).mode & 0o777;
     expect(oldTest.toString("utf8")).toContain("assert.equal(await value.generateValue('input'), 'ok')");
     expect(oldTest.toString("utf8")).toContain("assert.rejects(value.generateValue(42), {code:'USAGE_ERROR'})");
     const graphPath = path.join(project.metaRoot, "specgraph.yaml");
@@ -9245,16 +9259,22 @@ describe("module_versioning_migration_reopen_tests", () => {
       expectPrdDelta([...sections].map(section => ({ ...(JSON.parse(section[2]!) as Omit<PrdSource, "content">), content: section[3]! })));
     });
     const originalFiles = data(await Generation.readVersionArtifacts({ project, version: CONVERTED }), "original states of both TEST artifacts");
+    const boundCommit = previousMerge.binding.hostCommit;
+    if (boundCommit === null) throw new Error("The historical host must have a merge binding");
+    const blob = e3GitBytes(project.cwd, ["rev-parse", "--verify", boundCommit + ":" + TEST.target]).toString("ascii").trim();
     expect(originalFiles.entries).toEqual([
-      { target: TEST.target, owner: MODULE_TEST, ownerFile: FSD_FILE, state: "loaded", sha256: sha(oldTest),
-        mode: expect.any(Number), bytesFile: "originals/" + sha(TEST.target) + ".bin" },
+      { target: TEST.target, owner: MODULE_TEST, ownerFile: FSD_FILE, state: "git", sha256: sha(oldTest),
+        mode: oldTestMode, commit: boundCommit, blob, executable: Boolean(oldTestMode & 0o100), representation: "raw" },
       { target: DIRECT_UNIT.target, owner: DIRECT_UNIT.owner, ownerFile: OWNED.file, state: "absent" },
     ]);
     const originalTest = originalFiles.entries.find(entry => entry.target === TEST.target);
-    if (originalTest?.state !== "loaded") throw new Error("The actual old mixed TEST must have saved original bytes");
-    const savedOriginalBytes = () => bytesUnder(path.join(project.metaRoot, "generation", CONVERTED, "originals"));
-    const originalBytes = new Map([[path.basename(originalTest.bytesFile), oldTest]]);
-    expect(savedOriginalBytes()).toEqual(originalBytes);
+    if (originalTest?.state !== "git") throw new Error("The actual old mixed TEST must retain its bound Git original");
+    const expectOriginalTest = async () => {
+      const bytes = data(await readArtifactOriginalBytes(project, CONVERTED, originalTest), "read the bound mixed TEST original");
+      expect(Buffer.from(bytes)).toEqual(oldTest);
+      expect(bytesUnder(path.join(project.metaRoot, "generation", CONVERTED, "originals"))).toEqual(new Map());
+    };
+    await expectOriginalTest();
     expect(fs.readFileSync(path.join(project.cwd, OWNED.target))).toEqual(oldCode);
     const generated = data(await Generation.readGenerationRecords(generationQuery), "real /2 generation records");
     expect(generated.check.passed, JSON.stringify(generated.check.issues)).toBe(true);
@@ -9420,7 +9440,7 @@ describe("module_versioning_migration_reopen_tests", () => {
     expect(fs.statSync(ownedArtifactPath).mode).toBe(beforeReopenMode);
     expect(data(await Generation.readVersionArtifacts({ project, version: CONVERTED }),
       "reconfirmed conversion preserves both original states")).toEqual(originalFiles);
-    expect(savedOriginalBytes()).toEqual(originalBytes);
+    await expectOriginalTest();
     await expectPublicConfirmation(project, await configure(project, false, CONVERTED), [...previous.evidence, ...first.evidence]);
     const final = data(await readFinalConfirmation({ project, version: CONVERTED }), "reconfirmed /2 version");
     if (final === null) throw new Error("Reconfirmed /2 version has no saved confirmation to merge");
@@ -9658,7 +9678,7 @@ describe("module_versioning_migration_reopen_tests", () => {
   }));
 
   it("rejects changed artifacts, wrong TEST bindings and missing original sources while preserving historical payloads", { timeout: 300_000 }, async () => isolated(async () => {
-    const fixture = await migrationFixture(), { project } = fixture;
+    const fixture = await migrationFixture(false, { storeRetiredOriginal: true }), { project } = fixture;
     const plan = await configure(project), outcome = await run(project, plan);
     await expectRealExecution(project, plan, outcome, 0);
     await compatibleReopen(project);
@@ -9706,7 +9726,8 @@ describe("module_versioning_migration_reopen_tests", () => {
     // A restore proposal for the retired target reads its exact saved bytes.
     const savedOriginals = data(await Generation.readVersionArtifacts({ project, version: VERSION }), "real retirement original source");
     const retiredOriginal = savedOriginals.entries.find(item => item.target === RETIRED.target);
-    if (retiredOriginal?.state !== "loaded") throw new Error("Retirement has no actual original bytes");
+    if (retiredOriginal?.state !== "loaded") throw new Error("The retirement fixture requires an actual stored original");
+    expect(retiredOriginal.bytesFile).toBe("originals/" + sha(RETIRED.target) + ".bin");
     const retiredBytesPath = path.resolve(project.metaRoot, "generation", VERSION, retiredOriginal.bytesFile);
     const relativeOriginal = path.relative(project.cwd, retiredBytesPath);
     expect(path.isAbsolute(relativeOriginal) || relativeOriginal === ".." || relativeOriginal.startsWith(".." + path.sep)).toBe(false);
@@ -9853,10 +9874,11 @@ describe("quality_migration_reopen_tests", () => {
     const preparedOriginals = data(await Generation.readVersionArtifacts({ project, version: VERSION }), "actual write now saves its original");
     expect(preparedOriginals.entries.map(item => item.target).sort()).toEqual([OWNED.target, RETIRED.target].sort());
     expect(preparedOriginals.entries.find(item => item.target === RETIRED.target)).toEqual(originals.entries[0]);
-    const writeOriginal = preparedOriginals.entries.find(item => item.target === OWNED.target)!;
-    if (writeOriginal.state !== "loaded") throw new Error("Write preparation must retain its real original bytes");
+    const writeOriginal = preparedOriginals.entries.find(item => item.target === OWNED.target);
+    if (writeOriginal === undefined || writeOriginal.state === "absent") throw new Error("Write preparation must retain its real original bytes");
     expect(writeOriginal.sha256).toBe(sha(fixture.originals.get(OWNED.target)!));
-    expect(fs.readFileSync(path.join(project.metaRoot, "generation", VERSION, writeOriginal.bytesFile))).toEqual(fixture.originals.get(OWNED.target));
+    expect(Buffer.from(data(await readArtifactOriginalBytes(project, VERSION, writeOriginal), "read the prepared write original")))
+      .toEqual(fixture.originals.get(OWNED.target));
     const originalFiles = originalArtifactFiles(project);
     data(await reopenLayer({ project, layer: "tdd" }), "second migration unlock");
     expect(await applyLayerDecision({ project, layer: "tdd", request: REQUEST, contextToken: discussion.contextToken,

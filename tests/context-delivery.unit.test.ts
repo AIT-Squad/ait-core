@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { parseSpecDocument } from "../src/doc-model/chunk-parser.js";
 import { encodeIndexedGraph, hashSnapshot, materializeSpecStorage, type Specs } from "../src/doc-model/schemas.js";
 import { createCoreApi } from "../src/index.js";
+import * as FoundationIo from "../src/foundation/io.js";
 import type { ProjectRoot } from "../src/foundation/root.js";
 import type * as Foundation from "../src/foundation/types.js";
 import type * as Protocol from "../src/protocol/types.js";
@@ -212,6 +213,7 @@ const E3_PRD = "[PRD]-e3-generation";
 const E3_FSD = "[FSD]-e3-generation";
 
 const repeatedProviderContract = "export function formatAmount(value: number): string;";
+const repeatedDeliveryParagraph = "计价依据包含原始数值、币种和精度。生成材料须保留这些内容的完整原文和顺序，供维护者核对每个来源及其作用。雪 🧪";
 
 interface E3TddSpec { id: Protocol.ChunkId; file: Protocol.SpecFile; target: Protocol.ProjectPath; marker: string; body?: string }
 
@@ -641,12 +643,34 @@ describe("unit_context_delivery | ordinary complete delivery", () => {
     }
 
     const selection = { project, owner: unit.owner, contentMode: "model", output: "file" } as const;
-    const publishedModel = e3Data(await prepareGeneration(selection), "publish the model input with the verified provider");
+    const planner = vi.spyOn(ContextDelivery, "planDelivery");
+    const reads = vi.spyOn(FoundationIo, "readBytes");
+    const { publishedModel, planInput, sourceReads } = await (async () => {
+      try {
+        const publishedModel = e3Data(await prepareGeneration(selection), "publish the model input with the verified provider");
+        expect(planner).toHaveBeenCalledTimes(1);
+        const planInput = planner.mock.calls[0]?.[0];
+        if (planInput === undefined || !("selected" in planInput)) throw new Error("Expected indexed source selection");
+        return { publishedModel, planInput, sourceReads: reads.mock.calls.map(([read]) => read) };
+      } finally {
+        reads.mockRestore();
+        planner.mockRestore();
+      }
+    })();
     if (publishedModel.mode !== "prepare" || publishedModel.delivery.output !== "file") {
       throw new Error("Expected an external model file");
     }
     const { delivery } = publishedModel;
     trackDirectory(path.dirname(delivery.path));
+    const definitionSection = planInput.selected.sections.find(({ source }) => source.chunk === definition.id);
+    if (definitionSection === undefined) throw new Error("Expected the selected provider definition");
+    expect(definitionSection.source).toEqual(definition.source);
+    // Planning and independent revalidation each read the index and verified definition once.
+    const versionIndex = `project-docs/.meta/chunks-index-${version.id}.yaml`;
+    expect(sourceReads.filter(({ path, range }) => path === versionIndex && range === undefined)).toHaveLength(2);
+    const { startByte, endByte } = definitionSection.range;
+    expect(sourceReads.filter(({ path, range }) => path === definitionSection.originPath &&
+      range !== undefined && range.startByte === startByte && range.endByte === endByte)).toHaveLength(2);
     const bytes = fs.readFileSync(delivery.path);
     expect(delivery).toMatchObject({ bytes: bytes.length, sha256: sha256(bytes) });
     const model = JSON.parse(bytes.toString("utf8")) as GenerationModelInput;
@@ -675,30 +699,24 @@ describe("unit_context_delivery | ordinary complete delivery", () => {
     const published = await history();
     expect(published.deliveries).toEqual([delivery.record]);
 
-    const originalPlan = ContextDelivery.planDelivery;
     for (const code of ["SOURCE_MISSING", "SOURCE_INVALID"] as const) {
-      let unpublishedToken: string | undefined;
-      const planner = vi.spyOn(ContextDelivery, "planDelivery").mockImplementationOnce(async (input) => {
-        const prepared = await originalPlan(input);
-        if (prepared.ok) {
-          if (!("selected" in input)) throw new Error("Expected indexed source selection");
-          expect(input.selected.sections).toContainEqual(expect.objectContaining({ source: definition.source }));
-          unpublishedToken = prepared.data.registration.token;
-          if (code === "SOURCE_MISSING") fs.unlinkSync(definitionPath);
-          else fs.writeFileSync(definitionPath, alteredDefinition);
-        }
-        return prepared;
-      });
+      const pending = e3Data(await planDelivery({ ...planInput, contentMode: "model", output: "file" }),
+        "plan independently while the verified definition is intact");
+      expect(pending.context.sha256).toBe(delivery.sha256);
+      if (pending.carrier.output !== "file") throw new Error("Expected a pending model file");
+      const pendingPath = pending.carrier.path;
+      trackDirectory(path.dirname(pendingPath));
       try {
-        expect(await prepareGeneration(selection)).toMatchObject({ ok: false, code, details: { effect: "none", issues: [
+        if (code === "SOURCE_MISSING") fs.unlinkSync(definitionPath);
+        else fs.writeFileSync(definitionPath, alteredDefinition);
+        expect(await prepareDelivery({ prepared: pending })).toMatchObject({ ok: false, code, details: { effect: "none", issues: [
           expect.objectContaining({ chunk: definition.id, file: definition.file }),
         ] } });
       } finally {
-        planner.mockRestore();
         fs.writeFileSync(definitionPath, definitionBytes);
       }
-      if (unpublishedToken === undefined) throw new Error("Expected planning to succeed before changing the source");
-      expect(await resolveGenerationToken({ project, generationToken: unpublishedToken }))
+      expect(fs.existsSync(pendingPath)).toBe(false);
+      expect(await resolveGenerationToken({ project, generationToken: pending.registration.token }))
         .toMatchObject({ ok: false, code: "STALE_INPUT" });
       expect(await history()).toEqual(published);
       expect(e3Data(await resolveGenerationToken({ project, generationToken: delivery.token }), "earlier provider delivery token"))
@@ -898,10 +916,11 @@ async function confirmedDeliveryFixture({ spec, beforeTddConfirm, includeRepeate
     expect(e3Data(await confirmLayer({ project, layer, review: submission }), "confirm the fixture's FSD contracts").phase).toBe("fsd-confirm");
   };
   const criterion = "1. WHEN 输入 21 THEN 系统 SHALL 返回 42。";
+  const sharedDesign = includeRepeatedProviders ? `\n\n${repeatedDeliveryParagraph}` : "";
   await apply("prd", { kind: "prd", file: prdFile }, birth("prd", prdFile, [
     { id: prd, title: "Direct generation", containingChunk: null, role: "root", body: "独立核对实现与两类 TEST。" },
     { id: `${prd}:value`, title: "Value", containingChunk: prd, role: "responsibility",
-      body: `**用户故事:** 作为维护者，我希望真实生成验证数值行为的三个制品。\n\n#### 验收标准\n${criterion}` },
+      body: `**用户故事:** 作为维护者，我希望真实生成验证数值行为的三个制品。${sharedDesign}\n\n#### 验收标准\n${criterion}` },
   ]));
   await confirm("prd");
   const moduleBody = "模块根正文只在模块 TEST 中作为被测设计。";
@@ -913,7 +932,7 @@ async function confirmedDeliveryFixture({ spec, beforeTddConfirm, includeRepeate
     : verifyProviderDefinition ? [`${fsd}:provider_first`] : [];
   const fsdDesign = birth("fsd", fsdFile, [
     { id: fsd, title: "Value module", containingChunk: null, role: "root", body: `${moduleBody}\n\n### 对外接口\n${moduleContract}\n` },
-    { id: responsibility, title: "Value calculation", containingChunk: fsd, role: "responsibility", body: `${implementationResponsibility}\n\n### 对外接口\n` },
+    { id: responsibility, title: "Value calculation", containingChunk: fsd, role: "responsibility", body: `${implementationResponsibility}${sharedDesign}\n\n### 对外接口\n` },
     ...providers.map((id, index) => ({ id, title: `Format provider ${index + 1}`, containingChunk: fsd, role: "responsibility" as const,
       body: `提供格式化契约。\r\n\r\n### 对外接口\r\n${repeatedProviderContract}` })),
     { id: moduleTest.owner, title: "TEST module integration", containingChunk: fsd, role: "test", body: `${moduleCriterion}\n\n### 对外接口\n` },
@@ -1096,11 +1115,14 @@ describe("unit_context_delivery | direct TEST generation", () => {
       return text.subarray(start, end);
     })));
     const index = JSON.parse(restored[0]!.toString("utf8")) as {
-      items: { sourceNumber: number; source: { chunk: string }; projection: string; textBytes: number; textSha256: string }[];
+      items: { sourceNumber: number; id: string; view: "before" | "current"; roles: string[];
+        source: Protocol.Source; projection: string; textBytes: number; textSha256: string }[];
     };
     expect(carrier.sources[0]).toMatchObject({ id: "Generation context", view: "current", roles: ["context"] });
     expect(index).toMatchObject(identity);
-    for (const { sourceNumber, textBytes, textSha256 } of index.items) {
+    expect(carrier.sources).toHaveLength(index.items.length + 3);
+    for (const { sourceNumber, id, view, roles, textBytes, textSha256 } of index.items) {
+      expect(carrier.sources[sourceNumber - 1]).toMatchObject({ id, view, roles });
       const source = restored[sourceNumber - 1]!;
       expect(source.length).toBe(textBytes);
       expect(sha256(source)).toBe(textSha256);
@@ -1120,6 +1142,22 @@ describe("unit_context_delivery | direct TEST generation", () => {
     expect(firstProvider?.toString("utf8")).toContain(repeatedProviderContract);
     expect(firstProvider).toEqual(secondProvider);
     expect(carrier.text.split(repeatedProviderContract)).toHaveLength(2);
+    const [firstProviderSource, secondProviderSource] = providerSources.map(({ sourceNumber }) => carrier.sources[sourceNumber - 1]!);
+    expect(firstProviderSource!.id).not.toBe(secondProviderSource!.id);
+    expect(firstProviderSource!.ranges).toEqual(secondProviderSource!.ranges);
+
+    const paragraph = Buffer.from(repeatedDeliveryParagraph, "utf8");
+    const sharedItems = index.items.filter(({ sourceNumber }) => restored[sourceNumber - 1]!.includes(paragraph));
+    expect(sharedItems).toHaveLength(2);
+    expect(sharedItems.flatMap(({ roles }) => roles)).toEqual(expect.arrayContaining(["requirement", "ancestor"]));
+    const paragraphStart = text.indexOf(paragraph);
+    expect(paragraphStart).toBeGreaterThanOrEqual(0);
+    const paragraphEnd = paragraphStart + paragraph.byteLength;
+    expect(text.indexOf(paragraph, paragraphEnd)).toBe(-1);
+    for (const { sourceNumber, id } of sharedItems) {
+      const { ranges } = carrier.sources[sourceNumber - 1]!;
+      expect(ranges.some(([start, end]) => start <= paragraphStart && end >= paragraphEnd), id).toBe(true);
+    }
 
     expect(memory.token).not.toBe(file.token);
     expect(await resolveGenerationToken({ project, generationToken: memory.token })).toMatchObject({ ok: false, code: "STALE_INPUT" });
@@ -1238,6 +1276,10 @@ describe("unit_context_delivery | direct TEST generation", () => {
       }));
     }
 
+    const modelFileResult = await client.delivery.prepare({ ownerChunkId: unit.owner, contentMode: "model", output: "file" });
+    if (!modelFileResult.ok) throw new Error(modelFileResult.error);
+    const modelFile = modelFileResult.data;
+    trackDirectory(path.dirname(modelFile.bundle_path));
     const modelResult = await client.delivery.prepare({ ownerChunkId: unit.owner, contentMode: "model" });
     if (!modelResult.ok) throw new Error(modelResult.error);
     const model = modelResult.data;
@@ -1254,8 +1296,14 @@ describe("unit_context_delivery | direct TEST generation", () => {
     expect(modelSection(runnerTitle)).toEqual(runnerSelection);
     const modelBytes = Buffer.from(JSON.stringify(model.model_input), "utf8");
     const modelSourceFile = path.join(docs, "versions", version.id, unit.ownerFile);
-    expect(model).toMatchObject({ owner_chunk_id: unit.owner, owner_file: unit.ownerFile, owner_kind: unit.ownerKind,
-      target_file: unit.target, source_file: modelSourceFile, bytes: modelBytes.length, sha256: sha256(modelBytes) });
+    const modelIdentity = { owner_chunk_id: unit.owner, owner_file: unit.ownerFile, owner_kind: unit.ownerKind,
+      version: version.id, target_file: unit.target, source_file: modelSourceFile, bytes: modelBytes.length, sha256: sha256(modelBytes) };
+    expect(model).toMatchObject(modelIdentity);
+    expect(modelFile).toMatchObject(modelIdentity);
+    expect(path.relative(cwd, modelFile.bundle_path).startsWith(`..${path.sep}`)).toBe(true);
+    expect(fs.readFileSync(modelFile.bundle_path)).toEqual(modelBytes);
+    expect(await resolveGenerationToken({ project, generationToken: modelFile.generation_token }))
+      .toMatchObject({ ok: false, code: "STALE_INPUT" });
     expect(e3Data(await resolveGenerationToken({ project, generationToken: model.generation_token }), "resolve grouped TEST model token"))
       .toMatchObject({ version, owner: unit.owner, ownerFile: unit.ownerFile, target: unit.target, contextSha256: sha256(modelBytes) });
   }, 120_000);

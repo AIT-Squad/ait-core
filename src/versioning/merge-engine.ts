@@ -25,6 +25,7 @@ import { IndexManager } from "../indexing/index-manager.js";
 import { makeUri, specType, SpecGraphStore } from "../specgraph/graph-model.js";
 import { evaluateGovernance, type GovernanceFinding } from "../new-model/governance.js";
 import { readVersionArtifacts, verifyGenerationReceipts } from "../orchestration/generation-receipts.js";
+import { readArtifactOriginalBytes } from "../orchestration/generation-restore.js";
 import {
   assertSpecIntegrity, buildReconciliation, effectiveVersionBatches, inputFingerprint,
   readFinalConfirmation, listLayerSourcePaths, versionMetadataLayout,
@@ -263,14 +264,12 @@ async function collectMergeSourcePaths(input: {
   }
   for (const original of entries) {
     if (original.state === "absent") continue;
-    const relative = originalsRoot + "/" + original.bytesFile;
-    const state = await readBytes({ scope: { root: input.project.cwd }, path: relative });
-    if (!state.ok) return state;
-    if (state.data.state === "unreadable") return mergeFailure("READ_FAILED", state.data.issue.message, { issues: [state.data.issue] });
-    if (state.data.state === "absent" || state.data.sha256 !== original.sha256) {
-      return mergeFailure("SOURCE_INVALID", "selected artifact original bytes are missing or invalid: " + original.target);
+    const verified = await readArtifactOriginalBytes(input.project, version, original);
+    if (!verified.ok) return verified;
+    if (original.state === "loaded") {
+      const selected = add(originalsRoot + "/" + original.bytesFile);
+      if (!selected.ok) return selected;
     }
-    const selected = add(relative); if (!selected.ok) return selected;
   }
   const sharedConfiguration = "project-docs/.meta/config.yaml";
   const configuration = await readBytes({ scope: { root: input.project.cwd }, path: sharedConfiguration });

@@ -4287,6 +4287,88 @@ describe("unit_source_resolver | direct TEST owner sources", () => {
     expect(Buffer.byteLength(JSON.stringify(model), "utf8")).toBeLessThanOrEqual(Buffer.byteLength(JSON.stringify(inline), "utf8"));
   });
 
+  it("shares complete paragraphs across independent source views with a net byte saving", () => {
+    const sharedCrLf = "处理同一批请求时，保留调用方提交的原始标识、顺序和完整关联信息。🧾  \r\n" +
+      "即使返回结果为空，仍保留本次请求的字节位置供后续核对。\r\n";
+    const sharedLf = "读取已确认的记录时，报告中的条目保持原顺序，结果同时包含来源和记录身份。📘  \n" +
+      "对每条记录保留原始换行与尾随空格，并能逐字还原。\n";
+    const sources: discussionSources.ModelInputSource[] = [
+      { id: "[FSD]-reporting:archive", view: "before", roles: ["ancestor", "requirement"],
+        text: `旧设计从归档记录开始。\r\n\r\n${sharedCrLf}\r\n中间保留旧版说明。\n\n${sharedLf}\n旧版仅返回已归档条目。\n` },
+      { id: "[TDD]-report_reader", view: "current", roles: ["dependency", "type"],
+        text: `现行设计从已提交记录开始。\n\n${sharedLf}\n中间保留现行说明。\r\n\r\n${sharedCrLf}\r\n当前还返回待归档条目。\r\n` },
+    ];
+    const model = discussionSources.buildModelInput(sources);
+    const inline = discussionSources.buildModelInput(sources.map((source) => ({ ...source, preserveWhole: true })));
+    expectExactModelSources(model, sources);
+    expect(Buffer.byteLength(model.text, "utf8")).toBeLessThan(Buffer.byteLength(inline.text, "utf8"));
+    expect(Buffer.byteLength(JSON.stringify(model), "utf8")).toBeLessThan(Buffer.byteLength(JSON.stringify(inline), "utf8"));
+
+    const bytes = Buffer.from(model.text, "utf8");
+    for (const paragraph of [sharedCrLf, sharedLf]) {
+      expect(model.text.split(paragraph)).toHaveLength(2);
+      const position = bytes.indexOf(paragraph);
+      const end = position + Buffer.byteLength(paragraph, "utf8");
+      for (const source of model.sources) {
+        expect(source.ranges.some(([start, stop]) => start <= position && end <= stop), source.id).toBe(true);
+      }
+    }
+  });
+
+  it("keeps short and protected passages in their original source contexts", () => {
+    const line = "报告列出相应的原始记录、关联身份及确切字节范围，供调用方按显示次序逐项核对与还原。📘  ";
+    const samples = [
+      { label: "short sentence", before: "收到。\n", current: "收到。\n" },
+      { label: "similar paragraphs", before: `${line}\n旧版保留原始日期。\n`, current: `${line}\n现行记录使用确认日期。\n` },
+      { label: "different line endings", before: `${line}\r\n`, current: `${line}\n` },
+      { label: "local examples", before: `本地示例：归档读取。\n\n${line}\n`,
+        current: `本地示例：现行查询。\n\n${line}\n` },
+      { label: "fenced blocks", before: `~~~text\n归档记录\n\n${line}\n\n旧规则\n~~~\n`,
+        current: `~~~text\n当前记录\n\n${line}\n\n新规则\n~~~\n` },
+      { label: "table rows", before: `| 归档范围 | 内容 |\n| --- | --- |\n| 核对 | ${line} |\n`,
+        current: `| 现行范围 | 内容 |\n| --- | --- |\n| 核对 | ${line} |\n` },
+      { label: "lists", before: `- 仅归档版。\n- ${line}\n`, current: `- 仅现行版。\n- ${line}\n` },
+      { label: "independent contracts with the same name",
+        before: "#### `Reports.read`\nexport function read(id: string): string;\n\n" + `${line}\n\n旧错误为 ARCHIVE_MISSING。\n`,
+        current: "#### `Reports.read`\nexport function read(id: number): string[];\n\n" + `${line}\n\n现行错误为 REPORT_MISSING。\n` },
+    ];
+    for (const { label, before, current } of samples) {
+      const sources: discussionSources.ModelInputSource[] = [
+        { id: "[FSD]-reporting:archive", view: "before", roles: ["ancestor"],
+          text: `## 归档说明\n\n${before}\n归档限制。\n` },
+        { id: "[TDD]-report_reader", view: "current", roles: ["dependency", "type"],
+          text: `## 读取约定\n\n${current}\n现行限制。\n` },
+      ];
+      const model = discussionSources.buildModelInput(sources);
+      expectExactModelSources(model, sources);
+      for (const { text } of sources) expect(model.text, label).toContain(text);
+    }
+  });
+
+  it("keeps the target and tested artifacts continuous when specification paragraphs are shared", () => {
+    const shared = "读取复核结果时，完整保留调用方提交的原始日期、条目及其版本身份，便于沿原始区间核对来源。📘  \n" +
+      "测试与实现都需要保留该说明及后续记录的原始顺序。\n";
+    const specs: discussionSources.ModelInputSource[] = [
+      { id: "[FSD]-reporting:review", view: "current", roles: ["ancestor"], text: `提供复核。\n\n${shared}\n保留提供方依据。\n` },
+      { id: "[TDD]-report_reader", view: "current", roles: ["dependency", "type"], text: `消费复核。\n\n${shared}\n保留消费方依据。\n` },
+    ];
+    const artifacts: discussionSources.ModelInputSource[] = [
+      { id: "Current target artifact: tests/report.unit.test.ts", view: "current", roles: ["target"],
+        text: `/* 单测注释\n\n${shared}\n*/\nexpect(readReport()).toEqual([]);\n` },
+      { id: "Current tested artifact: src/report.ts", view: "current", roles: ["test"], preserveWhole: true,
+        text: `/* 实现注释\n\n${shared}\n*/\nexport function readReport() { return []; }\n` },
+    ];
+    const sources = [...specs, ...artifacts];
+    const model = discussionSources.buildModelInput(sources);
+    const inline = discussionSources.buildModelInput(sources.map((source) => ({ ...source, preserveWhole: true })));
+    expectExactModelSources(model, sources);
+    expect(Buffer.byteLength(JSON.stringify(model), "utf8")).toBeLessThan(Buffer.byteLength(JSON.stringify(inline), "utf8"));
+    for (const artifact of artifacts) {
+      expect(model.text).toContain(`Roles: ${artifact.roles.join(", ")}\n\n${artifact.text}`);
+      expect(model.sources.find(({ id }) => id === artifact.id)?.ranges).toHaveLength(1);
+    }
+  });
+
   const RESULT_TDD = "[TDD]-report_result";
   const RESULT_TDD_FILE = `tdd/${RESULT_TDD}.md`;
 

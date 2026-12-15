@@ -10,6 +10,7 @@ import type { ConfirmedImpactTarget } from "../specgraph/queries.js";
 import { readMutationSnapshot, readSpecSnapshot } from "../specgraph/snapshot.js";
 import { readLayerLifecycleView } from "../new-model/model-manager.js";
 import * as Generation from "../orchestration/generation-receipts.js";
+import { readArtifactOriginalBytes } from "../orchestration/generation-restore.js";
 import * as Acceptance from "../evidence/acceptance.js";
 import {
   VersionMetaSchema,
@@ -685,18 +686,16 @@ export async function readPublicGenerationStatus(project: Protocol.ProjectContex
       if (original !== undefined && ((original.ownerFile ?? original.tdd) !== file || original.owner !== binding.owner)) {
         return sourceError("SOURCE_INVALID", "Retiring artifact original has another selected owner");
       }
-      if (original?.state === "loaded") {
-        const originalPath = path.relative(project.cwd, path.join(project.metaRoot, "generation", input.version, original.bytesFile)).replace(/\\/g, "/");
-        const saved = requireResult(await readBytes({ scope: { root: project.cwd }, path: originalPath }));
-        if (saved.state === "unreadable") return sourceError(saved.issue.code, saved.issue.message);
-        if (saved.state !== "loaded") return sourceError("SOURCE_MISSING", "Retiring artifact original bytes are absent");
-        if (saved.sha256 !== original.sha256) return sourceError("SOURCE_INVALID", "Retiring artifact original bytes differ from their recorded identity");
+      let beforeArtifactSha256 = actual.sha256;
+      if (original !== undefined && original.state !== "absent") {
+        requireResult(await readArtifactOriginalBytes(project, input.version, original));
         if (selection !== undefined && actual.sha256 !== original.sha256) {
           return sourceError("SOURCE_MISSING", "Selected retirement has no matching protected original artifact bytes before its delete delivery");
         }
+        beforeArtifactSha256 = original.sha256;
       }
       retirements.push({ ...identity, target_file: binding.target, status: "pending",
-        before_artifact_sha256: original?.state === "loaded" ? original.sha256 : actual.sha256, findings });
+        before_artifact_sha256: beforeArtifactSha256, findings });
     } else retirements.push({ ...identity, target_file: binding.target,
       status: receipt === undefined ? "prepared" : "deleted", before_artifact_sha256: before, findings });
   }

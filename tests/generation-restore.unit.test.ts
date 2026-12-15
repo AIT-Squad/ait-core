@@ -88,7 +88,9 @@ import { completeGeneration, prepareGeneration } from "../src/versioning/generat
 
 import { readGenerationRecords } from "../src/orchestration/generation-receipts.js";
 
-import { planArtifactRestore, planVersionArtifacts, readVersionArtifacts } from "../src/orchestration/generation-restore.js";
+import { planArtifactRestore, planOriginals, planVersionArtifacts, readArtifactOriginalBytes, readVersionArtifacts } from "../src/orchestration/generation-restore.js";
+
+import { executeRevert, planRevert } from "../src/versioning/recovery.js";
 
 import { applyFileSets } from "../src/transactions/mutations.js";
 
@@ -282,6 +284,10 @@ function e3Document(
   };
 }
 
+function fixtureGit(cwd: string, ...args: string[]): Buffer {
+  return execFileSync("git", ["--literal-pathspecs", ...args], { cwd, stdio: ["ignore", "pipe", "pipe"] });
+}
+
 async function initializeGenerationRepositories(
   project: Protocol.ProjectContext, graph: "ait-specgraph/1" | "ait-specgraph/2",
 ): Promise<void> {
@@ -438,6 +444,131 @@ async function openGenerationDesignFixture(
 }
 
 describe("unit_generation_restore", () => {
+  it("binds exact Git originals and preserves bytes when checkout conversion is unsuitable", async () => {
+    const cwd = fs.mkdtempSync(path.join(temporaryRoot, "ait-orchestration-git-original-"));
+    trackDirectory(cwd);
+    const project = { cwd, docsRoot: path.join(cwd, "project-docs/docs"), metaRoot: path.join(cwd, "project-docs/.meta") };
+    const workspace = { root: cwd, project };
+    const version = { kind: "version", id: E3_VERSION } as const;
+    await initializeGenerationRepositories(project, "ait-specgraph/2");
+    fixtureGit(cwd, "config", "core.autocrlf", "false");
+    fixtureGit(cwd, "config", "filter.ait-original.clean", "cat");
+    fixtureGit(cwd, "config", "filter.ait-original.smudge", "cat");
+    fixtureGit(cwd, "config", "filter.ait-original.required", "true");
+    fs.writeFileSync(path.join(cwd, ".gitattributes"), [
+      "crlf.txt text eol=crlf", "mixed.txt -text", "filtered.txt -text filter=ait-original", "ident.txt ident", "unapproved.txt -text", "",
+    ].join("\n"));
+    const files = [
+      { target: "raw [original].bin", committed: Buffer.from([0, 255, 12, 10]), storage: "raw" },
+      { target: "crlf.txt", committed: Buffer.from("first 雪\nsecond\n"), storage: "crlf" },
+      { target: "mixed.txt", committed: Buffer.from("a\r\nb\nc\r\n"), storage: "loaded" },
+      { target: "filtered.txt", committed: Buffer.from("bytes unchanged by the filter\n"), storage: "loaded" },
+      { target: "ident.txt", committed: Buffer.from("no marker to expand\n"), storage: "loaded" },
+      { target: "unapproved.txt", committed: Buffer.from("plain LF in Git\n"), storage: "loaded" },
+      { target: "mode.txt", committed: Buffer.from("an executable Git tree entry\n"), storage: "loaded" },
+      { target: "dirty.txt", committed: Buffer.from("checked in\n"), storage: "loaded" },
+      { target: "absent.txt", committed: null, storage: "absent" },
+    ];
+    for (const { target, committed } of files) {
+      if (committed !== null) fs.writeFileSync(path.join(cwd, target), committed);
+    }
+    const rawPath = path.join(cwd, files[0]!.target);
+    if (process.platform !== "win32") fs.chmodSync(rawPath, 0o740);
+    fixtureGit(cwd, "add", "--all");
+    fixtureGit(cwd, "update-index", "--chmod=+x", "--", "mode.txt");
+    fixtureGit(cwd, "commit", "-m", "Bind the original artifact objects");
+    const commit = fixtureGit(cwd, "rev-parse", "HEAD").toString("ascii").trim();
+    expect(e3Data(await openVersion({ project, version: version.id }), "open at the committed originals").binding.codeBase).toBe(commit);
+
+    fs.unlinkSync(path.join(cwd, "crlf.txt"));
+    fixtureGit(cwd, "checkout-index", "--force", "--", "crlf.txt");
+    const crlf = Buffer.from("first 雪\r\nsecond\r\n");
+    const dirty = Buffer.from("present before generation, although unstaged\n");
+    const unapproved = Buffer.from("plain LF in Git\r\n");
+    fs.writeFileSync(path.join(cwd, "unapproved.txt"), unapproved);
+    expect(fixtureGit(cwd, "ls-tree", commit, "--", "mode.txt").toString("ascii")).toMatch(/^100755 blob /);
+    expect(fs.statSync(path.join(cwd, "mode.txt")).mode & 0o100).toBe(0);
+    fs.writeFileSync(path.join(cwd, "dirty.txt"), dirty);
+    expect(fs.readFileSync(path.join(cwd, "crlf.txt"))).toEqual(crlf);
+    expect(fixtureGit(cwd, "show", `${commit}:filtered.txt`)).toEqual(fs.readFileSync(path.join(cwd, "filtered.txt")));
+    const targets = files.map(({ target }, index) => ({ target, owner: `[TDD]-original_${index}`, tdd: `tdd/[TDD]-original_${index}.md` }));
+    const prepared = e3Data(await planOriginals(project, version.id, targets), "plan the finite first originals");
+    const relativeIndex = `project-docs/.meta/generation/${version.id}/originals.json`;
+    const originalDirectory = path.join(project.metaRoot, "generation", version.id);
+    expect(prepared.writes.changes.map(({ path: file }) => file).sort()).toEqual([
+      relativeIndex,
+      ...files.filter(({ storage }) => storage === "loaded")
+        .map(({ target }) => `project-docs/.meta/generation/${version.id}/originals/${sha256(target)}.bin`),
+    ].sort());
+    await e3Apply([prepared.writes], "persist the selected original records");
+    const indexPath = path.join(originalDirectory, "originals.json");
+    const savedIndex = fs.readFileSync(indexPath);
+    const readIndex = () => readVersionArtifacts({ project, version: version.id });
+    const originals = e3Data(await readIndex(), "read the mixed original index");
+    expect(originals).toEqual(prepared.originals);
+    const convertedOrDirty = new Map([["crlf.txt", crlf], ["dirty.txt", dirty], ["unapproved.txt", unapproved]]);
+    for (const [index, { target, storage, committed }] of files.entries()) {
+      const entry = originals.entries.find((entry) => entry.target === target);
+      expect(entry).toMatchObject(targets[index]!);
+      if (entry === undefined) throw new Error(`Missing original for ${target}`);
+      if (committed === null) {
+        expect(entry).toEqual({ ...targets[index], state: "absent" });
+        continue;
+      }
+      const file = path.join(cwd, target);
+      const bytes = convertedOrDirty.get(target) ?? committed;
+      expect(entry).toMatchObject({ mode: fs.statSync(file).mode & 0o777, sha256: sha256(bytes) });
+      if (storage === "loaded") {
+        expect(entry).toMatchObject({ state: "loaded", bytesFile: `originals/${sha256(target)}.bin` });
+        expect(fs.readFileSync(path.join(originalDirectory, `originals/${sha256(target)}.bin`))).toEqual(bytes);
+      } else {
+        expect(entry).toMatchObject({ state: "git", representation: storage, commit,
+          blob: fixtureGit(cwd, "rev-parse", `${commit}:${target}`).toString("ascii").trim(),
+          executable: process.platform !== "win32" && target === files[0]!.target });
+        expect(fs.existsSync(path.join(originalDirectory, `originals/${sha256(target)}.bin`))).toBe(false);
+      }
+      if (entry.state === "absent") throw new Error(`Expected original bytes for ${target}`);
+      expect(Buffer.from(e3Data(await readArtifactOriginalBytes(project, version.id, entry), `read original bytes for ${target}`))).toEqual(bytes);
+    }
+
+    const raw = originals.entries.find(({ target }) => target === files[0]!.target);
+    const converted = originals.entries.find(({ target }) => target === "crlf.txt");
+    if (raw?.state !== "git" || converted?.state !== "git") throw new Error("Expected both Git representations");
+    fs.writeFileSync(rawPath, "later commit\n");
+    fixtureGit(cwd, "add", "--", raw.target);
+    fixtureGit(cwd, "commit", "-m", "Move HEAD away from the bound original");
+    fs.writeFileSync(rawPath, "later index\n");
+    fixtureGit(cwd, "add", "--", raw.target);
+    fs.writeFileSync(rawPath, "later working tree\n");
+    expect(e3Data(await planOriginals(project, version.id, targets), "recheck the first originals").writes.changes).toEqual([]);
+    expect(fs.readFileSync(indexPath)).toEqual(savedIndex);
+    const plan = () => planArtifactRestore({ project, version, targets: [converted.target, raw.target] });
+    const restore = e3Data(await plan(), "use the fixed commit independently of HEAD, index and checkout");
+    expect(restore.writes.changes.map((change) => change.action === "write" ? { ...change, bytes: Buffer.from(change.bytes) } : change)).toEqual([
+      { path: converted.target, before: { state: "loaded", sha256: sha256(crlf) }, action: "write", bytes: crlf, afterMode: converted.mode },
+      { path: raw.target, before: { state: "loaded", sha256: sha256("later working tree\n") }, action: "write",
+        bytes: files[0]!.committed, afterMode: raw.mode },
+    ]);
+
+    fs.writeFileSync(indexPath, JSON.stringify({ ...originals,
+      entries: originals.entries.map((entry) => entry.target === raw.target ? { ...raw, blob: converted.blob } : entry),
+    }));
+    const wrongObject = e3Image(workspace);
+    expect(await plan()).toMatchObject({ ok: false, code: "SOURCE_INVALID", details: { effect: "none", issues: [{ file: raw.target }] } });
+    expect(await planOriginals(project, version.id, targets)).toMatchObject({ ok: false, code: "SOURCE_INVALID", details: { effect: "none" } });
+    expect(e3Image(workspace)).toEqual(wrongObject);
+
+    fs.writeFileSync(indexPath, savedIndex);
+    // The freshly created fixture keeps this original blob as a loose Git object.
+    fs.unlinkSync(path.join(cwd, ".git", "objects", raw.blob.slice(0, 2), raw.blob.slice(2)));
+    const unavailable = e3Image(workspace);
+    expect(e3Data(await readIndex(), "read index without opening its missing blob")).toEqual(originals);
+    expect(await executeRevert({ project, target: { kind: "discard", version: version.id }, confirm: true }))
+      .toMatchObject({ ok: false, code: "SOURCE_MISSING", details: { effect: "none", issues: [{ file: raw.target }] } });
+    expect(e3Image(workspace)).toEqual(unavailable);
+  }, 60_000);
+
+
   it("plans selective binary and absent restoration and rejects missing, damaged, wrong-version and outside sources", async () => {
     const binary: E3TddSpec = { id: "[TDD]-binary", file: "tdd/[TDD]-binary.md",
       target: "bin/original.bin", marker: "binary original" };
@@ -541,7 +672,6 @@ describe("unit_generation_restore", () => {
     const workspace = { root: cwd, project };
     const version = { kind: "version", id: E3_VERSION } as const;
     await initializeGenerationRepositories(project, "ait-specgraph/2");
-    e3Data(await openVersion({ project, version: version.id }), "open the direct TEST fixture version");
 
     const prd = "[PRD]-direct_delivery", prdFile = `prd/${prd}.md`;
     const fsd = "[FSD]-direct_delivery", fsdFile = `fsd/${fsd}.md`;
@@ -554,6 +684,23 @@ describe("unit_generation_restore", () => {
     const moduleTest = { owner: `${fsd}:TEST`, ownerFile: fsdFile, ownerKind: "fsd-test", target: "tests/direct-module.test.cjs",
       before: "// 模块验收原件 雪  \r\n", result: "require('node:assert/strict').deepEqual([0, -1].map(require('../src/direct-value.cjs')), [0, -2]);\r\n" };
     const artifacts = [implementation, moduleTest, unit];
+    fixtureGit(cwd, "config", "core.autocrlf", "false");
+    fs.writeFileSync(path.join(cwd, ".gitattributes"), `${moduleTest.target} text eol=crlf\n`);
+    const modulePath = path.join(cwd, moduleTest.target);
+    const moduleBytes = Buffer.from(moduleTest.before);
+    const unrelatedPath = "unrelated.txt";
+    fs.mkdirSync(path.dirname(modulePath), { recursive: true });
+    fs.writeFileSync(modulePath, moduleTest.before.replace(/\r\n/g, "\n"));
+    fs.writeFileSync(path.join(cwd, unrelatedPath), "committed unrelated file\n");
+    if (process.platform !== "win32") fs.chmodSync(modulePath, 0o750);
+    fixtureGit(cwd, "add", "--all");
+    fixtureGit(cwd, "commit", "-m", "Track the original module TEST");
+    const opened = e3Data(await openVersion({ project, version: version.id }), "open the direct TEST fixture version");
+    fs.unlinkSync(modulePath);
+    fixtureGit(cwd, "checkout-index", "--force", "--", moduleTest.target);
+    if (process.platform !== "win32") fs.chmodSync(modulePath, 0o750);
+    expect(fs.readFileSync(modulePath)).toEqual(moduleBytes);
+    const moduleMode = fs.statSync(modulePath).mode & 0o777;
     const request = "让同一已确认设计的实现、文件单测与模块验收分别生成并核验真实制品。";
     const empty = (): Specs.ChangeSet => ({ decisions: [], graph: { nodes: { set: [], remove: [] }, add: [], remove: [],
       artifactBindings: { set: [], removeOwners: [] }, testCoverage: { set: [], removeTests: [] },
@@ -709,5 +856,74 @@ describe("unit_generation_restore", () => {
     expect(after.semantic).toEqual(current.semantic);
     expect(after.history).toEqual(current.history);
     expect(e3Data(await readVersionSnapshot({ project, version: version.id }), "phase after generation restore").phase).toBe(phase.phase);
+
+    const firstModule = await prepare(moduleTest.owner);
+    const moduleIndex = fs.readFileSync(originalsPath);
+    const firstModuleOriginals = e3Data(await readVersionArtifacts({ project, version: version.id }), "read originals immediately after prepare");
+    expect(firstModule.record).toMatchObject({ owner: moduleTest.owner, ownerFile: moduleTest.ownerFile, target: moduleTest.target,
+      version, beforeArtifactSha256: sha256(moduleBytes), beforeRestoreRef: `project-docs/.meta/generation/${version.id}/originals.json` });
+    expect(firstModuleOriginals.entries.find(({ target }) => target === moduleTest.target)).toEqual({
+      owner: moduleTest.owner, ownerFile: moduleTest.ownerFile, target: moduleTest.target, state: "git", representation: "crlf",
+      commit: opened.binding.codeBase, blob: fixtureGit(cwd, "rev-parse", `HEAD:${moduleTest.target}`).toString("ascii").trim(),
+      mode: moduleMode, executable: process.platform !== "win32", sha256: sha256(moduleBytes),
+    });
+    expect(fs.existsSync(path.join(path.dirname(originalsPath), "originals", `${sha256(moduleTest.target)}.bin`))).toBe(false);
+
+    fs.writeFileSync(modulePath, moduleTest.result);
+    if (process.platform !== "win32") fs.chmodSync(modulePath, 0o600);
+    const interrupted = e3Data(await readGenerationRecords({ project, version, mode: "historical" }), "read the interrupted module delivery");
+    expect(interrupted.deliveries.find(({ id }) => id === firstModule.record.id)).toMatchObject({ active: true });
+    expect(interrupted.receipts.filter(({ target }) => target === moduleTest.target)).toEqual([]);
+    const repeatModule = await prepare(moduleTest.owner);
+    expect(repeatModule.record.id).not.toBe(firstModule.record.id);
+    expect(fs.readFileSync(originalsPath)).toEqual(moduleIndex);
+
+    const staged = Buffer.from("outside the selected artifact, staged\n");
+    const working = Buffer.from("outside the selected artifact, additional working copy edits\n");
+    const unrelated = path.join(cwd, unrelatedPath);
+    fs.writeFileSync(unrelated, staged);
+    fixtureGit(cwd, "add", "--", unrelatedPath);
+    fs.writeFileSync(unrelated, working);
+    const untracked = path.join(cwd, "untracked.txt");
+    fs.writeFileSync(untracked, "untracked before both reverts\n");
+    const selectModule = { kind: "artifacts" as const, version: version.id, owners: [moduleTest.owner] };
+    const selected = e3Data(await planRevert({ project, target: selectModule }), "preview interrupted artifact revert");
+    expect(selected).toMatchObject({ preserveSpecs: true, files: expect.arrayContaining([moduleTest.target]) });
+    expect(selected.files).not.toContain(unrelatedPath);
+    expect(selected.files).not.toContain(implementation.target);
+    e3Data(await executeRevert({ project, target: selectModule,
+      expectedFingerprint: selected.fingerprint, confirm: true }), "restore the interrupted module without a receipt");
+    expect(fs.readFileSync(modulePath)).toEqual(moduleBytes);
+    expect(fs.statSync(modulePath).mode & 0o777).toBe(moduleMode);
+    expect(fs.readFileSync(unrelated)).toEqual(working);
+    expect(fixtureGit(cwd, "show", `:${unrelatedPath}`)).toEqual(staged);
+    expect(e3Data(await readVersionSnapshot({ project, version: version.id }), "phase after interrupted restore").phase).toBe("tdd-confirm");
+
+    await prepare(moduleTest.owner);
+    fs.writeFileSync(modulePath, moduleTest.result);
+    if (process.platform !== "win32") fs.chmodSync(modulePath, 0o600);
+    await prepare(unit.owner);
+    const unitPath = path.join(cwd, unit.target);
+    fs.writeFileSync(unitPath, unit.result);
+    expect(fs.readFileSync(originalsPath)).toEqual(moduleIndex);
+    const baseline = { kind: "baseline" } as const;
+    const beforeDiscard = e3Data(await readMutationSnapshot({ project, version: baseline }), "read the baseline before discard");
+    const discard = { kind: "discard", version: version.id } as const;
+    const preview = e3Data(await planRevert({ project, target: discard }), "preview whole working version discard");
+    expect(preview).toMatchObject({ preserveSpecs: false, files: expect.arrayContaining([moduleTest.target, unit.target]) });
+    expect(preview.files).not.toContain(unrelatedPath);
+    const discarded = e3Data(await executeRevert({ project, target: discard, expectedFingerprint: preview.fingerprint, confirm: true }),
+      "discard the whole version after preparing without receipts");
+    expect(discarded).toMatchObject({ kind: "discard", phase: null });
+    expect(await readVersionSnapshot({ project })).toMatchObject({ ok: false, code: "NO_ACTIVE_VERSION" });
+    expect(e3Data(await readMutationSnapshot({ project, version: baseline }), "read the baseline after discard").semantic)
+      .toEqual(beforeDiscard.semantic);
+    expect(fs.readFileSync(modulePath)).toEqual(moduleBytes);
+    expect(fs.statSync(modulePath).mode & 0o777).toBe(moduleMode);
+    expect(fs.existsSync(unitPath)).toBe(false);
+    expect(fs.existsSync(originalsPath)).toBe(false);
+    expect(fs.readFileSync(unrelated)).toEqual(working);
+    expect(fixtureGit(cwd, "show", `:${unrelatedPath}`)).toEqual(staged);
+    expect(fs.readFileSync(untracked, "utf8")).toBe("untracked before both reverts\n");
   }, 120_000);
 });

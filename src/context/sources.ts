@@ -278,6 +278,71 @@ function modelInputCommonRuns(left: ModelInputPlan, right: ModelInputPlan,
   return runs;
 }
 
+const MODEL_INPUT_EXAMPLE_HEADING = /(?:示例|样例|例子|反例|\b(?:examples?|samples?|counterexamples?|usage)\b)/iu;
+const MODEL_INPUT_EXAMPLE_START = /^(?:(?:(?:本地|调用|使用|测试|典型|最小)\s*)?(?:示例|样例|例子|反例|例如|比如)|(?:(?:local|cli|node|test|worked)\s+)?(?:examples?|samples?|counterexamples?|usage|for example)\b)/iu;
+const MODEL_INPUT_NON_PROSE = /^(?:[ \t#<>]|[-+*](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|[-=*_]{2,}[ \t]*$|\[[^\]]+\]:)/u;
+
+function indexModelInputParagraphs(
+  index: Map<string, ModelInputExcerpt[]>,
+  plan: ModelInputPlan,
+  text: ContractText,
+  contractSpans: readonly ModelInputInterval[],
+  occurrences: readonly (ContractOccurrence | ContractMarkdownSection)[],
+): void {
+  const named = text.namedSections();
+  if (!named.ok) throw new TypeError(named.error);
+  const protectedSpans = [...contractSpans];
+  for (const { startByte, endByte } of named.data) {
+    retainModelInputInterval(protectedSpans, { start: startByte, end: endByte });
+  }
+  for (const occurrence of occurrences) {
+    if (occurrence.kind === "section" && MODEL_INPUT_EXAMPLE_HEADING.test(occurrence.title)) {
+      retainModelInputInterval(protectedSpans, { start: occurrence.startByte, end: occurrence.endByte });
+    }
+  }
+
+  const prose = contractProseLines(text.text, "prose")[Symbol.iterator]();
+  let start = 0;
+  let end = 0;
+  let plain = true;
+  let inComment = false;
+  let localExample = false;
+  const appendParagraph = (): void => {
+    if (!plain || start === end) return;
+    const protectedSpan = protectedSpans[modelInputIntervalAt(protectedSpans, start)];
+    if (protectedSpan !== undefined && protectedSpan.start < end) return;
+    // Input strings have already been checked for lossless UTF-8 encoding.
+    // The exact original line endings are part of the map key and the ranges.
+    addMapValue(index, plan.content.toString("utf8", start, end), { plan, start, end });
+  };
+
+  for (const match of text.text.matchAll(/([^\r\n]*)(?:\r\n|[\r\n]|$)/gu)) {
+    const [raw, line = ""] = match;
+    if (raw === "") break;
+    const visible = prose.next().value;
+    const endByte = end + Buffer.byteLength(raw, "utf8");
+    if (/^[ \t]*$/u.test(line)) {
+      appendParagraph();
+      start = endByte;
+      plain = true;
+    } else {
+      if (!inComment && visible !== "") {
+        if (/^ {0,3}#{1,6}(?:[ \t]|$)/u.test(line)) localExample = false;
+        if (MODEL_INPUT_EXAMPLE_START.test(line.replace(/^[ \t*_]+/u, ""))) localExample = true;
+      }
+      plain &&= visible !== "" && !inComment && !localExample && !MODEL_INPUT_NON_PROSE.test(line) &&
+        !line.includes("|") && !line.includes("<!--") && !line.includes("-->");
+      if (inComment || visible !== "") {
+        const opening = line.lastIndexOf("<!--");
+        const closing = line.lastIndexOf("-->");
+        if (opening !== closing) inComment = opening > closing;
+      }
+    }
+    end = endByte;
+  }
+  appendParagraph();
+}
+
 function modelInputShareNote(source: ModelInputPlan, start: number, length: number): string {
   return "\n\n> #" + (source.index + 1) + " [" + start + "," + (start + length) + ")\n\n";
 }
@@ -302,6 +367,7 @@ export function buildModelInput<Role extends string>(input: readonly ModelInputS
   const planningOrder = [...plans].sort(preferred);
   const contracts = new Map<string, ModelInputExcerpt[]>();
   const completeText = new Map<string, ModelInputExcerpt[]>();
+  const paragraphs = new Map<string, ModelInputExcerpt[]>();
   const wholeContracts = new Map<string, ModelInputPlan>();
   const bySource = { before: new Map<string, ModelInputPlan[]>(), current: new Map<string, ModelInputPlan[]>() };
   const contractSpans = new Map<ModelInputPlan, ModelInputInterval[]>();
@@ -316,7 +382,8 @@ export function buildModelInput<Role extends string>(input: readonly ModelInputS
     }
     addMapValue(bySource[view], id, plan);
     addMapValue(completeText, text, { plan, start: 0, end: plan.content.length });
-    const read = analysis.of(text).occurrences();
+    const analyzed = analysis.of(text);
+    const read = analyzed.occurrences();
     if (!read.ok) throw new TypeError(read.error);
     const contractRanges = new Set<string>();
     const spans: ModelInputInterval[] = [];
@@ -326,6 +393,7 @@ export function buildModelInput<Role extends string>(input: readonly ModelInputS
       retainModelInputInterval(spans, { start: startByte, end: endByte });
     }
     contractSpans.set(plan, spans);
+    if (plan.priority === 2) indexModelInputParagraphs(paragraphs, plan, analyzed, spans, read.data);
     if (contractRanges.size !== 0 && wholeSource === undefined) wholeContracts.set(text, plan);
     for (const occurrence of read.data) {
       const { kind, startByte: start, endByte: end } = occurrence;
@@ -380,42 +448,44 @@ export function buildModelInput<Role extends string>(input: readonly ModelInputS
   const width = ({ start, end }: ModelInputInterval): number => end - start;
   const overlapping = (spans: readonly ModelInputInterval[], start: number, end: number): boolean =>
     (spans[modelInputIntervalAt(spans, start)]?.start ?? end) < end;
-  for (const group of groups.filter((group) => group.length > 1).sort((a, b) => width(b[0]!) - width(a[0]!))) {
-    group.sort((a, b) => preferred(a.plan, b.plan) || a.start - b.start);
-    let donor: ModelInputExcerpt | undefined;
-    for (const excerpt of group) {
-      const { plan, start, end } = excerpt;
-      const alreadyShared = overlapping(plan.matches, start, end);
-      if (!alreadyShared || excerpt.containsWholeSource) donor ??= excerpt;
-      if (donor === undefined || alreadyShared || donor.plan === plan || plan.priority < 2 ||
-        overlapping(plan.retained, start, end)) continue;
-      const position = modelInputIntervalAt(plan.matches, start);
-      const previous = plan.matches[position - 1];
-      const next = plan.matches[position];
-      const source = donor.plan;
-      const sourceStart = donor.start;
-      const length = end - start;
-      const joinsPrevious = previous?.end === start && previous.source === source &&
-        previous.sourceStart + width(previous) === sourceStart;
-      const joinsNext = next?.start === end && next.source === source && sourceStart + length === next.sourceStart;
-      const mergedStart = joinsPrevious ? previous.start : start;
-      const mergedEnd = joinsNext ? next.end : end;
-      const mergedSourceStart = joinsPrevious ? previous.sourceStart : sourceStart;
-      const noteCost = (at: number, bytes: number): number => Buffer.byteLength(JSON.stringify(modelInputShareNote(source, at, bytes)), "utf8") - 2;
-      const existingCost = (joinsPrevious ? noteCost(previous.sourceStart, width(previous)) : 0) +
-        (joinsNext ? noteCost(next.sourceStart, width(next)) : 0);
-      const rangeCount = modelInputRangeCount(source, mergedSourceStart, mergedSourceStart + mergedEnd - mergedStart);
-      const gapStart = previous?.end ?? 0;
-      const gapEnd = next?.start ?? plan.content.length;
-      const extraRanges = rangeCount + Number(start > gapStart) + Number(end < gapEnd) - Number(gapStart < gapEnd) -
-        (joinsPrevious ? previous.rangeCount : 0) - (joinsNext ? next.rangeCount : 0);
-      const excerptCost = noteCost(mergedSourceStart, mergedEnd - mergedStart) - existingCost + extraRanges * rangeCost;
-      if (length <= excerptCost) continue;
-      plan.matches.splice(position - Number(joinsPrevious), Number(joinsPrevious) + Number(joinsNext),
-        { source, sourceStart: mergedSourceStart, start: mergedStart, end: mergedEnd, rangeCount });
-      retainModelInputInterval(source.retained, { start: sourceStart, end: sourceStart + length });
+  const planMatches = (candidates: readonly ModelInputExcerpt[][]): void => {
+    for (const group of candidates.filter((group) => group.length > 1).sort((a, b) => width(b[0]!) - width(a[0]!))) {
+      group.sort((a, b) => preferred(a.plan, b.plan) || a.start - b.start);
+      let donor: ModelInputExcerpt | undefined;
+      for (const excerpt of group) {
+        const { plan, start, end } = excerpt;
+        const alreadyShared = overlapping(plan.matches, start, end);
+        if (!alreadyShared || excerpt.containsWholeSource) donor ??= excerpt;
+        if (donor === undefined || alreadyShared || donor.plan === plan || plan.priority < 2 ||
+          overlapping(plan.retained, start, end)) continue;
+        const position = modelInputIntervalAt(plan.matches, start);
+        const previous = plan.matches[position - 1];
+        const next = plan.matches[position];
+        const source = donor.plan;
+        const sourceStart = donor.start;
+        const length = end - start;
+        const joinsPrevious = previous?.end === start && previous.source === source &&
+          previous.sourceStart + width(previous) === sourceStart;
+        const joinsNext = next?.start === end && next.source === source && sourceStart + length === next.sourceStart;
+        const mergedStart = joinsPrevious ? previous.start : start;
+        const mergedEnd = joinsNext ? next.end : end;
+        const mergedSourceStart = joinsPrevious ? previous.sourceStart : sourceStart;
+        const noteCost = (at: number, bytes: number): number => Buffer.byteLength(JSON.stringify(modelInputShareNote(source, at, bytes)), "utf8") - 2;
+        const existingCost = (joinsPrevious ? noteCost(previous.sourceStart, width(previous)) : 0) +
+          (joinsNext ? noteCost(next.sourceStart, width(next)) : 0);
+        const rangeCount = modelInputRangeCount(source, mergedSourceStart, mergedSourceStart + mergedEnd - mergedStart);
+        const gapStart = previous?.end ?? 0;
+        const gapEnd = next?.start ?? plan.content.length;
+        const extraRanges = rangeCount + Number(start > gapStart) + Number(end < gapEnd) - Number(gapStart < gapEnd) -
+          (joinsPrevious ? previous.rangeCount : 0) - (joinsNext ? next.rangeCount : 0);
+        const excerptCost = noteCost(mergedSourceStart, mergedEnd - mergedStart) - existingCost + extraRanges * rangeCost;
+        if (length <= excerptCost) continue;
+        plan.matches.splice(position - Number(joinsPrevious), Number(joinsPrevious) + Number(joinsNext),
+          { source, sourceStart: mergedSourceStart, start: mergedStart, end: mergedEnd, rangeCount });
+        retainModelInputInterval(source.retained, { start: sourceStart, end: sourceStart + length });
+      }
     }
-  }
+  };
 
   const render = (share: boolean): ModelInput<Role> => {
     const pieces: string[] = [];
@@ -495,12 +565,30 @@ export function buildModelInput<Role extends string>(input: readonly ModelInputS
     return { mode: "model-input", text: pieces.join(""), sources };
   };
 
-  // Compare both carriers after whole-contract sharing so only profitable fragment references are added.
+  const paragraphGroups = [...paragraphs.values()].filter((group) => group.some(({ plan }) => plan !== group[0]!.plan));
+  const wholeRetained = paragraphGroups.length === 0 ? [] : plans.map(({ retained }) => [...retained]);
+  const bodyBytes = (model: ModelInput<Role>): number => Buffer.byteLength(model.text, "utf8");
+  const deliveryBytes = (model: ModelInput<Role>): number => Buffer.byteLength(JSON.stringify(model), "utf8");
+
+  // First choose the existing layout, including its fallback for unprofitable references.
   const unshared = render(false);
-  if (plans.every(({ matches }) => matches.length === 0)) return unshared;
+  planMatches(groups);
+  let baseline = unshared;
+  if (plans.some(({ matches }) => matches.length !== 0)) {
+    const shared = render(true);
+    if (bodyBytes(shared) <= bodyBytes(unshared) && deliveryBytes(shared) <= deliveryBytes(unshared)) baseline = shared;
+  }
+  if (paragraphGroups.length === 0) return baseline;
+
+  // Rank all candidates together so nested intervals compete only once. Measure the
+  // resulting notes and range table against the layout we would have returned before.
+  for (const plan of plans) {
+    plan.matches = [];
+    plan.retained = wholeRetained[plan.index]!;
+  }
+  planMatches([...groups, ...paragraphGroups]);
   const shared = render(true);
-  return Buffer.byteLength(shared.text, "utf8") <= Buffer.byteLength(unshared.text, "utf8") &&
-    Buffer.byteLength(JSON.stringify(shared), "utf8") <= Buffer.byteLength(JSON.stringify(unshared), "utf8") ? shared : unshared;
+  return bodyBytes(shared) < bodyBytes(baseline) && deliveryBytes(shared) < deliveryBytes(baseline) ? shared : baseline;
 }
 
 export interface ImpactInput {

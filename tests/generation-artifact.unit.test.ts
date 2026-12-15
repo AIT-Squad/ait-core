@@ -72,6 +72,7 @@ import * as os from "node:os";
 
 import * as path from "node:path";
 
+import { commitWriteSet } from "../src/foundation/io.js";
 import { type ProjectRoot } from "../src/foundation/root.js";
 
 import type * as Protocol from "../src/protocol/types.js";
@@ -341,6 +342,7 @@ async function e3WithEnvironment<T>(work: () => Promise<T>): Promise<T> {
 }
 
 import { inspectArtifact, readMigrationArtifactSource } from "../src/orchestration/generation-artifact.js";
+import { planOriginals } from "../src/orchestration/generation-restore.js";
 
 function createArtifactProject(): Protocol.ProjectContext {
   const cwd = mkTmp();
@@ -425,6 +427,13 @@ describe("unit_generation_artifact", () => {
       expect(fs.existsSync(originalsIndex)).toBe(false);
       expect(managedSnapshot(root)).toEqual(before);
 
+      const planned = e3Data(await planOriginals(project, opening.version, [{
+        target: selected, owner: "[TDD]-config", tdd: "tdd/[TDD]-config.md",
+      }]), "plan the first original from the bound commit");
+      const savedOriginal = planned.originals.entries.find((entry) => entry.target === selected);
+      expect(savedOriginal).toMatchObject({ state: "git", commit: hostCommit, sha256: source.original.sha256 });
+      if (savedOriginal?.state !== "git") throw new Error("Expected a Git original for the selected path");
+
       fs.writeFileSync(selectedPath, working);
       const changed = managedSnapshot(root);
       expect(await readMigrationArtifactSource(input)).toMatchObject({
@@ -435,6 +444,34 @@ describe("unit_generation_artifact", () => {
         ok: false, code: "SOURCE_INVALID", details: { effect: "none", issues: [{ file: "scratch.bin" }] },
       });
       expect(managedSnapshot(root)).toEqual(changed);
+
+      e3Data(await commitWriteSet({ writeSet: planned.writes }), "save the first original reference");
+      const registered = managedSnapshot(root);
+      const restored = e3Data(await readMigrationArtifactSource(input), "read the registered Git original");
+      expect(restored).toEqual({
+        ...source,
+        original: { ...source.original, bytes: expect.any(Uint8Array) },
+        originalBytesMatch: false,
+        current: {
+          state: "loaded", target: selected, bytes: new Uint8Array(working),
+          sha256: e3Sha256(working), mode: fs.statSync(selectedPath).mode & 0o777,
+        },
+      });
+      expect(Buffer.from(restored.original.bytes)).toEqual(original);
+      expect(fs.readFileSync(selectedPath)).toEqual(working);
+      expect(managedSnapshot(root)).toEqual(registered);
+
+      const originalIndexBytes = fs.readFileSync(originalsIndex);
+      fs.writeFileSync(originalsIndex, JSON.stringify({
+        ...planned.originals, entries: [{ ...savedOriginal, blob: hostCommit }],
+      }));
+      const badReference = managedSnapshot(root);
+      expect(await readMigrationArtifactSource(input)).toMatchObject({
+        ok: false, code: "SOURCE_INVALID", details: { effect: "none", issues: [{ file: selected }] },
+      });
+      expect(fs.readFileSync(selectedPath)).toEqual(working);
+      expect(managedSnapshot(root)).toEqual(badReference);
+      fs.writeFileSync(originalsIndex, originalIndexBytes);
 
       const catalogPath = path.join(generationDir, "migration-sources.json");
       const savedCatalog = fs.readFileSync(catalogPath);

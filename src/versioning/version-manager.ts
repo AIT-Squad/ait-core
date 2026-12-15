@@ -2516,6 +2516,20 @@ Protocol.AsyncResult<SavedLayerChange> {
   return read.ok || records === undefined ? read : structuredClone(read);
 }
 
+/** Read the saved layer change identity through the same invocation-scoped source reader. */
+export async function readLayerChangeIdentity(input: {
+  project: Protocol.ProjectContext; version: Protocol.VersionId; batchId: string;
+}): Protocol.AsyncResult<{
+  record: Pick<ChangeRecord, "id" | "version" | "target" | "base_hash">;
+  sha256: Protocol.Sha256; afterRevision: string; selection: unknown;
+}> {
+  const read = await readSourceChange(input.project, input.version, input.batchId);
+  if (!read.ok) return read;
+  const { record: { id, version, target, base_hash }, bytes, after } = read.data;
+  return success({ record: { id, version, target, base_hash }, sha256: sha256Bytes(bytes),
+    afterRevision: after.afterRevision, selection: structuredClone(after.selection) });
+}
+
 async function loadSourceChange(project: Protocol.ProjectContext, version: string, batchId: string, file: string):
 Protocol.AsyncResult<SavedLayerChange> {
   const raw = await readBytes({ scope: { root: project.cwd }, path: file }); if (!raw.ok) return raw;

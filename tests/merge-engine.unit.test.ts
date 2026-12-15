@@ -115,6 +115,7 @@ import { querySpecRelations, readMutationSnapshot, readSpecSnapshot } from "../s
 import { initializeProject } from "../src/init/init-manager.js";
 
 import { readGenerationRecords, readVersionArtifacts, type Delivery } from "../src/orchestration/generation-receipts.js";
+import { readArtifactOriginalBytes } from "../src/orchestration/generation-restore.js";
 
 import {
   commitAll as gitCommitAll,
@@ -1247,7 +1248,11 @@ describe("unit_version_manager | actual TEST and final binding", () => {
         expect(firstTddConfirmations).toHaveLength(1);
         const firstMetadata = fs.readFileSync(metaPathOf(root, e3VERSION));
         const firstLedger = treeDigest(path.join(project.metaRoot, "evidence", e3VERSION));
-        const firstCode = fs.readFileSync(path.join(project.cwd, e4IMPL_ARTIFACT));
+        const implementationPath = path.join(project.cwd, e4IMPL_ARTIFACT);
+        const firstCode = fs.readFileSync(implementationPath);
+        const firstCodeMode = fs.statSync(implementationPath).mode & 0o777;
+        const firstHostCommit = firstBinding.hostCommit;
+        if (firstHostCommit === null) throw new Error("The first merge must bind the host commit");
 
         expect(e4Data(await openVersion({ project, version: second }), "open lower numbered second version"))
           .toMatchObject({ basedOn: e3VERSION, binding: { codeBase: firstBinding.hostCommit } });
@@ -1270,8 +1275,18 @@ describe("unit_version_manager | actual TEST and final binding", () => {
         expect(e4Data(await readVersionArtifacts({ project, version: second }), "unchanged artifacts need no backup").entries).toEqual([]);
         const revisedCode = e4Implementation + "exports.secondRevision = true;\n";
         await e4WriteReceipt(project, await e4Prepare(project), revisedCode);
-        expect(e4Data(await readVersionArtifacts({ project, version: second }), "the sole changed artifact keeps its original").entries)
-          .toEqual([expect.objectContaining({ target: e4IMPL_ARTIFACT, state: "loaded", sha256: e3Sha256(firstCode) })]);
+        const originals = e4Data(await readVersionArtifacts({ project, version: second }), "the sole changed artifact keeps its original");
+        expect(originals.entries).toHaveLength(1);
+        const [original] = originals.entries;
+        if (original?.state !== "git") throw new Error("The original must reference its bound host commit");
+        expect(original).toMatchObject({
+          target: e4IMPL_ARTIFACT, state: "git", commit: firstHostCommit,
+          blob: git(project.cwd, ["rev-parse", `${firstHostCommit}:${e4IMPL_ARTIFACT}`]),
+          sha256: e3Sha256(firstCode), mode: firstCodeMode, executable: Boolean(firstCodeMode & 0o100),
+          representation: "raw",
+        });
+        expect(Buffer.from(e4Data(await readArtifactOriginalBytes(project, second, original), "read the bound original bytes")))
+          .toEqual(firstCode);
         const plan = await e4Configure(fixture, { unit_generation_impl: "controlled" }, e4IMPL_ARTIFACT, second);
         const independent = await e4Run(fixture, plan);
         e4ExpectFullPass(plan, independent, first.acceptance.evidence);

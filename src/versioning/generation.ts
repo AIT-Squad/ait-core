@@ -42,7 +42,7 @@ import { evaluateLayerGovernance, evaluateSelectedGenerationGovernance } from ".
 import { validateSpec } from "../new-model/validator.js";
 import {
   planDelivery, planDeliveryFromArtifact, prepareDelivery,
-  type ContextDelivery, type ModelContextDelivery, type ReferencedContextDelivery,
+  type ContextDelivery, type ModelContextDelivery, type PreparedDelivery, type ReferencedContextDelivery,
 } from "../orchestration/context-delivery.js";
 import {
   inspectArtifact,
@@ -60,11 +60,11 @@ import {
   type Receipt,
   type TokenBinding,
 } from "../orchestration/generation-receipts.js";
-import { originalRef, readVersionArtifacts } from "../orchestration/generation-restore.js";
+import { readArtifactOriginalBytes, readVersionArtifacts } from "../orchestration/generation-restore.js";
 import type * as Protocol from "../protocol/types.js";
 import { resolveArtifact } from "../specgraph/model.js";
 import { artifactOwnerKind, directArtifactFacts } from "../specgraph/model-queries.js";
-import { readMigrationOriginalDocuments, readMutationSnapshot } from "../specgraph/snapshot.js";
+import { readMigrationOriginalDocuments, readMutationSnapshot, withGenerationSourceReads } from "../specgraph/snapshot.js";
 import { applyFileSets } from "../transactions/mutations.js";
 import {
   effectiveVersionBatches,
@@ -75,6 +75,7 @@ import {
   readVersionHeader,
   readVersionSnapshot,
   versionMetadataLayout,
+  withLayerSourceReads,
   type LayerAcceptedFile,
   type LayerConfirmationIdentity,
   type LayerWorkingCapture,
@@ -1195,8 +1196,9 @@ async function readLegacyGenerationSource(input: {
   selection: GenerationSelection;
   artifactAction: "write" | "delete";
   active: VersionHeader;
+  working: LayerWorkingCapture | null;
 }): Protocol.AsyncResult<GenerationSource> {
-  const state = input.active;
+  const { active: state, working } = input;
   const version: Protocol.VersionRef = { kind: "version", id: state.version };
   const phase = generationPhase(state, input.selection.tdd);
   if (!phase.ok) return phase;
@@ -1208,8 +1210,6 @@ async function readLegacyGenerationSource(input: {
     if (!captured.ok) return captured;
     metadata = captured.data;
   }
-  const working = await readLayerWorkingState({ project: input.project, version: state.version });
-  if (!working.ok) return working;
   let before: Specs.Snapshot | undefined;
   let selectedSources: GenerationSources | undefined;
   let selected: Protocol.Result<{ artifact: Specs.ArtifactResolution; selection: GenerationSelection; file: Protocol.SpecFile }>;
@@ -1244,7 +1244,7 @@ async function readLegacyGenerationSource(input: {
     if (!sources.ok) return sources;
     selectedSources = sources.data;
   }
-  const confirmed = await verifyVersionTdd({ mutation: current.data, state, tdd: file, working: working.data,
+  const confirmed = await verifyVersionTdd({ mutation: current.data, state, tdd: file, working,
     ...sourceOptions,
     ...(metadata === undefined ? {} : { metadata }),
     ...(before === undefined ? {} : { before }),
@@ -1254,10 +1254,10 @@ async function readLegacyGenerationSource(input: {
   const governance = await evaluateLayerGovernance({
     project: input.project, version: state.version, stage: "tdd",
     required: [artifact.owner], pendingAllowed: false,
-  }, { current: current.data, working: working.data });
+  }, { current: current.data, working });
   if (!governance.ok) return governance;
   // The file gate already checked this target and its actual upstream impacts.
-  const issues = working.data !== null && before === undefined && current.data.semantic.migration === undefined
+  const issues = working !== null && before === undefined && current.data.semantic.migration === undefined
     ? governance.data.issues.filter(({ code }) => code !== "IMPACT_PENDING")
     : governance.data.issues;
   if (issues.some(({ severity }) => severity === "block")) {
@@ -1734,13 +1734,14 @@ async function readPrepareSource(input: {
   if (confirmations !== undefined && !confirmations.some(({ layer, invalidated }) => layer === "tdd" && !invalidated)) {
     return failure("TDD_NOT_CONFIRMED", "The active version has no effective TDD confirmation");
   }
+  const sourceInput = { ...input, active: active.data, working: working.data };
   const head = await readMutationSnapshot({ project: input.project, version, selection: { files: [], chunks: [] } });
   if (!head.ok) {
     if (head.code !== "MIGRATION_REQUIRED" && head.error !== "This working version uses the original full-text revision projection") return head;
-    return readLegacyGenerationSource({ ...input, active: active.data });
+    return readLegacyGenerationSource(sourceInput);
   }
-  if (head.data.view.graph.graphSchema !== "ait-specgraph/2") return readLegacyGenerationSource({ ...input, active: active.data });
-  return readIndexedGenerationSource({ ...input, head: head.data, active: active.data, working: working.data });
+  if (head.data.view.graph.graphSchema !== "ait-specgraph/2") return readLegacyGenerationSource(sourceInput);
+  return readIndexedGenerationSource({ ...sourceInput, head: head.data });
 }
 
 async function currentArtifactText(project: Protocol.ProjectContext, target: Protocol.ProjectPath): Protocol.AsyncResult<ArtifactText> {
@@ -1768,14 +1769,19 @@ async function verifyCorrectedTestOriginal(source: GenerationSource, version: Pr
   const originals = await readVersionArtifacts({ project, version });
   if (!originals.ok) return originals;
   const original = originals.data.entries.find(({ target }) => target === correction.testFile);
-  if (original?.state !== "loaded" || original.owner !== correction.testOwner || original.ownerFile !== artifact.ownerFile ||
+  if (original === undefined || original.state === "absent" || original.owner !== correction.testOwner ||
+      original.ownerFile !== artifact.ownerFile ||
       original.tdd !== undefined || original.sha256 !== correction.testSha256) {
     return failure("STALE_INPUT", "The correction has no matching original for this TEST in the active version", {
       file: correction.testFile, chunk: correction.testOwner,
     });
   }
-  const ref = originalRef(project, version, original);
-  return ref.ok ? verifyCorrectionBytes(project, ref.data, correction.testSha256) : ref;
+  const bytes = await readArtifactOriginalBytes(project, version, original);
+  if (!bytes.ok) return bytes;
+  return sha(bytes.data) === correction.testSha256 ? success(null) :
+    failure("STALE_INPUT", "The original TEST differs from the approved correction bytes", {
+      file: correction.testFile, chunk: correction.testOwner,
+    });
 }
 
 async function planSelectedGeneration(source: GenerationSource, artifact: ArtifactText, output: "memory" | "file",
@@ -1819,6 +1825,69 @@ type RootDelivery<T extends ContextDelivery> = T & {
 };
 type RootReceipt = Receipt & { tdd: Protocol.SpecFile };
 type RootPrepareInput = PrepareGenerationInput & { tdd: Protocol.SpecFile; owner?: never };
+
+async function planGenerationPreparation(input: {
+  project: Protocol.ProjectContext;
+  selection: GenerationSelection;
+  version?: Protocol.VersionRef;
+  output: "memory" | "file";
+  contentMode: "inline" | "references" | "model";
+  artifactAction: "write" | "delete";
+}): Protocol.AsyncResult<PreparedDelivery> {
+  const { project, selection, version, output, contentMode, artifactAction } = input;
+  const source = await readPrepareSource({
+    project, selection, artifactAction,
+    ...(version === undefined ? {} : { version }),
+  });
+  if (!source.ok) return source;
+  const allowed = await ensureMigrationActionAllowed(source.data, artifactAction);
+  if (!allowed.ok) return allowed;
+  const inspected = await currentArtifactText(project, source.data.artifact.target);
+  if (!inspected.ok) return inspected;
+  const artifact = inspected.data;
+  const correction = source.data.testInputCorrection;
+  if (correction !== undefined) {
+    const retained = await verifyCorrectionBytes(project, correction.inputFile, correction.inputSha256);
+    if (!retained.ok) return retained;
+    if (artifact.state !== "loaded") {
+      return failure("SOURCE_MISSING", "The original TEST is absent before its deletion delivery", { file: correction.testFile });
+    }
+    if (artifact.sha256 !== correction.testSha256) {
+      return failure("STALE_INPUT", "The original TEST differs from the approved correction bytes", { file: correction.testFile });
+    }
+  }
+  const migration = await verifyMigrationSource({ source: source.data, artifact });
+  if (!migration.ok) return migration;
+  const { mutation, before, prdChanges, selectedSources } = source.data;
+  const prepared = source.data.selected === undefined ? await planDeliveryFromArtifact({
+    snapshot: mutation.semantic,
+    ...source.data.selection,
+    ...(prdChanges === undefined ? {} : { prdChanges }),
+    artifact, output, contentMode, artifactAction,
+    ...(before === undefined ? {} : { before }),
+    ...(selectedSources === undefined ? {} : { selectedSources }),
+  }) : await planSelectedGeneration(source.data, artifact, output, contentMode, artifactAction);
+  const testWrite = artifactAction === "write" && isTestArtifact(source.data.artifact);
+  if (!prepared.ok) return testWrite ? testGenerationFailure(prepared, source.data.artifact) : prepared;
+  if (correction !== undefined && (prepared.data.registration.restore.sha256 !== correction.testSha256 ||
+      prepared.data.registration.record.beforeArtifactSha256 !== correction.testSha256)) {
+    return failure("STALE_INPUT", "The stored TEST original differs from the approved correction bytes", { file: correction.testFile });
+  }
+  if (allowed.data !== null) {
+    const sameDesign = sameMigrationReuseDesign(source.data.artifact, allowed.data.manifest,
+      prepared.data.registration.evidenceRecord.manifest);
+    if (!sameDesign.ok) return sameDesign;
+    if (!sameDesign.data) {
+      return failure("STALE_INPUT", "current generation design differs from its verified reuse", {
+        file: source.data.artifact.target, chunk: source.data.artifact.owner,
+      });
+    }
+  }
+  if (selection.tdd !== undefined && prepared.data.registration.record.tdd !== selection.tdd) {
+    return failure("SOURCE_INVALID", "Delivery does not identify the selected TDD root", { file: selection.tdd });
+  }
+  return prepared;
+}
 
 export function prepareGeneration(
   input: RootPrepareInput & { contentMode?: "inline" },
@@ -1869,59 +1938,13 @@ export async function prepareGeneration(input: PrepareGenerationInput): Protocol
     const version = object.version === undefined ? undefined : validateVersion(object.version);
     if (version !== undefined && !version.ok) return version;
     const artifactAction = (object.artifactAction ?? "write") as "write" | "delete";
-    const source = await readPrepareSource({
-      project: project.data, selection, artifactAction,
-      ...(version === undefined ? {} : { version: version.data }),
-    });
-    if (!source.ok) return source;
-    const allowed = await ensureMigrationActionAllowed(source.data, artifactAction);
-    if (!allowed.ok) return allowed;
-    const inspected = await currentArtifactText(project.data, source.data.artifact.target);
-    if (!inspected.ok) return inspected;
-    const artifact = inspected.data;
-    const correction = source.data.testInputCorrection;
-    if (correction !== undefined) {
-      const retained = await verifyCorrectionBytes(project.data, correction.inputFile, correction.inputSha256);
-      if (!retained.ok) return retained;
-      if (artifact.state !== "loaded") {
-        return failure("SOURCE_MISSING", "The original TEST is absent before its deletion delivery", { file: correction.testFile });
-      }
-      if (artifact.sha256 !== correction.testSha256) {
-        return failure("STALE_INPUT", "The original TEST differs from the approved correction bytes", { file: correction.testFile });
-      }
-    }
-    const migration = await verifyMigrationSource({ source: source.data, artifact });
-    if (!migration.ok) return migration;
-    const { mutation, before, prdChanges, selectedSources } = source.data;
     const output = object.output ?? "memory";
     const contentMode = object.contentMode ?? "inline";
-    const prepared = source.data.selected === undefined ? await planDeliveryFromArtifact({
-      snapshot: mutation.semantic,
-      ...source.data.selection,
-      ...(prdChanges === undefined ? {} : { prdChanges }),
-      artifact, output, contentMode, artifactAction,
-      ...(before === undefined ? {} : { before }),
-      ...(selectedSources === undefined ? {} : { selectedSources }),
-    }) : await planSelectedGeneration(source.data, artifact, output, contentMode, artifactAction);
-    const testWrite = artifactAction === "write" && isTestArtifact(source.data.artifact);
-    if (!prepared.ok) return testWrite ? testGenerationFailure(prepared, source.data.artifact) : prepared;
-    if (correction !== undefined && (prepared.data.registration.restore.sha256 !== correction.testSha256 ||
-        prepared.data.registration.record.beforeArtifactSha256 !== correction.testSha256)) {
-      return failure("STALE_INPUT", "The stored TEST original differs from the approved correction bytes", { file: correction.testFile });
-    }
-    if (allowed.data !== null) {
-      const sameDesign = sameMigrationReuseDesign(source.data.artifact, allowed.data.manifest,
-        prepared.data.registration.evidenceRecord.manifest);
-      if (!sameDesign.ok) return sameDesign;
-      if (!sameDesign.data) {
-        return failure("STALE_INPUT", "current generation design differs from its verified reuse", {
-          file: source.data.artifact.target, chunk: source.data.artifact.owner,
-        });
-      }
-    }
-    if (selection.tdd !== undefined && prepared.data.registration.record.tdd !== selection.tdd) {
-      return failure("SOURCE_INVALID", "Delivery does not identify the selected TDD root", { file: selection.tdd });
-    }
+    const prepared = await withGenerationSourceReads(() => withLayerSourceReads(() => planGenerationPreparation({
+      project: project.data, selection, artifactAction, output, contentMode,
+      ...(version === undefined ? {} : { version: version.data }),
+    })));
+    if (!prepared.ok) return prepared;
     const delivery = await prepareDelivery({ prepared: prepared.data });
     return delivery.ok ? success({ mode: "prepare", delivery: delivery.data }) : delivery;
   } catch (error) {
@@ -2383,106 +2406,125 @@ async function completeReceipt(input: GenerationReceiptInput, allowRepeat: boole
       if (!changed.ok) return changed;
       changedFiles = changed.data;
     }
-    const artifactAction = object.artifactAction === "delete" ? "delete" : "write";
-    const active = await readGenerationVersion(project.data);
-    if (!active.ok) return active;
-    const tokenInput = { project: project.data, generationToken: object.generationToken };
-    const tokenBinding = await readGenerationTokenBinding(tokenInput);
-    if (!tokenBinding.ok) return tokenBinding;
-    const binding = tokenBinding.data;
-    if (binding.version.kind !== "version" || binding.version.id !== active.data.version) {
-      return failure("STALE_INPUT", "Generation token does not belong to the active version");
-    }
-    if (binding.artifactAction !== artifactAction) {
-      return failure("GENERATION_INVALID", "artifactAction does not match generationToken", { field: "artifactAction" });
-    }
-    changedFiles ??= [binding.target];
-    if (changedFiles.length !== 1 || changedFiles[0] !== binding.target) {
-      return failure("GENERATION_INVALID", "changedFiles must contain only the token target", { field: "changedFiles" });
-    }
-    const { owner, ownerFile, tdd, version } = binding;
-    let selection: GenerationSelection;
-    if (owner !== undefined) selection = { owner };
-    else if (tdd !== undefined) selection = { tdd };
-    else return failure("SOURCE_INVALID", "Generation token has no artifact owner");
-    const source = await readPrepareSource({ project: project.data, selection, version, artifactAction, active: active.data });
-    if (!source.ok) return source;
-    const { artifact, mutation, before, testInputCorrection, correctionBefore } = source.data;
-    // An approved legacy retirement resolves the owner file through its original TDD binding.
-    const legacyRetirement = artifactAction === "delete" && mutation.semantic.graphSchema === "ait-specgraph/2" &&
-      before !== undefined && before.graphSchema !== "ait-specgraph/2";
-    const sourceOwnerFile = artifact.ownerFile ?? (legacyRetirement ? artifact.tdd : undefined);
-    if (!sameVersion(mutation.semantic.version, version) || artifact.target !== binding.target || artifact.tdd !== tdd ||
-        (owner !== undefined && (artifact.owner !== owner || sourceOwnerFile !== ownerFile)) ||
-        !sameRetirementSource(source.data.retirementSource, binding.retirementSource)) {
-      return failure("STALE_INPUT", "generationToken scope no longer matches the lifecycle source", {
-        file: binding.target, chunk: owner ?? artifact.owner, field: "generationToken",
-      });
-    }
-    const design = before ?? mutation.semantic;
-    const file = artifact.ownerFile ?? artifact.tdd;
-    const chunk = (correctionBefore?.graph.chunks ?? design.chunks).find((entry) => entry.id === artifact.owner && entry.file === file);
-    const documents = correctionBefore !== undefined ? correctionBefore.material?.documents ?? []
-      : source.data.selected === undefined || before !== undefined ? design.documents : source.data.selected.view.index.documents;
-    const sourceFileExists = documents.some((document) => document.file === file);
-    if (chunk === undefined || !sourceFileExists) {
-      return failure("SOURCE_MISSING", "Generation source document or artifact owner is absent");
-    }
-    const root = chunk.layer === "tdd" && chunk.role === "root";
-    const graphSchema = design.graphSchema;
-    if (graphSchema !== "ait-specgraph/2" ? !root
-      : !root && !(chunk.role === "test" && (chunk.layer === "tdd" || chunk.layer === "fsd"))) {
-      return failure("SOURCE_INVALID", "Generation record identifies an invalid artifact owner role");
-    }
-    const identity = {
-      artifact: graphSchema === "ait-specgraph/2" ? {
-        ...artifact, ownerFile: chunk.file, ownerKind: root ? "tdd-root" as const : chunk.layer === "fsd" ? "fsd-test" as const : "tdd-test" as const,
-      } : artifact,
-      graphSchema, contextSha256: binding.contextSha256,
-    };
-    const { selected: selectedView, selectedSources, prdChanges } = source.data;
-    if (selectedView !== undefined && (selectedSources === undefined || prdChanges === undefined)) {
-      return failure("SOURCE_MISSING", "Generation receipt has no selected source material", { file: chunk.file, chunk: chunk.id });
-    }
-    if (testInputCorrection !== undefined) {
-      const retained = await verifyCorrectionBytes(project.data, testInputCorrection.inputFile, testInputCorrection.inputSha256);
-      if (!retained.ok) return retained;
-      const original = await verifyCorrectedTestOriginal(source.data, active.data.version, testInputCorrection);
-      if (!original.ok) return original;
-    }
-    const observed = await observeGenerationReceipt(tokenInput,
-      selectedView === undefined || selectedSources === undefined || prdChanges === undefined ? undefined : {
-        selected: selectedView, selectedSources, prdChanges, ...(before === undefined ? {} : { before }),
-        ...(correctionBefore === undefined ? {} : { correctionBefore }),
-      });
-    const testWrite = artifactAction === "write" && graphSchema === "ait-specgraph/2" && !root;
-    if (!observed.ok) return testWrite ? testGenerationFailure(observed, artifact) : observed;
-    const observation = observed.data;
-    const allowed = await ensureMigrationActionAllowed(source.data, artifactAction, observation);
-    if (!allowed.ok) return allowed;
-    const migration = await verifyMigrationSource({ source: source.data });
-    if (!migration.ok) return migration;
-    const planned = await planObservedGenerationResult({ observation, changedFiles, artifactAction, allowRepeat,
-      ...(before === undefined ? {} : { before }) });
-    if (!planned.ok) return testWrite ? testGenerationFailure(planned, artifact) : planned;
-    const receipt = planned.data.mode === "repeated" ? planned.data.receipt : planned.data.prepared.receipt;
-    if (testInputCorrection !== undefined && (receipt.artifactAction !== "delete" ||
-        receipt.beforeArtifactSha256 !== testInputCorrection.testSha256)) {
-      return failure("STALE_INPUT", "The deletion receipt differs from the approved TEST original", { file: testInputCorrection.testFile });
-    }
-    if (planned.data.mode === "repeated") return success({ ...identity, receipt, repeated: true });
-    const { prepared } = planned.data;
-    // For a TEST, the delivery has already matched the reuse design. The planner binds the new file's entrypoints.
-    if (allowed.data !== null && !testWrite && canonical(prepared.evidenceRecord.manifest) !== canonical(allowed.data.manifest)) {
-      return failure("STALE_INPUT", "generation receipt no longer matches its verified reuse design", { file: binding.target });
-    }
-    const bookkeeping = await migrationReceiptWrites({ source: source.data, binding, prepared,
-      replacement: allowed.data, observation });
-    if (!bookkeeping.ok) return bookkeeping;
-    const fileSets = bookkeeping.data === null ? [prepared.writes] : [prepared.writes, bookkeeping.data];
+    const generationToken = object.generationToken;
+    const planned = await withGenerationSourceReads(() => withLayerSourceReads(() => planReceipt({
+      project: project.data, generationToken,
+      artifactAction: object.artifactAction === "delete" ? "delete" : "write",
+      changedFiles, allowRepeat,
+    })));
+    if (!planned.ok) return planned;
+    const { result, fileSets } = planned.data;
+    if (fileSets.length === 0) return success(result);
     const written = await applyFileSets({ fileSets });
-    return written.ok ? success({ ...identity, receipt: prepared.receipt, repeated: false }) : written;
+    return written.ok ? success(result) : written;
   } catch (error) {
     return caughtFailure(error, "completeGeneration failed");
   }
+}
+
+async function planReceipt(input: {
+  project: Protocol.ProjectContext;
+  generationToken: string;
+  changedFiles: Protocol.ProjectPath[] | undefined;
+  artifactAction: "write" | "delete";
+  allowRepeat: boolean;
+}): Protocol.AsyncResult<{ result: GenerationReceiptResult; fileSets: Foundation.WriteSet[] }> {
+  const { project, generationToken, artifactAction, allowRepeat } = input;
+  const active = await readGenerationVersion(project);
+  if (!active.ok) return active;
+  const tokenInput = { project, generationToken };
+  const tokenBinding = await readGenerationTokenBinding(tokenInput);
+  if (!tokenBinding.ok) return tokenBinding;
+  const binding = tokenBinding.data;
+  if (binding.version.kind !== "version" || binding.version.id !== active.data.version) {
+    return failure("STALE_INPUT", "Generation token does not belong to the active version");
+  }
+  if (binding.artifactAction !== artifactAction) {
+    return failure("GENERATION_INVALID", "artifactAction does not match generationToken", { field: "artifactAction" });
+  }
+  const changedFiles = input.changedFiles ?? [binding.target];
+  if (changedFiles.length !== 1 || changedFiles[0] !== binding.target) {
+    return failure("GENERATION_INVALID", "changedFiles must contain only the token target", { field: "changedFiles" });
+  }
+  const { owner, ownerFile, tdd, version } = binding;
+  let selection: GenerationSelection;
+  if (owner !== undefined) selection = { owner };
+  else if (tdd !== undefined) selection = { tdd };
+  else return failure("SOURCE_INVALID", "Generation token has no artifact owner");
+  const source = await readPrepareSource({ project, selection, version, artifactAction, active: active.data });
+  if (!source.ok) return source;
+  const { artifact, mutation, before, testInputCorrection, correctionBefore } = source.data;
+  // An approved legacy retirement resolves the owner file through its original TDD binding.
+  const legacyRetirement = artifactAction === "delete" && mutation.semantic.graphSchema === "ait-specgraph/2" &&
+    before !== undefined && before.graphSchema !== "ait-specgraph/2";
+  const sourceOwnerFile = artifact.ownerFile ?? (legacyRetirement ? artifact.tdd : undefined);
+  if (!sameVersion(mutation.semantic.version, version) || artifact.target !== binding.target || artifact.tdd !== tdd ||
+      (owner !== undefined && (artifact.owner !== owner || sourceOwnerFile !== ownerFile)) ||
+      !sameRetirementSource(source.data.retirementSource, binding.retirementSource)) {
+    return failure("STALE_INPUT", "generationToken scope no longer matches the lifecycle source", {
+      file: binding.target, chunk: owner ?? artifact.owner, field: "generationToken",
+    });
+  }
+  const design = before ?? mutation.semantic;
+  const file = artifact.ownerFile ?? artifact.tdd;
+  const chunk = (correctionBefore?.graph.chunks ?? design.chunks).find((entry) => entry.id === artifact.owner && entry.file === file);
+  const documents = correctionBefore !== undefined ? correctionBefore.material?.documents ?? []
+    : source.data.selected === undefined || before !== undefined ? design.documents : source.data.selected.view.index.documents;
+  const sourceFileExists = documents.some((document) => document.file === file);
+  if (chunk === undefined || !sourceFileExists) {
+    return failure("SOURCE_MISSING", "Generation source document or artifact owner is absent");
+  }
+  const root = chunk.layer === "tdd" && chunk.role === "root";
+  const graphSchema = design.graphSchema;
+  if (graphSchema !== "ait-specgraph/2" ? !root
+    : !root && !(chunk.role === "test" && (chunk.layer === "tdd" || chunk.layer === "fsd"))) {
+    return failure("SOURCE_INVALID", "Generation record identifies an invalid artifact owner role");
+  }
+  const identity = {
+    artifact: graphSchema === "ait-specgraph/2" ? {
+      ...artifact, ownerFile: chunk.file, ownerKind: root ? "tdd-root" as const : chunk.layer === "fsd" ? "fsd-test" as const : "tdd-test" as const,
+    } : artifact,
+    graphSchema, contextSha256: binding.contextSha256,
+  };
+  const { selected: selectedView, selectedSources, prdChanges } = source.data;
+  if (selectedView !== undefined && (selectedSources === undefined || prdChanges === undefined)) {
+    return failure("SOURCE_MISSING", "Generation receipt has no selected source material", { file: chunk.file, chunk: chunk.id });
+  }
+  if (testInputCorrection !== undefined) {
+    const retained = await verifyCorrectionBytes(project, testInputCorrection.inputFile, testInputCorrection.inputSha256);
+    if (!retained.ok) return retained;
+    const original = await verifyCorrectedTestOriginal(source.data, active.data.version, testInputCorrection);
+    if (!original.ok) return original;
+  }
+  const observed = await observeGenerationReceipt(tokenInput,
+    selectedView === undefined || selectedSources === undefined || prdChanges === undefined ? undefined : {
+      selected: selectedView, selectedSources, prdChanges, ...(before === undefined ? {} : { before }),
+      ...(correctionBefore === undefined ? {} : { correctionBefore }),
+    });
+  const testWrite = artifactAction === "write" && graphSchema === "ait-specgraph/2" && !root;
+  if (!observed.ok) return testWrite ? testGenerationFailure(observed, artifact) : observed;
+  const observation = observed.data;
+  const allowed = await ensureMigrationActionAllowed(source.data, artifactAction, observation);
+  if (!allowed.ok) return allowed;
+  const migration = await verifyMigrationSource({ source: source.data });
+  if (!migration.ok) return migration;
+  const planned = await planObservedGenerationResult({ observation, changedFiles, artifactAction, allowRepeat,
+    ...(before === undefined ? {} : { before }) });
+  if (!planned.ok) return testWrite ? testGenerationFailure(planned, artifact) : planned;
+  const receipt = planned.data.mode === "repeated" ? planned.data.receipt : planned.data.prepared.receipt;
+  if (testInputCorrection !== undefined && (receipt.artifactAction !== "delete" ||
+      receipt.beforeArtifactSha256 !== testInputCorrection.testSha256)) {
+    return failure("STALE_INPUT", "The deletion receipt differs from the approved TEST original", { file: testInputCorrection.testFile });
+  }
+  if (planned.data.mode === "repeated") return success({ result: { ...identity, receipt, repeated: true }, fileSets: [] });
+  const { prepared } = planned.data;
+  // For a TEST, the delivery has already matched the reuse design. The planner binds the new file's entrypoints.
+  if (allowed.data !== null && !testWrite && canonical(prepared.evidenceRecord.manifest) !== canonical(allowed.data.manifest)) {
+    return failure("STALE_INPUT", "generation receipt no longer matches its verified reuse design", { file: binding.target });
+  }
+  const bookkeeping = await migrationReceiptWrites({ source: source.data, binding, prepared,
+    replacement: allowed.data, observation });
+  if (!bookkeeping.ok) return bookkeeping;
+  const fileSets = bookkeeping.data === null ? [prepared.writes] : [prepared.writes, bookkeeping.data];
+  return success({ result: { ...identity, receipt: prepared.receipt, repeated: false }, fileSets });
 }
