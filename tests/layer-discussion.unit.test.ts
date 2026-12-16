@@ -1441,6 +1441,8 @@ describe("unit_layer_discussion", () => {
     expect(await pendingForBoth()).toEqual(auditPending);
     const receiptAcceptance = (await e25Working(fixture)).acceptedFiles.find(({ file }) => file === scope.file);
     expect(receiptAcceptance).toMatchObject({ layer: "tdd", source: { path: expect.stringMatching(/^project-docs\/\.meta\/changes\//) } });
+    const receiptRetention = await reviewTdd(scope);
+    expect(receiptRetention.input.requiredDecisions).toEqual([receipt, receiptTest]);
     expect(e2Data(await appendTdd(auditDiscussion, current, auditDesign, "独立审计新增已记录事件的计数说明。"),
       "accept the audit design using its original discussion").changed).toEqual([auditDesign]);
     const latest = (await v028Current(fixture)).semantic;
@@ -1462,7 +1464,8 @@ describe("unit_layer_discussion", () => {
     e25ExpectDiscussionSource(historical, "before", accepted, receipt);
     e25ExpectDiscussionSource(historical, "before", accepted, auditDesign);
     e25ExpectDiscussionSource(historical, "current", latest, auditDesign);
-    const receiptRetention = await reviewTdd(scope);
+    expect(historical.input.requiredDecisions).toEqual(receiptRetention.input.requiredDecisions);
+    expect(historical.input.targetStates).toEqual(receiptRetention.input.targetStates);
     const auditCriteriaDiscussion = await reviewTdd(auditScope);
     const beforeEmpty = await v028Current(fixture);
     expect(e2Data(await submitTdd(receiptRetention), "accept the receipt file without a text change"))
@@ -1486,6 +1489,69 @@ describe("unit_layer_discussion", () => {
     };
     await expectStale(receiptRetention);
     await expectStale(auditCriteriaDiscussion);
+
+    const receiptCriterion = await reviewTdd(scope);
+    const beforeCriterion = (await v028Current(fixture)).semantic;
+    expect(e2Data(await appendTdd(receiptCriterion, beforeCriterion, receiptTest,
+      '确认回执为 "retry" 字符串，不能用尝试次数代替回执。'), "accept the actual receipt unit criterion").changed).toEqual([receiptTest]);
+    const acceptedUnit = (await v028Current(fixture)).semantic;
+    const acceptedCriterion = acceptedUnit.chunks.find(({ id }) => id === receiptTest)!;
+    expect(acceptedCriterion.source.sha256).not.toBe(beforeCriterion.chunks.find(({ id }) => id === receiptTest)!.source.sha256);
+
+    const coveredRoot = await discuss([scope.file, E2_ARCHIVE_FILE]);
+    expect(coveredRoot.input.requiredDecisions).toEqual([receipt, receiptTest]);
+    expectReceiptDocument(coveredRoot, "before", acceptedUnit);
+    expectReceiptDocument(coveredRoot, "current", acceptedUnit);
+    expect(e2Data(await appendTdd(coveredRoot, acceptedUnit, receipt,
+      '遇到多次尝试时按已有单测的 ["first", "retry"] 示例返回最后一项回执。'), "accept root design with complete unit sources").changed)
+      .toEqual([receipt]);
+    const acceptedRoot = (await v028Current(fixture)).semantic;
+    const afterCovered = await discuss([scope.file, E2_ARCHIVE_FILE]);
+    expectReceiptDocument(afterCovered, "current", acceptedRoot);
+    expect(afterCovered.input.targetStates).toEqual([]);
+    expect(afterCovered.input.upstreamChanges.filter(({ source }) => source === receipt)).toEqual([]);
+    expect(await pendingForBoth()).toEqual([]);
+
+    const unitMode = fs.statSync(unitPath).mode;
+    const beforeMissingSource = await v028Current(fixture);
+    fs.unlinkSync(unitPath);
+    try {
+      const missingUnit = await reviewTdd(scope);
+      expect(missingUnit.input.testArtifact).toEqual({ state: "absent", target: unitTarget });
+      expect(missingUnit.input.requiredDecisions).toEqual([receipt, receiptTest]);
+      expect(e2Data(await appendTdd(missingUnit, beforeMissingSource.semantic, receipt,
+        "空回执列表不形成成功回执，且读取最后一项时保持原列表。"), "accept root design with a missing unit source").changed).toEqual([receipt]);
+      expect(fs.existsSync(unitPath)).toBe(false);
+    } finally {
+      fs.writeFileSync(unitPath, unitBytes, { mode: unitMode });
+    }
+    const afterMissingSource = await v028Current(fixture);
+    const changedRootBatch = afterMissingSource.history!.batches.at(-1)!;
+    const originalRoot = beforeMissingSource.semantic.chunks.find(({ id }) => id === receipt)!;
+    const revisedRoot = afterMissingSource.semantic.chunks.find(({ id }) => id === receipt)!;
+    expect(afterMissingSource.semantic.chunks.find(({ id }) => id === receiptTest))
+      .toMatchObject({ content: acceptedCriterion.content, source: acceptedCriterion.source });
+    expect(await pendingForBoth()).toEqual([expect.objectContaining({ code: "IMPACT_PENDING", file: scope.file,
+      chunk: receiptTest })]);
+
+    const pendingUnit = await discuss([scope.file, E2_ARCHIVE_FILE]);
+    expectReceiptDocument(pendingUnit, "before", afterMissingSource.semantic);
+    expectReceiptDocument(pendingUnit, "current", afterMissingSource.semantic);
+    expect(pendingUnit.input.requiredDecisions).toEqual([receipt, receiptTest]);
+    expect(pendingUnit.input.targetStates).toEqual([expect.objectContaining({ id: receiptTest, file: scope.file,
+      state: "ready", blocked_by: [], sources: [expect.objectContaining({ source_id: receipt,
+        batch_id: changedRootBatch.id, confirmation_id: null })] })]);
+    expect(pendingUnit.input.upstreamChanges.filter(({ source }) => source === receipt)).toEqual([expect.objectContaining({
+      confirmationId: null, batchId: changedRootBatch.id, batchIds: [changedRootBatch.id], targetChunks: [receiptTest],
+      beforeRevision: beforeMissingSource.semantic.revision, afterRevision: afterMissingSource.semantic.revision,
+      before: expect.objectContaining({ content: originalRoot.content, source: originalRoot.source }),
+      after: expect.objectContaining({ content: revisedRoot.content, source: revisedRoot.source }),
+    })]);
+    expect(e2Data(await submitTdd(pendingUnit), "accept the unit obligation from its own batch").changed).toEqual([]);
+    expect(await pendingForBoth()).toEqual([]);
+    const afterUnitAcceptance = await v028Current(fixture);
+    expect(afterUnitAcceptance.semantic.documents).toEqual(afterMissingSource.semantic.documents);
+    expect(afterUnitAcceptance.history?.batches).toEqual(afterMissingSource.history?.batches);
 
     const beforeProviderChange = await reviewTdd(scope);
     const archiveScope = { kind: "tdd", file: E2_ARCHIVE_FILE, parent: E2_ARCHIVE_PROVIDER } as const;

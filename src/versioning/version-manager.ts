@@ -2979,6 +2979,12 @@ async function materializeConfirmationSelection(input: {
 
 type ContractGraphRows = Pick<Graph, "edges" | "interfaceExports" | "dependencyUses">;
 
+function addConfirmationMember<K, V>(map: Map<K, Set<V>>, key: K, value: V): void {
+  const members = map.get(key) ?? new Set<V>();
+  members.add(value);
+  map.set(key, members);
+}
+
 /** Select declarations and publication boundaries that may explain this interval's actual changes. */
 function confirmationContractOwners(rows: { before: LayerChangeRows; after: LayerChangeRows },
   graph: ContractGraphRows): Set<Protocol.ChunkId> {
@@ -2999,6 +3005,7 @@ function confirmationContractOwners(rows: { before: LayerChangeRows; after: Laye
   for (const publication of graph.interfaceExports) {
     addPublication(publication.boundary, publication);
     addPublication(publication.definition, publication);
+    addPublication(publication.implementation, publication);
   }
   for (const [key, value] of Object.entries(rows.before.interfaceExports)) {
     const before = value as Publication | null;
@@ -3006,7 +3013,18 @@ function confirmationContractOwners(rows: { before: LayerChangeRows; after: Laye
     for (const publication of [before, after]) if (publication !== null) {
       addPublication(publication.boundary, publication);
       addPublication(publication.definition, publication);
-      if (canonicalJson(before) !== canonicalJson(after)) changed.add(publication.boundary);
+      addPublication(publication.implementation, publication);
+      if (!isDeepStrictEqual(before, after)) changed.add(publication.boundary);
+    }
+  }
+  for (const [key, before] of Object.entries(rows.before.dependencyUses)) {
+    const after = rows.after.dependencyUses[key];
+    if (isDeepStrictEqual(before, after)) continue;
+    for (const candidate of [before, after]) if (candidate != null) {
+      const use = candidate as Use;
+      changed.add(use.consumer);
+      changed.add(use.provider);
+      changed.add(use.boundaryProvider);
     }
   }
   if (changed.size === 0) return changed;
@@ -3023,7 +3041,10 @@ function confirmationContractOwners(rows: { before: LayerChangeRows; after: Laye
   }
   const usersByProvider = new Map<Protocol.ChunkId, Set<Protocol.ChunkId>>();
   const usedProviders = new Set<Protocol.ChunkId>();
+  const usesByConsumer = new Map<Protocol.ChunkId, Set<Use>>();
   for (const use of currentUses) {
+    addConfirmationMember(usesByConsumer, use.consumer, use);
+    addConfirmationMember(usesByConsumer, use.boundaryConsumer, use);
     usedProviders.add(use.provider);
     usedProviders.add(use.boundaryProvider);
     if (use.symbols.length > 0 && publications.has(use.consumer)) {
@@ -3045,18 +3066,53 @@ function confirmationContractOwners(rows: { before: LayerChangeRows; after: Laye
     if (edge?.rel === "decomposes") usedProviders.add(edge.src);
   }
   const material = new Set<Protocol.ChunkId>();
+  const includePublication = ({ boundary, definition, implementation }: Publication): void => {
+    material.add(boundary);
+    material.add(definition);
+    material.add(implementation);
+  };
   for (const id of changed) {
     if (usedProviders.has(id)) material.add(id);
     for (const consumer of usersByProvider.get(id) ?? []) changed.add(consumer);
-    for (const { boundary, definition, symbol } of publications.get(id) ?? []) {
-      material.add(boundary);
-      material.add(definition);
+    for (const publication of publications.get(id) ?? []) {
+      includePublication(publication);
+      const { boundary, definition, symbol } = publication;
       for (const key of [canonicalJson([boundary, symbol]), canonicalJson([definition, symbol])]) {
         for (const consumer of users.get(key) ?? []) if (publications.has(consumer)) changed.add(consumer);
       }
     }
   }
+  // The references of affected declarations can require other providers.
+  // Their declarations supply context without becoming independent origins.
+  for (const id of material) {
+    for (const publication of publications.get(id) ?? []) if (publication.boundary === id) {
+      includePublication(publication);
+    }
+    for (const use of usesByConsumer.get(id) ?? []) {
+      material.add(use.provider);
+      material.add(use.boundaryProvider);
+    }
+  }
   return material;
+}
+
+function ordinaryTddRoot(node: Specs.NodeFact | undefined): boolean {
+  return node?.layer === "tdd" && node.role === "root" && node.containingChunk === null;
+}
+
+/** Index slots that locate declarations, including later reattachments. */
+function confirmationContractLocations(graph: ContractGraphRows, nodes: ReadonlyMap<Protocol.ChunkId, Specs.NodeFact>,
+  batches: readonly Specs.ChangeBatch[]): Map<Protocol.ChunkId, Set<Protocol.ChunkId>> {
+  const roots = new Map<Protocol.ChunkId, Set<Protocol.ChunkId>>();
+  const add = ({ rel, src, dst }: Specs.Edge): void => {
+    if (rel === "details" && ordinaryTddRoot(nodes.get(dst))) addConfirmationMember(roots, src, dst);
+  };
+  for (const edge of graph.edges) add(edge);
+  for (const { changes: { graph: delta } } of batches) {
+    for (const edge of delta.add) add(edge);
+    for (const edge of delta.remove) add(edge);
+  }
+  return roots;
 }
 
 /** Pass original, byte-checked declarations and shared clauses to the graph query. */
@@ -3064,7 +3120,7 @@ async function materializeConfirmationContracts(input: Parameters<typeof materia
   owners: ReadonlySet<Protocol.ChunkId>): Protocol.AsyncResult<{ before: LayerConfirmationGraph; after: LayerConfirmationGraph }> {
   const { before, after } = input;
   const select = ({ graph, documents }: SelectedConfirmationRows): SelectedConfirmationRows => ({
-    graph: { ...graph, chunks: graph.chunks.filter(({ id }) => owners.has(id)) }, documents,
+    graph: { ...graph, chunks: graph.chunks.filter(({ id, layer }) => layer === "fsd" && owners.has(id)) }, documents,
   });
   const materialized = await materializeConfirmationSelection({ ...input, before: select(before), after: select(after) });
   if (!materialized.ok) return materialized;
@@ -3173,7 +3229,7 @@ export async function readLayerConfirmations(input: ReadLayerConfirmationsInput 
     const selected: { record: LayerConfirmationRecord; identity: LayerConfirmationIdentity;
       files: Set<Protocol.SpecFile>; projectionIds: Protocol.ChunkId[]; structuralFiles: Protocol.SpecFile[];
       contractRows?: { before: LayerChangeRows; after: LayerChangeRows };
-      contractOwners: Set<Protocol.ChunkId> }[] = [];
+      contractOwners: Set<Protocol.ChunkId>; contractLocations: Set<Protocol.ChunkId> }[] = [];
     for (const record of records) {
       const rows = { before: emptyLayerChangeRows(), after: emptyLayerChangeRows() };
       const selectedBatches: Specs.ChangeBatch[] = [];
@@ -3221,7 +3277,7 @@ export async function readLayerConfirmations(input: ReadLayerConfirmationsInput 
         if (before?.file === after?.file) return [];
         return [before, after].flatMap(node => node?.role === "root" ? [node.file] : []);
       }) : [];
-      selected.push({ record, files, projectionIds, structuralFiles, contractOwners: new Set(),
+      selected.push({ record, files, projectionIds, structuralFiles, contractOwners: new Set(), contractLocations: new Set(),
         ...(input.projection === "graph" && recoverTddSources && layer === "fsd" &&
           working.base.configurationRevision === undefined ? { contractRows: rows } : {}),
         identity: { id, layer, beforeRevision, afterRevision, changedChunks, batchIds: selectedBatches.map(batch => batch.id) } });
@@ -3238,9 +3294,18 @@ export async function readLayerConfirmations(input: ReadLayerConfirmationsInput 
     const full = observed !== undefined && "semantic" in observed ? observed.semantic : undefined;
     const currentChunks = full?.chunks ?? indexed.data?.index.chunks ?? [];
     const currentGraph = full ?? indexed.data?.graph;
-    if (currentGraph?.graphSchema === "ait-specgraph/2") {
+    if (currentGraph?.graphSchema === "ait-specgraph/2" && selected.some(entry => entry.contractRows !== undefined)) {
+      const nodes = new Map<Protocol.ChunkId, Specs.NodeFact>();
+      for (const batch of batches) for (const node of batch.changes.graph.nodes.set) nodes.set(node.id, node);
+      for (const node of full?.chunks ?? indexed.data?.graph.nodes ?? []) nodes.set(node.id, node);
+      const locations = confirmationContractLocations(currentGraph, nodes, batches);
       for (const entry of selected) if (entry.contractRows !== undefined) {
-        entry.contractOwners = confirmationContractOwners(entry.contractRows, currentGraph);
+        const owners = confirmationContractOwners(entry.contractRows, currentGraph);
+        entry.contractOwners = new Set([...owners].filter(id => nodes.get(id)?.layer === "fsd"));
+        for (const id of owners) {
+          if (ordinaryTddRoot(nodes.get(id))) entry.contractLocations.add(id);
+          for (const root of locations.get(id) ?? []) entry.contractLocations.add(root);
+        }
         for (const id of entry.contractOwners) affected.add(id);
       }
     }
@@ -3277,11 +3342,19 @@ export async function readLayerConfirmations(input: ReadLayerConfirmationsInput 
       for (const id of batchTouchedIds(batch)) if (affected.has(id)) addPosition(id, position);
       for (const file of fileKeysForBatch(batch)) if (allFiles.has(file)) addPosition(file, position);
     }
+    const locationIds = new Set(selected.flatMap(({ contractLocations }) => [...contractLocations]));
+    const locationPositions = new Map<Protocol.ChunkId, Set<number>>();
+    if (locationIds.size > 0) for (const [position, batch] of batches.entries()) {
+      if (!ordinaryLayerSourceBatch(batch)) continue;
+      for (const { group, owner } of layerGraphChanges(batch.changes.graph)) {
+        if (group !== "testCoverage" && locationIds.has(owner)) addConfirmationMember(locationPositions, owner, position);
+      }
+    }
     const graphs: LayerConfirmedGraph[] = [];
     const sources: LayerConfirmedSource[] = [];
     const graphOnly = input.projection === "graph";
     const selectedBodies = input.sources !== undefined;
-    for (const { record, identity, files, projectionIds, structuralFiles, contractOwners } of selected) {
+    for (const { record, identity, files, projectionIds, structuralFiles, contractOwners, contractLocations } of selected) {
       const contractFiles = new Set<Protocol.SpecFile>();
       const ids = new Set([...projectionIds, ...contractOwners, ...structuralFiles.flatMap(file => currentMembers.get(file) ?? [])]);
       for (const id of contractOwners) {
@@ -3305,9 +3378,12 @@ export async function readLayerConfirmations(input: ReadLayerConfirmationsInput 
       const documents = graphOnly || selectedBodies ? success<Specs.DocumentSnapshot[]>([])
         : "index" in current ? await readIndexedSourceDocuments(current, files) : success(current.documents);
       if (!documents.ok) return documents;
-      const rows = selectedConfirmationRows(current, files, ids, documents.data);
-      const positions = [...new Set([...files, ...ids].flatMap(key => indexByScope.get(key) ?? []))]
-        .filter(position => position >= record.beforeIndex).sort((left, right) => right - left);
+      const rowIds = new Set([...ids, ...contractLocations]);
+      const rows = selectedConfirmationRows(current, files, rowIds, documents.data);
+      const positions = [...new Set([
+        ...[...files, ...ids].flatMap(key => indexByScope.get(key) ?? []),
+        ...[...contractLocations].flatMap(id => [...(locationPositions.get(id) ?? [])]),
+      ])].filter(position => position >= record.beforeIndex).sort((left, right) => right - left);
       let afterGraph: LayerConfirmationGraph | undefined;
       let afterSource: RetirementSource | undefined;
       let afterSelection: SelectedConfirmationRows | undefined;
@@ -3329,7 +3405,7 @@ export async function readLayerConfirmations(input: ReadLayerConfirmationsInput 
               afterSelection.documents[file] = document;
           }
         }
-        rewindLayerConfirmationRows(rows, read.data, graphOnly ? contractFiles : files, ids);
+        rewindLayerConfirmationRows(rows, read.data, graphOnly ? contractFiles : files, rowIds);
       }
       if (graphOnly) {
         const before = confirmationGraph(rows);
@@ -4888,11 +4964,14 @@ function consumedContractOrigins(snapshot: Specs.Snapshot, owners: ReadonlySet<P
   const selected = new Set(owners);
   for (const id of selected) {
     for (const provider of dependsOn.get(id) ?? []) selected.add(provider);
-    for (const { provider, boundaryProvider, symbols } of uses.get(id) ?? []) {
+    for (const { provider, boundaryProvider } of uses.get(id) ?? []) {
       selected.add(provider);
       selected.add(boundaryProvider);
-      for (const { symbol, definition } of publications.get(boundaryProvider) ?? []) {
-        if (symbols.length === 0 || symbols.includes(symbol)) selected.add(definition);
+      for (const { definition, implementation } of publications.get(boundaryProvider) ?? []) {
+        // A consumed signature may refer to declarations owned by another
+        // responsibility at this publication boundary.
+        selected.add(definition);
+        selected.add(implementation);
       }
     }
   }
@@ -4900,35 +4979,50 @@ function consumedContractOrigins(snapshot: Specs.Snapshot, owners: ReadonlySet<P
 }
 
 function sameTddInputs(entry: LayerAcceptedFile, source: Specs.Snapshot, current: Specs.Snapshot): boolean {
-  const owners = new Set(current.chunks.filter(chunk => chunk.file === entry.file).map(chunk => chunk.id));
-  const root = current.chunks.find(chunk => chunk.file === entry.file && chunk.role === "root");
+  const members = current.chunks.filter(chunk => chunk.file === entry.file);
+  const root = members.find(chunk => chunk.role === "root");
   const details = current.edges.find(edge => edge.rel === "details" && edge.dst === root?.id);
   if (details === undefined) return false;
   // The file fingerprint binds the details edge. Verify the real parent
   // responsibilities without comparing unrelated text from their files.
   const nodes = new Map(current.chunks.map(chunk => [chunk.id, chunk]));
   const parents = new Map(current.edges.filter(edge => edge.rel === "decomposes").map(edge => [edge.dst, edge.src]));
+  const owners = new Set<Protocol.ChunkId>();
+  const parentsSeen = new Set<Protocol.ChunkId>();
   let next: Protocol.ChunkId | undefined = details.src;
   while (next !== undefined) {
     const parent = nodes.get(next);
     if (parent?.layer !== "fsd" || parent.role !== "responsibility" || parent.containingChunk === null ||
-        owners.has(next) || !sameAcceptedChunk(next, source, current)) return false;
+        parentsSeen.has(next) || !sameAcceptedChunk(next, source, current)) return false;
+    parentsSeen.add(next);
     owners.add(next);
     owners.add(parent.containingChunk);
     next = parents.get(parent.containingChunk);
   }
-  if (source.graphSchema !== current.graphSchema || !sameConsumedContracts(source, current, owners)) return false;
-  let contractOrigins: ReadonlySet<Protocol.ChunkId> | undefined;
+  if (source.graphSchema !== current.graphSchema) return false;
+  const targets = new Map<Protocol.ChunkId, { owners: Set<Protocol.ChunkId>; origins?: ReadonlySet<Protocol.ChunkId> }>();
+  const memberIds = new Set(members.map(({ id }) => id));
   for (const { source: id, target } of entry.confirmationSources ?? []) {
-    if (target === undefined || !owners.has(target)) return false;
+    if (target === undefined || !memberIds.has(target)) return false;
+    let selection = targets.get(target);
+    if (selection === undefined) {
+      const relevant = new Set([...owners, target]);
+      for (const member of members) if (member.containingChunk === target && member.role === "responsibility") {
+        relevant.add(member.id);
+      }
+      if (!sameConsumedContracts(source, current, relevant)) return false;
+      selection = { owners: relevant };
+      targets.set(target, selection);
+    }
     if (sameAcceptedChunk(id, source, current)) continue;
-    // External origins can still supply the same clauses after unrelated provider edits.
     const old = source.chunks.find(chunk => chunk.id === id);
-    if (owners.has(id) || old?.layer !== "fsd" || !sameAcceptedIdentity(old, nodes.get(id))) return false;
-    contractOrigins ??= consumedContractOrigins(source, owners);
-    if (!contractOrigins.has(id)) return false;
+    if (selection.owners.has(id) || old?.layer !== "fsd" || !sameAcceptedIdentity(old, nodes.get(id))) return false;
+    selection.origins ??= consumedContractOrigins(source, selection.owners);
+    if (!selection.origins.has(id)) return false;
   }
-  return true;
+  // Historical decisions without exact target identities still require the
+  // whole ordinary file's source when they are eligible for this check.
+  return targets.size > 0 || sameConsumedContracts(source, current, new Set([...owners, ...memberIds]));
 }
 
 function sameFsdParentSources(entry: LayerAcceptedFile, source: Specs.Snapshot, current: Specs.Snapshot): boolean {

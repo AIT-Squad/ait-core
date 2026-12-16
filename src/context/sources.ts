@@ -654,7 +654,11 @@ interface SnapshotIndex {
   parsedDocuments: Map<Protocol.SpecFile, Protocol.Result<Specs.ParsedSpecDocument>>;
   interfaces: Map<Protocol.ChunkId, Protocol.Result<Specs.InterfaceText>>;
   chunkReader?: Protocol.Result<ChunkReader>;
-  signatureFacts?: { usesByConsumer: Map<Protocol.ChunkId, DependencyUse[]>; exportsByBoundary: Map<Protocol.ChunkId, InterfaceExport[]> };
+  signatureFacts?: {
+    usesByConsumer: Map<Protocol.ChunkId, DependencyUse[]>;
+    exportsByBoundary: Map<Protocol.ChunkId, InterfaceExport[]>;
+    exportsByDefinition: Map<Protocol.ChunkId, InterfaceExport[]>;
+  };
 }
 
 interface SourceViews {
@@ -1948,7 +1952,7 @@ function itemKey(
   }));
 }
 
-type HistoricalContractScope = "scoped" | "provider";
+type HistoricalContractScope = "scoped" | "provider" | "owned";
 
 class SourceCollector {
   constructor(readonly selection?: { files: Set<Protocol.SpecFile>; chunks: Map<Protocol.ChunkId, Protocol.SpecFile> },
@@ -1961,6 +1965,10 @@ class SourceCollector {
   }
 
   get ownedContracts(): boolean {
+    return this.scopedContracts && (this.historicalScope === undefined || this.historicalScope === "owned");
+  }
+
+  get directDefinitionContracts(): boolean {
     return this.scopedContracts && this.historicalScope === undefined;
   }
 
@@ -2309,6 +2317,7 @@ type ContractRequest = Parameters<typeof collectLegacyInterface>[0] & {
   followSignatureTypes?: boolean;
   scopeSymbols?: boolean;
   projectPublic?: true;
+  directSymbols?: ReadonlySet<string>;
 };
 
 function selectedContractExports(records: readonly InterfaceExport[], boundary: Protocol.ChunkId,
@@ -2685,9 +2694,57 @@ function contractIdentity(symbol: string): string {
   return symbol.replace(/^ait(?:\.cmd|\.exe)?[ \t]+/iu, "").replace(/<[^<>]*>$/u, "");
 }
 
+interface DefinitionTableAlias {
+  name: string;
+  file: Protocol.SpecFile;
+}
+
+/** Recover declaration-table identities from the defining responsibility's ordinary artifact bindings. */
+function definitionTableAliases(index: SnapshotIndex, definition: Protocol.ChunkId,
+  records: readonly InterfaceExport[]): ReadonlyMap<string, DefinitionTableAlias[]> {
+  const nodes = index.navigation?.nodes ?? index.chunks;
+  const owners = new Set([definition, ...(index.outgoing.get(definition) ?? []).filter(({ rel }) => rel === "details").map(({ dst }) => dst)]);
+  const moduleOwners = new Map<string, Protocol.ChunkId | null>();
+  for (const { owner, target } of index.navigation?.artifacts ?? index.snapshot.artifacts) {
+    const node = nodes.get(owner);
+    if (node === undefined || artifactOwnerKind(node) !== "tdd-root") continue;
+    const module = artifactModuleAlias(target);
+    if (module === undefined) continue;
+    const previous = moduleOwners.get(module);
+    moduleOwners.set(module, previous === undefined || previous === owner ? owner : null);
+  }
+  const modules = [...moduleOwners].flatMap(([module, owner]) =>
+    owner !== null && owners.has(owner) ? [{ module, file: nodes.get(owner)!.file }] : []);
+  const aliases = new Map<string, DefinitionTableAlias[]>();
+  if (modules.length === 0) return aliases;
+
+  const publicNames = new Set(records.map(({ symbol }) => contractIdentity(symbol)));
+  const localNames = new Map<string, Set<string>>();
+  for (const { definition: owner, symbol } of records) {
+    if (owner !== definition) continue;
+    const identity = contractIdentity(symbol);
+    const short = identity.split(".").at(-1)!;
+    const names = localNames.get(short) ?? new Set<string>();
+    names.add(identity);
+    localNames.set(short, names);
+  }
+  for (const { definition: owner, symbol } of records) {
+    if (owner !== definition) continue;
+    const identity = contractIdentity(symbol);
+    const short = identity.split(".").at(-1)!;
+    for (const { module, file } of modules) {
+      const qualified = new Set([module + "." + identity]);
+      if (localNames.get(short)?.size === 1) qualified.add(module + "." + short);
+      for (const name of qualified) if (!publicNames.has(name)) addMapValue(aliases, symbol, { name, file });
+    }
+  }
+  return aliases;
+}
+
 /** Keep common prose and complete selected contracts, with all original line endings. */
 function scopedContractRanges(content: ContractText, registered: ReadonlySet<string>,
-  selected: ReadonlySet<string>): Protocol.Result<OriginalRange[] | undefined> {
+  selected: ReadonlySet<string>, tableAliases?: ReadonlyMap<string, DefinitionTableAlias[]>,
+  aliasFiles?: Set<Protocol.SpecFile>): Protocol.Result<OriginalRange[] | undefined> {
   const parsed = content.scopedSpans();
   if (!parsed.ok) return parsed;
   const { byName, byPrimaryName } = parsed.data;
@@ -2703,7 +2760,13 @@ function scopedContractRanges(content: ContractText, registered: ReadonlySet<str
     const short = identity.split(".").at(-1)!;
     const unambiguous = shortNames.get(short) === 1;
     const spans = matching.length !== 0 || !unambiguous ? matching : byPrimaryName.get(short) ?? [];
-    return { symbol, spans };
+    const rows = (tableAliases?.get(symbol) ?? []).flatMap(({ name, file }) => {
+      const matched = (byPrimaryName.get(name) ?? []).filter(({ startByte, endByte }) =>
+        /^[ \t]*\|[^\r\n]+\|[ \t]*(?:\r\n|\r|\n)?$/u.test(content.buffer().toString("utf8", startByte, endByte)));
+      if (matched.length > 0) aliasFiles?.add(file);
+      return matched;
+    });
+    return { symbol, spans: [...spans, ...rows] };
   });
   const included = named.filter(({ symbol }) => selected.has(symbol)).flatMap(({ spans }) => spans);
   const excluded = named.filter(({ symbol }) => !selected.has(symbol)).flatMap(({ spans }) => spans)
@@ -2831,6 +2894,7 @@ interface ContractDeclaration {
   owner: Protocol.ChunkId;
   publication: InterfaceExport;
   text: readonly string[];
+  directDefinition?: true;
 }
 
 type DependencyUse = Specs.Snapshot["dependencyUses"][number];
@@ -2857,6 +2921,10 @@ function contractReferenceText(input: ContractRequest, projection: PresentInterf
   return text.tableRowReferences();
 }
 
+function artifactModuleAlias(target: Protocol.ProjectPath): string | undefined {
+  return /^src\/([\w/\-]+)\.(?:tsx?|jsx?)$/u.exec(target)?.[1]?.replace(/[/-]/g, "_");
+}
+
 function scopedContractReferences(index: SnapshotIndex, collector: SourceCollector, exports: readonly InterfaceExport[], provider: Protocol.ChunkId,
   symbol: string, references: ContractText): boolean {
   const name = symbol.split("<", 1)[0]!;
@@ -2881,11 +2949,11 @@ function scopedContractReferences(index: SnapshotIndex, collector: SourceCollect
   for (const { owner, target } of index.navigation?.artifacts ?? index.snapshot.artifacts) {
     if (!implementations.has(owner)) continue;
     const node = nodes.get(owner);
-    const module = /^src\/([\w/\-]+)\.(?:tsx?|jsx?)$/u.exec(target)?.[1];
+    const module = artifactModuleAlias(target);
     const ordinaryOwner = node?.layer === "tdd" && node.role === "root";
     if (module === undefined || (!original && !ordinaryOwner)) continue;
     hasArtifactOwner = true;
-    if (!matches(module.replace(/[/-]/g, "_"))) continue;
+    if (!matches(module)) continue;
     matched = true;
     if (ordinaryOwner) collector.aliasFiles?.add(node.file);
   }
@@ -2902,15 +2970,12 @@ function scopedContractReferences(index: SnapshotIndex, collector: SourceCollect
   // Compare its qualified spelling so unrelated namespaces sharing a short name cannot bind.
   return collector.analysis.of(clause.data.text).moduleAliases().some(matches);
 }
-/** Find the nearest ancestor publishing the definition owned directly by a recorded provider. */
-function directProviderPublications(index: SnapshotIndex, byBoundary: ReadonlyMap<Protocol.ChunkId, readonly InterfaceExport[]>,
-  provider: Protocol.ChunkId, symbol: string): InterfaceExport[] {
+function* providerBoundaryLevels(index: SnapshotIndex, provider: Protocol.ChunkId): Iterable<readonly Protocol.ChunkId[]> {
   const nodes = index.navigation?.nodes ?? index.chunks;
   let frontier = [provider];
   const visited = new Set(frontier);
   while (frontier.length > 0) {
-    const records = frontier.flatMap((boundary) => (byBoundary.get(boundary) ?? []).filter((record) => record.symbol === symbol));
-    if (records.length > 0) return records;
+    yield frontier;
     const next = new Set<Protocol.ChunkId>();
     for (const id of frontier) {
       const containing = nodes.get(id)?.containingChunk;
@@ -2922,19 +2987,49 @@ function directProviderPublications(index: SnapshotIndex, byBoundary: ReadonlyMa
     for (const id of next) visited.add(id);
     frontier = [...next];
   }
+}
+
+/** Find the closest publication using the original direct-provider lookup. */
+function directProviderPublications(index: SnapshotIndex, byBoundary: ReadonlyMap<Protocol.ChunkId, readonly InterfaceExport[]>,
+  provider: Protocol.ChunkId, symbol: string): InterfaceExport[] {
+  for (const level of providerBoundaryLevels(index, provider)) {
+    const matches = level.flatMap((boundary) => (byBoundary.get(boundary) ?? []).filter((record) => record.symbol === symbol));
+    if (matches.length > 0) return matches;
+  }
   return [];
 }
+
+/** Match the defining chunk and its actual publishing lineage in this view. */
+function definitionPublications(index: SnapshotIndex, definition: Protocol.ChunkId): InterfaceExport[] {
+  const registered = signatureFacts(index).exportsByDefinition.get(definition) ?? [];
+  if (registered.every(({ boundary }) => boundary === definition)) return registered;
+  const recordsByBoundary = new Map<Protocol.ChunkId, InterfaceExport[]>();
+  for (const record of registered) addMapValue(recordsByBoundary, record.boundary, record);
+  const reachable: InterfaceExport[] = [];
+  for (const level of providerBoundaryLevels(index, definition)) {
+    for (const boundary of level) {
+      for (const record of recordsByBoundary.get(boundary) ?? []) reachable.push(record);
+    }
+  }
+  return reachable;
+}
+
 /** Follow registered bindings only after the consuming declaration was read. */
 function signatureFacts(index: SnapshotIndex): NonNullable<SnapshotIndex["signatureFacts"]> {
   if (index.signatureFacts !== undefined) return index.signatureFacts;
   const usesByConsumer = new Map<Protocol.ChunkId, DependencyUse[]>();
   for (const use of index.snapshot.dependencyUses) addMapValue(usesByConsumer, use.consumer, use);
   const exportsByBoundary = new Map<Protocol.ChunkId, InterfaceExport[]>();
-  for (const record of index.snapshot.interfaceExports) addMapValue(exportsByBoundary, record.boundary, record);
-  return index.signatureFacts = { usesByConsumer, exportsByBoundary };
+  const exportsByDefinition = new Map<Protocol.ChunkId, InterfaceExport[]>();
+  for (const record of index.snapshot.interfaceExports) {
+    addMapValue(exportsByBoundary, record.boundary, record);
+    addMapValue(exportsByDefinition, record.definition, record);
+  }
+  return index.signatureFacts = { usesByConsumer, exportsByBoundary, exportsByDefinition };
 }
 
-function collectSignatureTypes(input: ContractRequest, declarations: readonly ContractDeclaration[]): Protocol.Result<null> {
+function collectSignatureTypes(input: ContractRequest, declarations: readonly ContractDeclaration[],
+  retainedLocalTypes?: Set<string>): Protocol.Result<null> {
   const { index, collector, state, origins } = input;
   if (declarations.length === 0) return success(null);
   const original = collector.originalScopedContracts;
@@ -2943,9 +3038,9 @@ function collectSignatureTypes(input: ContractRequest, declarations: readonly Co
   const queue = [...declarations];
   const visited = new Set<string>();
   for (let i = 0; i < queue.length; i += 1) {
-    const { owner, text, publication } = queue[i]!;
+    const { owner, text, publication, directDefinition } = queue[i]!;
     const references = collector.analysis.signature(text);
-    const bindings = new Map<string, { boundary: Protocol.ChunkId; symbol: string; use?: DependencyUse }>();
+    const bindings = new Map<string, { boundary: Protocol.ChunkId; symbol: string; use?: DependencyUse; publication?: InterfaceExport }>();
     for (const use of usesByConsumer.get(owner) ?? []) {
       const exports = exportsByBoundary.get(use.boundaryProvider) ?? [];
       for (const symbol of use.symbols) {
@@ -2965,7 +3060,15 @@ function collectSignatureTypes(input: ContractRequest, declarations: readonly Co
       }
     }
     const publications = exportsByBoundary.get(publication.boundary) ?? [];
-    // The original rule supplements exports from the same declaration owner and checks for conflicting bindings.
+    const local = directDefinition ? definitionPublications(index, owner) : [];
+    // Locally defined types may be registered at another reachable publication.
+    for (const record of local) {
+      if (record.symbol === publication.symbol || bindings.has(record.symbol)) continue;
+      if (scopedContractReferences(index, collector, local, owner, record.symbol, references)) {
+        bindings.set(record.symbol, { boundary: record.boundary, symbol: record.symbol, publication: record });
+      }
+    }
+    // The original rule supplements exports from the declaration's registered boundary.
     for (const record of publications) {
       if (record.symbol === publication.symbol) continue;
       const previous = bindings.get(record.symbol);
@@ -2978,9 +3081,9 @@ function collectSignatureTypes(input: ContractRequest, declarations: readonly Co
       }
       if (previous === undefined) bindings.set(record.symbol, { boundary: record.boundary, symbol: record.symbol });
     }
-    for (const { boundary: providerBoundary, use, symbol } of bindings.values()) {
+    for (const { boundary: providerBoundary, use, symbol, publication: localPublication } of bindings.values()) {
       const exports = exportsByBoundary.get(providerBoundary) ?? [];
-      let matching = exports.filter((record) => record.symbol === symbol);
+      let matching = localPublication === undefined ? exports.filter((record) => record.symbol === symbol) : [localPublication];
       const directProvider = matching.length === 0 && use?.provider === providerBoundary;
       if (directProvider) matching = directProviderPublications(index, exportsByBoundary, providerBoundary, symbol);
       const provider = nodes.get(providerBoundary);
@@ -3035,7 +3138,8 @@ function collectSignatureTypes(input: ContractRequest, declarations: readonly Co
       const clause = namedContractSelection(collector.analysis, projected.data, symbol, input.scopeSymbols === true);
       if (!clause.ok) return clause;
       const declared = contractReferenceText(input, projected.data, symbol, clause.data?.text);
-      if (declared.length === 0 || ((directProvider || input.projectPublic) && clause.data === undefined)) {
+      const publishedAbove = localPublication !== undefined && localPublication.boundary !== definition.id;
+      if (declared.length === 0 || ((directProvider || publishedAbove || input.projectPublic) && clause.data === undefined)) {
         return failure("SOURCE_INVALID", `Public type ${symbol} is absent from its owning declaration.`, {
           file: definition.file, chunk: definition.id, field: `${index.view}.interfaceExports.symbol`,
         });
@@ -3055,8 +3159,12 @@ function collectSignatureTypes(input: ContractRequest, declarations: readonly Co
         }
       }
       const roles: SourceRole[] = input.publicModule === undefined ? ["type"] : ["type", "test"];
-      collector.addInterface(index, projected.data, origins, roles, clause.data);
-      queue.push({ owner: definition.id, publication: record, text: declared });
+      const direct = collector.directDefinitionContracts && (localPublication !== undefined ||
+        (use?.provider === providerBoundary && definition.id === use.provider &&
+          definitionPublications(index, definition.id).some(({ boundary }) => boundary !== definition.id)));
+      if (retainedLocalTypes !== undefined && definition.id === input.boundary) retainedLocalTypes.add(symbol);
+      else collector.addInterface(index, projected.data, origins, roles, clause.data);
+      queue.push({ owner: definition.id, publication: record, text: declared, ...(direct ? { directDefinition: true } : {}) });
     }
   }
   return success(null);
@@ -3080,12 +3188,25 @@ function interfaceWithTypes(input: ContractRequest): Protocol.Result<boolean> {
   if (!isDirectGraph(index.snapshot) || index.originalModuleEvidence) return collectLegacyInterface(input);
   const historical = collector.historicalContractLayout;
   const followSignatures = collector.signatureClosure || input.projectPublic === true;
-  const selected = selectedContractExports(index.snapshot.interfaceExports, boundary, symbols);
+  const registered = signatureFacts(index).exportsByBoundary.get(boundary) ?? [];
+  const selected = selectedContractExports(registered, boundary, symbols);
   if (!selected.ok) return selected;
+  const directPublications = input.directSymbols === undefined ? [] :
+    definitionPublications(index, boundary).filter((record) => record.boundary !== boundary);
+  const requestedPublications = selected.data;
+  if (input.directSymbols !== undefined && directPublications.length > 0) {
+    const localSymbols = new Set(registered.map(({ symbol }) => symbol));
+    for (const symbol of input.directSymbols) {
+      if (localSymbols.has(symbol)) continue;
+      const publication = directPublications.find((record) => record.symbol === symbol);
+      if (publication !== undefined) requestedPublications.push(publication);
+    }
+    requestedPublications.sort((left, right) => compareText(left.symbol, right.symbol));
+  }
   const section = captureContractInterface(index, collector, boundary);
   if (!section.ok) return section;
   if (section.data === undefined && collector.signatureClosure) return success(true);
-  if (section.data?.state === "missing" || (section.data?.state === "empty" && (input.requireNonEmpty || selected.data.length > 0))) {
+  if (section.data?.state === "missing" || (section.data?.state === "empty" && (input.requireNonEmpty || requestedPublications.length > 0))) {
     return failure("INTERFACE_MISSING", `Interface boundary ${boundary} has no required public contract.`, {
       chunk: boundary, file: section.data.source.file,
     });
@@ -3101,13 +3222,15 @@ function interfaceWithTypes(input: ContractRequest): Protocol.Result<boolean> {
   const contractHash = projected?.state === "present" ? sha256(projected.content) : undefined;
   const typeRoles: SourceRole[] = input.publicModule === undefined ? ["type"] : ["type", "test"];
   let boundaryDefinesType = false;
-  for (const record of selected.data) {
+  for (const record of requestedPublications) {
     input.state.evidence.add(canonical({ view: index.view, interfaceExport: record }));
     exposed.add(record.symbol);
     const actual = contractDefinition(nodes, record);
     if (!actual.ok) return actual;
     const definition = actual.data;
     const atBoundary = definition.id === boundary;
+    const publishedAbove = record.boundary !== boundary;
+    const directDefinition = atBoundary && directPublications.length > 0 && input.directSymbols?.has(record.symbol);
     const onTestedModule = input.publicModule !== undefined && isInternalModuleDefinition(index, definition.id, input.publicModule);
     const testedBoundary = !input.projectPublic && onTestedModule
       ? testedBoundaryDeclaresSymbol(projected, record, contractHash, historical, collector.analysis) : success(false);
@@ -3118,18 +3241,26 @@ function interfaceWithTypes(input: ContractRequest): Protocol.Result<boolean> {
       ? namedContractSelection(collector.analysis, projected, record.symbol, input.scopeSymbols === true) : success(undefined);
     if (!boundaryClause.ok) return boundaryClause;
     if (boundaryClause.data !== undefined) boundaryClauses.set(canonical(boundaryClause.data.ranges), boundaryClause.data);
-    if (projected?.state === "present") {
-      if (record.contractSha256 !== contractHash && boundaryIsDefinition) {
-        const clause = boundaryClause;
-        if (clause.data === undefined || record.contractSha256 !== sha256(clause.data.text)) {
-          return failure("SOURCE_INVALID", `Interface export ${boundary}:${record.symbol} has a stale contract hash.`, {
-            chunk: boundary, file: projected.source.file, field: `${index.view}.interfaceExports.contractSha256`,
+    if (projected?.state === "present" && boundaryIsDefinition) {
+      if (publishedAbove && boundaryClause.data === undefined) {
+        return failure("SOURCE_INVALID", "Public contract " + record.symbol + " has no declaration at its definition.", {
+          file: projected.source.file, chunk: boundary, field: index.view + ".interfaceExports.symbol",
+        });
+      }
+      if (record.contractSha256 !== contractHash &&
+        (boundaryClause.data === undefined || record.contractSha256 !== sha256(boundaryClause.data.text))) {
+        const publication = publishedAbove ? captureContractInterface(index, collector, record.boundary) : success(projected);
+        if (!publication.ok) return publication;
+        if (publication.data === undefined) continue;
+        if (!publishedAbove || publication.data.state !== "present" || record.contractSha256 !== sha256(publication.data.content)) {
+          return failure("SOURCE_INVALID", "Interface export " + record.boundary + ":" + record.symbol + " has a stale contract hash.", {
+            chunk: record.boundary, file: publication.data.source.file, field: index.view + ".interfaceExports.contractSha256",
           });
         }
       }
     }
     if (input.projectPublic || boundaryIsDefinition) {
-      if (projected?.state === "present" && !collector.analysis.of(projected.content).contains(record.symbol)) {
+      if (projected?.state === "present" && !publishedAbove && !collector.analysis.of(projected.content).contains(record.symbol)) {
         return failure("SOURCE_INVALID", `Exported symbol ${record.symbol} is absent from ${boundary}'s public contract.`, {
           chunk: boundary, file: projected.source.file,
         });
@@ -3138,13 +3269,14 @@ function interfaceWithTypes(input: ContractRequest): Protocol.Result<boolean> {
     if (boundaryIsDefinition) {
       if (followSignatures && projected?.state === "present") {
         const text = contractReferenceText(input, projected, record.symbol, boundaryClause.data?.text);
-        const requiresDeclaration = input.projectPublic || (input.publicModule !== undefined && boundaryClause.data !== undefined);
+        const requiresDeclaration = publishedAbove || input.projectPublic || (input.publicModule !== undefined && boundaryClause.data !== undefined);
         if ((input.projectPublic && boundaryClause.data === undefined) || (requiresDeclaration && text.length === 0)) {
           return failure("SOURCE_INVALID", `Public contract ${record.symbol} has no declaration at its boundary.`, {
             file: projected.source.file, chunk: boundary, field: `${index.view}.interfaceExports.symbol`,
           });
         }
-        declarations.push({ owner: definition.role === "test" ? boundary : definition.id, publication: record, text });
+        declarations.push({ owner: definition.role === "test" ? boundary : definition.id, publication: record, text,
+          ...(directDefinition ? { directDefinition: true } : {}) });
       }
       boundaryDefinesType ||= atBoundary;
       continue;
@@ -3200,11 +3332,19 @@ function interfaceWithTypes(input: ContractRequest): Protocol.Result<boolean> {
       });
     }
   }
+  const retainedLocal = directPublications.length > 0 ? new Set(symbols) : undefined;
+  if (retainedLocal !== undefined && followSignatures && (input.followSignatureTypes || input.publicModule !== undefined)) {
+    const nested = collectSignatureTypes(input, declarations, retainedLocal);
+    if (!nested.ok) return nested;
+  }
   if (projected !== undefined && !input.boundaryInFull) {
     const boundaryRoles: SourceRole[] = boundaryDefinesType ? [...roles, "type"] : roles;
     if (!historical && projected.state === "present" && input.scopeSymbols && symbols !== undefined) {
-      const registered = new Set(index.snapshot.interfaceExports.filter((record) => record.boundary === boundary).map(({ symbol }) => symbol));
-      const ranges = scopedContractRanges(collector.analysis.of(projected.content), registered, symbols);
+      const records = [...registered, ...directPublications];
+      const available = new Set(records.map(({ symbol }) => symbol));
+      const tableAliases = directPublications.length === 0 ? undefined : definitionTableAliases(index, boundary, records);
+      const ranges = scopedContractRanges(collector.analysis.of(projected.content), available, retainedLocal ?? symbols,
+        tableAliases, collector.aliasFiles);
       if (!ranges.ok) return ranges;
       if (ranges.data === undefined) collector.addInterface(index, projected, origins, boundaryRoles);
       else {
@@ -3229,7 +3369,7 @@ function interfaceWithTypes(input: ContractRequest): Protocol.Result<boolean> {
     } else if (whole) collector.addInterface(index, projection, origins, definitionRoles);
     else for (const clause of clauses.values()) collector.addInterface(index, projection, origins, definitionRoles, clause);
   }
-  if (followSignatures && (input.followSignatureTypes || input.publicModule !== undefined)) {
+  if (retainedLocal === undefined && followSignatures && (input.followSignatureTypes || input.publicModule !== undefined)) {
     const nested = collectSignatureTypes(input, declarations);
     if (!nested.ok) return nested;
   }
@@ -3434,6 +3574,10 @@ function expandDependencies(input: {
       input.collector.addEdge(input.index.view, edge);
       input.state.evidence.add(canonical({ view: input.index.view, dependencyEdge: edge }));
       const symbols = dependencySymbols(uses);
+      // A whole-interface use also applies when another consumer names symbols on this edge.
+      const wholeInterface = input.collector.directDefinitionContracts && uses.some(({ symbols }) => symbols.length === 0);
+      const directSymbols = !wholeInterface && symbols !== undefined && scoped && input.collector.directDefinitionContracts
+        ? new Set(uses.filter((use) => use.provider === provider.id).flatMap((use) => use.symbols)) : undefined;
       for (const use of uses) input.state.evidence.add(canonical({ view: input.index.view, dependencyUse: use }));
       if (input.collector.selection === undefined &&
           (input.index === input.state.migrationDiscussion || input.index === input.state.legacyRetirement)) {
@@ -3472,13 +3616,14 @@ function expandDependencies(input: {
         boundary: provider.id,
         origins: [origin],
         roles: ["dependency"],
-        ...(symbols === undefined ? {} : { symbols }),
+        ...(symbols === undefined || wholeInterface ? {} : { symbols }),
         requireNonEmpty: true,
         ...(input.followSignatureTypes || scoped ? { followSignatureTypes: true } : {}),
-        ...(scoped && symbols !== undefined ? { scopeSymbols: true } : {}),
+        ...(scoped && symbols !== undefined && !wholeInterface ? { scopeSymbols: true } : {}),
+        ...(directSymbols !== undefined && directSymbols.size > 0 ? { directSymbols } : {}),
       });
       if (!projected.ok) return projected;
-      queue.push({ boundary: provider.id, origin, ...(scoped && symbols !== undefined ? { viaContract: true } : {}) });
+      queue.push({ boundary: provider.id, origin, ...(scoped && symbols !== undefined && !wholeInterface ? { viaContract: true } : {}) });
       return success(null);
     },
   });
@@ -5318,9 +5463,9 @@ export function historicalModuleEvidenceResolver(snapshot: Specs.Snapshot): Prot
   return sourceResolverForViews({ current: snapshot, scopedContracts: false }, "module");
 }
 
-/** Reconstruct the original scoped inputs solely to validate recorded generation evidence. */
-export function historicalScopedEvidenceResolver(snapshot: Specs.Snapshot): Protocol.Result<SourceResolver> {
-  return sourceResolverForViews({ current: snapshot }, "scoped");
+/** Reconstruct issued scoped inputs, optionally including the original owned declarations. */
+export function historicalScopedEvidenceResolver(snapshot: Specs.Snapshot, scope?: "owned"): Protocol.Result<SourceResolver> {
+  return sourceResolverForViews({ current: snapshot }, scope ?? "scoped");
 }
 
 /** Reconstruct issued generation and whole-file review evidence with its original provider rules. */

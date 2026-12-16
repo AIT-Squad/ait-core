@@ -4658,6 +4658,160 @@ describe("unit_source_resolver | direct TEST owner sources", () => {
       projection: "public-interface", text: expect.stringContaining("SHADOW_ONLY") }));
   });
 
+  it("scopes direct definition dependencies by their ancestor publications and reconstructs the issued owned selection", async () => {
+    const fixture = directContextFixture();
+    const crlf = "\r\n";
+    const clause = (symbol: string, declaration: string, behavior: string, error: string) => [
+      "#### `" + symbol + "`", "| 项目 | 规约 |", "| --- | --- |",
+      "| 完整声明 | `" + declaration + "` |", "| 行为 | " + behavior + " |", "| 错误 | " + error + " |", "",
+    ].join(crlf);
+    const readSymbol = "Reports.readReport";
+    const verifySymbol = "Reports.verifyReport";
+    const resultSymbol = "Reports.Result";
+    const archiveSymbol = "Reports.Archive";
+    const payloadSymbol = "Details.Payload";
+    const read = clause(readSymbol, "export function readReport(id: string): direct_provider.Result;",
+      "保留所有条目及输入顺序。", "空 ID 返回 REPORT_ID_REQUIRED。");
+    const verify = clause(verifySymbol, "export function verifyReport(id: string): boolean;",
+      "返回报告是否已验证。", "空 ID 返回 VERIFY_ID_REQUIRED。");
+    const resultDeclaration = "export interface Result { readonly payload: Details.Payload; }";
+    const archiveDeclaration = "export interface Archive { readonly retiredId: string; }";
+    const result = clause(resultSymbol, resultDeclaration, "保留必需的条目类型。", "缺字段时拒绝。");
+    const archive = clause(archiveSymbol, archiveDeclaration, "只在上层边界发布的归档。", "旧报告已归档。");
+    const payloadContract = clause(payloadSymbol, "export interface Payload { readonly entries: string[]; }",
+      "保留空数组及条目顺序。", "拒绝缺失条目。");
+    const table = "#### 类型索引\r\n| 类型身份 | 完整声明 |\r\n| --- | --- |\r\n";
+    const resultRow = "| `direct_provider.Result` | `" + resultDeclaration + "` |\r\n";
+    const archiveRow = "| `direct_provider.Archive` | `" + archiveDeclaration + "` |\r\n";
+    const intro = "共同说明：保留请求身份 📘  \r\n";
+    const constraints = "#### 共同约束\r\n返回时保留原次序 🧾  \r\n";
+    const payload = DIRECT_LEAF + ":payload";
+    const typeEdge = { src: DIRECT_PROVIDER, dst: payload, rel: "depends_on" } as const;
+    const published = "#### `" + resultSymbol + "`\r\n由叶职责提供结果。\r\n" +
+      "#### `" + archiveSymbol + "`\r\n由同一叶职责提供归档。\r\n";
+    const providerInterface = (readClause: string) => intro + readClause + verify + result + archive + table + resultRow + archiveRow + constraints;
+    const snapshotFor = (readClause = read, symbols = [readSymbol, verifySymbol], readHash = sha256(readClause)) => {
+      const rebuild = ({ document, chunks }: FixtureDocument, id: string, content: string, extra: FixtureChunkDefinition[] = []) =>
+        fixtureDocument(document.file, document.version, Buffer.from(document.content).subarray(0, document.headerEndByte).toString("utf8"),
+          [...chunks.map(({ id: chunk, layer, role, containingChunk, content: raw }) => ({
+            id: chunk, layer, role, containingChunk, raw: chunk === id ? content : raw,
+          })), ...extra]);
+      const leaf = rebuild(fixture.leaf, DIRECT_PROVIDER, chunkRaw(DIRECT_PROVIDER, "Report provider",
+        "实际定义职责的内部实现。\r\n### 对外接口\r\n" + providerInterface(readClause), crlf), [{
+        id: payload, layer: "fsd", role: "responsibility", containingChunk: DIRECT_LEAF,
+        raw: chunkRaw(payload, "Payload provider", "独立类型的内部实现。\r\n### 对外接口\r\n" + payloadContract, crlf),
+      }]);
+      const middle = rebuild(fixture.middle, DIRECT_MIDDLE_PARENT, chunkRaw(DIRECT_MIDDLE_PARENT, "Publishing boundary",
+        "真实祖先发布边界。\r\n### 对外接口\r\n" + published, crlf));
+      const snapshot = fixture.current;
+      const replacedFiles = [leaf.document.file, middle.document.file];
+      const registration = (boundary: string, symbol: string, contractSha256: string, definition = DIRECT_PROVIDER) =>
+        ({ boundary, symbol, definition, implementation: definition, contractSha256 });
+      return rehashSnapshot({ ...snapshot,
+        documents: snapshot.documents.filter(({ file }) => !replacedFiles.includes(file)).concat(leaf.document, middle.document),
+        chunks: snapshot.chunks.filter(({ file }) => !replacedFiles.includes(file)).concat(leaf.chunks, middle.chunks),
+        edges: [...snapshot.edges, typeEdge],
+        testCoverage: snapshot.testCoverage.map((coverage) => coverage.test === DIRECT_MODULE_TEST
+          ? { ...coverage, subjects: [...coverage.subjects, payload] } : coverage),
+        interfaceExports: [...snapshot.interfaceExports.filter(({ boundary }) => boundary !== DIRECT_PROVIDER),
+          registration(DIRECT_PROVIDER, readSymbol, readHash), registration(DIRECT_PROVIDER, verifySymbol, sha256(verify)),
+          registration(DIRECT_MIDDLE_PARENT, resultSymbol, sha256(result)), registration(DIRECT_MIDDLE_PARENT, archiveSymbol, sha256(archive)),
+          registration(payload, payloadSymbol, sha256(payloadContract), payload)],
+        dependencyUses: [...snapshot.dependencyUses.map((use) => use.consumer === DIRECT_WORK && use.provider === DIRECT_PROVIDER
+          ? { ...use, symbols } : use), { consumer: DIRECT_PROVIDER, provider: payload,
+          boundaryConsumer: DIRECT_PROVIDER, boundaryProvider: payload, symbols: [payloadSymbol] }],
+      });
+    };
+    const snapshot = snapshotFor();
+    const provider = snapshot.chunks.find(({ id }) => id === DIRECT_PROVIDER)!;
+    const payloadSource = snapshot.chunks.find(({ id }) => id === payload)!.source;
+    const providerItems = (bundle: SelectedSourceBundle) => bundle.items.filter(({ source }) => source.chunk === DIRECT_PROVIDER);
+    const original = providerInterface(read);
+    const bytes = Buffer.from(original, "utf8");
+    const archiveStart = bytes.indexOf(archive);
+    const rowStart = bytes.indexOf(archiveRow);
+    const ranges: [number, number][] = [
+      [0, archiveStart], [archiveStart + Buffer.byteLength(archive), rowStart],
+      [rowStart + Buffer.byteLength(archiveRow), bytes.length],
+    ];
+    const expected = { view: "current", source: provider.source, projection: "public-interface", roles: ["dependency", "type"] };
+    const expectScoped = (bundle: SelectedSourceBundle) => {
+      const actual = providerItems(bundle);
+      expect(actual).toHaveLength(ranges.length);
+      for (const range of ranges) {
+        const text = bytes.subarray(...range).toString("utf8");
+        const item = actual.find((entry) => entry.text === text)!;
+        expect(item).toMatchObject({ ...expected, text });
+        expectOriginalSelection(item, original, [range]);
+      }
+      expect(bundle.items.filter(({ source }) => source.chunk === payload)).toEqual([expect.objectContaining({
+        view: "current", source: payloadSource, projection: "public-interface", roles: ["type"], text: payloadContract,
+      })]);
+      expect(bundle.edges).toContainEqual({ view: "current", edge: typeEdge });
+      expect(bundle.items.some(({ source }) => source.file === fixture.provider.document.file)).toBe(false);
+      const text = expectOk(materializeSources({ bundle }), "materialize the direct definition selection").content;
+      for (const declaration of [read, verify, result, resultRow, intro, constraints]) expect(text).toContain(declaration);
+      for (const excluded of [archive, archiveRow, published, "实际定义职责的内部实现。", "独立类型的内部实现。"]) {
+        expect(text).not.toContain(excluded);
+      }
+    };
+    const resolver = expectOk(createSourceResolver({ current: snapshot }), "capture current provider sources");
+    const issued = expectOk(discussionSources.historicalScopedEvidenceResolver(snapshot, "owned"), "capture the issued owned scope");
+    const target = CONSUMER_TDD_FILE;
+    const generation = { profile: "generation" as const, target, prdChanges: [] };
+    for (const owner of [CONSUMER_TDD, DIRECT_UNIT_TEST]) {
+      const request = { ...generation, owner };
+      const full = expectOk(resolver.resolve(request), "resolve the direct definition from the full snapshot");
+      const { result, reads } = await readSignatureTypeSources(snapshot, target, owner);
+      const { selected } = expectOk(result, "read the definition and required types progressively");
+      expect(reads.flatMap(({ chunks }) => chunks).filter((id) => id === payload)).toEqual([payload]);
+      const indexed = expectOk(expectOk(createSourceResolver({ selected }), "bind the indexed sources").resolve(request),
+        "resolve the indexed direct definition");
+      expect(indexed.items).toEqual(full.items);
+      expect(indexed.edges).toEqual(full.edges);
+      expectFullSelectedTdd(indexed, snapshot, target);
+      expectScoped(indexed);
+
+      const historical = expectOk(issued.resolve(request), "recover predecessor scope from the original snapshot");
+      expect(providerItems(historical)).toEqual([expect.objectContaining({ ...expected, text: original })]);
+      expect(providerItems(historical)[0]).not.toHaveProperty("ranges");
+      expect(historical.items.some(({ source }) => source.chunk === payload)).toBe(false);
+      expect(historical.fingerprint).not.toBe(full.fingerprint);
+      expect(expectOk(resolver.resolve(request), "repeat ordinary selection after the historical read")).toEqual(full);
+    }
+    const scope = { kind: "tdd" as const, file: target, parent: DIRECT_WORK };
+    expectScoped(expectOk(resolver.resolve({ profile: "design-discussion", target, scope,
+      discussionTargets: [CONSUMER_TDD], prdChanges: [] }), "discuss the direct consumer"));
+    const review = expectOk(resolver.resolve({ profile: "interface-review", target: fixture.leaf.document.file,
+      discussionTargets: [DIRECT_PROVIDER] }), "review the full provider interface");
+    expect(providerItems(review)).toContainEqual(expect.objectContaining({ text: original, roles: expect.arrayContaining(["target"]) }));
+
+    const archiveOnly = expectOk(resolveSources({ ...generation, owner: CONSUMER_TDD,
+      current: snapshotFor(read, [archiveSymbol]) }), "directly consume a declaration published only by the ancestor");
+    const archiveItems = providerItems(archiveOnly);
+    const archiveText = archiveItems.map(({ text }) => text).join("");
+    expect(archiveText).toContain(archive);
+    expect(archiveText).toContain(archiveRow);
+    for (const excluded of [read, verify, result, resultRow]) expect(archiveText).not.toContain(excluded);
+    expect(archiveOnly.items.some(({ source }) => source.chunk === payload)).toBe(false);
+
+    const whole = expectOk(resolveSources({ ...generation, owner: CONSUMER_TDD, current: snapshotFor(read, []) }), "resolve a whole interface use");
+    expect(providerItems(whole)).toEqual([expect.objectContaining({ projection: "public-interface", text: original })]);
+    expect(providerItems(whole)[0]).not.toHaveProperty("ranges");
+
+    const editedRead = read.replace("保留所有条目及输入顺序。", "保留完整记录及读取顺序。");
+    const request = { ...generation, owner: CONSUMER_TDD };
+    const amended = expectOk(discussionSources.historicalScopedEvidenceResolver(snapshotFor(editedRead), "owned"), "capture revised original bytes");
+    const revised = expectOk(amended.resolve(request), "recover the layout with its actual revised declaration");
+    expect(providerItems(revised)).toEqual([expect.objectContaining({ text: providerInterface(editedRead) })]);
+    const stale = snapshotFor(editedRead, undefined, sha256(read));
+    const mismatched = expectOk(discussionSources.historicalScopedEvidenceResolver(stale, "owned"), "capture an obsolete contract hash");
+    expect(expectFailure(mismatched.resolve(request), "reject issued evidence for changed declaration bytes")).toMatchObject({
+      code: "SOURCE_INVALID", details: { issues: [expect.objectContaining({ file: provider.file, chunk: provider.id,
+        field: "current.interfaceExports.contractSha256" })] },
+    });
+  });
+
   it("uses a newly recorded symbol on the existing provider and keeps an interface review complete", async () => {
     const fixture = scopedContractFixture();
     const { snapshot, status, reportSymbol, payload, providerInterface } = fixture;

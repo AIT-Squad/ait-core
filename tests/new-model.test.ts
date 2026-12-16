@@ -5092,7 +5092,22 @@ describe("unit_model_manager", () => {
       }
       expect(consumerDiscussion.input.upstreamChanges.some(({ batchId, targetChunks }) =>
         batchId === batch.id && targetChunks.includes(E2_FSD_TEST))).toBe(false);
-      expect(e2Data(await settle(acceptance), "settle the direct module TEST")).toMatchObject({ changed: [], retained: [] });
+      if (consumerMode === "decompose") {
+        const testBody = bodyOf(after, moduleTest).replace("\n### 对外接口\n",
+          "\nVerify the request using the approved public input fields.\n\n### 对外接口\n");
+        const decisions = e2SparseDecisions({ discussion: acceptance, snapshot: after.semantic,
+          modifications: { [moduleTest]: testBody } });
+        const applied = e2Data(await applyLayerDecision({ project, request, layer: "fsd",
+          contextToken: acceptance.contextToken, changes: { graph: e2EmptyGraphDelta(), decisions } }),
+        "accept the provider file's separate module TEST obligation");
+        expect(applied.changed).toEqual([moduleTest]);
+        const providerWithAcceptedTest = await v028Current(fixture);
+        expect(providerWithAcceptedTest.revision).not.toBe(after.revision);
+        expect(bodyOf(providerWithAcceptedTest, moduleTest)).toBe(testBody);
+        expect(provider(providerWithAcceptedTest)).toBe(provider(after));
+      } else {
+        expect(e2Data(await settle(acceptance), "settle the direct module TEST")).toMatchObject({ changed: [], retained: [] });
+      }
       expect(contractIssues(await c21Impacts(fixture))).toEqual(expected.filter(({ chunk }) => chunk !== moduleTest));
       expect(e2Data(await settle(consumerDiscussion), "settle the consumer without refreshing its independent token"))
         .toMatchObject({ changed: [], retained: [] });
@@ -5115,7 +5130,8 @@ describe("unit_model_manager", () => {
       expect(contractIssues(await c21Impacts(fixture))).toEqual([]);
       expect((await discuss(C21_CHILD_SCOPE)).input.upstreamChanges.some(({ batchId }) => batchId === batch.id)).toBe(false);
 
-      expect(e2Data(await confirmLayer({ project, layer: "fsd", review }), "confirm the fully analyzed FSD").phase).toBe("fsd-confirm");
+      const finalReview = consumerMode === "decompose" ? reviewContracts((await e2ReviewContext(fixture)).context) : review;
+      expect(e2Data(await confirmLayer({ project, layer: "fsd", review: finalReview }), "confirm the fully analyzed FSD").phase).toBe("fsd-confirm");
       e2Data(await reopenLayer({ project, layer: "fsd" }), "reopen the resolved FSD without changing its contracts");
       expect(contractIssues(await c21Impacts(fixture))).toEqual([]);
       expect((await discuss(C21_ROOT_SCOPE)).input.upstreamChanges.some(({ batchId }) => batchId === batch.id)).toBe(false);
@@ -5902,6 +5918,48 @@ describe("unit_model_manager | module TEST discussion and child correction", () 
     expect(activeTargets(settleRemaining, sibling.file)).toEqual([siblingRoot]);
     await v048Apply(fixture, "tdd.create", sibling, settleRemaining, []);
     expect((await v028Current(fixture)).history).toEqual(afterGraphOnly.history);
+    expect(await c21Impacts(fixture)).toEqual([]);
+
+    await executeOperation(cwd, "fsd.revert", {});
+    const sequential = await reviseProvider("Verify the original identifier when receipt lookup is interrupted.");
+    const sequentialConfirmation = await confirmFsd();
+    const sequentialDiscussion = await discuss(V048_TDD_SCOPE);
+    expectSource(sequentialDiscussion, E2_TDD_ROOT, sequential);
+    expect(sequentialDiscussion.background).toContain(unitScript);
+    const beforeSequential = (await v028Current(fixture)).semantic;
+    const testBody = beforeSequential.chunks.find(({ id }) => id === E2_TDD_TEST)!.content +
+      "\nVerify that the original identifier survives interrupted lookup.\n";
+    expect(await v048Apply(fixture, "tdd.create", V048_TDD_SCOPE, sequentialDiscussion, [v048Modify(sequentialDiscussion, E2_TDD_TEST, testBody)]))
+      .toMatchObject({ mode: "written", chunks: [E2_TDD_TEST] });
+    const selectedSources = async () => (await e25Working(fixture)).acceptedFiles.find(({ file }) => file === E2_TDD_FILE)
+      ?.confirmationSources?.filter(({ confirmationId }) => confirmationId === sequentialConfirmation.id);
+    const confirmedSource = { confirmationId: sequentialConfirmation.id, source: E2_CHILD_RESPONSIBILITY };
+    expect(await selectedSources()).toEqual([{ ...confirmedSource, target: E2_TDD_TEST }]);
+
+    const rootOnly = await discuss(V048_TDD_SCOPE);
+    expect(activeTargets(rootOnly, E2_TDD_FILE)).toEqual([E2_TDD_ROOT]);
+    const beforeRoot = (await v028Current(fixture)).semantic.chunks.find(({ id }) => id === E2_TDD_ROOT)!.content;
+    const revisedRoot = beforeRoot + "\nRetain the original record during interrupted receipt lookup.\n";
+    expect(await v048Apply(fixture, "tdd.create", V048_TDD_SCOPE, rootOnly, [v048Modify(rootOnly, E2_TDD_ROOT, revisedRoot)]))
+      .toMatchObject({ mode: "written", chunks: [E2_TDD_ROOT] });
+    const rootOnlyResult = await v028Current(fixture);
+    const rootBatch = rootOnlyResult.history!.batches.at(-1)!;
+    expect(rootOnlyResult.semantic.chunks.find(({ id }) => id === E2_TDD_TEST)?.content).toBe(testBody);
+    expect(await selectedSources()).toEqual([{ ...confirmedSource, target: E2_TDD_ROOT }]);
+    expect((await c21Impacts(fixture)).filter(({ file }) => file === E2_TDD_FILE)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ chunk: E2_TDD_TEST, field: "testCoverage:" + rootBatch.id + ":" + E2_TDD_ROOT }),
+    ]));
+    const renewedUnit = await discuss(V048_TDD_SCOPE);
+    expect(activeTargets(renewedUnit, E2_TDD_FILE)).toEqual([E2_TDD_TEST]);
+    expect(providerChanges(renewedUnit)).toEqual([expect.objectContaining({ ...sequential, target_ids: [E2_TDD_TEST] })]);
+    expect(renewedUnit.evolution.upstream_changes).toContainEqual(expect.objectContaining({
+      source_id: E2_TDD_ROOT, batch_id: rootBatch.id, before: beforeRoot, after: revisedRoot, target_ids: [E2_TDD_TEST],
+    }));
+    expect(await v048Apply(fixture, "tdd.create", V048_TDD_SCOPE, renewedUnit, []))
+      .toMatchObject({ mode: "written", evolution: { decisions: [] } });
+    expect(await selectedSources()).toEqual([E2_TDD_ROOT, E2_TDD_TEST].map((target) => ({ ...confirmedSource, target })));
+    expect((await c21Impacts(fixture)).filter(({ file }) => file === E2_TDD_FILE)).toEqual([]);
+    await v048Apply(fixture, "tdd.create", sibling, await discuss(sibling), []);
     expect(await c21Impacts(fixture)).toEqual([]);
     expect(e2Data(await confirmLayer({ project: fixture.project, layer: "tdd" }), "confirm after accepting the real source gap").phase)
       .toBe("tdd-confirm");
