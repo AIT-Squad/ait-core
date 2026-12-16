@@ -122,7 +122,7 @@ type R<T extends object> = Promise<ApiResult<T>>;
 | --- | --- |
 | `project.init({ check: true })` | `data.ok` 与 `data.missing` |
 | `acceptance.run()` | `data.ran`、`data.passed`、`data.exitCode` |
-| `graph.validateNewModel()` | `data.passed` 仅表示图不变式通过；另看 `policy_violations`、`warnings` |
+| `graph.validateNewModel()` | 现行规格项目无阻断项时 `data.passed` 为 `true`，旧项目无结构违规时为 `true`。查看 `data.violations`、`data.policy_violations`、`data.warnings`、`data.target_file_missing` 和 `data.derives_residue`。 |
 | `generation.verifyReceipts(...)` | `data.passed`、`data.enforcement`、`data.findings`；`report` 策略可带发现通过 |
 | `publish.push(...)` | `data.host.status` 与 `data.docs.status`；单仓可能为 `failed` |
 
@@ -2418,7 +2418,7 @@ export async function inheritedModules(core: CoreApi, opened: VersionCreateResul
 | --- | --- |
 | 调用签名 | `core.graph.validateNewModel(input?: OptionalVersionInput): R<ValidationReport>` |
 | 调用与缺省语义 | version 可省略，默认活动版本，无活动版本时检查基线。 |
-| 返回语义 | 默认检查活动版本/基线；指定已合入版本按既有规则检查当前基线 |
+| 返回语义 | 现行规格项目显式指定版本时，校验该版本的完整有效视图，包含已合入版本。旧项目显式指定已合入版本时，沿用校验当前基线的规则。 |
 | 错误、前置条件与副作用 | 只读；无效版本/损坏图返回错误；不变式与治理发现见结果字段 |
 | Node 用法 | `await core.graph.validateNewModel({version:"v0.2"})`；实际 ID/版本/令牌取本轮公开来源，先判断结果信封。 |
 | CLI 调用 | `ait specgraph validate-new-model [--version <v>]` |
@@ -2429,8 +2429,8 @@ export async function inheritedModules(core: CoreApi, opened: VersionCreateResul
 
 | 成功结果字段 | 类型 | 出现条件 | 语义 |
 | --- | --- | --- | --- |
-| data.version | `string` | 所有成功结果 | 本次对象所属版本；null 只在声明允许时表示基线交付或没有活动版本。 |
-| data.passed | `boolean` | 所有成功结果 | 业务核验结论，不等同外层调用成功；同时检查 ran/enforcement/findings 等适用字段。 |
+| data.version | `string` | 所有成功结果 | 实际校验的版本 ID。校验基线时为 `"baseline"`，包括旧项目显式指定已合入版本的情况。 |
+| data.passed | `boolean` | 所有成功结果 | 现行规格项目无阻断项时为 `true`，旧项目在 `data.violations` 为空时为 `true`。查看 `data.violations`、`data.policy_violations`、`data.warnings`、`data.target_file_missing` 和 `data.derives_residue`。 |
 | data.violations | `Violation[]` | 所有成功结果 | 结构不变式的违规列表，必须读取定位与错误码。 |
 | data.policy_violations | `GovernanceFinding[]` | 所有成功结果 | 治理策略阻断发现，与一般结构违规分开。 |
 | data.warnings | `GovernanceFinding[]` | 所有成功结果 | 当前未阻断的诊断，不是可以无视的测试结果。 |
@@ -2443,8 +2443,8 @@ export async function inheritedModules(core: CoreApi, opened: VersionCreateResul
 | --- | --- |
 | 调用签名 | `core.search.query(input: SearchInput): R<SearchResult>` |
 | 调用与缺省语义 | `query: string`；`scope?: "baseline" \| "all" = "baseline"`；`regexp?: boolean = false` |
-| 返回语义 | 默认只查基线、大小写不敏感的字面量子串；`all` 包含版本工作区；`regexp: true` 使用正则 |
-| 错误、前置条件与副作用 | 只读；空/纯空白查询 `SEARCH_EMPTY_QUERY`，非法正则 `USAGE_ERROR`；源文件解析错误不吞掉 |
+| 返回语义 | 默认只查基线，按大小写不敏感的字面量子串匹配。`regexp: true` 使用正则。现行规格项目的 `scope:"all"` 包含基线和未合入的工作版本。旧检索路径的 `all` 也可搜索版本工作区。 |
+| 错误、前置条件与副作用 | 只读。空字符串或纯空白查询在现行规格项目返回 `USAGE_ERROR`，在旧检索路径返回 `SEARCH_EMPTY_QUERY`。原正则表达式编译失败返回 `USAGE_ERROR`。仅去掉首尾空白后才编译失败时，现行规格项目返回 `USAGE_ERROR`，旧检索路径返回 `INVALID_REGEXP`。来源读取、解析和结构错误保留其实际诊断。 |
 | Node 用法 | `await core.search.query({query:"完整需求",scope:"all"})`；实际 ID/版本/令牌取本轮公开来源，先判断结果信封。 |
 | CLI 调用 | `ait search <query> [--scope baseline\|all] [--regexp]` |
 
@@ -2452,13 +2452,13 @@ export async function inheritedModules(core: CoreApi, opened: VersionCreateResul
 | --- | --- | --- | --- |
 | input.query | `string` | 必填 | 检索文本，非空；非法正则或空查询按公开错误返回。 |
 | input.scope | `SearchScope \| undefined` | 可省略 | 缺省 baseline，可为 all。 |
-| input.regexp | `boolean \| undefined` | 可省略 | 缺省 false；true 使用正则，非法表达式 USAGE_ERROR。 |
+| input.regexp | `boolean \| undefined` | 可省略 | 缺省 `false`。`true` 使用大小写不敏感的正则。编译错误按上表的原表达式预检及实际检索路径返回。 |
 
 | 成功结果字段 | 类型 | 出现条件 | 语义 |
 | --- | --- | --- | --- |
 | data.query | `string` | 所有成功结果 | 本次实际检索文本。 |
-| data.count | `number` | 所有成功结果 | 返回命中/受影响对象的数量。 |
-| data.hits | `SearchHit[]` | 所有成功结果 | 检索命中及来源/行号列表，空列表表示未命中而非读取失败。 |
+| data.count | `number` | 所有成功结果 | 等于 `hits.length`。现行规格项目按命中行计数，旧检索路径按命中块分组计数。 |
+| data.hits | `SearchHit[]` | 所有成功结果 | 现行规格项目每个命中行产生一个条目，`matches` 恰含一个 `{line,text}`。旧检索路径按块分组，同一块的多个命中行可出现在同一个 `matches` 数组中。空列表表示未命中。 |
 
 ### `core.search.baselineSummary`
 
@@ -2621,7 +2621,7 @@ export async function inheritedModules(core: CoreApi, opened: VersionCreateResul
 | --- | --- |
 | 调用签名 | `core.session.get(): R<SessionContext>` |
 | 调用与缺省语义 | 无额外缺省规则；输入按下表及该方法语义。 |
-| 返回语义 | 读取项目根、活动版本、相位、分层三态计数、基线是否为空及事实文本 |
+| 返回语义 | 读取项目根、活动版本、相位、分层三态计数、基线是否为空及事实文本。计算 `baseline_empty` 时只读取基线索引。 |
 | 错误、前置条件与副作用 | 只读。缺少 `project-docs` 目录时返回 `NOT_AT_PROJECT_ROOT`。无活动版本时，成功结果的 `active_version` 和 `phase` 为 `null`。多活动版本报 `ACTIVE_VERSION_CONFLICT`。基线索引文件不可读时报 `READ_FAILED`。文件可读，但 YAML 无法解析或内容不符合受支持的索引格式时，返回 `ok:false` 和 `code:"SOURCE_INVALID"`，由 `details.issues[].file` 定位索引来源。 |
 | Node 用法 | `await core.session.get()`；实际 ID/版本/令牌取本轮公开来源，先判断结果信封。 |
 | CLI 调用 | 无一一对应的已定稿命令，不为展示方便虚构。 |

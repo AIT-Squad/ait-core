@@ -1336,7 +1336,7 @@ ait specgraph validate-new-model [--version <v>]
 
 | 参数 | 必填/默认/语义 |
 | --- | --- |
-| `--version <v>` | 缺省当前活动/基线，显式选择指定规格视图。legacy 项目显式选择已合入版本时仍校验当前基线。不切换工作树。 |
+| `--version <v>` | 缺省校验当前活动版本，无活动版本时校验基线。现行规格项目显式选择版本时校验该版本的完整有效视图，包括已合入版本。旧项目显式选择已合入版本时仍校验当前基线。命令只读，不切换工作树。 |
 
 | 结果与执行 | 规约 |
 | --- | --- |
@@ -1354,14 +1354,14 @@ ait search <query> [--scope baseline|all] [--regexp]
 
 | 参数 | 必填/默认/语义 |
 | --- | --- |
-| `<query>` | 必填非空查询，shell 引号传单参数。空白查询返回 `SEARCH_EMPTY_QUERY`。 |
-| `--scope <value>` | 缺省baseline。 |
-| `--regexp` | 缺省false；正则非法USAGE_ERROR，普通查询按字面。 |
+| `<query>` | 必填非空查询，使用 shell 引号传成一个参数。现行规格项目的空字符串和纯空白查询返回 `USAGE_ERROR`，旧检索路径的空查询沿用 `SEARCH_EMPTY_QUERY`。 |
+| `--scope <value>` | 缺省 `baseline`，仅查正式基线。现行规格项目的 `all` 查正式基线和未合入的工作版本。 |
+| `--regexp` | 缺省 `false`，按大小写不敏感的字面子串匹配。提供此选项时使用正则。原始表达式在预检中编译失败时返回 `USAGE_ERROR`。原始表达式通过预检且去掉首尾空白后才编译失败时，现行规格项目返回 `USAGE_ERROR`，旧检索路径返回 `INVALID_REGEXP`。 |
 
 | 结果与执行 | 规约 |
 | --- | --- |
 | Node映射 | `core.search.query` |
-| 成功data | {query,count,hits:[{chunkId,file,heading,version,matches}]}。 |
+| 成功data | `{query,count,hits:[{chunkId,file,heading,version,matches}]}`。现行规格项目的每个实际命中行生成一条 `hits` 记录，其中 `matches` 仅含一个 `{line,text}`。旧检索路径按块分组。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
 | 副作用/错误/重试 | 只读，不将坏索引返回空。 通用输入错误为 `USAGE_ERROR`；来源损坏保留实际 code 和定位；失败先核对公开业务状态与 details，再决定后续调用。 |
@@ -1383,7 +1383,7 @@ ait baseline-summary [--scope prd|fsd|tdd|all] [--format yaml|json]
 | 成功data | 摘要items数组，每项{id,heading,summary}；默认直接YAML，无JSON信封。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
-| 副作用/错误/重试 | 只读摘要。有效索引为空或所选层无条目时返回空数组。旧格式的 `chunks-index.yaml` 损坏时返回 `INDEX_UNREADABLE`。现行规格索引形状不合法时返回 `SOURCE_INVALID`。两种情况下，无论选择哪种输出格式，stdout 都输出单行 JSON 失败信封，包含 `ok:false`、实际 `code` 和 `error` 诊断，进程退出 `1`。通用输入错误为 `USAGE_ERROR`。来源损坏保留实际错误码和定位。 |
+| 副作用/错误/重试 | 只读摘要。有效索引为空或所选层无条目时返回空数组。旧格式的 `chunks-index.yaml` 存在 YAML 语法或结构损坏时返回 `INDEX_UNREADABLE`。现行规格索引格式不合法时返回 `SOURCE_INVALID`。两种情况下，无论选择哪种输出格式，stdout 都输出单行 JSON 失败信封，包含 `ok:false`、实际 `code` 和 `error` 诊断，进程退出 `1`。通用输入错误为 `USAGE_ERROR`。来源损坏保留实际错误码和定位。 |
 
 ### `state`
 
