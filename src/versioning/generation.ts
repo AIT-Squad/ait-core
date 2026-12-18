@@ -41,7 +41,7 @@ import { buildGenerationContext, type ArtifactText } from "../new-model/codegen.
 import { evaluateLayerGovernance, evaluateSelectedGenerationGovernance } from "../new-model/governance.js";
 import { validateSpec } from "../new-model/validator.js";
 import {
-  planDelivery, planDeliveryFromArtifact, prepareDelivery,
+  planDelivery, planDeliveryFromArtifact, preparePlannedDelivery,
   type ContextDelivery, type ModelContextDelivery, type PreparedDelivery, type ReferencedContextDelivery,
 } from "../orchestration/context-delivery.js";
 import {
@@ -53,6 +53,7 @@ import {
   readObservedGenerationRecords,
   resolveRetiringBeforeSnapshot,
   resolveSelectedRetiringBeforeSnapshot,
+  withReceiptSourceReads,
   type ArtifactReuseRecord,
   type Delivery,
   type GenerationReceiptObservation,
@@ -64,7 +65,7 @@ import { readArtifactOriginalBytes, readVersionArtifacts } from "../orchestratio
 import type * as Protocol from "../protocol/types.js";
 import { resolveArtifact } from "../specgraph/model.js";
 import { artifactOwnerKind, directArtifactFacts } from "../specgraph/model-queries.js";
-import { readMigrationOriginalDocuments, readMutationSnapshot, withGenerationSourceReads } from "../specgraph/snapshot.js";
+import { readMigrationOriginalDocuments, readMutationSnapshot } from "../specgraph/snapshot.js";
 import { applyFileSets } from "../transactions/mutations.js";
 import {
   effectiveVersionBatches,
@@ -75,7 +76,6 @@ import {
   readVersionHeader,
   readVersionSnapshot,
   versionMetadataLayout,
-  withLayerSourceReads,
   type LayerAcceptedFile,
   type LayerConfirmationIdentity,
   type LayerWorkingCapture,
@@ -1801,8 +1801,12 @@ async function planSelectedGeneration(source: GenerationSource, artifact: Artifa
     testedArtifact = text.data;
   }
   const selection = { selected, selectedSources, prdChanges, ...(correctionBefore === undefined ? {} : { correctionBefore }) };
-  const context = buildGenerationContext({ ...selection, owner: source.artifact.owner, artifact, artifactAction,
-    ...(testedArtifact === undefined ? {} : { testedArtifact }) });
+  const material = { ...selection, owner: source.artifact.owner, artifact, artifactAction,
+    ...(testedArtifact === undefined ? {} : { testedArtifact }) };
+  if (contentMode === "model") {
+    return planDelivery({ ...material, output, contentMode });
+  }
+  const context = buildGenerationContext(material);
   if (!context.ok) return context;
   return planDelivery({ context: context.data, ...selection, output, artifactAction, contentMode });
 }
@@ -1940,12 +1944,10 @@ export async function prepareGeneration(input: PrepareGenerationInput): Protocol
     const artifactAction = (object.artifactAction ?? "write") as "write" | "delete";
     const output = object.output ?? "memory";
     const contentMode = object.contentMode ?? "inline";
-    const prepared = await withGenerationSourceReads(() => withLayerSourceReads(() => planGenerationPreparation({
+    const delivery = await preparePlannedDelivery(() => planGenerationPreparation({
       project: project.data, selection, artifactAction, output, contentMode,
       ...(version === undefined ? {} : { version: version.data }),
-    })));
-    if (!prepared.ok) return prepared;
-    const delivery = await prepareDelivery({ prepared: prepared.data });
+    }));
     return delivery.ok ? success({ mode: "prepare", delivery: delivery.data }) : delivery;
   } catch (error) {
     return caughtFailure(error, "prepareGeneration failed");
@@ -2407,11 +2409,11 @@ async function completeReceipt(input: GenerationReceiptInput, allowRepeat: boole
       changedFiles = changed.data;
     }
     const generationToken = object.generationToken;
-    const planned = await withGenerationSourceReads(() => withLayerSourceReads(() => planReceipt({
+    const planned = await withReceiptSourceReads(() => planReceipt({
       project: project.data, generationToken,
       artifactAction: object.artifactAction === "delete" ? "delete" : "write",
       changedFiles, allowRepeat,
-    })));
+    }));
     if (!planned.ok) return planned;
     const { result, fileSets } = planned.data;
     if (fileSets.length === 0) return success(result);

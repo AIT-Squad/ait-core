@@ -702,6 +702,31 @@ describe("unit_api_docs", () => {
     checkNamedMethods(text);
     expect(text.split("\n\n")[1]).toMatch(/随包提供的公开 Node 接口[\s\S]*core\.governance\.getPolicy\(\)[^。]*package_version[^。]*capabilities/u);
 
+    const init = "core.project.init";
+    expect(documentedMethodRow(NODE_REFERENCE, init, "data.ok"))
+      .toMatch(/外层\s*ok:\s*true[^。]*检查已执行[^。]*data\.ok:\s*true/u);
+    const missing = documentedMethodRow(NODE_REFERENCE, init, "data.missing");
+    expect(missing).toMatch(/入口(?:文件|脚本)?确实缺失[^。]*才[^。]*项目相对路径/u);
+    expect(missing).toMatch(/数组为空[^。]*data\.ok[^。]*就绪/u);
+    const wrapperIssue = documentedMethodRow(NODE_REFERENCE, init, "data.wrapper_issue");
+    expect(wrapperIssue).toMatch(/^"missing"\s*\|\s*"not_executable"\s*\|\s*"mismatch"\s+input\.check\s*=\s*true/u);
+    expect(wrapperIssue).toMatch(/\bmissing\b\s*表示[^。]*入口(?:文件|脚本)?缺失/u);
+    expect(wrapperIssue).toMatch(/\bnot_executable\b\s*表示[^。]*脚本[^。]*无法[^。]*执行[^。]*模板损坏/u);
+    expect(wrapperIssue).toMatch(/\bmismatch\b\s*表示[^。]*合法脚本[^。]*(?:期望|预期)入口(?:不同|不一致|不符)/u);
+    expect(wrapperIssue).toMatch(/三种原因[^。]*data\.ok\s*为\s*false/u);
+    expect(wrapperIssue).toMatch(/(?:健康|正常)[^。]*省略[^。]*字段/u);
+
+    const initUsage = documentedMethodRow(NODE_REFERENCE, init, "Node 用法");
+    expect(initUsage).toMatch(/core\.project\.init\(\{\s*check:\s*true\s*\}\)[^。]*只读[^。]*外层\s*ok[^。]*data\.ok/u);
+    expect(initUsage).toMatch(/core\.project\.init\(\{\s*refreshWrapper:\s*true\s*\}\)[^。]*(?:单独|显式)刷新/u);
+    expect(documentedMethodRow(NODE_REFERENCE, init, "check + refreshWrapper"))
+      .toMatch(/均为\s*true[^。]*互斥[^。]*USAGE_ERROR[^。]*不执行[^。]*检查、刷新或初始化/u);
+    expect(documentedMethodRow(NODE_REFERENCE, init, "错误、前置条件与副作用"))
+      .toMatch(/检查分支只读[^。]*。[^。]*WRAPPER_PATH_UNRESOLVED/u);
+    const initSection = text.split('### `core.project.init`')[1]?.split(/^### /mu)[0];
+    expect(initSection?.replaceAll("`", ""))
+      .toMatch(/旧版检查结果[^。]*只提供[^。]*\bok\b[^。]*\bmissing\b[^。]*data\.ok[^。]*就绪/u);
+
     const publish = "core.publish.push";
     expect(documentedMethodRow(NODE_REFERENCE, publish, "input.dryRun")).toMatch(/缺省\s*false/u);
     expect(documentedMethodRow(NODE_REFERENCE, publish, "data.host")).toMatch(/status[^。]*detail。[^。]*not_applicable[^。]*仍可发布文档。[^。]*缺失或损坏[^。]*错误/u);

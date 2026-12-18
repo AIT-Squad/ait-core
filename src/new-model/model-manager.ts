@@ -84,7 +84,7 @@ import {
   contractImpactTargets, queryConfirmedImpact, queryImpact, sameConsumedContracts,
   type ConfirmedImpactBatch, type ConfirmedImpactGraph, type ConfirmedImpactTarget, type Impact,
 } from "../specgraph/queries.js";
-import { readMutationSnapshot } from "../specgraph/snapshot.js";
+import { readMutationSnapshot, withGenerationSourceReads } from "../specgraph/snapshot.js";
 import {
   canonical as acceptanceCanonical,
   commandSchema,
@@ -150,6 +150,7 @@ import {
   prepareLayerChange,
   prepareRetainedLayerSource,
   readLayerSource,
+  withLayerSourceReads,
   layerFileDesignFingerprint as fileDesignFingerprint,
   type VersionHeader,
   type LayerSourceRef,
@@ -7826,11 +7827,27 @@ function semanticChangeId(prefix: string, input: Foundation.JsonValue): string {
   return prefix + "-" + domainFingerprint(prefix + "/1", input).slice(0, 48);
 }
 
-async function commitLayerWrites<T>(writes: Foundation.WriteSet[], result: T): Protocol.AsyncResult<T> {
+function planLayerWrites<T>(writes: Foundation.WriteSet[], result: T,
+  onCommitted?: () => void,
+): Protocol.Result<() => Protocol.AsyncResult<T>> {
   const finite = finiteWriteSets(writes);
   if (!finite.ok) return finite;
-  const committed = await applyFileSets({ fileSets: finite.data });
-  return committed.ok ? lifecycleSuccess(result) : committed;
+  return lifecycleSuccess(async () => {
+    const committed = await applyFileSets({ fileSets: finite.data });
+    if (!committed.ok) return committed;
+    onCommitted?.();
+    return lifecycleSuccess(result);
+  });
+}
+
+async function commitLayerWrites<T>(writes: Foundation.WriteSet[], result: T): Protocol.AsyncResult<T> {
+  const planned = planLayerWrites(writes, result);
+  return planned.ok ? planned.data() : planned;
+}
+
+/** Keep snapshot and lifecycle source reads together for the read phase of one layer command. */
+export function withLayerCommandReads<T>(read: () => Promise<T>): Promise<T> {
+  return withGenerationSourceReads(() => withLayerSourceReads(read));
 }
 
 /** Acquire ordinary graph metadata before the adapter selects the requested file and parent. */
@@ -7993,14 +8010,24 @@ export async function applyLayerDecision(input: ApplyLayerDecisionInput): Protoc
   const parsed = parseApplyInput(input);
   if (!parsed.ok) return parsed;
   const { project, layer, request, contextToken, includeChunks, includeArtifactPaths, changes } = parsed.data;
-  const context = await readLayerApplyContext({ project, layer, request, contextToken, includeChunks, includeArtifactPaths,
-    sources: mutationScope(changes) });
-  return context.ok ? applyCheckedLayerDecision(parsed.data, context.data.context) : context;
+  const planned = await withLayerCommandReads(async () => {
+    const context = await readLayerApplyContext({ project, layer, request, contextToken, includeChunks, includeArtifactPaths,
+      sources: mutationScope(changes) });
+    return context.ok ? planCheckedLayerDecision(parsed.data, context.data.context) : context;
+  });
+  return planned.ok ? planned.data() : planned;
 }
 
 export async function applyLayerDecisionInContext(input: ApplyLayerDecisionInput, context: LayerApplyCommandContext): Protocol.AsyncResult<Applied> {
+  const planned = await withLayerCommandReads(() => planLayerDecisionInContext(input, context));
+  return planned.ok ? planned.data() : planned;
+}
+
+/** Complete the in-context checks inside the read phase, then commit once outside it. */
+export async function planLayerDecisionInContext(input: ApplyLayerDecisionInput, context: LayerApplyCommandContext):
+Protocol.AsyncResult<() => Protocol.AsyncResult<Applied>> {
   const parsed = parseApplyInput(input);
-  return parsed.ok ? applyCheckedLayerDecision(parsed.data, context) : parsed;
+  return parsed.ok ? planCheckedLayerDecision(parsed.data, context) : parsed;
 }
 
 type CheckedLayerDecision = Required<ApplyLayerDecisionInput> & { token: ContextTokenPayload };
@@ -8151,7 +8178,8 @@ async function readIndexedContractProviders(before: IndexedView, changes: Specs.
   });
 }
 
-async function applyIndexedLayerDecision(input: CheckedLayerDecision, context: IndexedLayerCommandContext): Protocol.AsyncResult<Applied> {
+async function planIndexedLayerDecision(input: CheckedLayerDecision, context: IndexedLayerCommandContext):
+Protocol.AsyncResult<() => Protocol.AsyncResult<Applied>> {
   const { token, layer, project, changes } = input;
   const { version, scope } = token;
   const { header, working } = context;
@@ -8404,19 +8432,18 @@ async function applyIndexedLayerDecision(input: CheckedLayerDecision, context: I
   if (!lifecycle.ok) return lifecycle;
   const result: Applied = { mode: "applied", version, revision: after.mutationRevision, changed: [...touched], retained: [],
     pending: pending.data.applied };
-  const committed = await commitLayerWrites([writes, progress.data.writes, ...evidenceWrites, ...recordedWrites, lifecycle.data], result);
-  if (committed.ok) {
+  return planLayerWrites([writes, progress.data.writes, ...evidenceWrites, ...recordedWrites, lifecycle.data], result, () => {
     context.selected = after;
     context.facts = afterFacts;
     context.header = { ...header, phase: progress.data.phase, revision: after.mutationRevision };
     const stateChange = lifecycle.data.changes.find((change) => change.path === lifecyclePath(version));
     context.working = { state: workingState, before: stateChange?.action === "write" ? new Uint8Array(stateChange.bytes) : working.before };
-  }
-  return committed;
+  });
 }
 
-async function applyCheckedLayerDecision(input: CheckedLayerDecision, context: LayerApplyCommandContext): Protocol.AsyncResult<Applied> {
-  if ("kind" in context) return applyIndexedLayerDecision(input, context);
+async function planCheckedLayerDecision(input: CheckedLayerDecision, context: LayerApplyCommandContext):
+Protocol.AsyncResult<() => Protocol.AsyncResult<Applied>> {
+  if ("kind" in context) return planIndexedLayerDecision(input, context);
   const version = input.token.version;
   const state = context.header;
   if (context.current.semantic.projection === "indexed/1" && scopeOriginId(input.token.scope) === undefined) {
@@ -8424,7 +8451,7 @@ async function applyCheckedLayerDecision(input: CheckedLayerDecision, context: L
       contextToken: input.contextToken, includeChunks: input.includeChunks, includeArtifactPaths: input.includeArtifactPaths,
       sources: mutationScope(input.changes) });
     if (!captured.ok) return captured;
-    return "kind" in captured.data.context ? applyIndexedLayerDecision(input, captured.data.context)
+    return "kind" in captured.data.context ? planIndexedLayerDecision(input, captured.data.context)
       : lifecycleFailure("SOURCE_INVALID", "Current indexed apply requires its finite observation");
   }
   if (!semanticEqual(input.project, context.current.semantic.project) || context.current.semantic.version.kind !== "version" ||
@@ -8674,15 +8701,13 @@ async function applyCheckedLayerDecision(input: CheckedLayerDecision, context: L
     changed: [...proposal.touched],
     retained: [],
     pending: pending.data.applied };
-  const committed = await commitLayerWrites([proposal.writes, progress.data.writes, ...evidence.data.writes, ...recordedWrites, lifecycleWrite.data], result);
-  if (committed.ok) {
+  return planLayerWrites([proposal.writes, progress.data.writes, ...evidence.data.writes, ...recordedWrites, lifecycleWrite.data], result, () => {
     context.current = proposal.after;
     context.header = { ...context.header, phase: progress.data.phase, revision: proposal.after.revision };
     const stateChange = lifecycleWrite.data.changes.find((change) => change.path === lifecyclePath(version));
     context.working = { state: workingState,
       before: stateChange?.action === "write" ? new Uint8Array(stateChange.bytes) : working.before };
-  }
-  return committed;
+  });
 }
 
 

@@ -68,6 +68,8 @@ import path from "node:path";
 
 import { fileURLToPath } from "node:url";
 
+import { TextDecoder } from "node:util";
+
 import { parseSpecDocument } from "../src/doc-model/chunk-parser.js";
 
 import * as ChunkParsing from "../src/doc-model/chunk-parser.js";
@@ -127,8 +129,8 @@ import { readArtifactOriginalBytes } from "../src/orchestration/generation-resto
 
 import {
   decodeGenerationPayload, generationRecordOwner, inspectArtifact, observeGenerationReceipt, planArtifactRestore, planArtifactReuses, planDeliveryRegistration, planGenerationResult, planObservedGenerationResult,
-  proposeGenerationInvalidation, readGenerationRecords, readIndexedAcceptanceGeneration, readObservedGenerationRecords, readVersionArtifacts,
-  recordGenerationResult, registerGenerationReceipt, resolveGenerationToken, revalidateDeliveryRegistration, verifyGeneration,
+  proposeGenerationInvalidation, readGenerationRecords, readGenerationTokenBinding, readIndexedAcceptanceGeneration, readObservedGenerationRecords, readVersionArtifacts,
+  recordGenerationResult, registerGenerationReceipt, resolveGenerationToken, revalidateDeliveryRegistration, verifyGeneration, withReceiptSourceReads,
   type PreparedGenerationResult,
 } from "../src/orchestration/generation-receipts.js";
 
@@ -823,10 +825,17 @@ describe("unit_generation_receipts | ordinary evidence and current validity", ()
   it("requires real changed bytes and preserves immutable history while current bytes and active evidence change", { timeout: 90_000 }, async () => {
     const workspace = await e3InitializeWorking([ordinarySpec]);
     const snapshot = workspace.current.semantic;
-    const prepared = await e3PlanDelivery(snapshot, ordinarySpec);
-    expect(await revalidateDeliveryRegistration({ prepared: prepared.registration, context: prepared.context, snapshot }))
-      .toEqual({ ok: true, data: null });
+    const registrationReads = vi.spyOn(Evidence, "readRecords");
+    const prepared = await withReceiptSourceReads(async () => {
+      const proposed = await e3PlanDelivery(snapshot, ordinarySpec);
+      expect(await revalidateDeliveryRegistration({ prepared: proposed.registration, context: proposed.context, snapshot }))
+        .toEqual({ ok: true, data: null });
+      return proposed;
+    });
+    expect(registrationReads.mock.calls).toEqual([[{ project: workspace.project, version: E3_VERSION, kind: "generation" }]]);
     const delivery = await e3Deliver(prepared);
+    expect(registrationReads).toHaveBeenCalledTimes(2);
+    registrationReads.mockRestore();
     const tokenBinding = e3Data(await resolveGenerationToken({
       project: workspace.project, generationToken: delivery.token,
     }), "real token binding");
@@ -874,14 +883,26 @@ describe("unit_generation_receipts | ordinary evidence and current validity", ()
       records: history, affectedTdds: [ordinarySpec.file], reason: "explicit design rework",
     }), "ordinary invalidation");
     expect(invalidation.ids).toEqual([delivery.record.id, receipt.id].sort());
+    const ledger = vi.spyOn(Evidence, "readRecords");
+    const readHistory = () => readGenerationRecords({ project: workspace.project, version: E3_WORKING, mode: "historical" });
+    const failedScope: { run?: ReturnType<typeof AsyncLocalStorage.snapshot> } = {};
+    const failedRead = new Error("abort the receipt source read");
+    await expect(withReceiptSourceReads(async () => {
+      expect(e3Data(await readHistory(), "active history in the read scope").receipts).toEqual([receipt]);
+      failedScope.run = AsyncLocalStorage.snapshot();
+      throw failedRead;
+    })).rejects.toBe(failedRead);
+    expect(ledger).toHaveBeenCalledTimes(1);
+    if (failedScope.run === undefined) throw new Error("Expected the failed read's async context");
     await e3Apply([invalidation.writes], "persist ordinary invalidation");
-    const inactive = e3Data(await readGenerationRecords({
-      project: workspace.project, version: E3_WORKING, mode: "historical",
-    }), "inactive history");
+    const inactive = e3Data(await failedScope.run(readHistory), "inactive history after the failed read");
+    expect(ledger).toHaveBeenCalledTimes(2);
     expect(inactive.ledger.records).toEqual(records.ledger.records);
     expect(inactive.receipts).toEqual([{ ...receipt, active: false }]);
+    expect(inactive.ledger.activeIds).toEqual([]);
     expect(await resolveGenerationToken({ project: workspace.project, generationToken: delivery.token }))
       .toMatchObject({ ok: false, code: "STALE_INPUT" });
+    expect(ledger).toHaveBeenCalledTimes(3);
   });
 
   it("requires new-format evidence under report policy and rejects corrupt records instead of returning empty state", async () => {
@@ -1130,27 +1151,51 @@ describe("unit_generation_receipts | observed receipt planning", () => {
     const target = e3Artifact(workspace, ordinarySpec, bytes);
     e3Artifact(workspace, second, Buffer.from("export const other = 'another target';\r\n"));
     const input = { project: workspace.project, generationToken: delivery.token };
-    const observation = e3Data(await observeGenerationReceipt(input), "observe one token in a shared ledger");
-    const records = e3Data(readObservedGenerationRecords({ observation }), "read the token's exact owner records");
-    expect(records.ledger.activeIds).toEqual(expect.arrayContaining([delivery.record.id, other.record.id]));
-    expect(records.deliveries.map(({ id }) => id)).toEqual([delivery.record.id]);
+    const otherInput = { ...input, generationToken: other.token };
     const before = e3Image(workspace);
-    expect(await planObservedGenerationResult({ observation, changedFiles: [second.target] })).toMatchObject({
-      ok: false, code: "GENERATION_INVALID",
-      details: { effect: "none", issues: [expect.objectContaining({ field: "changedFiles" })] },
+    const ledger = vi.spyOn(Evidence, "readRecords");
+    const decoder = vi.spyOn(TextDecoder.prototype, "decode");
+    const prepared = await withReceiptSourceReads(async () => {
+      const route = e3Data(await readGenerationTokenBinding(input), "route the first active token");
+      const observation = e3Data(await observeGenerationReceipt(input), "observe the first active delivery");
+      expect(observation.binding).toEqual(route);
+      expect(route).toMatchObject({ deliveryId: delivery.record.id, target: ordinarySpec.target, tdd: ordinarySpec.file });
+      const otherRoute = e3Data(await readGenerationTokenBinding(otherInput), "route the other active token");
+      expect(otherRoute).toMatchObject({ deliveryId: other.record.id, target: second.target, tdd: second.file });
+      expect(await readGenerationTokenBinding({ ...input, generationToken: "invalid" }))
+        .toMatchObject({ ok: false, code: "GENERATION_INVALID" });
+      const records = e3Data(readObservedGenerationRecords({ observation }), "read the token's exact owner records");
+      expect(records.ledger.activeIds).toEqual(expect.arrayContaining([delivery.record.id, other.record.id]));
+      expect(records.deliveries.map(({ id }) => id)).toEqual([delivery.record.id]);
+      const otherHistory = e3Data(await readGenerationRecords({ project: workspace.project, version: other.record.version,
+        tdd: second.file, target: second.target, mode: "historical" }), "select the other delivery from the shared ledger");
+      expect(otherHistory.deliveries).toEqual([other.record]);
+      expect(otherHistory.ledger.fingerprint).toBe(records.ledger.fingerprint);
+      expect(await planObservedGenerationResult({ observation, changedFiles: [second.target] })).toMatchObject({
+        ok: false, code: "GENERATION_INVALID",
+        details: { effect: "none", issues: [expect.objectContaining({ field: "changedFiles" })] },
+      });
+      const plan = e3Data(await planObservedGenerationResult({ observation, changedFiles: [ordinarySpec.target] }), "plan the exact target");
+      if (plan.mode !== "prepared") throw new Error("Expected a new receipt plan");
+      expect(ledger.mock.calls).toEqual([[{ project: workspace.project, version: E3_VERSION, kind: "generation" }]]);
+      for (const { payload } of records.ledger.records) {
+        expect(decoder.mock.calls.filter(([data]) => data instanceof Uint8Array && Buffer.from(data).equals(payload)))
+          .toHaveLength(1);
+      }
+      return plan.prepared;
     });
-    const plan = e3Data(await planObservedGenerationResult({ observation, changedFiles: [ordinarySpec.target] }), "plan the exact target");
-    if (plan.mode !== "prepared") throw new Error("Expected a new receipt plan");
-    const { prepared } = plan;
+    decoder.mockRestore();
     expect(await recordGenerationResult({ prepared: { ...prepared, generationToken: other.token } })).toMatchObject({
       ok: false, code: "STALE_INPUT", details: { effect: "none" },
     });
+    expect(ledger).toHaveBeenCalledTimes(2);
     expect(e3Image(workspace)).toEqual(before);
 
     fs.writeFileSync(target, "export const generated = 'later target bytes';\r\n");
     const changedTarget = e3Image(workspace);
     expect(await recordGenerationResult({ prepared })).toMatchObject({ ok: false, code: "STALE_INPUT",
       error: expect.stringContaining("actual target"), details: { effect: "none" } });
+    expect(ledger).toHaveBeenCalledTimes(3);
     expect(e3Image(workspace)).toEqual(changedTarget);
 
     fs.writeFileSync(target, bytes);
@@ -1158,6 +1203,7 @@ describe("unit_generation_receipts | observed receipt planning", () => {
     const changedPolicy = e3Image(workspace);
     expect(await recordGenerationResult({ prepared })).toMatchObject({ ok: false, code: "STALE_INPUT",
       error: expect.stringContaining("Token source"), details: { effect: "none" } });
+    expect(ledger).toHaveBeenCalledTimes(4);
     expect(e3Image(workspace)).toEqual(changedPolicy);
   });
 });

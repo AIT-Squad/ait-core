@@ -59,6 +59,7 @@ import {
   readPublicationRefs,
   readPublicationSnapshot,
   readVersionChangeSource,
+  readVersionHeader,
   readVersionHistory,
   readVersionSnapshot,
   confirmVersion,
@@ -4119,8 +4120,12 @@ describe("unit_version_manager | actual TEST and final binding", () => {
       const changePath = path.join(project.cwd, accepted.source.path);
       const layerFile = "project-docs/.meta/spec-lifecycle/" + e3VERSION + ".json";
       const layerPath = path.join(project.cwd, layerFile);
+      const metadataPath = metaPathOf(fixture.root, e3VERSION);
+      const historyPath = path.join(project.metaRoot, "spec-history", e3VERSION + ".json");
       const layerBytes = fs.readFileSync(layerPath);
       const changeBytes = fs.readFileSync(changePath);
+      const metadataBytes = fs.readFileSync(metadataPath);
+      const historyBytes = fs.readFileSync(historyPath);
       const beforeReads = managedSnapshot(fixture.root);
       expect(accepted.source.path).toBe(acceptedTest.source.path);
       expect(accepted.source.sha256).toBe(e3Sha256(changeBytes));
@@ -4138,12 +4143,22 @@ describe("unit_version_manager | actual TEST and final binding", () => {
       };
       const readImplementation = () => readLayerSource({ ...readInputs, source: accepted.source }, current, "current");
       const readTest = () => readLayerSource({ ...readInputs, source: acceptedTest.source }, current);
+      const readObservedHistory = () => readLayerSemanticObservation({ ...readInputs, snapshot: current.semantic });
+      const readVersionFacts = () => Promise.all([readVersionHeader(readInputs), readObservedHistory()]);
+      const expectedVersionFacts = [
+        { ok: true, data: { version: e3VERSION, phase: "tdd-confirm", basedOn: null, revision: current.revision, merged: false } },
+        { ok: true, data: { semantic: current.semantic, history: current.history } },
+      ];
+      const expectVersionFactReads = (count: number) => {
+        expectRead(metadataPath, metadataBytes, count);
+        expectRead(historyPath, historyBytes, count);
+      };
       try {
-        const scopedTest = await withLayerSourceReads(async () => {
+        const { scopedTest, readFactsAfterSuccess } = await withLayerSourceReads(async () => {
           const [workingResult, round, observation, confirmation] = await Promise.all([
             readLayerWorkingState(readInputs),
             readLayerRound({ ...readInputs, project: { ...project } }),
-            readLayerSemanticObservation({ ...readInputs, snapshot: current.semantic }),
+            readObservedHistory(),
             readLayerConfirmations({ ...readInputs, layer: "tdd", projection: "identities" }, current),
           ]);
           const capture = e4Data(workingResult, "read the lifecycle shared by both TDD sources");
@@ -4160,7 +4175,10 @@ describe("unit_version_manager | actual TEST and final binding", () => {
             semantic: current.semantic, history: current.history,
           });
           expect(e4Data(confirmation, "read the confirmation of the shared change")[0]).toEqual(identity);
-          const [implementationSource, testSource] = await Promise.all([readImplementation(), readTest()]);
+          const [implementationSource, testSource, nestedFacts] = await withLayerSourceReads(() => Promise.all([
+            readImplementation(), readTest(), readVersionFacts(),
+          ]));
+          expect(nestedFacts).toEqual(expectedVersionFacts);
           expect(e4Data(implementationSource, "read the implementation selection")).toEqual(retained);
           const tests = e4Data(testSource, "read the independent TEST selection from the same change");
           expect(tests.revision).toBe(acceptedTest.source.revision);
@@ -4174,10 +4192,11 @@ describe("unit_version_manager | actual TEST and final binding", () => {
             ok: false, code: "SOURCE_INVALID", details: { effect: "none", issues: [expect.objectContaining({ file: e3IMPL_FILE })] },
           });
           expect(e4Data(await readImplementation(), "a rejected selection does not invalidate a valid source")).toEqual(retained);
-          return tests;
+          return { scopedTest: tests, readFactsAfterSuccess: AsyncResource.bind(readVersionFacts) };
         });
         expectRead(layerPath, layerBytes, 1);
         expectRead(changePath, changeBytes, 1);
+        expectVersionFactReads(1);
 
         const [independentImplementation, independentTest] = await Promise.all([
           withLayerSourceReads(readImplementation), withLayerSourceReads(readTest),
@@ -4186,6 +4205,10 @@ describe("unit_version_manager | actual TEST and final binding", () => {
         expect(e4Data(independentTest, "the independent historical scope rereads the originals")).toEqual(scopedTest);
         expectRead(layerPath, layerBytes, 3);
         expectRead(changePath, changeBytes, 3);
+        expect(await readFactsAfterSuccess()).toEqual(expectedVersionFacts);
+        expectRead(layerPath, layerBytes, 4);
+        expectRead(changePath, changeBytes, 3);
+        expectVersionFactReads(2);
         expectManagedUnchanged(fixture.root, beforeReads);
 
         reads.mockClear();
@@ -4209,16 +4232,22 @@ describe("unit_version_manager | actual TEST and final binding", () => {
         fs.writeFileSync(changePath, changedBytes);
         const failure = new Error("stop the failed read scope");
         let readAfterFailure: typeof readImplementation | undefined;
+        let readFactsAfterFailure: typeof readVersionFacts | undefined;
         await expect(withLayerSourceReads(async () => {
           const failed = { ok: false, code: "SOURCE_INVALID", details: { effect: "none",
             issues: [expect.objectContaining({ file: accepted.source.path })] } };
           expect(await readImplementation()).toMatchObject(failed);
           expect(await readTest()).toMatchObject(failed);
           readAfterFailure = AsyncResource.bind(readImplementation);
-          throw failure;
+          await withLayerSourceReads(async () => {
+            expect(await readVersionFacts()).toEqual(expectedVersionFacts);
+            readFactsAfterFailure = AsyncResource.bind(readVersionFacts);
+            throw failure;
+          });
         })).rejects.toBe(failure);
         expectRead(layerPath, layerBytes, 1);
         expectRead(changePath, changedBytes, 1);
+        expectVersionFactReads(1);
         expect(fs.readFileSync(changePath)).toEqual(changedBytes);
         fs.writeFileSync(changePath, changeBytes);
 
@@ -4227,6 +4256,10 @@ describe("unit_version_manager | actual TEST and final binding", () => {
         expect(e4Data(await readAfterFailure!(), "a callback from a failed scope reads the restored originals")).toEqual(retained);
         expectRead(layerPath, layerBytes, 1);
         expectRead(changePath, changeBytes, 1);
+        expect(await readFactsAfterFailure!()).toEqual(expectedVersionFacts);
+        expectRead(layerPath, layerBytes, 2);
+        expectRead(changePath, changeBytes, 1);
+        expectVersionFactReads(1);
       } finally {
         decodes.mockRestore();
         reads.mockRestore();

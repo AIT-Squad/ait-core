@@ -24,6 +24,7 @@ import * as E4Acceptance from "../src/evidence/acceptance.js";
 import { dispatch } from "../src/cli/dispatcher.js";
 import { SpecGraphStore } from "../src/specgraph/graph-model.js";
 import { readMutationSnapshot } from "../src/specgraph/snapshot.js";
+import * as Transactions from "../src/transactions/mutations.js";
 import { initializeProject } from "../src/init/init-manager.js";
 import { writeRepositories } from "../src/init/repository-config.js";
 import { prepareDelivery, type DeliveryPointer } from "../src/orchestration/context-delivery.js";
@@ -554,7 +555,11 @@ async function e2InitializeHistoricalGraphOne(base: string): Promise<E2ProjectFi
   return { base, project, baseline };
 }
 
-async function observeGeneration<T>(project: Protocol.ProjectContext, call: () => Promise<T>) {
+async function observeGeneration<T>(project: Protocol.ProjectContext, call: () => Promise<T>,
+  sourcePaths: readonly string[] = []) {
+  const sourceText = new Map(sourcePaths.map((file) => [fs.readFileSync(path.join(project.cwd, file), "utf8"), file]));
+  const decode = sourceText.size === 0 ? undefined : vi.spyOn(JSON, "parse");
+  const apply = sourceText.size === 0 ? undefined : vi.spyOn(Transactions, "applyFileSets");
   const requireBuiltin = createRequire(import.meta.url);
   const nativeFs = requireBuiltin("node:fs") as typeof fs;
   const nativeCrypto = requireBuiltin("node:crypto") as typeof import("node:crypto");
@@ -573,9 +578,23 @@ async function observeGeneration<T>(project: Protocol.ProjectContext, call: () =
     });
     const whole = projectReads([...syncRead.mock.calls, ...asyncRead.mock.calls]);
     const reads = [...whole, ...projectReads(open.mock.calls)];
-    return { result, reads, whole, sections, deliveryIds: deliveryId.mock.calls.length };
+    // The writer checks raw before-bytes for its own write set after the source-read phase.
+    const writeStart = apply?.mock.invocationCallOrder[0] ?? Infinity;
+    const planningReads = [syncRead, asyncRead].flatMap((spy) => spy.mock.calls.flatMap((args, index) => {
+      const [file] = projectReads([args]);
+      const order = spy.mock.invocationCallOrder[index]!;
+      return file !== undefined && sourcePaths.includes(file) && order < writeStart ? [{ file, order }] : [];
+    })).sort((left, right) => left.order - right.order).map(({ file }) => file);
+    const decodedSources = decode?.mock.calls.flatMap(([text]) => {
+      const file = sourceText.get(text);
+      return file === undefined ? [] : [file];
+    }) ?? [];
+    const writeSets = apply?.mock.calls.flatMap(([{ fileSets }]) => fileSets) ?? [];
+    return { result, reads, whole, sections, deliveryIds: deliveryId.mock.calls.length, planningReads, decodedSources, writeSets };
   } finally {
     generationIo.sections = undefined;
+    apply?.mockRestore();
+    decode?.mockRestore();
     deliveryId.mockRestore();
     open.mockRestore();
     asyncRead.mockRestore();
@@ -2916,7 +2935,16 @@ describe("unit_generation_coordinator | unit_version_manager | module_versioning
       expect(e4Data(await confirmLayer({ project, layer: "tdd" }), "confirm one changed TDD block").phase).toBe("tdd-confirm");
       const finalDesign = await snapshot();
       expect(finalDesign.history).toEqual(updated.history);
-      const selected = await observeGeneration(project, () => prepareGeneration({ project, version: second, tdd: e3IMPL_FILE }));
+      expect(e2ReadMeta(project, e3VERSION).storage_format).toBe("delta/1");
+      const { graphPath, indexPath } = aDesign.storage.layout.view;
+      const ledgerPath = bRecords.ledger.index.path;
+      const ledgerDirectory = path.posix.dirname(ledgerPath);
+      const recordPath = (id: string) => path.posix.join(ledgerDirectory, "records", e3Sha256(id) + ".json");
+      const preparationOrder = [graphPath, indexPath, ledgerPath];
+      const selected = await observeGeneration(project,
+        () => prepareGeneration({ project, version: second, tdd: e3IMPL_FILE }), preparationOrder);
+      expect(selected.planningReads).toEqual(preparationOrder);
+      expect(selected.decodedSources).toEqual(preparationOrder);
       const implementation = e4Data(selected.result, "generate the current TDD with its unchanged sibling");
       if (implementation.mode !== "prepare" || implementation.delivery.output !== "memory") {
         throw new Error("Expected the complete current implementation design");
@@ -2930,6 +2958,22 @@ describe("unit_generation_coordinator | unit_version_manager | module_versioning
       expect(implementation.delivery.content).toContain(clarification);
       expect(implementation.delivery.content).toContain(unchangedTest!.content);
       expect(readSpecFiles(selected.whole)).toContain(e3IMPL_FILE);
+      expect(selected.whole).toContain(e4IMPL_ARTIFACT);
+      expect(implementation.delivery.content).toContain(implementationBytes.toString("utf8"));
+      expect(implementation.delivery.bytes).toBe(Buffer.byteLength(implementation.delivery.content));
+      expect(implementation.delivery.sha256).toBe(e3Sha256(implementation.delivery.content));
+      const originalRef = implementation.delivery.record.beforeRestoreRef;
+      const originalsDirectory = path.posix.join(path.posix.dirname(originalRef), "originals") + "/";
+      const preparationWrites = selected.writeSets.flatMap(({ scope, changes }) => {
+        expect(scope.root).toBe(project.cwd);
+        return changes.map(({ path: file }) => file);
+      });
+      const deliveryRecord = recordPath(implementation.delivery.record.id);
+      expect(preparationWrites).toEqual(expect.arrayContaining([ledgerPath, deliveryRecord]));
+      expect(preparationWrites.filter((file) => file !== ledgerPath && file !== deliveryRecord &&
+        file !== originalRef && !file.startsWith(originalsDirectory) && !file.startsWith(ledgerDirectory + "/invalidations/")))
+        .toEqual([]);
+      expect(fs.readFileSync(implementationFile)).toEqual(implementationBytes);
       expect(finalDesign.semantic.graphSchema).toBeUndefined();
 
       const inherited = await observeGeneration(project, () => prepareGeneration({ project, owner: e3TEST_ROOT }));
@@ -2946,6 +2990,34 @@ describe("unit_generation_coordinator | unit_version_manager | module_versioning
       expect(implementation.delivery.token).not.toBe(originalDelivery.token);
       expect(await resolveGenerationToken({ project, generationToken: originalDelivery.token }))
         .toMatchObject({ ok: false, code: "STALE_INPUT" });
+
+      const receiptInput = { project, generationToken: implementation.delivery.token };
+      const receiptOrder = [ledgerPath, graphPath, indexPath];
+      const signed = await observeGeneration(project, () => registerGenerationReceiptForDelivery(receiptInput), receiptOrder);
+      const registered = e4Data(signed.result, "sign the current TDD delivery against the real artifact");
+      expect(signed.planningReads).toEqual(receiptOrder);
+      expect(signed.decodedSources).toEqual(receiptOrder);
+      expect(signed.whole).toContain(e4IMPL_ARTIFACT);
+      expect(registered).toMatchObject({ artifact: { owner: e3IMPL_ROOT, target: e4IMPL_ARTIFACT },
+        contextSha256: implementation.delivery.sha256, repeated: false,
+        receipt: { version, tdd: e3IMPL_FILE, target: e4IMPL_ARTIFACT, deliveryId: implementation.delivery.record.id,
+          artifactSha256: e3Sha256(implementationBytes), artifactAction: "write", active: true } });
+      expect(signed.writeSets).toEqual([expect.objectContaining({ scope: { root: project.cwd } })]);
+      expect(signed.writeSets.flatMap(({ changes }) => changes.map(({ path: file, action }) => ({ file, action }))))
+        .toEqual(expect.arrayContaining([{ file: ledgerPath, action: "write" },
+          { file: recordPath(registered.receipt.id), action: "write" }]));
+      expect(signed.writeSets[0]!.changes).toHaveLength(2);
+      expect(fs.readFileSync(implementationFile)).toEqual(implementationBytes);
+
+      const beforeRepeat = treeDigest(root.root, [".git"]);
+      const repeated = await observeGeneration(project, () => registerGenerationReceiptForDelivery(receiptInput), receiptOrder);
+      expect(e4Data(repeated.result, "repeat the signed delivery")).toEqual({ ...registered, repeated: true });
+      expect(repeated.planningReads).toEqual(receiptOrder);
+      expect(repeated.decodedSources).toEqual(receiptOrder);
+      expect(repeated.whole).toContain(e4IMPL_ARTIFACT);
+      expect(repeated.writeSets).toEqual([]);
+      expectSameDigest(beforeRepeat, treeDigest(root.root, [".git"]));
+      expect(fs.readFileSync(implementationFile)).toEqual(implementationBytes);
     });
   });
 });

@@ -5682,15 +5682,22 @@ describe("unit_model_manager | module TEST discussion and child correction", () 
     const pendingFor = ({ evolution }: EvolutionDiscussionResult, file: string) => evolution.pending.filter((entry) => entry.file === file);
 
     // Observe the real graph query in each operation, with the independent audit design in the same graph.
-    const withOneConfirmedImpact = async <T>(operation: () => Promise<T>): Promise<T> => {
+    const withOneConfirmedImpact = async <T>(operation: () => Promise<T>, confirmedBatch?: string): Promise<T> => {
       const trace = vi.spyOn(specQueries, "queryConfirmedImpact");
+      const reads = vi.spyOn(atomicIo, "readBytes");
       try {
         const result = await operation();
         const tddCalls = trace.mock.calls.filter(([input]) => input.layer === "tdd");
         expect(tddCalls).toHaveLength(1);
         expect(tddCalls[0]![0].current.chunks.map(({ id }) => id)).toContain(independent.root);
+        if (confirmedBatch !== undefined) {
+          const source = e2ProjectPath(fixture, "project-docs/.meta/changes/" + confirmedBatch + ".yaml");
+          expect(reads.mock.calls.filter(([input]) => path.resolve(input.scope.root, input.path) === source))
+            .toHaveLength(1);
+        }
         return result;
       } finally {
+        reads.mockRestore();
         trace.mockRestore();
       }
     };
@@ -5812,9 +5819,15 @@ describe("unit_model_manager | module TEST discussion and child correction", () 
       fs.writeFileSync(unitPath, unitScript, "utf8");
     }
 
-    expect(await withOneConfirmedImpact(() => v048Apply(fixture, "tdd.create", V048_TDD_SCOPE, engineDiscussion, engineEdit)))
-      .toMatchObject({ mode: "written", file: E2_TDD_FILE, chunks: [E2_TDD_ROOT] });
+    const engineWrite = await withOneConfirmedImpact(
+      () => v048Apply(fixture, "tdd.create", V048_TDD_SCOPE, engineDiscussion, engineEdit), latest.batch_id);
     const engineApplied = await v028Current(fixture);
+    expect(engineApplied.revision).not.toBe(beforeEngineApply.revision);
+    expect(engineWrite).toMatchObject({ mode: "written", file: E2_TDD_FILE, chunks: [E2_TDD_ROOT],
+      evolution: { revision: engineApplied.revision, pending: expect.arrayContaining([
+        expect.objectContaining({ file: sibling.file, causes: [siblingRoot] }),
+      ]) },
+    });
     e4ExpectRevisionStructure(beforeEngineApply.semantic, engineApplied.semantic, E2_TDD_FILE);
     expect(engineApplied.semantic.chunks.find(({ id }) => id === E2_TDD_ROOT)?.content).toBe(engineBody);
     expect(engineApplied.semantic.chunks.find(({ id }) => id === E2_TDD_TEST)).toMatchObject({
@@ -5846,9 +5859,15 @@ describe("unit_model_manager | module TEST discussion and child correction", () 
     const beforeSiblingApply = await v028Current(fixture);
     const siblingBody = siblingAfter + "\nReturn the original identifier after a failed retry.\n";
     const siblingEdit = [v048Modify(siblingDiscussion, siblingRoot, siblingBody)];
-    expect(await withOneConfirmedImpact(() => v048Apply(fixture, "tdd.create", sibling, siblingDiscussion, siblingEdit)))
-      .toMatchObject({ mode: "written", file: sibling.file, chunks: [siblingRoot] });
+    const siblingWrite = await withOneConfirmedImpact(
+      () => v048Apply(fixture, "tdd.create", sibling, siblingDiscussion, siblingEdit), latest.batch_id);
     const acceptedSibling = await v028Current(fixture);
+    expect(acceptedSibling.revision).not.toBe(beforeSiblingApply.revision);
+    expect(siblingWrite).toMatchObject({ mode: "written", file: sibling.file, chunks: [siblingRoot],
+      evolution: { revision: acceptedSibling.revision, pending: expect.arrayContaining([
+        expect.objectContaining({ file: sibling.file, causes: [siblingTest] }),
+      ]) },
+    });
     expect(acceptedSibling.history?.batches.at(-1)).toMatchObject({ baseRevision: beforeSiblingApply.revision });
     expect(acceptedSibling.semantic.chunks.find(({ id }) => id === siblingRoot)?.content).toBe(siblingBody);
     expect((await e25Working(fixture)).acceptedFiles.find(({ file }) => file === E2_TDD_FILE)).toEqual(acceptedEngine);
@@ -5860,7 +5879,10 @@ describe("unit_model_manager | module TEST discussion and child correction", () 
       .rejects.toMatchObject({ code: "CONTEXT_TOKEN_STALE", details: { effect: "none" } });
     expect(treeSnapshot(fixture.root)).toEqual(beforeReplay);
 
-    await v048Apply(fixture, "tdd.create", sibling, await discuss(sibling), []);
+    const settleSibling = await discuss(sibling);
+    expect(await withOneConfirmedImpact(() => v048Apply(fixture, "tdd.create", sibling, settleSibling, []), latest.batch_id))
+      .toMatchObject({ mode: "written", file: sibling.file,
+        evolution: { revision: acceptedSibling.revision, decisions: [], pending: [] } });
     expect(await c21Impacts(fixture)).toEqual([]);
 
     await executeOperation(cwd, "fsd.revert", {});

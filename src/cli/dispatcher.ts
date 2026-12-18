@@ -161,6 +161,7 @@ const CREATE_FLAGS: Record<string, FlagKind> = {
   overrides: "value",
   action: "value",
   "context-token": "value",
+  "context-token-file": "value",
   "skip-context": "boolean",
   file: "value",
   "evolution-file": "value",
@@ -172,6 +173,7 @@ const DECOMPOSE_FLAGS: Record<string, FlagKind> = {
   overrides: "value",
   action: "value",
   "context-token": "value",
+  "context-token-file": "value",
   "skip-context": "boolean",
   file: "value",
   "evolution-file": "value",
@@ -233,6 +235,21 @@ function resolveContentSource(
   }
 }
 
+function readContextTokenFileOrThrow(file: string): string {
+  let text: string;
+  try {
+    // The decoder accepts a single leading UTF-8 BOM and rejects malformed bytes.
+    text = new TextDecoder("utf-8", { fatal: true }).decode(fs.readFileSync(file));
+  } catch {
+    throw new UsageError("参数非法：--context-token-file 不可读或不是有效的 UTF-8 文本");
+  }
+  const token = text.replace(/\r?\n$/, "");
+  if (token.length === 0 || /[\r\n]/.test(token) || token.startsWith("\uFEFF")) {
+    throw new UsageError("参数非法：--context-token-file 须包含一行完整的讨论令牌");
+  }
+  return token;
+}
+
 /** JSON is a UTF-8 input carrier; concrete payload validation remains in core. */
 function readJsonFlag<T>(flags: Record<string, string | boolean>, name: string): T | undefined {
   const file = flags[name];
@@ -251,6 +268,9 @@ function readJsonFlag<T>(flags: Record<string, string | boolean>, name: string):
 }
 
 function validateDocumentFlags(flags: Record<string, string | boolean>): void {
+  if (flags["context-token-file"] !== undefined && flags["context-token"] !== undefined) {
+    throw new UsageError("参数非法：--context-token 与 --context-token-file 互斥");
+  }
   if (typeof flags["evolution-file"] === "string") {
     for (const key of ["content", "content-file", "action", "overrides", "skip-context"]) {
       if (flags[key] !== undefined) throw new UsageError(`参数非法：--evolution-file 与 --${key} 互斥`);
@@ -261,12 +281,20 @@ function validateDocumentFlags(flags: Record<string, string | boolean>): void {
 function controlledDocumentOptions(flags: Record<string, string | boolean>): DocumentOptions & { evolution?: EvolutionInput } {
   const options = createOptsFrom(flags);
   const evolution = readJsonFlag<EvolutionInput>(flags, "evolution-file");
+  const tokenFile = flags["context-token-file"];
+  if (typeof tokenFile === "string") {
+    if (evolution?.kind !== "apply") {
+      throw new UsageError("参数非法：--context-token-file 仅用于 --evolution-file 的 apply 输入");
+    }
+    options.contextToken = readContextTokenFileOrThrow(tokenFile);
+  }
   return evolution === undefined ? options : { ...options, evolution };
 }
 
 function docCreate(layer: DocLayer): CommandSpec {
   return {
     positionals: ["id"],
+    rejectDuplicateFlags: ["context-token-file"],
     flags: CREATE_FLAGS,
     enums: ACTION_ENUM,
     validate: (_args, flags) => {
@@ -491,6 +519,7 @@ const COMMANDS: Record<string, CommandSpec> = {
   "tdd revert": docRevert("tdd"),
   "fsd decompose": {
     positionals: ["parentSplit", "childRootId"],
+    rejectDuplicateFlags: ["context-token-file"],
     flags: DECOMPOSE_FLAGS,
     enums: ACTION_ENUM,
     validate: (_args, flags) => {

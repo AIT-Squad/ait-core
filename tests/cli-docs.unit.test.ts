@@ -10,7 +10,7 @@ import { parse } from "yaml";
 import type {
   AcceptanceConfigResult, AcceptanceOutcome, AcceptanceSetInput, DocumentResult, FailureDetails,
   GenerationVerification, GraphChanges, InterfaceReviewContext, LayerConfirmResult, ModelDiscussion,
-  ModelInput, ModelInterfaceReviewContext, SpecGraph, TestBinding, VersionConfirmResult, VersionMergeResult,
+  ModelInput, ModelInterfaceReviewContext, ProjectCheckResult, SpecGraph, TestBinding, VersionConfirmResult, VersionMergeResult,
 } from "../src/index.js";
 import { copyOrdinaryProjectFiles, ordinaryProjectRoot } from "./fixtures/lifecycle.js";
 
@@ -141,6 +141,55 @@ function checkDocumentedLayerConfirmations(file: typeof CLI_DOC): void {
   }
 }
 
+
+function checkDocumentedWrapperCheck(file: typeof CLI_DOC): void {
+  const section = documentedMethodSection(file, "init");
+  expect(documentedMethodRow(file, "init", "--check")).toMatch(/缺省 false.*只读检查.*--refresh-wrapper.*互斥/u);
+  expect(section).toMatch(/只读，不会创建、修复或刷新入口。[^\n]*外层 .*ok:true.*退出 .*0.*data\.ok.*data\.missing/u);
+  expect(documentedMethodRow(file, "init", "missing")).toMatch(/文件缺失.*data\.ok=false.*列出.*项目相对路径/u);
+  expect(documentedMethodRow(file, "init", "not_executable")).toMatch(/存在.*无法.*执行.*模板损坏.*data\.ok=false.*省略/u);
+  expect(documentedMethodRow(file, "init", "mismatch")).toMatch(/格式合法.*期望的入口不一致.*data\.ok=false.*省略/u);
+  expect(section).toMatch(/入口正常时省略[^\n]*wrapper_issue[^\n]*其他项目结构的缺项[^\n]*data\.missing/u);
+  expect(section).toMatch(/--refresh-wrapper[^。]*显式刷新[^。]*--check[^。]*。[^。]*同传返回[^。]*USAGE_ERROR/u);
+}
+
+function checkDocumentedContextTokenFile(file: typeof CLI_DOC, command: string): void {
+  const syntax = fences(documentedMethodSection(file, command)).find(({ language }) => language === "text");
+  expect(syntax?.text, command).toContain("[--context-token <token> | --context-token-file <path>]");
+  expect(documentedMethodRow(file, command, "--context-token <token>"))
+    .toMatch(/直接传入同次讨论返回的 data\.context_token。apply[^。]*选一种，analyze[^。]*省略两者。旧正文写入保留原直接参数/u);
+  const carrier = documentedMethodRow(file, command, "--context-token-file <path>");
+  expect(carrier).toMatch(/仅用于 --evolution-file 的 kind:"apply"，与 --context-token 互斥/u);
+  expect(carrier).toMatch(/相对路径按 CLI 调用时的工作目录解析.*严格 UTF-8 的一行完整令牌.*一个 BOM.*一个 LF 或 CRLF/u);
+  expect(carrier).toMatch(/冲突或坏文件返回 USAGE_ERROR，不写入规格/u);
+}
+
+function documentedContextTokenFileExample(markdown: string, template: string): string {
+  const section = markdown.split("\n### 讨论令牌文件\n")[1]?.split(/\n#{2,3} /u)[0];
+  if (section === undefined) throw new Error("Missing the discussion token file example");
+  expect(section).toMatch(/缺值、重复文件选项、同时传直接令牌[^。]*analyze 或 legacy/u);
+  expect(section).toMatch(/文件缺失、不可读、UTF-8 字节非法、令牌为空[^。]*USAGE_ERROR[^。]*退出[^。]*1[^。]*不写入规格/u);
+  expect(section).toMatch(/额外的换行、单独的 CR 或第二个开头的 BOM/u);
+  expect(section).toMatch(/作用域、来源及有效性校验[^\n]*CONTEXT_TOKEN_STALE[^\n]*同一目标重新讨论/u);
+  expect(section).toMatch(/四个入口都复用[^\n]*\$BaseArgs[^\n]*各自 analyze 所用的参数/u);
+  expect(template).toContain("$context=Invoke-Ait ($BaseArgs+@('--evolution-file',$inputFile))");
+  expect(template).toContain("return Invoke-Ait ($BaseArgs+@('--evolution-file',$ProposalFile,'--context-token',$context.context_token))");
+  const examples = fences(section).filter(({ language }) => language === "powershell");
+  expect(examples).toHaveLength(1);
+  const example = examples[0]!.text;
+  const filename = /^\s*\$tokenFile = Join-Path \$DraftRoot '([^'\r\n]+)'/mu.exec(example)?.[1];
+  if (filename === undefined) throw new Error("Missing the documented relative token filename");
+  expect(filename).toMatch(/[^\x00-\x7f]/u);
+  expect(filename).toContain(" ");
+  expect(filename).not.toMatch(/[/\\]/u);
+  const steps = [
+    "$tokenPath = [IO.Path]::GetFullPath($tokenFile, (Get-Location).Path)",
+    "[IO.File]::WriteAllText($tokenPath, $context.context_token, [Text.UTF8Encoding]::new($false))",
+    "return Invoke-Ait ($BaseArgs + @('--evolution-file', $ProposalFile, '--context-token-file', $tokenFile))",
+  ];
+  expect(example.trim().split("\n").slice(1).map((line) => line.trim())).toEqual(steps);
+  return filename;
+}
 
 function checkDocumentedSameFileTdd(file: typeof CLI_DOC): void {
   const create = documentedMethodRow(file, "tdd create", "同一次讨论修改普通根");
@@ -442,7 +491,9 @@ function emptyGraph(): GraphChanges {
   };
 }
 
-function exerciseDocumentedCli(analyzeExample: string, analyzeCommand: string, runnerExample: ProjectRunner): void {
+function exerciseDocumentedCli(
+  analyzeExample: string, analyzeCommand: string, runnerExample: ProjectRunner, tokenFilename: string,
+): void {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "ait-cli-reference-"));
   let cwd = path.join(temp, "project");
   const home = path.join(temp, "home");
@@ -571,13 +622,48 @@ function exerciseDocumentedCli(analyzeExample: string, analyzeCommand: string, r
       ["commit", "-m", "Isolated CLI documentation fixture"]]) {
       execFileSync("git", args, { cwd, env, windowsHide: true, stdio: "pipe" });
     }
-    expect(invoke<{ok: boolean}>("init", "--check").ok).toBe(false);
+    expect(invoke<ProjectCheckResult>("init", "--check").ok).toBe(false);
+    expect(fs.existsSync(path.join(cwd, "project-docs"))).toBe(false);
     invoke("init", "--name", "demo");
+    const windows = process.platform === "win32";
+    const wrapperFile = "project-docs/.ait/" + (windows ? "ait-cli.cmd" : "ait-cli");
+    const wrapper = path.join(cwd, wrapperFile);
+    const wrapperState = () => fs.existsSync(wrapper) ? {
+      bytes: fs.readFileSync(wrapper), mode: fs.statSync(wrapper).mode & 0o777,
+    } : null;
+    const checkWrapper = (expected: ProjectCheckResult) => {
+      const beforeCheck = wrapperState();
+      const actual = invoke<ProjectCheckResult>("init", "--check");
+      expect(actual).toMatchObject(expected);
+      expect(actual.wrapper_issue).toBe(expected.wrapper_issue);
+      expect(wrapperState()).toEqual(beforeCheck);
+    };
+    checkWrapper({ ok: true, missing: [] });
+    const originalWrapper = wrapperState()!;
+    fs.unlinkSync(wrapper);
+    checkWrapper({ ok: false, missing: [wrapperFile], wrapper_issue: "missing" });
+    fs.writeFileSync(wrapper, "invalid entrypoint\n", "utf8");
+    if (!windows) fs.chmodSync(wrapper, originalWrapper.mode);
+    checkWrapper({ ok: false, missing: [], wrapper_issue: "not_executable" });
+
+    const alternateBin = path.join(temp, "alternate-bin.cjs");
+    fs.writeFileSync(alternateBin, 'throw new Error("Wrapper checks must not execute the entrypoint");\n');
+    const escapePath = (file: string) => windows ? file.replaceAll("%", "%%") : file.replaceAll("'", "'\\''");
+    const originalText = originalWrapper.bytes.toString("utf8");
+    const mismatched = originalText.replace(escapePath(bin), () => escapePath(alternateBin));
+    expect(mismatched).not.toBe(originalText);
+    fs.writeFileSync(wrapper, mismatched, "utf8");
+    checkWrapper({ ok: false, missing: [], wrapper_issue: "mismatch" });
+    reject(["init", "--check", "--refresh-wrapper"]);
+    expect(fs.readFileSync(wrapper, "utf8")).toBe(mismatched);
+    invoke("init", "--refresh-wrapper");
+    checkWrapper({ ok: true, missing: [] });
+    expect(wrapperState()).toEqual(originalWrapper);
     expect(invoke("version", "status", "--capabilities")).toMatchObject({
       capabilities: { direct_test_artifacts: 1, context_references: 1, model_input: 1, graph_test_execution: 1 },
     });
     for (const args of [
-      ["unknown"], ["--version", "extra"], ["init", "--check=true"], ["init", "--check", "--refresh-wrapper"],
+      ["unknown"], ["--version", "extra"], ["init", "--check=true"],
       ["version", "confirm", requestedVersion, "--root", cwd], ["version", "confirm", requestedVersion, "--cancel"],
       ["version", "status", "--capabilities", "--capabilities"], ["version", "status", "--capabilities", requestedVersion],
       ["fsd", "confirm", "--review-context", "--review-file", "unused.json"], ["codegen", "receipt"],
@@ -626,8 +712,21 @@ function exerciseDocumentedCli(analyzeExample: string, analyzeCommand: string, r
     );
     const requirementBody = "**用户故事:** 作为读者，我希望查看完整报告。\n\n### 验收标准\n1. WHEN 读取报告 THEN 系统 SHALL 返回完整 UTF-8 内容。";
     const firstRequirement = add(requirement, prdFile, prd, "Read the published report", requirementBody);
-    expect(apply(prdArgs, prdContext.context_token, [add(prd, prdFile, null, "Report scope", prdAnalyze.userRequest),
-      firstRequirement], prdGraph, prdAnalyze.userRequest).mode).toBe("written");
+    const tokenFile = path.join(".cli-drafts", tokenFilename);
+    const tokenPath = path.join(cwd, tokenFile);
+    fs.mkdirSync(path.dirname(tokenPath), { recursive: true });
+    fs.writeFileSync(tokenPath, prdContext.context_token, "utf8");
+    const prdApplyFile = jsonFile("prd-apply.json", {
+      protocol, kind: "apply", userRequest: prdAnalyze.userRequest, graph: prdGraph,
+      decisions: [add(prd, prdFile, null, "Report scope", prdAnalyze.userRequest), firstRequirement],
+    });
+    const tokenFileApply = [...prdArgs, "--evolution-file", prdApplyFile, "--context-token-file", tokenFile];
+    const graphBeforeConflict = graphExport("--version", version);
+    reject([...tokenFileApply, "--context-token", "conflicting-direct-option"]);
+    expect(graphExport("--version", version)).toEqual(graphBeforeConflict);
+    expect(invoke(...tokenFileApply)).toMatchObject({ mode: "written", id: prd,
+      chunks: expect.arrayContaining([prd, requirement]) });
+    fs.unlinkSync(tokenPath);
     expect(parse(launch(["baseline-summary"], 0))).toEqual([]);
     expect(envelope(["baseline-summary", "--scope", "prd", "--format", "json"])).toEqual({ ok: true, data: [] });
     invoke("prd", "confirm");
@@ -965,7 +1064,9 @@ describe("unit_cli_docs", () => {
     checkDocumentedLayerConfirmations(file);
     checkDocumentedGeneration(file);
     checkDocumentedSameFileTdd(file);
+    checkDocumentedWrapperCheck(file);
     for (const command of ["prd create", "fsd create", "fsd decompose", "tdd create"]) {
+      checkDocumentedContextTokenFile(file, command);
       const mode = documentedMethodRow(file, command, "analyze JSON 的 contentMode");
       expect(mode).toMatch(/默认.*inline.*references.*model.*model_input/u);
       expect(mode).toMatch(/apply[^。]*USAGE_ERROR/u);
@@ -1211,7 +1312,8 @@ describe("unit_cli_docs", () => {
     const analyzeCommand = examples.find((fence) => fence.language === "powershell" &&
       /^ait prd create \$PrdRoot --evolution-file /u.test(fence.text));
     expect(analyzeCommand).toBeDefined();
-    exerciseDocumentedCli(analyze!.text, analyzeCommand!.text, runner);
+    const tokenFilename = documentedContextTokenFileExample(text, workflow);
+    exerciseDocumentedCli(analyze!.text, analyzeCommand!.text, runner, tokenFilename);
   }, 180_000);
 });
 

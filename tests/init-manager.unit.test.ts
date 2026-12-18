@@ -170,6 +170,16 @@ function initData<T>(result: Protocol.Result<T>, label: string): T {
   if (!result.ok) throw new Error(label + ": " + result.code + ": " + result.error);
   return result.data;
 }
+async function expectWrapperIssue(
+  input: { cwd: string; entrypoint?: Entrypoint },
+  field: "wrapper.missing" | "wrapper.not_executable" | "wrapper.mismatch",
+): Promise<void> {
+  const inspected = initData(await inspectProject(input), "inspect " + field);
+  expect(inspected).toMatchObject({ ready: false, initialized: true, specificationState: "empty",
+    issues: [expect.objectContaining({ code: "PROJECT_NOT_READY", severity: "block",
+      field, file: currentWrapperPath(input.cwd) })] });
+}
+
 const EMPTY_GRAPH_ROWS = {
   nodes: [],
   edges: [],
@@ -409,10 +419,15 @@ describe("unit_init_manager", () => {
       initData(await initializeProject({ cwd, entrypoint }), "initialize before missing wrapper");
       const wrapper = currentWrapperPath(cwd), original = fs.readFileSync(wrapper);
       fs.rmSync(wrapper);
-      const before = hashTree(cwd);
-      const inspected = initData(await inspectProject({ cwd, entrypoint }), "missing local wrapper inspection");
-      expect(inspected).toMatchObject({ ready: false, initialized: true, specificationState: "empty",
-        issues: [expect.objectContaining({ code: "PROJECT_NOT_READY", file: wrapper })] });
+      const before = hashTree(cwd), beforeInspection = snapshotTree(cwd);
+      await expectWrapperIssue({ cwd }, "wrapper.missing");
+      await expectWrapperIssue({ cwd, entrypoint }, "wrapper.missing");
+      const missingBin = path.join(cwd, "missing expected bin.js");
+      expect(await inspectProject({ cwd, entrypoint: { ...entrypoint, binPath: missingBin } })).toMatchObject({
+        ok: false, code: "SOURCE_MISSING", details: { effect: "none", retryable: false,
+          issues: [expect.objectContaining({ code: "SOURCE_MISSING", severity: "block", file: missingBin })] },
+      });
+      expect(snapshotTree(cwd)).toEqual(beforeInspection);
       const result = initData(await initializeProject({ cwd, entrypoint }), "ordinary init fills missing wrapper");
       expect(result.created).toEqual([CURRENT_REL]);
       expect(fs.readFileSync(wrapper)).toEqual(original);
@@ -432,8 +447,11 @@ describe("unit_init_manager", () => {
       const baseline = initData(await readSpecSnapshot({ project, version: baselineRef }), "read historical /1 baseline");
       expect(baseline).toMatchObject({ profile: "spec-evolution/1", chunks: [], edges: [] });
       expect(baseline).not.toHaveProperty("graphSchema");
-      const alternateBin = path.join(cwd, "另一个 包入口.js");
-      fs.copyFileSync(entrypoint.binPath, alternateBin);
+      const alternateBin = path.join(cwd, "另一个 包入口.cjs");
+      const executionMarker = path.join(cwd, "alternate-bin-executed.txt");
+      const alternateSource =
+        'require("node:fs").writeFileSync(' + JSON.stringify(executionMarker) + ', "ran");\n';
+      fs.writeFileSync(alternateBin, alternateSource);
       const alternateEntrypoint = { nodePath: entrypoint.nodePath, binPath: alternateBin };
       initData(await refreshProjectWrapper({ cwd, entrypoint: alternateEntrypoint }), "explicit alternate Node wrapper");
       const wrapper = currentWrapperPath(cwd), alternateBytes = fs.readFileSync(wrapper), before = snapshotTree(cwd);
@@ -443,12 +461,21 @@ describe("unit_init_manager", () => {
       expect(repeated.skipped).toContain(CURRENT_REL);
       expect(fs.readFileSync(wrapper)).toEqual(alternateBytes);
       expect(snapshotTree(cwd)).toEqual(before);
-      expect(initData(await inspectProject({ cwd }), "inspect stored Node target")).toMatchObject({
-        ready: true, projectModel: "spec-evolution/1", specificationState: "empty",
-      });
-      expect(initData(await inspectProject({ cwd, entrypoint }), "inspect requested Node target")).toMatchObject({ ready: false,
-        issues: [expect.objectContaining({ code: "PROJECT_NOT_READY", file: wrapper })] });
+      for (const input of [{ cwd }, { cwd, entrypoint: alternateEntrypoint }]) {
+        expect(initData(await inspectProject(input), "inspect usable stored Node target")).toMatchObject({
+          ready: true, initialized: true, issues: [], projectModel: "spec-evolution/1", specificationState: "empty",
+        });
+      }
+      await expectWrapperIssue({ cwd, entrypoint }, "wrapper.mismatch");
+      expect(fs.existsSync(executionMarker)).toBe(false);
       expect(snapshotTree(cwd)).toEqual(before);
+
+      fs.rmSync(alternateBin);
+      const unavailableBefore = snapshotTree(cwd);
+      await expectWrapperIssue({ cwd }, "wrapper.not_executable");
+      await expectWrapperIssue({ cwd, entrypoint }, "wrapper.not_executable");
+      expect(snapshotTree(cwd)).toEqual(unavailableBefore);
+      fs.writeFileSync(alternateBin, alternateSource);
 
       const unchanged = hashTree(cwd); unchanged.delete(CURRENT_REL);
       const refreshed = initData(await refreshProjectWrapper({ cwd, entrypoint }), "explicit Node wrapper refresh");
@@ -467,11 +494,21 @@ describe("unit_init_manager", () => {
     await withNativeInit(async ({ cwd, entrypoint }) => {
       initData(await initializeProject({ cwd, entrypoint }), "initialize before old wrapper check");
       const wrapper = currentWrapperPath(cwd), original = fs.readFileSync(wrapper);
+      const marker = path.join(path.dirname(wrapper), "wrapper-executed.txt");
+      const markExecution = IS_WINDOWS
+        ? 'type nul > "%~dp0wrapper-executed.txt"'
+        : ': > "${0%/*}/wrapper-executed.txt"';
+      fs.writeFileSync(wrapper, original.toString("utf8").replace(/^(?:#|rem) ait-core[^\r\n]*/mu, markExecution));
+      const damagedBefore = snapshotTree(cwd);
+      await expectWrapperIssue({ cwd }, "wrapper.not_executable");
+      await expectWrapperIssue({ cwd, entrypoint }, "wrapper.not_executable");
+      expect(fs.existsSync(marker)).toBe(false);
+      expect(snapshotTree(cwd)).toEqual(damagedBefore);
+
       const python = IS_WINDOWS ? '@echo off\r\npython "old-ait.py" %*\r\n' : '#!/bin/sh\nexec python "old-ait.py" "$@"\n';
       fs.writeFileSync(wrapper, python, "utf8");
       const before = snapshotTree(cwd);
-      expect(initData(await inspectProject({ cwd }), "old Python wrapper inspection")).toMatchObject({ ready: false,
-        issues: [expect.objectContaining({ code: "PROJECT_NOT_READY", file: wrapper })] });
+      await expectWrapperIssue({ cwd }, "wrapper.not_executable");
       expect(await initializeProject({ cwd, entrypoint })).toMatchObject({ ok: false, code: "PROJECT_NOT_READY",
         details: { effect: "none", issues: [expect.objectContaining({ file: wrapper })] } });
       expect(snapshotTree(cwd)).toEqual(before);

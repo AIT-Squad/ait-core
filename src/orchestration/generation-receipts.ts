@@ -1,4 +1,5 @@
 /** Generation delivery identity, receipt registration, and read-only verification. */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
@@ -760,8 +761,22 @@ interface GenerationOwnerFields {
 }
 const GENERATION_RECORD_PROTOCOL = "generation/1" as const;
 
-function withReceiptSourceReads<T>(read: () => Promise<T>): Promise<T> {
-  return withGenerationSourceReads(() => withLayerSourceReads(read));
+type ReceiptLedgerReads = Map<string, Protocol.AsyncResult<DecodedGenerationLedger>>;
+interface ReceiptSourceReadScope {
+  ledgers: ReceiptLedgerReads | undefined;
+}
+const receiptSourceReads = new AsyncLocalStorage<ReceiptSourceReadScope>();
+
+/** Share source observations in one read-only phase. Finish reading before applying writes. */
+export async function withReceiptSourceReads<T>(read: () => Promise<T>): Promise<T> {
+  if (receiptSourceReads.getStore()?.ledgers !== undefined) return read();
+  const scope: ReceiptSourceReadScope = { ledgers: new Map() };
+  try {
+    return await receiptSourceReads.run(scope, () => withGenerationSourceReads(() => withLayerSourceReads(read)));
+  } finally {
+    scope.ledgers?.clear();
+    scope.ledgers = undefined;
+  }
 }
 
 export function recordSpecFile(value: { tdd?: Protocol.SpecFile | undefined; ownerFile?: Protocol.SpecFile | undefined }): Protocol.SpecFile {
@@ -6073,7 +6088,21 @@ interface DecodedGenerationLedger {
   ledger:Evidence.LedgerSnapshot<Evidence.EvidenceVersion>;
   entries:{record:Evidence.Record<Evidence.EvidenceVersion>;payload:GenerationEvidencePayload;active:boolean}[];
 }
-async function readDecodedGenerationLedger(input:{project:Protocol.ProjectContext;version:Protocol.VersionRef}):Protocol.AsyncResult<DecodedGenerationLedger> {
+type GenerationLedgerInput = { project: Protocol.ProjectContext; version: Protocol.VersionRef };
+
+function readDecodedGenerationLedger(input: GenerationLedgerInput): Protocol.AsyncResult<DecodedGenerationLedger> {
+  const ledgers = receiptSourceReads.getStore()?.ledgers;
+  if (ledgers === undefined || !validGenerationProject(input.project)) return decodeGenerationLedger(input);
+  const key = canonical([projectProjection(input.project), versionProjection(input.version)]);
+  let decoded = ledgers.get(key);
+  if (decoded === undefined) {
+    decoded = decodeGenerationLedger(input);
+    ledgers.set(key, decoded);
+  }
+  return decoded;
+}
+
+async function decodeGenerationLedger(input: GenerationLedgerInput): Protocol.AsyncResult<DecodedGenerationLedger> {
   const ledger=await Evidence.readRecords({project:input.project,version:evidenceVersion(input.version),kind:"generation"});
   if(!ledger.ok)return ledger;
   const active=new Set(ledger.data.activeIds),entries:DecodedGenerationLedger["entries"]=[];
@@ -6949,15 +6978,7 @@ async function readIndexedAcceptanceGenerationInScope(view: IndexedView): Protoc
     originals = saved.data.originals;
     return resultSuccess(originals);
   };
-  const parents = new Map<Protocol.VersionId, Protocol.AsyncResult<DecodedGenerationLedger>>();
-  const sourceLedger = (id: Protocol.VersionId): Protocol.AsyncResult<DecodedGenerationLedger> => {
-    if (id === versionId) return Promise.resolve(decoded);
-    const cached = parents.get(id);
-    if (cached !== undefined) return cached;
-    const read = readDecodedGenerationLedger({ project, version: { kind: "version", id } });
-    parents.set(id, read);
-    return read;
-  };
+  const sourceLedger = (id: Protocol.VersionId) => readDecodedGenerationLedger({ project, version: { kind: "version", id } });
   const verifiedTargets = new Set<Protocol.ProjectPath>();
   const recordedTargets = new Set(records.selected.map(entry => generationResult(entry.payload).target));
   const qualified = new Set<string>();
@@ -9833,7 +9854,6 @@ async function planArtifactReusesInScope(input: ArtifactReuseInput): Protocol.As
   const ordinary: OrdinaryReuseReads = { analysis: {}, decoded: decoded.data, manifestReads,
     ...(kind === "normal-baseline" && snapshot.projection === "indexed/1" && snapshot.graphSchema === "ait-specgraph/2" &&
       confirmedRetentions.length > 0 ? { confirmedRetentions: new Set(confirmedRetentions) } : {}) };
-  let reopenedSourceLedger: Protocol.AsyncResult<DecodedGenerationLedger> | undefined;
   let reopenedIndex: Protocol.AsyncResult<IndexedView> | undefined;
   const reopenedArtifacts = new Map<Protocol.ProjectPath, Protocol.AsyncResult<RawArtifactFact>>();
   const reopenedOrigins = new Map<string, Protocol.AsyncResult<OrdinaryReuseOrigin | null>>();
@@ -9846,7 +9866,7 @@ async function planArtifactReusesInScope(input: ArtifactReuseInput): Protocol.As
     const { instanceId, epochs, base } = opening.data.state;
     const read = readOrdinaryReuseOrigin(decoded.data, record, manifest, fact, {
       version: { kind: "version", id: version }, round: { instanceId, tddEpoch: epochs.tdd }, baseline: base.semantic.revision, basedOn,
-      sourceLedger: id => reopenedSourceLedger ??= readDecodedGenerationLedger({ project: snapshot.project, version: { kind: "version", id } }),
+      sourceLedger: id => readDecodedGenerationLedger({ project: snapshot.project, version: { kind: "version", id } }),
       ...(ordinary.checkoutReads ??= ordinaryCheckoutReads(snapshot.project, basedOn)),
       parentDesign: async () => resultSuccess(opening.data.state.base.semantic),
       currentDesign: snapshot,

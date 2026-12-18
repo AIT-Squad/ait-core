@@ -1,4 +1,5 @@
 // [TDD]-cli_dispatcher:TEST
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -68,13 +69,32 @@ async function runCliJson<T extends object>(project: string, argv: string[], exi
 	const stdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
 	try {
 		process.chdir(project);
-		expect(await runCli(argv), argv.join(" ")).toBe(exitCode);
+		expect(await runCli(argv), argv.slice(0, 2).join(" ")).toBe(exitCode);
 		expect(stdout).toHaveBeenCalledOnce();
 		return JSON.parse(String(stdout.mock.calls[0]?.[0])) as ApiResult<T>;
 	} finally {
 		stdout.mockRestore();
 		process.chdir(previous);
 	}
+}
+
+function callProjectWrapper(project: string, argv: string[], env = process.env) {
+	const windows = process.platform === "win32";
+	const wrapper = path.join("project-docs", ".ait", windows ? "ait-cli.cmd" : "ait-cli");
+	const options = { cwd: project, env, windowsHide: true, encoding: "utf8" as const, timeout: 30_000 };
+	if (!windows) return spawnSync(path.join(project, wrapper), argv, options);
+	const command = [wrapper, ...argv].map((arg) => '"' + arg + '"').join(" ");
+	return spawnSync(env.ComSpec ?? "cmd.exe", ["/d", "/s", "/c", '"' + command + '"'], {
+		...options, windowsVerbatimArguments: true,
+	});
+}
+
+function wrapperJson(result: ReturnType<typeof callProjectWrapper>, exitCode: 0 | 1): CoreResult {
+	expect(result.error).toBeUndefined();
+	expect(result.signal).toBeNull();
+	expect(result.status).toBe(exitCode);
+	expect(result.stdout).toMatch(/^[^\r\n]+\r?\n$/u);
+	return JSON.parse(result.stdout) as CoreResult;
 }
 
 type SuccessData = Extract<CoreResult, { ok: true }>["data"];
@@ -246,6 +266,57 @@ const DIRECT_PROGRAM = "src/direct_greeting.mjs";
 const DIRECT_TEST_FILE = "tests/direct_unit.test.mjs";
 const DIRECT_DESIGN = "导出 greet。以你好，开头并直接拼接字符串姓名。";
 
+async function expectLongTokensThroughWrapper(
+	project: string,
+	carriers: string,
+	argv: string[],
+	rejectViaNode: (token: string) => Promise<ApiResult<object>>,
+): Promise<void> {
+	const trace = path.join(carriers, "context-token-transport.jsonl");
+	// Observe what reaches the real business worker without changing its input or result.
+	const preload = Buffer.from([
+		'import { appendFileSync } from "node:fs";',
+		'import { createHash } from "node:crypto";',
+		'import { syncBuiltinESMExports } from "node:module";',
+		'import workerThreads from "node:worker_threads";',
+		'if (workerThreads.isMainThread) {',
+		'  workerThreads.Worker = class extends workerThreads.Worker {',
+		'    constructor(filename, options) {',
+		'      const { operation, input } = options.workerData;',
+		'      if (operation === "prd.create" && typeof input?.contextToken === "string") {',
+		'        const token = input.contextToken;',
+		'        const sha256 = createHash("sha256").update(token).digest("hex");',
+		'        appendFileSync(process.env.AIT_CLI_TOKEN_TRACE, JSON.stringify({ length: token.length, sha256 }) + "\\n");',
+		'      }',
+		'      super(filename, options);',
+		'    }',
+		'  };',
+		'  syncBuiltinESMExports();',
+		'}',
+	].join("\n")).toString("base64");
+	const env = { ...process.env, AIT_CLI_TOKEN_TRACE: trace, NODE_OPTIONS: "--import=data:text/javascript;base64," + preload };
+	const before = digestTree(project);
+	const expectedTrace: { length: number; sha256: string }[] = [];
+	for (const length of [7_928, 17_828]) {
+		const head = "begin-confidential-discussion-" + length + "-";
+		const tail = "-end-confidential-discussion-" + length;
+		const token = head.padEnd(length - tail.length, "0123456789") + tail;
+		const tokenFile = path.join(carriers, "长 讨论令牌 " + length + ".txt");
+		fs.writeFileSync(tokenFile, token + "\r\n", "utf8");
+		expect(token.length).toBe(length);
+		expectedTrace.push({ length, sha256: createHash("sha256").update(token).digest("hex") });
+		const expected = await rejectViaNode(token);
+		expect(expected).toMatchObject({ ok: false, code: "CONTEXT_TOKEN_INVALID", details: { effect: "none" } });
+		const result = callProjectWrapper(project, [...argv, "--context-token-file", path.relative(project, tokenFile)], env);
+		const markers = [head, token.slice(100, 164), tail];
+		expect([result.stdout, result.stderr].some((output) => markers.some((marker) => output.includes(marker)))).toBe(false);
+		expect(wrapperJson(result, 1)).toEqual(expected);
+		expect(digestTree(project)).toEqual(before);
+	}
+	const observed = fs.readFileSync(trace, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line));
+	expect(observed).toEqual(expectedTrace);
+}
+
 async function prepareDirectDispatcherProject(core: CoreApi, project: string, carriers: string): Promise<void> {
 	const protocol = "spec-evolution/1" as const;
 	const userRequest = "建立可独立验收的问候功能\n保留原输入及非 ASCII 字节 雪 🧪";
@@ -298,9 +369,37 @@ async function prepareDirectDispatcherProject(core: CoreApi, project: string, ca
 			}
 		}
 		expect(digestTree(project)).toEqual(beforeDiscussion);
-		apiData(layer === "prd"
-			? await core.prd.create({ id, contextToken, evolution: { ...evolution, userRequest } })
-			: await core[layer].create({ ...intent, contextToken, evolution }));
+		const applyFile = saveInput(layer + " 提交", layer === "prd" ? { ...evolution, userRequest } : evolution);
+		const submit = [...argv, "--evolution-file", path.relative(project, applyFile)];
+		const tokenFile = path.join(carriers, layer + " 讨论令牌.txt");
+		const byFile = [...submit, "--context-token-file", path.relative(project, tokenFile)];
+		if (layer === "prd") {
+			await expectLongTokensThroughWrapper(project, carriers, submit,
+				(token) => core.prd.create({ id, contextToken: token, evolution: { ...evolution, userRequest } }));
+			fs.writeFileSync(tokenFile, "\uFEFF" + contextToken + "\r\n", "utf8");
+			const written = apiData(wrapperJson(callProjectWrapper(project, byFile), 0));
+			expect(written).toMatchObject({ mode: "written", layer, id,
+				chunks: expect.arrayContaining(decisions.map((decision) => decision.id)) });
+
+			const afterWrite = digestTree(project);
+			const expired = await core.prd.create({ id, contextToken, evolution: { ...evolution, userRequest } });
+			expect(expired).toMatchObject({ ok: false, code: "CONTEXT_TOKEN_STALE", details: { effect: "none" } });
+			expect(await runCliJson(project, byFile, 1)).toEqual(expired);
+			expect(await runCliJson(project, [...submit, "--context-token", contextToken], 1)).toEqual(expired);
+			expect(JSON.stringify(expired).includes(contextToken)).toBe(false);
+			expect(digestTree(project)).toEqual(afterWrite);
+		} else {
+			if (layer === "fsd") {
+				const altered = " " + contextToken + "\t";
+				fs.writeFileSync(tokenFile, altered + "\n", "utf8");
+				const invalid = await core.fsd.create({ ...intent, contextToken: altered, evolution });
+				expect(invalid).toMatchObject({ ok: false, code: "CONTEXT_TOKEN_INVALID", details: { effect: "none" } });
+				expect(await runCliJson(project, byFile, 1)).toEqual(invalid);
+				expect(digestTree(project)).toEqual(beforeDiscussion);
+			}
+			fs.writeFileSync(tokenFile, contextToken + (layer === "fsd" ? "\n" : ""), "utf8");
+			expect(await runCliJson(project, byFile, 0)).toMatchObject({ ok: true, data: { mode: "written", layer, id } });
+		}
 	};
 
 	apiData(await core.project.init({ name: "direct_cli" }));
@@ -334,7 +433,7 @@ async function prepareDirectDispatcherProject(core: CoreApi, project: string, ca
 		add(DIRECT_RESPONSIBILITY, DIRECT_FSD_FILE, DIRECT_FSD, "## 拼接姓名\n\n将中文问候前缀和原姓名拼接。\n\n### 对外接口"),
 		add(DIRECT_MODULE, DIRECT_FSD_FILE, DIRECT_RESPONSIBILITY, "## TEST 模块验收\n\n1. 单测通过后在独立进程读取真实制品，核对 Unicode 问候。\n\n### 对外接口"),
 	], fsd, DIRECT_PRD);
-	const beforeReview = digestTree(project);
+	const beforeChildDiscussion = digestTree(project);
 	const childRootId = DIRECT_FSD + "-greeting";
 	const decompose = apiData(await core.fsd.decompose({ parentSplit: DIRECT_RESPONSIBILITY, childRootId, evolution: model }));
 	const childAnalysis = saveInput("子模块讨论", model);
@@ -343,6 +442,21 @@ async function prepareDirectDispatcherProject(core: CoreApi, project: string, ca
 	expect(cliDecompose).toEqual(decompose);
 	expect(decompose).toMatchObject({ id: childRootId, parent: DIRECT_RESPONSIBILITY, mode: "discussion-context-model",
 		model_input: { mode: "model-input", text: expect.stringContaining(userRequest) } });
+	if (decompose.mode !== "discussion-context-model") throw new Error("Missing child discussion token");
+	expect(digestTree(project)).toEqual(beforeChildDiscussion);
+	// The empty proposal exercises apply without replacing the responsibility used by the TDD fixture.
+	const childApply = saveInput("子模块 空差异", { protocol, kind: "apply", decisions: [], graph: graph() });
+	const childTokenFile = path.join(carriers, "子模块 讨论令牌.txt");
+	fs.writeFileSync(childTokenFile, decompose.context_token + "\r\n", "utf8");
+	const childApplyArgs = ["fsd", "decompose", DIRECT_RESPONSIBILITY, childRootId, "--evolution-file", childApply];
+	const childExpected = { ok: true, data: { mode: "written", src: DIRECT_RESPONSIBILITY, dst: childRootId,
+		rel: "decomposes", evolution: { decisions: [] } } };
+	expect(await runCliJson(project, [...childApplyArgs, "--context-token-file=" + path.relative(project, childTokenFile)], 0))
+		.toMatchObject(childExpected);
+	const currentChild = apiData(await core.fsd.decompose({ parentSplit: DIRECT_RESPONSIBILITY, childRootId, evolution: analyze }));
+	if (currentChild.mode !== "discussion-context") throw new Error("Missing fresh child discussion token");
+	expect(await runCliJson(project, [...childApplyArgs, "--context-token", currentChild.context_token], 0)).toMatchObject(childExpected);
+	const beforeReview = digestTree(project);
 	const reviewArgs = ["fsd", "confirm", "--review-context"];
 	const originalReview = apiData(await core.fsd.confirm({ reviewContext: true }));
 	const modelReview = apiData(await core.fsd.confirm({ reviewContext: true, contentMode: "model" }));
@@ -407,6 +521,44 @@ describe("unit_cli_dispatcher", () => {
 			}
 		} finally { process.chdir(previous); }
 		expect(digestTree(root)).toEqual(before);
+	});
+
+	it("rejects malformed token files and invalid flag combinations before any specification write", async () => {
+		const project = makeSkeleton(), carriers = mkTmp();
+		const applyFile = path.join(carriers, "决定 输入.json");
+		const analyzeFile = path.join(carriers, "讨论 输入.json");
+		fs.writeFileSync(applyFile, JSON.stringify({ protocol: "spec-evolution/1", kind: "apply" }), "utf8");
+		fs.writeFileSync(analyzeFile, JSON.stringify({ protocol: "spec-evolution/1", kind: "analyze" }), "utf8");
+		const tokenFile = path.join(carriers, "讨论 令牌.txt");
+		const missing = path.join(carriers, "缺失 令牌.txt");
+		const tokenFragment = "a-confidential-token-fragment";
+		const before = digestTree(project);
+		for (const command of [
+			["prd", "create", DIRECT_PRD], ["fsd", "create", DIRECT_FSD], ["tdd", "create", DIRECT_TDD],
+			["fsd", "decompose", DIRECT_RESPONSIBILITY, DIRECT_FSD + "-greeting"],
+		]) {
+			const apply = [...command, "--evolution-file", applyFile];
+			const expectUsage = async (argv: string[], reason: string) => {
+				const result = await runCliJson(project, argv, 1);
+				expect(JSON.stringify(result).includes(tokenFragment)).toBe(false);
+				expect(result).toEqual({ ok: false, code: "USAGE_ERROR", error: expect.stringContaining(reason) });
+			};
+			await expectUsage([...apply, "--context-token-file"], "缺参数值");
+			await expectUsage([...apply, "--context-token-file="], "参数值为空");
+			await expectUsage([...apply, "--context-token-file", missing, "--context-token-file=" + tokenFile], "重复 flag --context-token-file");
+			await expectUsage([...apply, "--context-token-file", missing, "--context-token", tokenFragment], "互斥");
+			await expectUsage([...command, "--context-token-file", missing], "仅用于 --evolution-file 的 apply");
+			await expectUsage([...command, "--evolution-file", analyzeFile, "--context-token-file", missing], "仅用于 --evolution-file 的 apply");
+			await expectUsage([...apply, "--context-token-file", missing], "不可读");
+			fs.writeFileSync(tokenFile, Buffer.concat([Buffer.from(tokenFragment), Buffer.from([0xc3, 0x28])]));
+			await expectUsage([...apply, "--context-token-file", tokenFile], "有效的 UTF-8");
+			for (const text of ["", "\uFEFF", "\n", "\r\n", tokenFragment + "\r", tokenFragment + "\n\n",
+				tokenFragment + "\r\n\r\n", tokenFragment + "\nother", tokenFragment + "\rother", "\uFEFF\uFEFF" + tokenFragment]) {
+				fs.writeFileSync(tokenFile, text, "utf8");
+				await expectUsage([...apply, "--context-token-file", tokenFile], "一行完整的讨论令牌");
+			}
+		}
+		expect(digestTree(project)).toEqual(before);
 	});
 
 	it("rejects unusable runner files and conflicting argv before saving acceptance configuration", async () => {

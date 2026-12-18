@@ -361,6 +361,7 @@ export interface DocumentVersionResult {
 export interface ProjectCheckResult {
   ok: boolean;
   missing: string[];
+  wrapper_issue?: "missing" | "not_executable" | "mismatch";
   project_model?: ProjectModel | null;
   specification_state?: SpecificationState;
 }

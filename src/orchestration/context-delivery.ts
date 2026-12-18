@@ -48,6 +48,7 @@ import {
   planDeliveryRegistration,
   revalidateDeliveryRegistration,
   resolveRetiringBeforeSnapshot,
+  withReceiptSourceReads,
   type Delivery,
   type PreparedDeliveryRegistration,
 } from "./generation-receipts.js";
@@ -187,6 +188,21 @@ interface SelectedPlanInput extends DeliveryPlanOptions {
   correctionBefore?: CorrectedTestBefore;
   prdChanges: NonNullable<SourceRequest["prdChanges"]>;
 }
+
+interface SelectedModelPlanInput {
+  selected: SelectedGenerationView;
+  selectedSources: GenerationSources;
+  prdChanges: NonNullable<SourceRequest["prdChanges"]>;
+  correctionBefore?: CorrectedTestBefore;
+  owner: Protocol.ChunkId;
+  artifact: ArtifactText;
+  testedArtifact?: ArtifactText;
+  artifactAction: "write" | "delete";
+  output: "memory" | "file";
+  contentMode: "model";
+}
+
+type DeliveryPlanInput = NewPlanInput | SelectedPlanInput | SelectedModelPlanInput;
 
 interface ArtifactDeliveryPlanInput extends DeliveryPlanOptions {
   snapshot: Specs.Snapshot;
@@ -713,12 +729,13 @@ async function planDeliveryFromArtifactInScope(input: ArtifactDeliveryPlanInput)
 export function planDelivery(input: (NewPlanInput | SelectedPlanInput) & { contentMode?: "inline" | undefined }): Protocol.AsyncResult<InlinePreparedDelivery>;
 export function planDelivery(input: (NewPlanInput | SelectedPlanInput) & { contentMode: "references" }): Protocol.AsyncResult<ReferencedPreparedDelivery>;
 export function planDelivery(input: (NewPlanInput | SelectedPlanInput) & { contentMode: "model" }): Protocol.AsyncResult<ModelPreparedDelivery>;
+export function planDelivery(input: SelectedModelPlanInput): Protocol.AsyncResult<ModelPreparedDelivery>;
 export function planDelivery(input: NewPlanInput | SelectedPlanInput): Protocol.AsyncResult<PreparedDelivery>;
-export function planDelivery(input: NewPlanInput | SelectedPlanInput): Protocol.AsyncResult<PreparedDelivery> {
+export function planDelivery(input: DeliveryPlanInput): Protocol.AsyncResult<PreparedDelivery> {
   return withGenerationSourceReads(() => planDeliveryInScope(input));
 }
 
-async function planDeliveryInScope(input: NewPlanInput | SelectedPlanInput): Protocol.AsyncResult<PreparedDelivery> {
+async function planDeliveryInScope(input: DeliveryPlanInput): Protocol.AsyncResult<PreparedDelivery> {
   try {
     const object = plainRecord(input);
     if (object === null || !validDeliveryOptions(object)) {
@@ -727,6 +744,18 @@ async function planDeliveryInScope(input: NewPlanInput | SelectedPlanInput): Pro
     const options = ["output", "artifactAction", "contentMode"];
     const artifactAction = input.artifactAction ?? "write";
     if ("selected" in input) {
+      if (!("context" in input)) {
+        if (!exactKeys(object, ["selected", "selectedSources", "prdChanges", "owner", "artifact",
+          "artifactAction", "output", "contentMode"], ["correctionBefore", "testedArtifact"]) ||
+          object.contentMode !== "model" || object.artifactAction === undefined || object.output === undefined) {
+          return failure("USAGE_ERROR", "planDelivery requires the selected model sources and target", { field: "input" });
+        }
+        const { contentMode, output, ...source } = input;
+        const context = buildGenerationModelInput(source);
+        return context.ok ? await planPreparedContext(context.data, { selected: source.selected }, {
+          contentMode, output, artifactAction: source.artifactAction,
+        }) : context;
+      }
       if (!exactKeys(object, ["context", "selected", "prdChanges"], [...options, "selectedSources", "correctionBefore"]) ||
           !Array.isArray(object.prdChanges)) {
         return failure("USAGE_ERROR", "planDelivery requires the selected view and its PRD changes", { field: "input" });
@@ -1016,15 +1045,8 @@ async function revalidatePreparedDelivery(prepared: PreparedDelivery): Protocol.
   return snapshot.ok ? revalidateDeliveryRegistration({ ...input, snapshot: snapshot.data }) : snapshot;
 }
 
-async function executePreparedDelivery(input: NewPrepareInput): Protocol.AsyncResult<ContextDelivery> {
-  const object = plainRecord(input);
-  if (object === null || !exactKeys(object, ["prepared"])) {
-    return failure("USAGE_ERROR", "prepareDelivery requires only prepared", { field: "input" });
-  }
-  const parsed = checkedPrepared(object.prepared);
-  if (!parsed.ok) return parsed;
-  const prepared = parsed.data;
-  let memoryContent: string | GenerationContentReferences | GenerationModelInput = prepared.context.content;
+async function validatePreparedDelivery(prepared: PreparedDelivery): Protocol.AsyncResult<DeliveryContent> {
+  let memoryContent: DeliveryContent = prepared.context.content;
   try {
     const registration = prepared.registration;
     if (registration.version.kind === "version") {
@@ -1038,7 +1060,7 @@ async function executePreparedDelivery(input: NewPrepareInput): Protocol.AsyncRe
         return failure("IMPACT_UNRESOLVED", "TDD must be confirmed in an unmerged version before delivery");
       }
     }
-    const valid = await withGenerationSourceReads(() => revalidatePreparedDelivery(prepared));
+    const valid = await revalidatePreparedDelivery(prepared);
     if (!valid.ok) return valid;
     if (prepared.contentMode === "model") {
       const model = checkedModelContent(prepared.context.content);
@@ -1054,6 +1076,23 @@ async function executePreparedDelivery(input: NewPrepareInput): Protocol.AsyncRe
   } catch (error) {
     return failure("SOURCE_INVALID", "Unable to validate delivery input: " + String(error));
   }
+  return success(memoryContent);
+}
+
+/** Plan and revalidate within one source-read phase, then publish the checked delivery. */
+export async function preparePlannedDelivery(
+  plan: () => Protocol.AsyncResult<PreparedDelivery>,
+): Protocol.AsyncResult<ContextDelivery> {
+  const checked = await withReceiptSourceReads(async () => {
+    const planned = await plan();
+    if (!planned.ok) return planned;
+    const parsed = checkedPrepared(planned.data);
+    if (!parsed.ok) return parsed;
+    const content = await validatePreparedDelivery(parsed.data);
+    return content.ok ? success({ prepared: parsed.data, memoryContent: content.data }) : content;
+  });
+  if (!checked.ok) return checked;
+  const { prepared, memoryContent } = checked.data;
 
   const written = await writePreparedDelivery(prepared);
   if (!written.ok) return written;
@@ -1066,6 +1105,14 @@ async function executePreparedDelivery(input: NewPrepareInput): Protocol.AsyncRe
   return success(prepared.carrier.output === "file"
     ? { ...metadata, output: "file", path: prepared.carrier.path }
     : { ...metadata, output: "memory", content: memoryContent });
+}
+
+async function executePreparedDelivery(input: NewPrepareInput): Protocol.AsyncResult<ContextDelivery> {
+  const object = plainRecord(input);
+  if (object === null || !exactKeys(object, ["prepared"])) {
+    return failure("USAGE_ERROR", "prepareDelivery requires only prepared", { field: "input" });
+  }
+  return preparePlannedDelivery(async () => success(input.prepared));
 }
 
 /** Only the original read-only assembly may attribute a failure to zero effects. */

@@ -54,6 +54,19 @@ const upstreamChange = {
 type Equal<Actual, Expected> = (<Value>() => Value extends Actual ? 1 : 2) extends
   (<Value>() => Value extends Expected ? 1 : 2) ? true : false;
 type Assert<Condition extends true> = Condition;
+
+const projectChecks: T.ProjectCheckResult[] = [
+  { ok: true, missing: [] },
+  { ok: false, missing: ['project-docs'] },
+  { ok: false, missing: ['project-docs/.ait/ait-cli.cmd'], wrapper_issue: 'missing' },
+  { ok: false, missing: [], wrapper_issue: 'not_executable' },
+  { ok: false, missing: [], wrapper_issue: 'mismatch' },
+];
+const wrapperIssueType: Assert<Equal<
+  T.ProjectCheckResult['wrapper_issue'], 'missing' | 'not_executable' | 'mismatch' | undefined
+>> = true;
+void projectChecks; void wrapperIssueType;
+
 const acceptanceRunFields: [
   Assert<Equal<T.AcceptanceRun['argv'], string[] | undefined>>,
   Assert<Equal<T.AcceptanceRun['command'], string | undefined>>,
@@ -813,6 +826,14 @@ const falseVisibility = { ...internalInterface, project_public: false } satisfie
 // @ts-expect-error registration rejects strings even when they spell true
 const stringVisibility = { ...internalInterface, project_public: 'true' } satisfies T.InterfaceBinding;
 void falseVisibility; void stringVisibility;
+
+// @ts-expect-error only the three declared wrapper issue reasons can be supplied
+const unknownWrapperIssue: T.ProjectCheckResult = { ok: false, missing: [], wrapper_issue: 'unknown' };
+// @ts-expect-error a wrapper issue cannot be null
+const nullWrapperIssue: T.ProjectCheckResult = { ok: false, missing: [], wrapper_issue: null };
+// @ts-expect-error compatibility is expressed by omitting the field
+const undefinedWrapperIssue: T.ProjectCheckResult = { ok: false, missing: [], wrapper_issue: undefined };
+void unknownWrapperIssue; void nullWrapperIssue; void undefinedWrapperIssue;
 
 const runIdentity = { id: 'invalid', testChunkId: '[TDD]-consumer:TEST' };
 // @ts-expect-error argv is an array of arguments, not a shell command string

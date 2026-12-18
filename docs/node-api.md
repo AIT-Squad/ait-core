@@ -120,7 +120,7 @@ type R<T extends object> = Promise<ApiResult<T>>;
 
 | 调用 | 仍须检查的业务字段 |
 | --- | --- |
-| `project.init({ check: true })` | `data.ok` 与 `data.missing` |
+| `project.init({ check: true })` | 用 `data.ok` 判断项目是否就绪，读取 `data.missing` 和可选的 `data.wrapper_issue` 了解原因。 |
 | `acceptance.run()` | `data.ran`、`data.passed`、`data.exitCode` |
 | `graph.validateNewModel()` | 现行规格项目无阻断项时 `data.passed` 为 `true`，旧项目无结构违规时为 `true`。查看 `data.violations`、`data.policy_violations`、`data.warnings`、`data.target_file_missing` 和 `data.derives_residue`。 |
 | `generation.verifyReceipts(...)` | `data.passed`、`data.enforcement`、`data.findings`；`report` 策略可带发现通过 |
@@ -221,9 +221,9 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 | --- | --- |
 | 调用签名 | `core.project.init(input?: InitInput): R<InitResponse>` |
 | 调用与缺省语义 | `name?: string`，缺省从当前目录名归一生成项目名称；`check?: boolean = false`；`refreshWrapper?: boolean = false`。`check:true` 与 `refreshWrapper:true` 互斥 |
-| 返回语义 | 普通初始化返回 `InitResult`；`check: true` 返回 `{ ok, missing }`；`refreshWrapper: true` 刷新本平台 wrapper |
+| 返回语义 | 普通初始化和显式刷新返回 `InitResult`。`check: true` 返回 `ProjectCheckResult`，包含 `ok`、`missing` 及适用时的 `wrapper_issue`。 |
 | 错误、前置条件与副作用 | 初始化项目骨架、基线、文档 Git 仓和 wrapper，宿主为 Git 仓时维护忽略项；检查分支只读。常见 `WRAPPER_PATH_UNRESOLVED`；文件/Git 故障保留错误 |
-| Node 用法 | `await core.project.init({check:true})`；实际 ID/版本/令牌取本轮公开来源，先判断结果信封。 |
+| Node 用法 | `await core.project.init({ check: true })` 执行只读检查，先判断外层 `ok`，再读取 `data.ok`。用 `await core.project.init({ refreshWrapper: true })` 单独显式刷新入口。 |
 | CLI 调用 | `ait init [--name <name>] [--check] [--refresh-wrapper] [--new-model]` |
 | CLI 与 Node 的既有差异 | CLI --new-model 是为旧调用保留的空操作，不作为 Node InitInput 新字段。check=true 与 refreshWrapper=true 同现返回 USAGE_ERROR。 |
 
@@ -241,8 +241,9 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 | data.status | `"fresh" \| "existing"` | input.check 不为 true | 该对象的真实操作状态；初始化为 fresh/existing，推送为逐仓状态。 |
 | data.files | `Record<string, string>` | input.check 不为 true | 初始化结果的路径到内容映射，不是制品属主映射。 |
 | data.skipped | `string[]` | input.check 不为 true | 本次跳过的对象；若条目含 reason 必须同时读取，不等于执行成功。 |
-| data.ok | `boolean` | input.check=true | 项目检查是否就绪；区别于外层调用的 ok。 |
-| data.missing | `string[]` | input.check=true | 项目检查缺失项；不为空时不能把项目当作已就绪。 |
+| data.ok | `boolean` | input.check=true | 项目是否就绪。外层 `ok: true` 表示检查已执行，项目就绪还需 `data.ok: true`。 |
+| data.missing | `string[]` | input.check=true | 项目检查缺失项。入口文件确实缺失时才列出其项目相对路径。即使数组为空，仍须用 `data.ok` 判断项目是否就绪。 |
+| data.wrapper_issue | `"missing" \| "not_executable" \| "mismatch"` | input.check=true 且检测到入口问题 | `missing` 表示入口文件缺失，`not_executable` 表示现有脚本无法按其目标执行或模板损坏，`mismatch` 表示合法脚本与当前期望入口不同。三种原因均使 `data.ok` 为 `false`。入口健康时省略该字段。 |
 
 | 前置状态 | 成功状态 | 重试及失败处理 |
 | --- | --- | --- |
@@ -252,8 +253,8 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 | --- | --- |
 | 新增结果 | 支持新协议的实现保留原InitResponse分支及字段，新增project_model:legacy-v019/spec-evolution/1/null与specification_state:uninitialized/empty/populated/invalid。check的data.ok仍表示项目就绪，区别外层ok。 |
 | 新项目 | init仅建立project-docs骨架、合法空索引/图、项目格式记录、独立文档仓、忽略规则和本机wrapper；不建立PRD/FSD占位节点、边、工作版本或假确认。fresh初始化的chunks/specs均为0。新建项目的合法空图采用 `ait-specgraph/2`。重复 init、check 或刷新入口保留既有格式。 |
-| 就绪检查 | 新格式允许规格为空，check应对有效empty返回data.ok=true；只判断所需基础结构/存储/入口，不要求尚不存在的PRD/FSD。损坏空索引、半初始化或格式不明返回准确missing或错误。 |
-| 旧项目与刷新 | 已有合法规格原样保留，init和check不迁移旧正文/图；refreshWrapper仅刷新入口。旧版本行为只用于兼容解释，新行为须以当前能力握手为准。 |
+| 就绪检查 | 新格式允许规格为空，项目基础结构、存储和入口均通过时返回 `data.ok: true`。损坏空索引、半初始化或格式不明仍返回对应的 `missing` 或错误。 |
+| 旧项目与刷新 | `check: true` 只读。需要更新入口时单独传 `refreshWrapper: true`，按当前平台和安装版本显式刷新入口。检查和刷新均保留现有规格正文与图。 |
 | 首轮 | init→version.create→prd.create分析/apply→prd.confirm→fsd.create/decompose→fsd.confirm审阅与确认→tdd.create/confirm→codegen；无完整PRD不开放FSD，不在init提前填造内容。 |
 | 格式与能力 | project_model表达项目持久形态；governance.capabilities表达安装工具能力，二者不可互代。旧基线在新工具下可读取，新工作版本仍按完整决定和新阶段规则受控推进。 |
 
@@ -262,6 +263,30 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 | project_model | `ProjectModel\|null`，可省略；新格式与旧基线表示分开，值为 legacy-v019/spec-evolution/1/null。 |
 | specification_state | `"uninitialized"\|"empty"\|"populated"\|"invalid"`，可省略；合法 empty 与损坏分开。 |
 | check + refreshWrapper | 两者均为 true 是互斥错误 `USAGE_ERROR`，不执行检查、刷新或初始化。 |
+
+在项目根目录运行以下只读示例。旧版检查结果可能只提供 `ok` 和 `missing`，同样用 `data.ok` 判断就绪。
+
+```ts
+import { createCoreApi } from "ait-core";
+
+const core = createCoreApi();
+const result = await core.project.init({ check: true });
+if (!result.ok) {
+  throw new Error(`${result.code} ${result.error}`);
+}
+if (!("ok" in result.data)) {
+  throw new Error("未收到项目检查结果");
+}
+
+const { ok: ready, missing, wrapper_issue } = result.data;
+if (ready) {
+  console.log("项目已就绪");
+} else {
+  console.error("项目尚未就绪", { missing, wrapper_issue });
+}
+```
+
+需要显式刷新时，另行调用 `await core.project.init({ refreshWrapper: true })` 并检查外层 `ok`。刷新成功后可再次调用 `core.project.init({ check: true })` 检查就绪状态。
 
 ### `core.project.clone`
 
@@ -3392,6 +3417,7 @@ export interface DocumentVersionResult {
 export interface ProjectCheckResult {
   ok: boolean;
   missing: string[];
+  wrapper_issue?: "missing" | "not_executable" | "mismatch";
   project_model?: ProjectModel | null;
   specification_state?: SpecificationState;
 }

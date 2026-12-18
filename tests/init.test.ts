@@ -304,11 +304,13 @@ describe("module_init_init_tests | wrapper", () => {
       const originalOtherFiles = otherFiles(snapshotTree(cwd));
 
       for (const invalidWrapper of [null, damaged]) {
-        if (invalidWrapper === null) fs.unlinkSync(wrapper);
+        const wrapperMissing = invalidWrapper === null;
+        if (wrapperMissing) fs.unlinkSync(wrapper);
         else fs.writeFileSync(wrapper, invalidWrapper);
         const beforeCheck = snapshotTree(cwd);
         expect(runProjectCli(cwd, ["init", "--check"], "project.init", entrypoint)).toMatchObject({
-          status: 0, payload: { ok: true, data: { ok: false, missing: [CURRENT_REL],
+          status: 0, payload: { ok: true, data: { ok: false, missing: wrapperMissing ? [CURRENT_REL] : [],
+            wrapper_issue: wrapperMissing ? "missing" : "not_executable",
             project_model: "spec-evolution/1", specification_state: "empty" } },
         });
         expect(runProjectCli(cwd, ["init", "--check", "--refresh-wrapper"], null, entrypoint)).toMatchObject({
@@ -720,9 +722,15 @@ describe("真实语料的只读结构与历史接手", () => {
           const legacyBytes = fs.readFileSync(sourceWrapper);
           fs.writeFileSync(current, legacyBytes);
           const beforeCheck = snapshotTree(cwd);
-          if (!legacyBytes.equals(currentBytes)) {
-            expect(publicData(await client.project.init({ check: true }), "check the retained source wrapper"))
-              .toMatchObject({ ok: false, missing: [CURRENT_REL] });
+          const inspection = initData(await inspectProject({ cwd, entrypoint }), "inspect the retained source wrapper");
+          const checked = publicData(await client.project.init({ check: true }), "check the retained source wrapper");
+          expect(checked).toMatchObject({ ok: inspection.ready, missing: [] });
+          if (inspection.ready) {
+            expect(checked).not.toHaveProperty("wrapper_issue");
+          } else {
+            expect(inspection.issues).toMatchObject([{ code: "PROJECT_NOT_READY", file: current,
+              field: expect.stringMatching(/^wrapper\.(not_executable|mismatch)$/u) }]);
+            expect(checked).toMatchObject({ wrapper_issue: inspection.issues[0]!.field!.slice("wrapper.".length) });
           }
           expect(snapshotTree(cwd)).toEqual(beforeCheck);
           const refreshed = publicData(await client.project.init({ refreshWrapper: true }), "refresh the source wrapper explicitly");

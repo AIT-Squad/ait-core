@@ -1299,7 +1299,10 @@ describe("unit_layer_discussion", () => {
       v048Modify(fsd, auditResponsibility.id, auditResponsibility.content.replace("统计已记录的事件。", "只统计已记录的事件，空清单计数为零。")),
     ], remap)).toMatchObject({ mode: "written", file: E2_FSD_FILE });
     await confirmReceiptProviderFsd(project);
-    const current = (await v028Current(fixture)).semantic;
+    const confirmedDesign = await v028Current(fixture);
+    const current = confirmedDesign.semantic;
+    const confirmedBatch = confirmedDesign.history?.batches.at(-1);
+    if (confirmedBatch?.validation.stage !== "fsd") throw new Error("Missing the actual confirmed FSD change");
     expect((await e25Working(fixture)).acceptedFiles.some(({ file }) => file === scope.file)).toBe(false);
 
     const unitTarget = "tests/e2-receipt.cjs";
@@ -1307,6 +1310,7 @@ describe("unit_layer_discussion", () => {
     const unitBytes = fs.readFileSync(unitPath);
     const discuss = async (expectedReads: readonly string[], includeChunks?: string[]) => {
       const tree = treeSnapshot(fixture.root), pending = await c21Impacts(fixture);
+      const acceptedSource = e2ReadLedger(fixture).acceptedFiles.find(({ file }) => file === scope.file)?.source.path;
       const reads = vi.spyOn(fsDefault.promises, "readFile");
       const selected = vi.spyOn(discussionSources, "selectDiscussionSourceFiles");
       try {
@@ -1328,6 +1332,26 @@ describe("unit_layer_discussion", () => {
           expect(new Set(rounds.map(({ material }) => material)).size, view).toBe(rounds.length);
           for (const { targetChunks } of rounds) expect([...targetChunks].sort(), view).toEqual([receipt, receiptTest]);
         }
+        const expectReadOnce = (file: string, beforeOrder = Infinity) => {
+          const expected = e2ProjectPath(fixture, file);
+          expect(reads.mock.calls.filter(([observed], index) => typeof observed === "string" &&
+            path.resolve(observed) === expected && reads.mock.invocationCallOrder[index]! < beforeOrder), file).toHaveLength(1);
+        };
+        expectReadOnce(`project-docs/.meta/spec-lifecycle/${version}.json`);
+        const currentSelections = selected.mock.calls.flatMap(([selection], index) =>
+          selection.view === "current" && selection.scope.file === scope.file ? [selected.mock.invocationCallOrder[index]!] : []);
+        expect(currentSelections.length).toBeGreaterThan(1);
+        const lastCurrentSelection = currentSelections.at(-1)!;
+        for (const file of ["specgraph", "chunks-index"]) {
+          expectReadOnce(`project-docs/.meta/${file}-${version}.yaml`);
+          // Inheritance is read once across current selection rounds. The before-view has its own selection.
+          expectReadOnce(`project-docs/.meta/${file}-${E2_VERSION}.yaml`, lastCurrentSelection);
+        }
+        for (const batchId of new Set(discussion.input.upstreamChanges.filter(({ confirmationId }) => confirmationId !== null)
+          .map(({ batchId }) => batchId))) {
+          expectReadOnce(`project-docs/.meta/changes/${batchId}.yaml`);
+        }
+        if (acceptedSource?.startsWith("project-docs/.meta/changes/")) expectReadOnce(acceptedSource);
         expect(discussion.input.testArtifact).toEqual({ state: "loaded", target: unitTarget,
           content: unitBytes.toString("utf8"), sha256: createHash("sha256").update(unitBytes).digest("hex") });
         expect(fs.readFileSync(unitPath)).toEqual(unitBytes);
@@ -1370,8 +1394,8 @@ describe("unit_layer_discussion", () => {
     expectReceiptDocument(first, "current", current);
     const currentResponsibility = current.chunks.find(({ id }) => id === E2_FSD_RESPONSIBILITY)!;
     expect(first.input.upstreamChanges.filter(({ source }) => source === E2_FSD_RESPONSIBILITY)).toEqual([
-      expect.objectContaining({ confirmationId: expect.any(String), targetChunks: expect.arrayContaining([receipt]),
-        before: expect.objectContaining({ content: receiptResponsibility.content }),
+      expect.objectContaining({ confirmationId: expect.any(String), batchId: confirmedBatch.id,
+        targetChunks: expect.arrayContaining([receipt]), before: expect.objectContaining({ content: receiptResponsibility.content }),
         after: expect.objectContaining({ content: currentResponsibility.content }) }),
     ]);
     expectProvider(first, "before", opening, audit);
@@ -1507,6 +1531,8 @@ describe("unit_layer_discussion", () => {
       .toEqual([receipt]);
     const acceptedRoot = (await v028Current(fixture)).semantic;
     const afterCovered = await discuss([scope.file, E2_ARCHIVE_FILE]);
+    expect(afterCovered.input.revision).toBe(acceptedRoot.revision);
+    expect(afterCovered.input.revision).not.toBe(coveredRoot.input.revision);
     expectReceiptDocument(afterCovered, "current", acceptedRoot);
     expect(afterCovered.input.targetStates).toEqual([]);
     expect(afterCovered.input.upstreamChanges.filter(({ source }) => source === receipt)).toEqual([]);

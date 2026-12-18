@@ -8,6 +8,7 @@ import { parse as parseYaml } from "yaml";
 import { createCoreApi, dispatch } from "../src/index.js";
 import { executeOperation } from "../src/api/operations.js";
 import { VersionMetaSchema } from "../src/doc-model/schemas.js";
+import { refreshProjectWrapper } from "../src/init/init-manager.js";
 import { copyOrdinaryProjectFiles, writeFile } from "./fixtures/lifecycle.js";
 import type * as T from "../src/index.js";
 
@@ -114,9 +115,9 @@ async function rejectGeneration(root: string, code: string, operation: "delivery
 }
 
 type WorkerProbeEvent = { kind: "worker-started" } | { kind: "spec-read"; file: string } |
-  { kind: "test-started" } | { kind: "confirmation-read" };
+  { kind: "test-started" } | { kind: "confirmation-read" } | { kind: "metadata-read"; file: string };
 
-function publicWorkerProbe(root: string, testFiles: readonly string[]) {
+function publicWorkerProbe(root: string, testFiles: readonly string[], metadataFiles: readonly string[] = []) {
   const diagnostics = directory();
   const preload = path.join(diagnostics, "public-worker-probe.cjs");
   const trace = path.join(diagnostics, "public-worker-trace.jsonl");
@@ -135,6 +136,7 @@ const confirmation = workerData.operation === "version.merge"
   : null;
 const trace = ${JSON.stringify(trace)};
 const targets = ${JSON.stringify(testFiles)};
+const metadata = new Set(${JSON.stringify(metadataFiles)});
 const record = event => fs.appendFileSync(trace, JSON.stringify(event) + "\n");
 const recordRead = file => {
   if (file instanceof URL) file = fileURLToPath(file);
@@ -142,6 +144,7 @@ const recordRead = file => {
   if (typeof file !== "string") return;
   if (confirmation !== null && path.relative(confirmation, file) === "") record({ kind: "confirmation-read" });
   const relative = path.relative(docs, file).split(path.sep).join("/");
+  if (metadata.has(relative)) record({ kind: "metadata-read", file: relative });
   if (!relative.startsWith("../") && !path.isAbsolute(relative) &&
       /^(?:(?:docs|versions\/[^/]+)\/(?:prd|fsd|tdd)|\.meta\/spec-lifecycle\/[^/]+\/documents)\/.+\.md$/i.test(relative)) {
     record({ kind: "spec-read", file: relative });
@@ -173,7 +176,7 @@ syncBuiltinESMExports();
 record({ kind: "worker-started" });
 `);
   const threads = createRequire(import.meta.url)("node:worker_threads") as { Worker: typeof import("node:worker_threads").Worker };
-  return async <Result>(operation: "acceptance.set" | "version.confirm" | "version.merge", call: () => Promise<Result>) => {
+  return async <Result>(operation: "acceptance.set" | "version.confirm" | "version.merge" | "fsd.create", call: () => Promise<Result>) => {
     const Worker = threads.Worker;
     fs.writeFileSync(trace, "");
     threads.Worker = class extends Worker {
@@ -408,6 +411,23 @@ async function withDispatchRepositories(
   }
 }
 
+function installGreetingBaseline(root: string, git: (directory: string, args: string[]) => string): void {
+  copyOrdinaryProjectFiles(root, [
+    "project-docs/.meta/chunks-index.yaml", "project-docs/.meta/specgraph.yaml",
+    "project-docs/.meta/spec-retiring/baseline.json", "project-docs/.meta/versions/v0.1.yaml",
+    "project-docs/.meta/chunks-index-v0.1.yaml", "project-docs/.meta/specgraph-v0.1.yaml",
+    "project-docs/.meta/spec-retiring/v0.1.json",
+    "project-docs/docs/prd/[PRD]-greeting.md", "project-docs/docs/fsd/[FSD]-greeting.md",
+    "project-docs/docs/tdd/[TDD]-greeting.md", "project-docs/versions/v0.1/prd/[PRD]-greeting.md",
+    "project-docs/versions/v0.1/fsd/[FSD]-greeting.md", "project-docs/versions/v0.1/tdd/[TDD]-greeting.md",
+    "src/main.mjs", "tests/main.test.mjs", "tests/cli.test.mjs",
+  ]);
+  const docsRepo = path.join(root, "project-docs");
+  git(docsRepo, ["add", "--all"]);
+  git(docsRepo, ["commit", "-m", "record the ordinary fixture baseline"]);
+  git(docsRepo, ["tag", "v0.1"]);
+}
+
 const validationMethods = [
   "project.documentVersion", "project.init", "project.clone", "project.getRepositories", "project.setRepositories",
   "version.create", "version.commit", "version.status", "version.confirm", "version.merge", "version.revert", "version.backfillTags", "version.list", "version.inspect",
@@ -603,13 +623,38 @@ describe("unit_api_operations", () => {
     expect(bytes(root)).toEqual(afterSave);
   }, 180_000);
   it("keeps init check read-only and reports an existing active version before migration", async () => {
-    const root = await active(), before = bytes(root);
-    await executeOperation(root, "project.init", { check: true });
-    expect(bytes(root)).toEqual(before);
+    const root = await active(), client = publicClient(root);
+    const wrapperFile = "project-docs/.ait/" + (process.platform === "win32" ? "ait-cli.cmd" : "ait-cli");
+    const wrapper = path.join(root, wrapperFile);
+    const original = fs.readFileSync(wrapper);
+    const mode = fs.statSync(wrapper).mode & 0o777;
+    const projectFacts = { project_model: "spec-evolution/1", specification_state: "empty" } as const;
+    const check = async (expected: T.ProjectCheckResult) => {
+      const before = bytes(root);
+      expect(await client.project.init({ check: true })).toStrictEqual({ ok: true, data: { ...projectFacts, ...expected } });
+      expect(bytes(root)).toEqual(before);
+    };
+    await check({ ok: true, missing: [] });
+    fs.unlinkSync(wrapper);
+    await check({ ok: false, missing: [wrapperFile], wrapper_issue: "missing" });
+
+    fs.mkdirSync(wrapper);
+    await check({ ok: false, missing: [], wrapper_issue: "not_executable" });
+    expect(fs.lstatSync(wrapper).isDirectory()).toBe(true);
+    fs.rmdirSync(wrapper);
+
+    const alternateBin = path.join(directory(), "alternate-entry.cjs");
+    fs.writeFileSync(alternateBin, 'throw new Error("The project check must not run the entrypoint");\n');
+    const installed = await refreshProjectWrapper({ cwd: root, entrypoint: { nodePath: process.execPath, binPath: alternateBin } });
+    expect(installed).toMatchObject({ ok: true, data: { wrapper } });
+    await check({ ok: false, missing: [], wrapper_issue: "mismatch" });
+
+    fs.writeFileSync(wrapper, original);
+    fs.chmodSync(wrapper, mode);
+    await check({ ok: true, missing: [] });
+    const before = bytes(root);
     await expect(executeOperation(root, "version.create", { version: "v2.0", migration: { protocol: "spec-migration/1", baselineFingerprint: "0".repeat(64) } })).rejects.toMatchObject({ code: "ACTIVE_VERSION_EXISTS" });
     expect(bytes(root)).toEqual(before);
-
-    const client = publicClient(root);
     expect(publicData(await client.governance.getPolicy(), "discover graph TEST execution").capabilities)
       .toMatchObject({ graph_test_execution: 1 });
     const registered = publicData(await client.acceptance.set({ runner: fileRunner }), "configure a runner on the empty first version");
@@ -621,20 +666,7 @@ describe("unit_api_operations", () => {
     expect(publicData(await client.acceptance.show(), "read the first-version runner status")).toEqual(registered);
   }, 120_000);
   it("reads an inherited graph without writes and registers current argv plans through Node and CLI", () => withDispatchRepositories(async ({ fixture: { root }, project, client, git }) => {
-    copyOrdinaryProjectFiles(root, [
-      "project-docs/.meta/chunks-index.yaml", "project-docs/.meta/specgraph.yaml",
-      "project-docs/.meta/spec-retiring/baseline.json", "project-docs/.meta/versions/v0.1.yaml",
-      "project-docs/.meta/chunks-index-v0.1.yaml", "project-docs/.meta/specgraph-v0.1.yaml",
-      "project-docs/.meta/spec-retiring/v0.1.json",
-      "project-docs/docs/prd/[PRD]-greeting.md", "project-docs/docs/fsd/[FSD]-greeting.md",
-      "project-docs/docs/tdd/[TDD]-greeting.md", "project-docs/versions/v0.1/prd/[PRD]-greeting.md",
-      "project-docs/versions/v0.1/fsd/[FSD]-greeting.md", "project-docs/versions/v0.1/tdd/[TDD]-greeting.md",
-      "src/main.mjs", "tests/main.test.mjs", "tests/cli.test.mjs",
-    ]);
-    const docsRepo = path.dirname(project.docsRoot);
-    git(docsRepo, ["add", "--all"]);
-    git(docsRepo, ["commit", "-m", "record the ordinary fixture baseline"]);
-    git(docsRepo, ["tag", "v0.1"]);
+    installGreetingBaseline(root, git);
     expect(publicData(await client.version.create({ version }), "open a version with no graph differences"))
       .toMatchObject({ based_on: "v0.1", graph_schema: "ait-specgraph/2" });
     const before = bytes(root);
@@ -743,6 +775,84 @@ describe("unit_api_operations", () => {
     expect(await client.acceptance.set({ command, plan })).toMatchObject({ ok: false, code: "ACCEPTANCE_PLAN_INVALID", details: { effect: "none" } });
     expect(bytes(root)).toEqual(afterRunner);
   }), 60_000);
+
+  it("shares one inherited read scope per discussion and apply and checks each new request against current sources", () =>
+    withDispatchRepositories(async ({ fixture: { root }, project, client, git }) => {
+      installGreetingBaseline(root, git);
+      expect(publicData(await client.version.create({ version }), "open an inherited working version"))
+        .toMatchObject({ based_on: "v0.1", graph_schema: "ait-specgraph/2" });
+      const protocol = "spec-evolution/1";
+      const prdId = "[PRD]-greeting", prdFile = "prd/" + prdId + ".md";
+      const userRequest = "Clarify which name the greeting uses and preserve the existing default.";
+      const prdDiscussion = publicDiscussion(publicData(await client.prd.create({ id: prdId,
+        evolution: { protocol, kind: "analyze", userRequest },
+      }), "discuss the inherited PRD"));
+      const previousPrd = fs.readFileSync(path.join(project.docsRoot, prdFile), "utf8");
+      const prdChunk = completePrd(prdDiscussion, prdFile, previousPrd, [prdId]).get(prdId)!;
+      publicData(await client.prd.create({ id: prdId, contextToken: prdDiscussion.context_token,
+        evolution: { protocol, kind: "apply", userRequest, graph: emptyGraph(), decisions: [{
+          id: prdId, action: "modify", reason: "Clarify the product requirement",
+          content: prdChunk.trimEnd() + "\n\nWhen supplied, the name is reproduced in the greeting.\n",
+        }] },
+      }), "update the inherited PRD through its discussion");
+      publicData(await client.prd.confirm(), "confirm the new requirement source");
+
+      const fsd = "[FSD]-greeting", fsdFile = "fsd/" + fsd + ".md";
+      const intent = { id: fsd, parent: prdId, file: fsdFile };
+      const ancestorMetadata = [".meta/chunks-index-v0.1.yaml", ".meta/specgraph-v0.1.yaml"];
+      const probe = publicWorkerProbe(root, [], ancestorMetadata);
+      const checkParentReads = (events: WorkerProbeEvent[]) => {
+        expect(events.flatMap((event) => event.kind === "metadata-read" ? [event.file] : []).sort())
+          .toEqual(ancestorMetadata);
+      };
+      const discuss = async () => {
+        const before = bytes(root);
+        const observed = await probe("fsd.create", () => client.fsd.create({ ...intent,
+          evolution: { protocol, kind: "analyze" },
+        }));
+        checkParentReads(observed.events);
+        expect(bytes(root)).toEqual(before);
+        return publicDiscussion(publicData(observed.result, "discuss the inherited greeting design"));
+      };
+      const first = await discuss();
+      expect(first.evolution.scope).toEqual({ root_id: fsd, file: fsdFile, layer: "fsd" });
+      expect(first.evolution.upstream_changes).toContainEqual(expect.objectContaining({ source_id: prdId,
+        before: expect.stringContaining("With no name"), after: expect.stringContaining("name is reproduced") }));
+      const archivedFsd = path.join(root, "project-docs", "versions", "v0.1", fsdFile);
+      const original = fs.readFileSync(archivedFsd, "utf8");
+      const rootEnd = original.indexOf("<!-- @id:" + fsd + ":format -->");
+      expect(rootEnd).toBeGreaterThan(0);
+      const update = "The Node entrypoint prints the greeting without changing the supplied name.";
+      const originalRoot = original.slice(0, rootEnd);
+      const content = originalRoot.replace("The module formats a greeting and exposes it through the Node command-line entrypoint.", update);
+      expect(content).not.toBe(originalRoot);
+      const proposal = { protocol, kind: "apply", graph: emptyGraph(), decisions: [
+        { id: fsd, action: "modify", reason: "Carry the clarified name requirement into the design", content },
+      ] } satisfies T.EvolutionApply;
+      const beforeApply = bytes(root);
+      expect(await client.fsd.create({ ...intent, id: "[FSD]-other", file: "fsd/[FSD]-other.md",
+        contextToken: first.context_token, evolution: proposal,
+      })).toMatchObject({ ok: false, code: "CONTEXT_TOKEN_STALE", details: { effect: "none" } });
+      expect(bytes(root)).toEqual(beforeApply);
+
+      const applied = await probe("fsd.create", () => client.fsd.create({ ...intent, contextToken: first.context_token, evolution: proposal }));
+      checkParentReads(applied.events);
+      expect(publicWritten(publicData(applied.result, "apply the clarified greeting design")))
+        .toMatchObject({ file: fsdFile, chunks: [fsd], evolution: { decisions: [{ id: fsd, action: "modify" }] } });
+      const currentFsd = path.join(root, "project-docs", "versions", version, fsdFile);
+      expect(fs.readFileSync(currentFsd, "utf8")).toBe(content + original.slice(rootEnd));
+      expect(fs.readFileSync(archivedFsd, "utf8")).toBe(original);
+
+      const second = await discuss();
+      expect(second.context_token).not.toBe(first.context_token);
+      expect(second.evolution.sources.some((source) => source.file === fsdFile && source.view === "current" &&
+        source.content.includes(update))).toBe(true);
+      const afterApply = bytes(root);
+      expect(await client.fsd.create({ ...intent, contextToken: first.context_token,
+        evolution: { ...proposal, decisions: [{ ...proposal.decisions[0]!, content: content.replace("prints", "emits") }] },
+      })).toMatchObject({ ok: false, code: "CONTEXT_TOKEN_STALE", details: { effect: "none" } });
+      expect(bytes(root)).toEqual(afterApply);
+    }), 120_000);
 
   it("writes project-public FSD exports and preserves the omitted flag in both discussion views", async () => {
     const root = await active(), client = publicClient(root);

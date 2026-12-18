@@ -43,7 +43,7 @@ import * as Registry from "../evidence/registry.js";
 import * as RepositoryHistory from "../init/repository-history.js";
 import { readMigrationArtifactSelection } from "../specgraph/model.js";
 import { queryImpact, sameConsumedContracts } from "../specgraph/queries.js";
-import { readActiveVersionIdentity, readMutationSnapshot, readSpecSnapshot } from "../specgraph/snapshot.js";
+import { readActiveVersionIdentity, readMutationSnapshot, readSpecSnapshot, type ActiveVersionIdentity } from "../specgraph/snapshot.js";
 import { createCodegenReadSession } from "../new-model/codegen.js";
 import { applyFileSets } from "../transactions/mutations.js";
 import type * as Protocol from "../protocol/types.js";
@@ -1502,6 +1502,12 @@ function changesLayerDesign(batch: Specs.ChangeBatch): boolean {
 
 async function readLayerCurrentHistory(project: Protocol.ProjectContext, version: string): Protocol.AsyncResult<Specs.ChangeHistory | null> {
   const file = "project-docs/.meta/spec-history/" + version + ".json";
+  const records = layerSourceReadScope.getStore()?.reads?.history;
+  const result = await readLayerSourceOnce(records, project, version, file, () => loadLayerCurrentHistory(project, file));
+  return records === undefined ? result : structuredClone(result);
+}
+
+async function loadLayerCurrentHistory(project: Protocol.ProjectContext, file: Protocol.ProjectPath): Protocol.AsyncResult<Specs.ChangeHistory | null> {
   const read = await readBytes({ scope: { root: project.cwd }, path: file }); if (!read.ok) return read;
   if (read.data.state === "unreadable") return failure("READ_FAILED", read.data.issue.message, { file, issues: [read.data.issue] });
   if (read.data.state === "absent") return success(null);
@@ -1768,7 +1774,7 @@ async function projectLegacyFsdPending(project: Protocol.ProjectContext, state: 
   const confirmation = [...(state.confirmations ?? [])].reverse().find(record => record.layer === "fsd");
   if (candidates.length === 0 || confirmation === undefined || confirmation.invalidated || confirmation.changes.length === 0 ||
       confirmation.afterIndex >= state.historyLength) return state;
-  const active = await readActiveVersionIdentity({ project });
+  const active = await readLayerActiveVersion(project);
   if (!active.ok || active.data.version !== state.version) return state;
   const metadata = await readVersionMetaState(project, state.version);
   if (!metadata.ok) return state;
@@ -1900,15 +1906,21 @@ type LayerStateSource = Exclude<Foundation.FileState, { state: "loaded" }> |
     { kind: "inline"; value: LayerLifecycleState } | { kind: "current"; value: LayerWorkingState }));
 
 interface LayerSourceReads {
+  activeVersion: Map<string, Protocol.AsyncResult<ActiveVersionIdentity>>;
+  metadata: Map<string, Protocol.AsyncResult<VersionMetaState>>;
+  history: Map<string, Protocol.AsyncResult<Specs.ChangeHistory | null>>;
   lifecycle: Map<string, Protocol.AsyncResult<LayerStateSource>>;
   changes: Map<string, Protocol.AsyncResult<SavedLayerChange>>;
 }
 
 const layerSourceReadScope = new AsyncLocalStorage<{ reads: LayerSourceReads | undefined }>();
 
-/** Share source reads during one read-only query or reuse plan. */
+/** Share source reads through nested calls during one read-only phase. */
 export async function withLayerSourceReads<T>(read: () => Promise<T>): Promise<T> {
-  const scope: { reads: LayerSourceReads | undefined } = { reads: { lifecycle: new Map(), changes: new Map() } };
+  if (layerSourceReadScope.getStore()?.reads !== undefined) return read();
+  const scope: { reads: LayerSourceReads | undefined } = {
+    reads: { activeVersion: new Map(), metadata: new Map(), history: new Map(), lifecycle: new Map(), changes: new Map() },
+  };
   try {
     return await layerSourceReadScope.run(scope, read);
   } finally {
@@ -1918,7 +1930,7 @@ export async function withLayerSourceReads<T>(read: () => Promise<T>): Promise<T
 
 function readLayerSourceOnce<T>(
   records: Map<string, Protocol.AsyncResult<T>> | undefined,
-  project: Protocol.ProjectContext, version: string, file: string, read: () => Protocol.AsyncResult<T>,
+  project: Protocol.ProjectContext, version: Protocol.VersionId | null, file: Protocol.ProjectPath, read: () => Protocol.AsyncResult<T>,
 ): Protocol.AsyncResult<T> {
   if (records === undefined) return read();
   const key = JSON.stringify([path.resolve(project.cwd), path.resolve(project.docsRoot), path.resolve(project.metaRoot), version, file]);
@@ -1927,6 +1939,12 @@ function readLayerSourceOnce<T>(
   const pending = read();
   records.set(key, pending);
   return pending;
+}
+
+async function readLayerActiveVersion(project: Protocol.ProjectContext): Protocol.AsyncResult<ActiveVersionIdentity> {
+  const records = layerSourceReadScope.getStore()?.reads?.activeVersion;
+  const result = await readLayerSourceOnce(records, project, null, VERSION_META_ROOT, () => readActiveVersionIdentity({ project }));
+  return records === undefined ? result : structuredClone(result);
 }
 
 async function loadLayerStateSource(project: Protocol.ProjectContext, version: string, file: string):
@@ -4177,6 +4195,16 @@ async function readVersionMetaState(
   version: Protocol.VersionId,
 ): Protocol.AsyncResult<VersionMetaState> {
   const projectPath = metaProjectPath(version);
+  const records = layerSourceReadScope.getStore()?.reads?.metadata;
+  const result = await readLayerSourceOnce(records, project, version, projectPath, () => loadVersionMetaState(project, version, projectPath));
+  return records === undefined ? result : structuredClone(result);
+}
+
+async function loadVersionMetaState(
+  project: Protocol.ProjectContext,
+  version: Protocol.VersionId,
+  projectPath: Protocol.ProjectPath,
+): Protocol.AsyncResult<VersionMetaState> {
   const state = await readBytes({ scope: { root: project.cwd }, path: projectPath });
   if (!state.ok) return state;
   if (state.data.state === "absent") {
@@ -4232,7 +4260,7 @@ Protocol.AsyncResult<VersionHeader> {
       const metadata = await readVersionMetaState(project.data, version.data); if (!metadata.ok) return metadata;
       selected = metadata.data;
     } else {
-      const active = await readActiveVersionIdentity({ project: project.data }); if (!active.ok) return active;
+      const active = await readLayerActiveVersion(project.data); if (!active.ok) return active;
       const metadata = await readVersionMetaState(project.data, active.data.version); if (!metadata.ok) return metadata;
       selected = metadata.data;
     }
@@ -7091,7 +7119,7 @@ async function readSessionOrigins(project: Protocol.ProjectContext, meta: Versio
 }
 
 async function readSessionFacts(project: Protocol.ProjectContext): Protocol.AsyncResult<SessionFacts> {
-  const active = await readActiveVersionIdentity({ project });
+  const active = await readLayerActiveVersion(project);
   if (!active.ok && active.code !== "NO_ACTIVE_VERSION") return active;
   const baseline = await readSessionBaselineEmpty(project);
   if (!baseline.ok) return baseline;
@@ -7148,7 +7176,7 @@ Protocol.AsyncResult<VersionState | SessionFacts> {
       if (!state.ok) return state;
       selected = state.data;
     } else {
-      const active = await readActiveVersionIdentity({ project: project.data }); if (!active.ok) return active;
+      const active = await readLayerActiveVersion(project.data); if (!active.ok) return active;
       const state = await readVersionMetaState(project.data, active.data.version); if (!state.ok) return state;
       selected = state.data;
     }

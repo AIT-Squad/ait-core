@@ -85,6 +85,7 @@ interface Capture {
   readonly files: Map<Protocol.ProjectPath, StableFileState>;
   readonly directories: Map<Protocol.ProjectPath, DirectoryObservation>;
   readonly generation?: GenerationCapture;
+  workingDelta?: WorkingDeltaReads;
 }
 
 interface GenerationCapture {
@@ -197,16 +198,30 @@ interface GenerationSourceReads {
   first: Protocol.AsyncResult<GenerationSnapshotRead>;
   byMode: Map<GenerationReadMode, Protocol.AsyncResult<GenerationSnapshotRead>>;
 }
-const generationSourceReads = new AsyncLocalStorage<{ views: Map<string, GenerationSourceReads> | undefined }>();
+interface WorkingDeltaReads {
+  files: Map<Protocol.ProjectPath, Protocol.AsyncResult<StableFileState>>;
+  sources: GenerationCapture;
+  core?: Protocol.AsyncResult<CapturedDeltaCore>;
+}
+
+interface GenerationSourceReadScope {
+  views: Map<string, GenerationSourceReads> | undefined;
+  workingDeltas: Map<string, WorkingDeltaReads>;
+  mergedGraphIndexes: Map<string, Protocol.AsyncResult<StableFileState>>;
+}
+
+const generationSourceReads = new AsyncLocalStorage<GenerationSourceReadScope>();
 
 /** Share captures across nested reads in one operation. Finish reading before writing. */
 export async function withGenerationSourceReads<T>(read: () => Promise<T>): Promise<T> {
   if (generationSourceReads.getStore()?.views !== undefined) return read();
-  const scope: { views: Map<string, GenerationSourceReads> | undefined } = { views: new Map() };
+  const scope: GenerationSourceReadScope = { views: new Map(), workingDeltas: new Map(), mergedGraphIndexes: new Map() };
   try {
     return await generationSourceReads.run(scope, read);
   } finally {
     scope.views?.clear();
+    scope.workingDeltas.clear();
+    scope.mergedGraphIndexes.clear();
     scope.views = undefined;
   }
 }
@@ -450,15 +465,19 @@ function absoluteProjectPath(project: Protocol.ProjectContext, relative: Protoco
   return path.join(project.cwd, ...relative.split("/"));
 }
 
+function newGenerationCapture(): GenerationCapture {
+  return {
+    versions: new Map(), sourceIndexes: new Map(), sourceDocuments: new Map(),
+    pendingDocuments: new Map(), documents: new Map(), sections: new Map(), missingSectionFiles: new Set(),
+  };
+}
+
 function newCapture(project: Protocol.ProjectContext, shareGenerationReads = false): Capture {
   return {
     project,
     files: new Map(),
     directories: new Map(),
-    ...(shareGenerationReads ? { generation: {
-      versions: new Map(), sourceIndexes: new Map(), sourceDocuments: new Map(),
-      pendingDocuments: new Map(), documents: new Map(), sections: new Map(), missingSectionFiles: new Set(),
-    } } : {}),
+    ...(shareGenerationReads ? { generation: newGenerationCapture() } : {}),
   };
 }
 
@@ -649,8 +668,11 @@ async function observeDocumentRoot(
       return failure("INVALID_PATH", `document path escapes its root: ${pathValue}`, { file: pathValue });
     }
     const file = pathValue.slice(root.length + 1);
-    const state = await observeFile(capture, pathValue);
+    const state = capture.workingDelta !== undefined && isCanonicalSpecFile(file)
+      ? await observeIndexedDocument(capture, pathValue)
+      : await observeFile(capture, pathValue);
     if (!state.ok) return state;
+    capture.files.set(pathValue, state.data);
     if (state.data.state !== "loaded") {
       return failure("SOURCE_MISSING", `document source is missing: ${pathValue}`, {
         file: pathValue,
@@ -1706,7 +1728,8 @@ function readGenerationSourceOnce<K, T>(
 }
 
 function observeVersionIdentity(capture: Capture, version: Protocol.VersionId): Protocol.AsyncResult<VersionIdentity> {
-  return readGenerationSourceOnce(capture.generation?.versions, version, async () => {
+  const sources = capture.workingDelta?.sources ?? capture.generation;
+  return readGenerationSourceOnce(sources?.versions, version, async () => {
     const file = versionMetaPath(version);
     const state = await observeFile(capture, file);
     return state.ok ? parseVersionIdentity(state.data, file, version) : state;
@@ -1714,7 +1737,8 @@ function observeVersionIdentity(capture: Capture, version: Protocol.VersionId): 
 }
 
 function readIndexedParentIdentity(capture: Capture, version: Protocol.VersionId): Protocol.AsyncResult<VersionIdentity> {
-  return readGenerationSourceOnce(capture.generation?.versions, version, async () => {
+  const sources = capture.workingDelta?.sources ?? capture.generation;
+  return readGenerationSourceOnce(sources?.versions, version, async () => {
     const source = await readVersionIdentitySource(capture.project, version);
     return source.ok ? success(source.data.identity) : source;
   });
@@ -2503,6 +2527,7 @@ async function readIndexedDeltaCore(
   selectedLayout: Specs.LayoutView,
   selectedCore: { graph: StableFileState; index: StableFileState },
   selectedMigration: Specs.Snapshot["migration"],
+  readMergedGraphIndex?: (file: Protocol.ProjectPath) => Protocol.AsyncResult<StableFileState>,
 ): Protocol.AsyncResult<CapturedDeltaCore> {
   const chain = [selected];
   const visited = new Set<Protocol.VersionId>([selected.version]);
@@ -2533,18 +2558,20 @@ async function readIndexedDeltaCore(
     graph: { nodes: [], edges: [], artifacts: [], testCoverage: [], interfaceExports: [], dependencyUses: [] },
   };
   const documentOwners = new Map<Protocol.SpecFile, Protocol.VersionId>();
+  const sources = capture.workingDelta?.sources ?? capture.generation;
   const readAncestor = (file: Protocol.ProjectPath) => {
     const observed = capture.generation === undefined ? undefined : capture.files.get(file);
     return observed === undefined ? readStableFile(capture.project, file) : Promise.resolve(success(observed));
   };
+  const readAncestorGraphIndex = readMergedGraphIndex ?? readAncestor;
   for (let cursor = chain.length - 1; cursor >= 0; cursor -= 1) {
     const versionIdentity = chain[cursor]!;
     const version: Protocol.VersionRef = { kind: "version", id: versionIdentity.version };
     const current = cursor === 0;
     const layout = current ? selectedLayout : layoutFor(version, false);
-    const graphState = current ? success(selectedCore.graph) : await readAncestor(layout.graphPath);
+    const graphState = current ? success(selectedCore.graph) : await readAncestorGraphIndex(layout.graphPath);
     if (!graphState.ok) return graphState;
-    const indexState = current ? success(selectedCore.index) : await readAncestor(layout.indexPath);
+    const indexState = current ? success(selectedCore.index) : await readAncestorGraphIndex(layout.indexPath);
     if (!indexState.ok) return indexState;
     if (versionIdentity.storageFormat !== "delta/1") {
       if (graphState.data.state === "absent" || indexState.data.state === "absent") {
@@ -2565,7 +2592,7 @@ async function readIndexedDeltaCore(
       const binding = verifyIndexGraphBinding(index.data.index, graph.data);
       if (!binding.ok) return binding;
       effective = { index: index.data.index, graph: graph.data };
-      capture.generation?.sourceDocuments.set(versionIdentity.version, effective.index.documents);
+      sources?.sourceDocuments.set(versionIdentity.version, effective.index.documents);
       continue;
     }
 
@@ -2619,7 +2646,7 @@ async function readIndexedDeltaCore(
     }
     for (const file of inherited.keys()) documentOwners.delete(file);
     effective = { index: index.data, graph: graph.data };
-    capture.generation?.sourceDocuments.set(versionIdentity.version, effective.index.documents);
+    sources?.sourceDocuments.set(versionIdentity.version, effective.index.documents);
     if (current && history !== undefined) return success({ ...effective, deltaBase: base, documentOwners, history });
   }
   return failure("SOURCE_INVALID", "Selected version has no specification delta identity", { file: versionMetaPath(selected.version) });
@@ -2635,11 +2662,11 @@ async function observeIndexedDocument(
   capture: Capture,
   file: Protocol.ProjectPath,
 ): Protocol.AsyncResult<StableFileState> {
-  const sources = capture.generation;
+  const sources = capture.workingDelta?.sources ?? capture.generation;
   if (sources === undefined) return observeFile(capture, file);
   const previous = sources.documents.get(file) ?? capture.files.get(file);
   if (previous !== undefined) return success(previous);
-  if (sources.missingSectionFiles.has(file)) return success({ state: "absent" });
+  if (capture.generation !== undefined && sources.missingSectionFiles.has(file)) return success({ state: "absent" });
   const pending = sources.pendingDocuments.get(file);
   if (pending !== undefined) return pending;
   const read = readStableFile(capture.project, file);
@@ -2825,7 +2852,7 @@ async function readSectionAt(
 ): Protocol.AsyncResult<SelectedSection | null> {
   const { file, id, range } = row;
   const originPath = projectPath(layoutFor(originVersion, false).documentsRoot, file);
-  const generation = capture.generation;
+  const generation = capture.workingDelta?.sources ?? capture.generation;
   const { startByte, endByte, sha256 } = range;
   const read = async () => {
     const observed = generation === undefined ? undefined : generation.documents.get(originPath) ?? capture.files.get(originPath);
@@ -3011,7 +3038,7 @@ async function readIndexedSections(
       ? failure("SOURCE_MISSING", "Bound section parent version is missing", { file: versionMetaPath(parent) })
       : identity;
     if (!identity.data.merged) return failure("SOURCE_INVALID", "Bound section parent version was not merged", { file: versionMetaPath(parent) });
-    let documents = capture.generation?.sourceDocuments.get(parent);
+    let documents = (capture.workingDelta?.sources ?? capture.generation)?.sourceDocuments.get(parent);
     if (documents === undefined) {
       const indexed = await readMigrationSourceIndex(capture, identity.data);
       if (!indexed.ok) return indexed;
@@ -3567,12 +3594,66 @@ async function readIndexedView(
   });
 }
 
+function selectWorkingDeltaReads(capture: Capture, input: NewViewSource): WorkingDeltaReads | undefined {
+  const scope = generationSourceReads.getStore();
+  const identity = input.versionIdentity;
+  if (scope?.views === undefined || input.graphOnly || input.deferScope === true ||
+      (input.scope !== undefined && input.generation === undefined) || input.migration !== null ||
+      input.profileState.transition !== null || identity?.storageFormat !== "delta/1" || identity.merged) return undefined;
+  const metadata = capture.files.get(versionMetaPath(identity.version));
+  if (metadata?.state !== "loaded" || input.profileFile.state !== "loaded") return undefined;
+  const { cwd, docsRoot, metaRoot } = capture.project;
+  // The raw version binding and profile pin the source for this read phase.
+  // Each caller still checks its own expected revision against its validated view.
+  const key = JSON.stringify([cwd, docsRoot, metaRoot, identity.version, metadata.sha256, input.profileFile.sha256,
+    input.generation === "final-confirmation"]);
+  let shared = scope.workingDeltas.get(key);
+  if (shared === undefined) {
+    shared = { files: new Map(), sources: capture.generation ?? newGenerationCapture() };
+    scope.workingDeltas.set(key, shared);
+  }
+  return shared;
+}
+
+/** Share physical graph and index reads while each view validates its own source binding. */
+function selectMergedGraphIndexReads(capture: Capture, input: NewViewSource) {
+  const scope = generationSourceReads.getStore();
+  if (scope?.views === undefined || capture.generation === undefined ||
+      input.versionIdentity?.projection !== "indexed/1" || input.migration !== null ||
+      input.profileState.transition !== null) return undefined;
+  const { cwd, docsRoot, metaRoot } = capture.project;
+  const binding = [cwd, docsRoot, metaRoot, input.profileState.sourceFingerprint,
+    input.generation === "final-confirmation"];
+  return (file: Protocol.ProjectPath): Protocol.AsyncResult<StableFileState> => {
+    const key = JSON.stringify([...binding, file]);
+    return readGenerationSourceOnce(scope.views === undefined ? undefined : scope.mergedGraphIndexes,
+      key, () => {
+        const observed = capture.files.get(file);
+        return observed === undefined ? readStableFile(capture.project, file) : Promise.resolve(success(observed));
+      });
+  };
+}
+
 async function readNewView(
   capture: Capture,
   input: NewViewSource,
 ): Protocol.AsyncResult<SnapshotRead> {
   const migrationEnabled = input.migration !== null || input.profileState.transition !== null;
   const layout = layoutFor(input.version, migrationEnabled);
+  const shared = selectWorkingDeltaReads(capture, input);
+  if (shared !== undefined) capture.workingDelta = shared;
+  const readMergedGraphIndex = selectMergedGraphIndexReads(capture, input);
+  const readSelectedGraphIndex = input.versionIdentity?.merged === true ? readMergedGraphIndex : undefined;
+  const observeMetadata = async (
+    file: Protocol.ProjectPath,
+    readMerged?: typeof readMergedGraphIndex,
+  ): Protocol.AsyncResult<StableFileState> => {
+    const observed = await (readMerged === undefined
+      ? readGenerationSourceOnce(shared?.files, file, () => observeFile(capture, file))
+      : readMerged(file));
+    if (observed.ok) capture.files.set(file, observed.data);
+    return observed;
+  };
   const missingRootFailure = (): Protocol.Result<never> =>
     failure("SOURCE_MISSING", `document root is missing: ${layout.documentsRoot}`, {
       file: layout.documentsRoot,
@@ -3586,16 +3667,18 @@ async function readNewView(
   );
   let capturedRoot = input.scope === undefined && !input.graphOnly ? await captureRoot() : null;
   if (capturedRoot !== null && !capturedRoot.ok) return capturedRoot;
-  const graphState = await observeFile(capture, layout.graphPath);
+  const graphState = await observeMetadata(layout.graphPath, readSelectedGraphIndex);
   if (!graphState.ok) return graphState;
-  const indexState = await observeFile(capture, layout.indexPath);
+  const indexState = await observeMetadata(layout.indexPath, readSelectedGraphIndex);
   if (!indexState.ok) return indexState;
-  const retiringState = await observeFile(capture, layout.retiringPath);
+  const retiringState = await observeMetadata(layout.retiringPath);
   if (!retiringState.ok) return retiringState;
   const core = { graph: graphState.data, index: indexState.data, retiring: retiringState.data };
   let delta: CapturedDeltaCore | undefined;
-  if (input.versionIdentity?.storageFormat === "delta/1") {
-    const captured = await readIndexedDeltaCore(capture, input.versionIdentity, layout, core, input.migration ?? undefined);
+  const identity = input.versionIdentity;
+  if (identity?.storageFormat === "delta/1") {
+    const readCore = () => readIndexedDeltaCore(capture, identity, layout, core, input.migration ?? undefined, readMergedGraphIndex);
+    const captured = await (shared === undefined ? readCore() : (shared.core ??= readCore()));
     if (!captured.ok) return captured;
     delta = captured.data;
   }
@@ -4620,7 +4703,12 @@ async function readSnapshot(
         },
       };
     }
-    result = await readNewView(capture, {
+    // A standalone selection can reuse the verified parent sources within its own capture.
+    const viewCapture = capture.generation === undefined && generation === "selected" &&
+        selectedIdentity?.storageFormat === "delta/1" && migration === null
+      ? { ...capture, generation: newGenerationCapture() }
+      : capture;
+    result = await readNewView(viewCapture, {
       version,
       versionMeta,
       versionIdentity: selectedIdentity,

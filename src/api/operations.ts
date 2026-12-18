@@ -1502,9 +1502,24 @@ async function runControlledOperation(cwd: string, operation: string, input: unk
         const relative = path.relative(cwd, file);
         return path.isAbsolute(relative) || relative === ".." || relative.startsWith(".." + path.sep) ? file : relative.replace(/\\/g, "/");
       };
-      return { ok: inspected.ready, missing: [...new Set([...inspected.issues.map((issue) => issue.file === undefined ? issue.field ?? issue.code : missingFile(issue.file)),
-        ...(inspected.context === null ? ["project-docs"] : [])])],
-        project_model: inspected.projectModel, specification_state: inspected.specificationState };
+      const missing = new Set<string>();
+      let wrapperIssue: "missing" | "not_executable" | "mismatch" | undefined;
+      for (const issue of inspected.issues) {
+        if (issue.field === "wrapper.not_executable") {
+          wrapperIssue = "not_executable";
+          continue;
+        }
+        if (issue.field === "wrapper.mismatch") {
+          wrapperIssue = "mismatch";
+          continue;
+        }
+        if (issue.field === "wrapper.missing") wrapperIssue = "missing";
+        missing.add(issue.file === undefined ? issue.field ?? issue.code : missingFile(issue.file));
+      }
+      if (inspected.context === null) missing.add("project-docs");
+      return { ok: inspected.ready, missing: [...missing],
+        project_model: inspected.projectModel, specification_state: inspected.specificationState,
+        ...(wrapperIssue === undefined ? {} : { wrapper_issue: wrapperIssue }) };
     }
     const project = canonicalProject(cwd);
     const status = fs.existsSync(path.join(project.cwd, "project-docs")) ? "existing" as const : "fresh" as const;
@@ -1648,7 +1663,7 @@ async function runControlledOperation(cwd: string, operation: string, input: unk
       ...(evolving.includeChunkIds === undefined ? {} : { includeChunks: evolving.includeChunkIds }),
       ...(evolving.includeArtifactPaths === undefined ? {} : { includeArtifactPaths: evolving.includeArtifactPaths }),
     };
-    if (evolving.kind === "analyze") {
+    if (evolving.kind === "analyze") return Layers.withLayerCommandReads(async () => {
       const context = take(await Layers.readLayerDiscussionContext({ project, layer,
         ...(evolving.originId === undefined ? {} : { originId: evolving.originId }) }));
       const snapshot = Layers.layerApplyFacts(context);
@@ -1696,43 +1711,52 @@ async function runControlledOperation(cwd: string, operation: string, input: unk
       if (evolving.contentMode === "references") return referencedDiscussion(identity, background, evolutionContext);
       return { ...identity, mode: "discussion-context", background: background.join(""),
         evolution: evolutionContext } satisfies Public.EvolutionDiscussionResult;
-    }
-    const { context, scope } = take(await Layers.readLayerApplyContext({
-      project, layer, contextToken: value.contextToken!, sources: applyMutationSources(evolving), ...options,
-      ...(evolving.userRequest === undefined ? {} : { request: evolving.userRequest }),
-    }));
-    const snapshot = Layers.layerApplyFacts(context);
-    if (options.includeArtifactPaths !== undefined && snapshot.migration === undefined) {
-      throw new UsageError("includeArtifactPaths仅允许迁移版本的TDD讨论与提交");
-    }
-    const request = layerCommandRequest(context, layer, evolving.userRequest);
-    const kind = operation === "fsd.decompose" ? "decompose" : layer;
-    if (scope.kind !== kind || ("originId" in scope ? scope.originId : undefined) !== evolving.originId ||
-        scope.kind === "decompose" && (scope.childRoot !== id || scope.parent !== value.parentSplit) ||
-        (scope.kind === "fsd" || scope.kind === "tdd") && value.parent !== undefined && scope.parent !== value.parent) {
-      return rejected("CONTEXT_TOKEN_STALE", "Submitted target differs from the bound discussion scope");
-    }
-    const original = originalDecisionSource(snapshot, evolving.originId, layer);
-    const file = layerOperationFile(snapshot, layer, id, value.file, original);
-    if (scope.file !== file) return rejected("CONTEXT_TOKEN_STALE", "Submitted file differs from the bound discussion scope");
-    if ("kind" in context) {
-      const root = snapshot.chunks.find((chunk) => chunk.file === file && chunk.role === "root")
-        ?? evolving.graph.nodes.set.find((node) => node.file === file && node.role === "root");
-      if (!isLegalChunkId(id) || !id.startsWith(`[${layer.toUpperCase()}]-`) || id.includes(":") || root !== undefined && root.id !== id) {
-        return rejected("SPEC_INVALID", "Submitted root does not identify the discussed specification file");
+    });
+    const { context, snapshot, file, changes, plan } = await Layers.withLayerCommandReads(async () => {
+      const { context, scope } = take(await Layers.readLayerApplyContext({
+        project, layer, contextToken: value.contextToken!, sources: applyMutationSources(evolving), ...options,
+        ...(evolving.userRequest === undefined ? {} : { request: evolving.userRequest }),
+      }));
+      const snapshot = Layers.layerApplyFacts(context);
+      if (options.includeArtifactPaths !== undefined && snapshot.migration === undefined) {
+        throw new UsageError("includeArtifactPaths仅允许迁移版本的TDD讨论与提交");
       }
+      const request = layerCommandRequest(context, layer, evolving.userRequest);
+      const kind = operation === "fsd.decompose" ? "decompose" : layer;
+      if (scope.kind !== kind || ("originId" in scope ? scope.originId : undefined) !== evolving.originId ||
+          scope.kind === "decompose" && (scope.childRoot !== id || scope.parent !== value.parentSplit) ||
+          (scope.kind === "fsd" || scope.kind === "tdd") && value.parent !== undefined && scope.parent !== value.parent) {
+        return rejected("CONTEXT_TOKEN_STALE", "Submitted target differs from the bound discussion scope");
+      }
+      const original = originalDecisionSource(snapshot, evolving.originId, layer);
+      const file = layerOperationFile(snapshot, layer, id, value.file, original);
+      if (scope.file !== file) return rejected("CONTEXT_TOKEN_STALE", "Submitted file differs from the bound discussion scope");
+      if ("kind" in context) {
+        const root = snapshot.chunks.find((chunk) => chunk.file === file && chunk.role === "root")
+          ?? evolving.graph.nodes.set.find((node) => node.file === file && node.role === "root");
+        if (!isLegalChunkId(id) || !id.startsWith(`[${layer.toUpperCase()}]-`) || id.includes(":") || root !== undefined && root.id !== id) {
+          return rejected("SPEC_INVALID", "Submitted root does not identify the discussed specification file");
+        }
+      }
+      const changes = toChanges(snapshot, file, evolving, original);
+      if (evolving.testInputCorrection !== undefined) {
+        changes.testInputCorrection = await bindTestInputCorrection(snapshot, file, id, evolving.testInputCorrection);
+      }
+      const plan = await Layers.planLayerDecisionInContext({ project, layer, request, contextToken: value.contextToken!, changes, ...options }, context);
+      return { context, snapshot, file, changes, plan };
+    });
+    let result: Protocol.Result<Layers.Applied>;
+    if (plan.ok) {
+      execution.effectsPossible = true;
+      result = await plan.data();
+    } else {
+      result = plan;
     }
-    const changes = toChanges(snapshot, file, evolving, original);
-    if (evolving.testInputCorrection !== undefined) {
-      changes.testInputCorrection = await bindTestInputCorrection(snapshot, file, id, evolving.testInputCorrection);
-    }
-    execution.effectsPossible = true;
-    const result = await Layers.applyLayerDecisionInContext({ project, layer, request, contextToken: value.contextToken!, changes, ...options }, context);
     // Only the ordinary apply owner reports a blocked target in this specification file.
     const blockedTarget = !result.ok && layer !== "prd" && evolving.originId === undefined && snapshot.migration === undefined &&
       result.code === "IMPACT_UNRESOLVED" && result.details?.effect === "none" && result.details.issues.some((issue) =>
         issue.code === "IMPACT_UNRESOLVED" && issue.severity === "block" && issue.file === file && issue.chunk !== undefined);
-    const applied = take(blockedTarget ? { ...result, code: "SPEC_INVALID" as const } : result);
+    const applied = take(!result.ok && blockedTarget ? { ...result, code: "SPEC_INVALID" as const } : result);
     const after = Layers.layerApplyFacts(context);
     const changed = new Set(applied.changed);
     const beforeDeletions = new Set(stagedDeletionRoots(snapshot));

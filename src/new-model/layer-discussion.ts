@@ -40,6 +40,7 @@ import {
   sortedUniqueStrings,
   tokenOriginBinding,
   validateDirectDiscussionScope,
+  withLayerCommandReads,
   type ConfirmedPrdChanges,
   type ContextTokenPayload,
   type Discussion,
@@ -57,15 +58,18 @@ import {
 export async function reviewLayer(input: ReviewLayerInput): Protocol.AsyncResult<Discussion> {
   const parsed = parseReviewInput(input);
   if (!parsed.ok) return parsed;
-  const originId = scopeOriginId(parsed.data.scope);
-  const context = await readLayerDiscussionContext({ project: parsed.data.project, layer: parsed.data.layer,
-    ...(originId === undefined ? {} : { originId }) });
-  return context.ok ? reviewLayerFromContext(parsed.data, context.data) : context;
+  return withLayerCommandReads(async () => {
+    const originId = scopeOriginId(parsed.data.scope);
+    const context = await readLayerDiscussionContext({ project: parsed.data.project, layer: parsed.data.layer,
+      ...(originId === undefined ? {} : { originId }) });
+    return context.ok ? reviewLayerFromContext(parsed.data, context.data) : context;
+  });
 }
 
 export async function reviewLayerInContext(input: ReviewLayerInput, context: LayerApplyCommandContext): Protocol.AsyncResult<Discussion> {
   const parsed = parseReviewInput(input);
-  return parsed.ok ? reviewLayerFromContext(parsed.data, context) : parsed;
+  if (!parsed.ok) return parsed;
+  return withLayerCommandReads(() => reviewLayerFromContext(parsed.data, context));
 }
 
 type PreparedDownstreamDiscussion = Extract<Awaited<ReturnType<typeof prepareDownstreamDiscussion>>, { ok: true }>["data"];

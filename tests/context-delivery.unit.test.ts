@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import * as GenerationSources from "../src/context/sources.js";
 import { parseSpecDocument } from "../src/doc-model/chunk-parser.js";
 import { encodeIndexedGraph, hashSnapshot, materializeSpecStorage, type Specs } from "../src/doc-model/schemas.js";
 import { createCoreApi } from "../src/index.js";
@@ -645,14 +646,19 @@ describe("unit_context_delivery | ordinary complete delivery", () => {
     const selection = { project, owner: unit.owner, contentMode: "model", output: "file" } as const;
     const planner = vi.spyOn(ContextDelivery, "planDelivery");
     const reads = vi.spyOn(FoundationIo, "readBytes");
+    const materializeInline = vi.spyOn(GenerationSources, "materializeSources");
     const { publishedModel, planInput, sourceReads } = await (async () => {
       try {
         const publishedModel = e3Data(await prepareGeneration(selection), "publish the model input with the verified provider");
         expect(planner).toHaveBeenCalledTimes(1);
         const planInput = planner.mock.calls[0]?.[0];
         if (planInput === undefined || !("selected" in planInput)) throw new Error("Expected indexed source selection");
+        expect(planInput).toMatchObject({ owner: unit.owner, contentMode: "model" });
+        expect(planInput).not.toHaveProperty("context");
+        expect(materializeInline).not.toHaveBeenCalled();
         return { publishedModel, planInput, sourceReads: reads.mock.calls.map(([read]) => read) };
       } finally {
+        materializeInline.mockRestore();
         reads.mockRestore();
         planner.mockRestore();
       }
@@ -665,14 +671,15 @@ describe("unit_context_delivery | ordinary complete delivery", () => {
     const definitionSection = planInput.selected.sections.find(({ source }) => source.chunk === definition.id);
     if (definitionSection === undefined) throw new Error("Expected the selected provider definition");
     expect(definitionSection.source).toEqual(definition.source);
-    // Planning and independent revalidation each read the index and verified definition once.
+    // The plan and its pre-publication revalidation share these source reads.
     const versionIndex = `project-docs/.meta/chunks-index-${version.id}.yaml`;
-    expect(sourceReads.filter(({ path, range }) => path === versionIndex && range === undefined)).toHaveLength(2);
+    expect(sourceReads.filter(({ path, range }) => path === versionIndex && range === undefined)).toHaveLength(1);
     const { startByte, endByte } = definitionSection.range;
     expect(sourceReads.filter(({ path, range }) => path === definitionSection.originPath &&
-      range !== undefined && range.startByte === startByte && range.endByte === endByte)).toHaveLength(2);
+      range !== undefined && range.startByte === startByte && range.endByte === endByte)).toHaveLength(1);
     const bytes = fs.readFileSync(delivery.path);
-    expect(delivery).toMatchObject({ bytes: bytes.length, sha256: sha256(bytes) });
+    expect(delivery).toMatchObject({ bytes: bytes.length, sha256: sha256(bytes),
+      record: { sourceRevision: planInput.selected.view.revision } });
     const model = JSON.parse(bytes.toString("utf8")) as GenerationModelInput;
     expect(model.mode).toBe("model-input");
     const modelBytes = Buffer.from(model.text, "utf8");

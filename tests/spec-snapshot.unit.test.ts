@@ -1192,7 +1192,8 @@ describe("unit_spec_snapshot | 全量目录、当前 history/config 与 fail-clo
       const root = "[FSD]-widget";
       const chunk = `${root}:engine`;
       const workingLayout = e1Layout(version);
-      const originPath = `${e1Layout(parent).documentsRoot}/${file}`;
+      const parentLayout = e1Layout(parent);
+      const originPath = `${parentLayout.documentsRoot}/${file}`;
       const original = fs.readFileSync(e1ProjectFile(project, originPath));
       const startByte = original.indexOf(`<!-- @id:${chunk} -->`);
       const endByte = original.indexOf(`<!-- @id:${root}:TEST -->`);
@@ -1201,11 +1202,15 @@ describe("unit_spec_snapshot | 全量目录、当前 history/config 与 fail-clo
       const section = original.subarray(startByte, endByte);
       const range = { id: chunk, startByte, endByte, sha256: e1Sha256(section) };
 
-      const graphOnly = await e1ObserveIndexedRead(project, () => readMutationSnapshot({ project, version,
-        scope: { ids: [], files: [] } }));
+      const scope = { ids: [], files: [] };
+      const graphOnly = await e1ObserveIndexedRead(project, () => withGenerationSourceReads(async () => ({
+        graph: e1Data(await readMutationSnapshot({ project, version, scope }), "read the working index for navigation"),
+        archived: e1Data(await readMutationSnapshot({ project, version: parent, scope }), "read the merged parent for navigation"),
+      })));
       expect(graphOnly.markdown).toEqual([]);
       expect(graphOnly.rangeMarkdown).toEqual([]);
-      const graph = e1Data(graphOnly.value, "read the generation index without loading its navigation roots");
+      const { graph, archived } = graphOnly.value;
+      expect(archived).toMatchObject({ version: parent, index: graph.index, graph: graph.graph, documents: [], origins: [] });
       expect(graph.physical).toEqual(expect.arrayContaining([workingLayout.graphPath, workingLayout.indexPath]
         .map((path) => ({ path, before: { state: "absent" } }))));
       expect(graph.index.chunks.find(({ id }) => id === root)).toMatchObject({ file });
@@ -1220,6 +1225,10 @@ describe("unit_spec_snapshot | 全量目录、当前 history/config 与 fail-clo
         expectedMutationRevision, selection: { files: [], chunks: [chunk, chunk] } }));
       expect(partial.markdown).toEqual([]);
       expect(partial.rangeMarkdown).toEqual([originPath]);
+      for (const metadataPath of [parentLayout.graphPath, parentLayout.indexPath]) {
+        expect(graphOnly.requests.filter(({ path }) => path === metadataPath), metadataPath).toHaveLength(1);
+        expect(partial.requests.filter(({ path }) => path === metadataPath), metadataPath).toHaveLength(1);
+      }
       expect(partial.requests.filter(({ path }) => path.endsWith(".md"))).toEqual([
         { path: originPath, range: { startByte, endByte } },
       ]);
@@ -2665,7 +2674,7 @@ describe("indexed snapshots on a non-monotonic parent chain", () => {
 
       const request = { project, version: INDEXED_WORK, expectedMutationRevision: selected.mutationRevision };
       const readNeighbor = () => readMutationSnapshot({ ...request, selection: { files: [], chunks: [INDEXED_PRD_NEIGHBOR] } });
-      const scoped = await e1ObserveIndexedRead(project, () => withGenerationSourceReads(async () => {
+      const readScopedSelection = () => e1ObserveIndexedRead(project, async () => {
         const metadata = expectOk(await readMutationSnapshot({ ...request, scope: { ids: [], files: [] } }),
           "open the generation scope with the actual working history");
         expect(metadata).toMatchObject({ index: selected.index, graph: selected.graph, history: selected.history,
@@ -2701,12 +2710,37 @@ describe("indexed snapshots on a non-monotonic parent chain", () => {
         expect(expectOk(await readNeighbor(), "narrow the selection after the whole-file read")).toEqual(independent);
         expect(expectOk(await readMutationSnapshot({ ...request, selection: { files: [], chunks: [] } }),
           "return to metadata only")).toEqual({ view: metadata, sections: [] });
-      }));
+      });
+      const finalizeMutation = vi.spyOn(docModelSchemas, "finalizeCapturedMutation");
+      const validateSemantic = vi.spyOn(docModelSchemas, "validateCapturedSemanticStorage");
+      const { scoped, complete, semantic } = await withGenerationSourceReads(async () => {
+        try {
+          const scoped = await readScopedSelection();
+          expect(finalizeMutation).not.toHaveBeenCalled();
+          expect(validateSemantic).not.toHaveBeenCalled();
+
+          const complete = await e1ObserveIndexedRead(project, () => readMutationSnapshot(request));
+          expect(finalizeMutation).toHaveBeenCalledTimes(1);
+          expect(validateSemantic).not.toHaveBeenCalled();
+
+          const semantic = await e1ObserveIndexedRead(project, () => readSpecSnapshot({ project, version: INDEXED_WORK,
+            expectedSemanticRevision: selected.revision }));
+          expect(finalizeMutation).toHaveBeenCalledTimes(1);
+          expect(validateSemantic).toHaveBeenCalledTimes(1);
+          return { scoped, complete, semantic };
+        } finally {
+          finalizeMutation.mockRestore();
+          validateSemantic.mockRestore();
+        }
+      });
       const parentLayout = layoutFor(prior);
-      for (const metadataPath of [workingLayout.graphPath, workingLayout.indexPath, workingLayout.historyPath,
-        parentLayout.graphPath, parentLayout.indexPath, ...[INDEXED_WORK, prior].map(({ id }) => `project-docs/.meta/versions/${id}.yaml`)]) {
-        expect(scoped.requests.filter(({ path }) => path === metadataPath), metadataPath ?? "history path").toHaveLength(1);
+      const sharedMetadata = [workingLayout.graphPath, workingLayout.indexPath, workingLayout.historyPath!,
+        parentLayout.graphPath, parentLayout.indexPath, `project-docs/.meta/versions/${prior.id}.yaml`];
+      for (const metadataPath of sharedMetadata) {
+        expect(scoped.requests.filter(({ path }) => path === metadataPath), metadataPath).toHaveLength(1);
       }
+      expect(scoped.requests.filter(({ path }) => path === `project-docs/.meta/versions/${INDEXED_WORK.id}.yaml`)).toHaveLength(1);
+      expect([...complete.requests, ...semantic.requests].filter(({ path }) => sharedMetadata.includes(path))).toEqual([]);
       expect(scoped.markdown).toEqual([workingPath]);
       expect(scoped.rangeMarkdown).toEqual([workingPath, workingPath]);
       expect(scoped.requests.filter(({ path }) => path.endsWith(".md"))).toEqual([
@@ -2715,8 +2749,29 @@ describe("indexed snapshots on a non-monotonic parent chain", () => {
         { path: workingPath, range: undefined },
       ]);
 
+      const inheritedPaths = original.documents.filter(({ file }) => file !== INDEXED_PRD_FILE)
+        .map(({ file }) => `${baselineLayout.documentsRoot}/${file}`).sort();
+      expect(complete.markdown).toEqual(inheritedPaths);
+      expect(complete.rangeMarkdown).toEqual([]);
+      expect(semantic.markdown).toEqual([]);
+      expect(semantic.rangeMarkdown).toEqual([]);
+      const completeInScope = expectOk(complete.value, "read the full mutation in the generation scope");
+      expect(completeInScope.revision).toBe(selected.mutationRevision);
+      expect(completeInScope.storage.fingerprint).toBe(selected.storageFingerprint);
+      expect(expectOk(semantic.value, "validate the complete semantic snapshot in the same scope")).toEqual(completeInScope.semantic);
+      expect(completeInScope.semantic.revision).toBe(selected.revision);
+
+      const reopenedSelection = await e1ObserveIndexedRead(project, readNeighbor);
+      expect(reopenedSelection.value).toEqual(rangeRead.value);
+      expect(reopenedSelection.markdown).toEqual([]);
+      expect(reopenedSelection.rangeMarkdown).toEqual([workingPath]);
+      for (const metadataPath of sharedMetadata) {
+        expect(reopenedSelection.requests.filter(({ path }) => path === metadataPath), metadataPath).toHaveLength(1);
+      }
+
       const fullObservation = await observeIndexedWork(project, () => readMutationSnapshot({ project, version: INDEXED_WORK }));
       const full = expectOk(fullObservation.value, "fully read the same working state");
+      expect(full).toEqual(completeInScope);
       expect(fullObservation.reads).toContain(siblingPath);
       expect(fullObservation.parses).toContain(INDEXED_SIBLING_FILE);
       expect(fullObservation.digests).toContain(INDEXED_NEIGHBOR_BYTES);

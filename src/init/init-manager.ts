@@ -145,16 +145,6 @@ function cmdWrapperContent(bin: string, node: string): string {
   return lines.join("\r\n");
 }
 
-/** 内容一致判定：换行归一后逐字节比较（wrapper 跳过的幂等依据）。 */
-function sameContent(abs: string, content: string): boolean {
-  try {
-    const existing = fs.readFileSync(abs, "utf-8").replace(/\r\n/g, "\n");
-    return existing === content.replace(/\r\n/g, "\n");
-  } catch {
-    return false;
-  }
-}
-
 export interface InitResult {
   createdFiles: string[];
   chunks: number;
@@ -268,6 +258,30 @@ function initStoredEntrypoint(wrapper: string): Protocol.Result<Entrypoint> {
   return entrypoint;
 }
 
+function inspectProjectWrapper(wrapper: string, expected?: Entrypoint): Protocol.Issue | null {
+  const issue = { code: "PROJECT_NOT_READY", severity: "block" as const, file: wrapper };
+  try {
+    const kind = initPathKind(wrapper);
+    if (kind === "absent") {
+      return { ...issue, field: "wrapper.missing", message: "Project wrapper is missing" };
+    }
+    if (kind !== "file") {
+      return { ...issue, field: "wrapper.not_executable", message: "Project wrapper is not a regular file" };
+    }
+    if (!isWindows()) fs.accessSync(wrapper, fs.constants.X_OK);
+    const stored = initStoredEntrypoint(wrapper);
+    if (!stored.ok) {
+      return { ...issue, field: "wrapper.not_executable", message: stored.error };
+    }
+    if (expected !== undefined && (stored.data.nodePath !== expected.nodePath || stored.data.binPath !== expected.binPath)) {
+      return { ...issue, field: "wrapper.mismatch", message: "Project wrapper does not match the supplied entrypoint" };
+    }
+  } catch {
+    return { ...issue, field: "wrapper.not_executable", message: "Project wrapper cannot be read or executed" };
+  }
+  return null;
+}
+
 /** File, profile and configuration inspection; repository state is read by repository operations. */
 export async function inspectProject(input: { cwd: Protocol.AbsolutePath; entrypoint?: Entrypoint }): Protocol.AsyncResult<Inspection> {
   if (!initPlainRecord(input) || !Object.hasOwn(input, "cwd") || Object.keys(input).some((key) => key !== "cwd" && key !== "entrypoint"))
@@ -308,17 +322,8 @@ export async function inspectProject(input: { cwd: Protocol.AbsolutePath; entryp
         ...(read.data.repositories.host.branch === undefined ? {} : { hostBranch: read.data.repositories.host.branch }),
         ...(read.data.repositories.docs.branch === undefined ? {} : { docsBranch: read.data.repositories.docs.branch }) };
     }
-    const wrapper = platformWrapperPath(cwd);
-    if (initPathKind(wrapper) !== "file") issues.push({ code: "PROJECT_NOT_READY", message: "Project wrapper is unavailable", severity: "block", file: wrapper });
-    else {
-      if (!isWindows()) try { fs.accessSync(wrapper, fs.constants.X_OK); } catch { issues.push({ code: "PROJECT_NOT_READY", message: "Project wrapper is not executable", severity: "block", file: wrapper }); }
-      if (entrypoint !== undefined && entrypoint.ok) {
-        if (!sameContent(wrapper, initWrapper(entrypoint.data))) issues.push({ code: "PROJECT_NOT_READY", message: "Project wrapper does not match the supplied entrypoint", severity: "block", file: wrapper });
-      } else {
-        const stored = initStoredEntrypoint(wrapper);
-        if (!stored.ok) issues.push({ code: "PROJECT_NOT_READY", message: stored.error, severity: "block", file: wrapper });
-      }
-    }
+    const wrapperIssue = inspectProjectWrapper(platformWrapperPath(cwd), entrypoint?.data);
+    if (wrapperIssue !== null) issues.push(wrapperIssue);
     return initSuccess({ cwd, ready: initialized && snapshot.ok && issues.length === 0, initialized, context, repositories,
       issues, projectModel, specificationState });
   } catch (error) { return initFailure("READ_FAILED", `Cannot inspect project sources: ${error instanceof Error ? error.message : String(error)}`); }
