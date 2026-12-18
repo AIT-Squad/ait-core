@@ -696,8 +696,8 @@ async function e2LegacyMigrationFixture(input: {
   await versions.versionConfirm(E2_LEGACY_VERSION);
   await versionMerge(root, E2_LEGACY_VERSION);
   writeRepositories(base, {
-    hostUrl: base,
-    docsUrl: projectDocs,
+    hostUrl: ".",
+    docsUrl: "project-docs",
     hostBranch: "main",
     docsBranch: "main",
   });

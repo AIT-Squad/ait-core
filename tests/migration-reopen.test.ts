@@ -753,7 +753,7 @@ function e3ReadMergedBinding(root: ProjectRoot, version: string): E3Project.Bind
 async function e3LegacyMergedHistory(base: string) {
   const { root } = makeEnv(base);
   const project = { cwd: root.cwd, docsRoot: root.docs, metaRoot: root.meta };
-  writeRepositories(root.cwd, { hostUrl: root.cwd, docsUrl: root.root, hostBranch: "main", docsBranch: "main" });
+  writeRepositories(root.cwd, { hostUrl: ".", docsUrl: "project-docs", hostBranch: "main", docsBranch: "main" });
   gitCommitAll(root.root, "E3 repository identities");
   const vm = new VersionManager(root);
   const bindings = new Map<string, E3Project.Binding>();

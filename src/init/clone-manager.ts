@@ -284,6 +284,12 @@ async function commitOf(cwd: string, ref: string, urls: readonly string[]): Prom
   return commit;
 }
 
+/** Anchor local relative addresses before using them in another repository. */
+function repositoryTransport(cwd: string, url: string): string {
+  if (path.posix.isAbsolute(url) || path.win32.isAbsolute(url) || /^[^/\\:]+:/.test(url)) return url;
+  return path.resolve(cwd, url);
+}
+
 async function originOf(cwd: string, urls: readonly string[]): Promise<string | null> {
   const args = ["config", "--local", "--get-all", "remote.origin.url"];
   const result = await git(cwd, args, "inspect origin", urls, { allowFailure: true });
@@ -293,7 +299,7 @@ async function originOf(cwd: string, urls: readonly string[]): Promise<string | 
   if (values.length !== 1) {
     throw cloneError("CLONE_REPOSITORY_MISMATCH", "inspect origin", "origin 必须恰有一个本地配置值：" + cwd);
   }
-  try { return validateRepositoryUrl(values[0]!); }
+  try { return validateRepositoryUrl(values[0]!, "transport"); }
   catch (error) {
     throw cloneError("CLONE_REPOSITORY_MISMATCH", "inspect origin", "origin 本地配置值非法：" + cwd, error);
   }
@@ -302,12 +308,15 @@ async function originOf(cwd: string, urls: readonly string[]): Promise<string | 
 async function assertOrigin(cwd: string, expected: string, urls: readonly string[]): Promise<string> {
   const actual = await originOf(cwd, urls);
   if (actual === null) throw cloneError("CLONE_REPOSITORY_MISMATCH", "inspect origin", "仓库缺少 origin：" + cwd);
-  if (canonicalRepositoryUrl(actual) !== canonicalRepositoryUrl(expected)) {
-    // --get-url applies Git's configured insteadOf mapping without contacting
-    // a remote or asking for credentials. Keep the raw origin for the result.
-    const actualMapped = await git(cwd, ["ls-remote", "--get-url", "--", actual], "inspect origin mapping", urls);
+  if (actual !== expected) {
+    // Compare Git's mapped addresses from the repository that uses the origin.
+    const actualMapped = await git(cwd, ["ls-remote", "--get-url", "--", "origin"], "inspect origin mapping", urls);
     const expectedMapped = await git(cwd, ["ls-remote", "--get-url", "--", expected], "inspect origin mapping", urls);
-    if (canonicalRepositoryUrl(actualMapped.stdout.trim()) !== canonicalRepositoryUrl(expectedMapped.stdout.trim())) {
+    const identity = (result: GitResult): string => {
+      const url = validateRepositoryUrl(result.stdout.replace(/\r?\n$/, ""), "transport");
+      return canonicalRepositoryUrl(repositoryTransport(cwd, url));
+    };
+    if (identity(actualMapped) !== identity(expectedMapped)) {
       throw cloneError("CLONE_REPOSITORY_MISMATCH", "inspect origin",
         "origin 与本次仓库地址不一致；目录：" + cwd + "；实际：" + redactGitText(actual) + "；请求：" + redactGitText(expected));
     }
@@ -339,8 +348,8 @@ function appendInfoExclude(gitDirectory: string, rule: string): boolean {
 }
 
 async function defaultRemoteBranch(cwd: string, url: string, urls: readonly string[]): Promise<string> {
-  const result = await git(cwd, ["ls-remote", "--symref", "--", url, "HEAD"], "resolve default branch", urls, {
-    remote: { url, operation: "read" },
+  const result = await git(cwd, ["ls-remote", "--symref", "--", "origin", "HEAD"], "resolve default branch", urls, {
+    remote: { url: "origin", operation: "read" },
   });
   const branch = /^ref:\s+refs\/heads\/(.+)\s+HEAD$/m.exec(result.stdout)?.[1];
   if (branch === undefined) {
@@ -388,7 +397,7 @@ async function finishUnbornRepository(
   let commit = await optionalCommit(cwd, remoteRef, urls);
   if (commit === null) {
     await git(cwd, ["fetch", "--no-recurse-submodules", "origin", "refs/heads/*:refs/remotes/origin/*", "--tags"],
-      "fetch " + label, urls, { remote: { url, operation: "read" } });
+      "fetch " + label, urls, { remote: { url: "origin", operation: "read" } });
     recordWrite();
     commit = await commitOf(cwd, remoteRef, urls);
   }
@@ -496,8 +505,8 @@ function validateInput(cwd: string, input: CloneInput): { directory: string; inp
   }
   const { docsUrl, hostUrl, branch, docsBranch } = input;
   return { directory: path.resolve(cwd), input: {
-    docsUrl: validateRepositoryUrl(docsUrl),
-    ...(hostUrl === undefined ? {} : { hostUrl: validateRepositoryUrl(hostUrl) }),
+    docsUrl: validateRepositoryUrl(docsUrl, "project"),
+    ...(hostUrl === undefined ? {} : { hostUrl: validateRepositoryUrl(hostUrl, "project") }),
     ...(branch === undefined ? {} : { branch: validateBranchName(branch) }),
     ...(docsBranch === undefined ? {} : { docsBranch: validateBranchName(docsBranch) }),
   } };
@@ -515,7 +524,8 @@ export async function cloneProject(cwd: string, rawInput: CloneInput): Promise<C
     const docsGit = path.join(docsDirectory, ".git"), hostGit = path.join(directory, ".git");
     assertSafeDestination(directory);
     assertManagedPaths(directory);
-    const urls = [input.docsUrl, ...(input.hostUrl === undefined ? [] : [input.hostUrl])];
+    const docsSource = repositoryTransport(directory, input.docsUrl);
+    const urls = [docsSource];
     docsPresent = pathExists(docsGit);
     const hostPresent = pathExists(hostGit), resumed = docsPresent || hostPresent;
     const entries = fs.readdirSync(directory);
@@ -537,18 +547,18 @@ export async function cloneProject(cwd: string, rawInput: CloneInput): Promise<C
       }
       if (!/not a git repository/i.test(ancestor.stderr)) throw gitFailure(directory, ancestorArgs, "inspect ancestor", urls, ancestor);
       if (input.docsBranch !== undefined) {
-        const args = ["ls-remote", "--exit-code", "--heads", "--", input.docsUrl, "refs/heads/" + input.docsBranch];
-        const branch = await git(directory, args, "resolve docs branch", urls, { allowFailure: true, remote: { url: input.docsUrl, operation: "read" } });
+        const args = ["ls-remote", "--exit-code", "--heads", "--", docsSource, "refs/heads/" + input.docsBranch];
+        const branch = await git(directory, args, "resolve docs branch", urls, { allowFailure: true, remote: { url: docsSource, operation: "read" } });
         if (branch.status === 2) {
           throw cloneError("CLONE_BRANCH_NOT_FOUND", "resolve docs branch",
-            "文档分支不存在：" + input.docsBranch + "；仓库：" + redactGitText(input.docsUrl));
+            "文档分支不存在：" + input.docsBranch + "；仓库：" + redactGitText(docsSource));
         }
         if (branch.status !== 0) throw gitFailure(directory, args, "resolve docs branch", urls, branch);
       }
       if (fs.mkdirSync(docsDirectory, { recursive: true }) !== undefined) changed = true;
       await git(docsDirectory, ["clone", "--no-recurse-submodules", "--template=", "--config", "core.autocrlf=false",
-        ...(input.docsBranch === undefined ? [] : ["--branch", input.docsBranch]), "--", input.docsUrl, "."],
-        "clone docs", urls, { remote: { url: input.docsUrl, operation: "read" } });
+        ...(input.docsBranch === undefined ? [] : ["--branch", input.docsBranch]), "--", docsSource, "."],
+        "clone docs", urls, { remote: { url: docsSource, operation: "read" } });
       changed = true;
     }
 
@@ -557,10 +567,10 @@ export async function cloneProject(cwd: string, rawInput: CloneInput): Promise<C
     const docsHead = await optionalCommit(docsDirectory, "HEAD", urls);
     if (docsHead === null) {
       assertCheckoutContents(docsDirectory, false);
-      changed = await ensureOrigin(docsDirectory, input.docsUrl, "docs", urls) || changed;
-      await finishUnbornRepository(docsDirectory, input.docsUrl, input.docsBranch, "docs", urls, () => { changed = true; });
+      changed = await ensureOrigin(docsDirectory, docsSource, "docs", urls) || changed;
+      await finishUnbornRepository(docsDirectory, docsSource, input.docsBranch, "docs", urls, () => { changed = true; });
     }
-    const docsUrl = await assertOrigin(docsDirectory, input.docsUrl, urls);
+    const docsUrl = await assertOrigin(docsDirectory, docsSource, urls);
     const docsBranch = await currentBranch(docsDirectory, urls);
     if (input.docsBranch !== undefined && docsBranch !== input.docsBranch) {
       throw cloneError("CLONE_REPOSITORY_MISMATCH", "inspect docs", "实际文档分支 " + docsBranch + " 与请求不一致");
@@ -568,7 +578,7 @@ export async function cloneProject(cwd: string, rawInput: CloneInput): Promise<C
     await assertUpstream(docsDirectory, docsBranch, urls);
     reportProgress("read", "started");
     const repositories = readRepositories(directory).repositories;
-    const hostUrl = input.hostUrl ?? repositories.host.url;
+    const hostUrl = repositoryTransport(directory, input.hostUrl ?? repositories.host.url);
     const requestedHostBranch = input.branch ?? repositories.host.branch;
     urls.push(hostUrl);
     const warnings: string[] = [];

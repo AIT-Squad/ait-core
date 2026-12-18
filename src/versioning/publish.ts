@@ -1,4 +1,4 @@
-// [TDD]-publish v0.22
+// [TDD]-publish v0.97
 // 兼容验收命令与双仓发布：先宿主仓后文档仓，附带实际版本锚点标签。
 // 只推当前分支及所属格式的版本标签（legacy ait/* 或元数据注册的短标签）；
 // 无强制推送、不接受任意引用。
@@ -10,7 +10,7 @@ import { lstat } from "node:fs/promises";
 import * as path from "node:path";
 import type { ProjectRoot } from "../foundation/root.js";
 import { reportProgress } from "../foundation/progress.js";
-import { executeGit, runGit, runGitSync } from "../git/runner.js";
+import { executeGit, runGitSync } from "../git/runner.js";
 import type * as Protocol from "../protocol/types.js";
 import type * as Git from "../git/types.js";
 import { resolveProjectRoot } from "../foundation/root.js";
@@ -121,31 +121,6 @@ function gitIn(dir: string, args: string[]): GitOutcome {
   }
 }
 
-async function pushGit(
-  dir: string,
-  args: string[],
-  remoteUrl: string,
-): Promise<GitOutcome> {
-  reportProgress("git", "started");
-  try {
-    const r = await runGit(dir, args, {
-      remote: { url: remoteUrl, operation: "write" },
-    });
-    const outcome = {
-      ok: r.error === undefined && r.status === 0 && r.signal === null,
-      exitCode: r.status,
-      stdout: r.stdout,
-      stderr: r.stderr.trim() || r.error?.message || "",
-      errorCode: r.error?.code,
-    };
-    reportProgress("git", outcome.ok ? "completed" : "failed");
-    return outcome;
-  } catch (error) {
-    reportProgress("git", "failed");
-    throw error;
-  }
-}
-
 function legacyGitRead(result: GitOutcome): string {
   if (!result.ok) throw Object.assign(new Error(failureDetail(result)), { code: result.errorCode ?? "GIT_FAILED" });
   return result.stdout;
@@ -159,8 +134,16 @@ function pendingChanges(dir: string): string[] {
   return legacyGitRead(gitIn(dir, ["status", "--porcelain"])).split(/\r?\n/).filter(Boolean);
 }
 
-function aitTags(dir: string): string[] {
-  return legacyGitRead(gitIn(dir, ["tag", "--list", "ait/*"])).split(/\r?\n/).filter(Boolean);
+function legacyTags(dir: string): PublicationReferenceResult[] {
+  const tags = legacyGitRead(gitIn(dir, ["tag", "--list", "--format=%(objectname)%00%(refname)", "ait/*"]));
+  return tags.split(/\r?\n/).filter(Boolean).map((line) => {
+    const [commit, ref] = line.split("\0");
+    if (!publicationCommit(commit) || !ref?.startsWith("refs/tags/ait/")) {
+      throw Object.assign(new Error("旧版发布标签的对象或引用无效"), { code: "SOURCE_INVALID" });
+    }
+    return { kind: "tag", source: ref, destination: ref, expectedCommit: commit, status: "not-run",
+      observedCommit: null, code: null, error: null };
+  });
 }
 
 interface PushDestination {
@@ -168,57 +151,31 @@ interface PushDestination {
   url: string;
   source: string;
   destination: string;
+  commit: string;
 }
 
-function configValue(dir: string, key: string): string | null {
-  const result = gitIn(dir, ["config", "--get", key]);
-  if (result.exitCode === 1 && result.errorCode === undefined && result.stdout === "" && result.stderr === "") return null;
-  return legacyGitRead(result) || null;
-}
-
-function pushDestination(dir: string): PushDestination | PushResult {
+async function pushDestination(dir: string): Promise<PushDestination | PushResult> {
   const branch = gitIn(dir, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
   if (!branch.ok || branch.stdout === "") {
-    return {
-      status: "failed",
-      detail: "PUSH_NO_UPSTREAM 当前分支无法解析，不自动设置，不静默跳过",
-    };
+    return { status: "failed", detail: "PUSH_NO_UPSTREAM 当前分支无法解析，不自动设置，不静默跳过" };
   }
-
-  const source = "refs/heads/" + branch.stdout;
-  const upstream = legacyGitRead(gitIn(dir, ["for-each-ref", "--format=%(upstream:remoteref)", source]));
-  if (!upstream.startsWith("refs/heads/")) return {
-    status: "failed", detail: "PUSH_NO_UPSTREAM 当前分支无上游，不自动设置，不静默跳过",
-  };
   validateBranchName(branch.stdout);
-  validateBranchName(upstream.slice("refs/heads/".length));
-
-  const remote =
-    configValue(dir, `branch.${branch.stdout}.pushRemote`) ??
-    configValue(dir, "remote.pushDefault") ??
-    configValue(dir, `branch.${branch.stdout}.remote`);
-  if (remote === null) {
-    return {
-      status: "failed",
-      detail: "PUSH_NO_REMOTE 当前分支未配置推送远端，不自动创建，不静默跳过",
-    };
+  const source = "refs/heads/" + branch.stdout;
+  const upstream = legacyGitRead(gitIn(dir,
+    ["for-each-ref", "--format=%(upstream:remotename)%00%(upstream:remoteref)%00%(objectname)", source]));
+  const [upstreamRemote, destination, commit, extra] = upstream.split("\0");
+  if (extra !== undefined || !upstreamRemote || !destination?.startsWith("refs/heads/")) {
+    return { status: "failed", detail: "PUSH_NO_UPSTREAM 当前分支无上游，不自动设置，不静默跳过" };
   }
-
-  const urls = gitIn(dir, ["remote", "get-url", "--push", "--all", remote]);
-  if (!urls.ok || urls.stdout === "") {
-    return {
-      status: "failed",
-      detail: `PUSH_NO_REMOTE 推送远端 ${remote} 无有效 push URL，不自动创建，不静默跳过`,
-    };
+  if (!publicationCommit(commit)) {
+    return { status: "failed", detail: "SOURCE_INVALID 当前分支没有有效提交" };
   }
-  const pushUrls = urls.stdout.split(/\r?\n/).filter(Boolean);
-  if (pushUrls.length !== 1) {
-    return {
-      status: "failed",
-      detail: `PUSH_MULTIPLE_URLS 推送远端 ${remote} 配置了 ${pushUrls.length} 个 push URL；为避免部分发布，实际推送前拒绝`,
-    };
-  }
-  return { remote, url: pushUrls[0]!, source, destination: upstream };
+  validateBranchName(destination.slice("refs/heads/".length));
+  const remote = await selectPublicationRemote(dir, branch.stdout, upstreamRemote);
+  if (!remote.ok) return { status: "failed", detail: `${remote.code} ${remote.error}` };
+  const endpoint = await publicationPushEndpoint(dir, remote.data);
+  if (!endpoint.ok) return { status: "failed", detail: `${endpoint.code} ${endpoint.error}` };
+  return { remote: remote.data, url: endpoint.data, source, destination, commit };
 }
 
 function failureDetail(result: GitOutcome): string {
@@ -266,7 +223,7 @@ async function legacyPush(
           detail: `${label}：PUSH_NO_REMOTE 未配置远端，不自动创建，不静默跳过`,
         };
       }
-      const destination = pushDestination(dir);
+      const destination = await pushDestination(dir);
       if ("status" in destination) {
         return { ...destination, detail: `${label}：${destination.detail}` };
       }
@@ -277,72 +234,31 @@ async function legacyPush(
           ? `；有 ${pending.length} 项未提交改动，不携带`
           : "";
       const commits = unpushedCommits(dir);
-      const tags = withAitTags ? aitTags(dir) : [];
-      // 宿主实推必须取得 Git 响应，即使本地跟踪分支显示已同步。
-      if ((withAitTags || dryRun) && commits.length === 0 && tags.length === 0) {
-        return {
-          status: "nothing",
-          detail: `${label}：无待推提交${pendingNote}`,
-        };
-      }
-      // dryRun：只返回待推列表，不推送。
+      const tags = withAitTags ? legacyTags(dir) : [];
       if (dryRun) {
-        const tagNote =
-          withAitTags && tags.length > 0 ? `；待推标签：${tags.join(", ")}` : "";
+        const tagNote = tags.length > 0 ? `；待推标签：${tags.map((tag) => tag.source.slice("refs/tags/".length)).join(", ")}` : "";
         return {
           status: "nothing",
-          detail: `${label}：dry-run 不推送；待推提交 ${commits.length} 个：${commits.join("；")}${tagNote}${pendingNote}`,
+          detail: commits.length === 0 && tags.length === 0 ? `${label}：无待推提交${pendingNote}`
+            : `${label}：dry-run 不推送；待推提交 ${commits.length} 个：${commits.join("；")}${tagNote}${pendingNote}`,
         };
       }
-      // 显式指定当前分支和其上游；不消费任意 remote.push refspec。
-      const pushBranch = await pushGit(
-        dir,
-        ["push", "--porcelain", "--no-follow-tags", "--", destination.remote,
-          destination.source + ":" + destination.destination],
-        destination.url,
-      );
-      if (!pushBranch.ok) {
-        return {
-          status: "failed",
-          detail: `${label}：推送当前分支失败：${failureDetail(pushBranch)}${pendingNote}`,
-        };
-      }
-      const branchResponse = publicationPushResponse(pushBranch.stdout, destination.destination);
-      if (branchResponse === null || !["=", " ", "*"].includes(branchResponse.flag)) return {
-        status: "failed", detail: `${label}：PUSH_REMOTE_UNVERIFIED 当前分支缺少明确推送结果${pendingNote}`,
+      const refs: PublicationReferenceResult[] = [{
+        kind: "branch", source: destination.source, destination: destination.destination,
+        expectedCommit: destination.commit, status: "not-run", observedCommit: null, code: null, error: null,
+      }, ...tags];
+      const atomicError = await publishRepository({ name: withAitTags ? "docs" : "host", directory: dir,
+        remoteName: destination.remote, remoteUrl: destination.url }, refs);
+      if (atomicError !== undefined) return { status: "failed", detail: `${label}：GIT_FAILED ${atomicError}${pendingNote}` };
+      const unsuccessful = refs.find((ref) => ref.status !== "pushed" && ref.status !== "nothing");
+      if (unsuccessful) return {
+        status: "failed", detail: `${label}：${unsuccessful.code} ${unsuccessful.error}${pendingNote}`,
       };
-      let changed = branchResponse.flag !== "=";
-      // 文档仓附带锚点标签：显式 refspec 仅推 refs/tags/ait/*（重跑幂等，已存在即 up-to-date）。
-      if (withAitTags && tags.length > 0) {
-        const pushTags = await pushGit(
-          dir,
-          [
-            "push",
-            "--porcelain",
-            "--no-follow-tags",
-            "--",
-            destination.remote,
-            "refs/tags/ait/*:refs/tags/ait/*",
-          ],
-          destination.url,
-        );
-        if (!pushTags.ok) {
-          return {
-            status: "failed",
-            detail: `${label}：推送 refs/tags/ait/* 失败：${failureDetail(pushTags)}${pendingNote}`,
-          };
-        }
-        const tagResponses = tags.map((tag) => publicationPushResponse(pushTags.stdout, "refs/tags/" + tag));
-        if (tagResponses.some((response) => response === null || !["=", " ", "*"].includes(response.flag))) return {
-          status: "failed", detail: `${label}：PUSH_REMOTE_UNVERIFIED 版本标签缺少明确推送结果${pendingNote}`,
-        };
-        changed ||= tagResponses.some((response) => response!.flag !== "=");
-      }
-      const tagNote =
-        withAitTags && tags.length > 0 ? `，并推送标签：${tags.join(", ")}` : "";
+      const changed = refs.some((ref) => ref.status === "pushed");
+      const tagNote = tags.length > 0 ? `，版本标签：${tags.map((tag) => tag.source.slice("refs/tags/".length)).join(", ")}` : "";
       return {
         status: changed ? "pushed" : "nothing",
-        detail: changed ? `${label}：已发布当前分支${tagNote}${pendingNote}` : `${label}：无待推内容${pendingNote}`,
+        detail: changed ? `${label}：发布完成${tagNote}${pendingNote}` : `${label}：无待推内容${pendingNote}`,
       };
     } catch (error) {
       const code = error !== null && typeof error === "object" && "code" in error && typeof error.code === "string"
@@ -417,7 +333,7 @@ function publicationAbsolutePath(value: unknown): boolean {
 function publicationSha256(value: unknown): boolean {
   return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 }
-function publicationCommit(value: unknown): boolean {
+function publicationCommit(value: unknown): value is string {
   return typeof value === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value);
 }
 function publicationList(value: unknown, validItem: (item: unknown) => boolean): boolean {
@@ -457,12 +373,16 @@ function publicationPlanInput(value: unknown): boolean {
     Array.isArray(repositories) && repositories.length === 2 &&
     publicationList(repositories, publicationRepositoryInput);
 }
-async function publicationGit(directory: string, args: string[], remote?: { url: string; purpose: "read" | "write" },
+async function publicationGit(directory: string, args: string[], remote?: { url: string; name: string },
   onCredential?: Git.CredentialHandler): Protocol.AsyncResult<Git.Execution> {
-  return executeGit({ cwd: directory, command: { args, purpose: remote?.purpose ?? "local",
-    ...(remote === undefined ? {} : { remote: remote.url }), timeoutMs: 120000 },
-    ...(onCredential === undefined ? {} : { onCredential }) });
+  return executeGit({ cwd: directory, command: { args, purpose: remote === undefined ? "local" : "write", timeoutMs: 120000,
+    ...(remote === undefined ? {} : { remote: remote.url, config: {
+      // An explicitly scoped push also needs to neutralize the remote's mirror default.
+      [`remote.${remote.name}.mirror`]: "false",
+      "push.recurseSubmodules": "no",
+    } }) }, ...(onCredential === undefined ? {} : { onCredential }) });
 }
+
 async function localPublicationGit(directory: string, args: string[]): Protocol.AsyncResult<string> {
   const result = await publicationGit(directory, args);
   if (!result.ok) return result;
@@ -477,6 +397,33 @@ async function publicationConfigValues(directory: string, key: string): Protocol
   if (result.data.exitCode !== 0 || result.data.failureKind !== "none" || !result.data.stdout.endsWith("\0"))
     return publicationFailure("GIT_FAILED", "Publication configuration could not be read safely");
   return { ok: true, data: result.data.stdout.slice(0, -1).split("\0") };
+}
+async function selectPublicationRemote(directory: string, branch: string, upstreamRemote: string): Protocol.AsyncResult<string> {
+  const branchRemote = await publicationConfigValues(directory, `branch.${branch}.pushRemote`);
+  if (!branchRemote.ok) return branchRemote;
+  const defaultRemote = await publicationConfigValues(directory, "remote.pushDefault");
+  if (!defaultRemote.ok) return defaultRemote;
+  if (branchRemote.data.length > 1 || defaultRemote.data.length > 1) {
+    return publicationFailure("REMOTE_NOT_CONFIGURED", "Publication requires one unambiguous configured push remote");
+  }
+  const remoteName = branchRemote.data[0] ?? defaultRemote.data[0] ?? upstreamRemote;
+  if (!remoteName || remoteName.startsWith("-") || /[=\s\0]/.test(remoteName)) {
+    return publicationFailure("SOURCE_INVALID", "Publication push remote configuration is unsafe");
+  }
+  return { ok: true, data: remoteName };
+}
+async function publicationPushEndpoint(directory: string, name: string): Protocol.AsyncResult<string> {
+  const urls = await publicationGit(directory, ["remote", "get-url", "--push", "--all", name]);
+  if (!urls.ok) return urls;
+  const endpoints = urls.data.stdout.replace(/\r\n/g, "\n").split("\n");
+  if (endpoints.at(-1) === "") endpoints.pop();
+  const [endpoint] = endpoints;
+  if (urls.data.exitCode !== 0 || urls.data.failureKind !== "none" || endpoints.length !== 1 || !endpoint) {
+    return publicationFailure("REMOTE_NOT_CONFIGURED", "Publication requires one exact configured push endpoint");
+  }
+  // Git may rewrite the configured URL to HTTP; the Git transport handles that endpoint.
+  if (/^http:\/\//i.test(endpoint)) return { ok: true, data: endpoint };
+  return { ok: true, data: validateRepositoryUrl(endpoint, "transport") };
 }
 async function verifyAbsentPublicationHost(project: Protocol.ProjectContext): Protocol.AsyncResult<null> {
   try {
@@ -521,31 +468,21 @@ async function planPublicationRepository(
   const upstream = await localPublicationGit(directory, ["for-each-ref", "--format=%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)", branch.data]); if (!upstream.ok) return upstream;
   const parts = upstream.data.split("\0"); const upstreamRemote = parts[0] ?? ""; const remoteRef = parts[1] ?? ""; const upstreamRef = parts[2] ?? "";
   if (parts.length !== 3 || !upstreamRemote || !remoteRef || !upstreamRef) return publicationFailure("PUSH_NO_UPSTREAM", "Publication branch has no configured exact upstream");
-  const branchRemote = await publicationConfigValues(directory, `branch.${branch.data.slice("refs/heads/".length)}.pushRemote`); if (!branchRemote.ok) return branchRemote;
-  const defaultRemote = await publicationConfigValues(directory, "remote.pushDefault"); if (!defaultRemote.ok) return defaultRemote;
-  if (branchRemote.data.length > 1 || defaultRemote.data.length > 1)
-    return publicationFailure("REMOTE_NOT_CONFIGURED", "Publication requires one unambiguous configured push remote");
-  const remoteName = branchRemote.data[0] ?? defaultRemote.data[0] ?? upstreamRemote;
-  if (!remoteName || remoteName.startsWith("-") || /[\s\0]/.test(remoteName) || !remoteRef.startsWith("refs/heads/"))
-    return publicationFailure("SOURCE_INVALID", "Publication upstream configuration is unsafe");
+  if (!remoteRef.startsWith("refs/heads/")) return publicationFailure("SOURCE_INVALID", "Publication upstream configuration is unsafe");
   validateBranchName(remoteRef.slice("refs/heads/".length));
+  const remote = await selectPublicationRemote(directory, branch.data.slice("refs/heads/".length), upstreamRemote);
+  if (!remote.ok) return remote;
+  const remoteName = remote.data;
   const configuredUrls = await publicationConfigValues(directory, `remote.${remoteName}.url`); if (!configuredUrls.ok) return configuredUrls;
   const configuredPushUrls = await publicationConfigValues(directory, `remote.${remoteName}.pushurl`); if (!configuredPushUrls.ok) return configuredPushUrls;
   if (configuredUrls.data.length > 1 || configuredPushUrls.data.length > 1 ||
       configuredUrls.data.length + configuredPushUrls.data.length === 0)
     return publicationFailure("REMOTE_NOT_CONFIGURED", "Publication requires one original repository URL and at most one explicit push URL");
-  for (const value of [...configuredUrls.data, ...configuredPushUrls.data]) validateRepositoryUrl(value);
+  for (const value of [...configuredUrls.data, ...configuredPushUrls.data]) validateRepositoryUrl(value, "transport");
   const originalRemoteUrl = configuredPushUrls.data[0] ?? configuredUrls.data[0]!;
-  const urls = await publicationGit(directory, ["remote", "get-url", "--push", "--all", remoteName]); if (!urls.ok) return urls;
-  const endpoints = urls.data.stdout.replace(/\r\n/g, "\n").split("\n");
-  if (endpoints.at(-1) === "") endpoints.pop();
-  if (urls.data.exitCode !== 0 || urls.data.failureKind !== "none" || endpoints.length !== 1 || !endpoints[0] ||
-      endpoints[0].trim() !== endpoints[0] || /[\r\n\0]/.test(endpoints[0]))
-    return publicationFailure("REMOTE_NOT_CONFIGURED", "Publication requires one exact configured push endpoint");
-  const remoteUrl = endpoints[0];
-  // The original configured identity stays strict. HTTP is permitted only as
-  // an effective Git transport, validated by the existing credential owner.
-  if (!/^http:\/\//i.test(remoteUrl)) validateRepositoryUrl(remoteUrl);
+  const endpoint = await publicationPushEndpoint(directory, remoteName);
+  if (!endpoint.ok) return endpoint;
+  const remoteUrl = endpoint.data;
   const status = await localPublicationGit(directory, ["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"]); if (!status.ok) return status;
   const commitsResult = await publicationGit(directory, ["rev-list", upstreamRef + ".." + branch.data]); if (!commitsResult.ok) return commitsResult;
   if (commitsResult.data.exitCode !== 0 || commitsResult.data.failureKind !== "none")
@@ -620,16 +557,7 @@ function initialPublicationResult(plan: PublicationPlan, dryRun: boolean): Publi
         kind: ref.kind, source: ref.source, destination: ref.destination, expectedCommit: ref.commit,
         status: "not-run", observedCommit: null, code: null, error: null })) })) };
 }
-function publicationPushResponse(stdout: string, destination: string): { flag: string; summary: string } | null {
-  const matches = stdout.split(/\r?\n/).flatMap((line) => {
-    const parts = line.split("\t");
-    if (parts.length < 3 || parts[0]!.length !== 1) return [];
-    const refspec = parts[1]!;
-    return refspec.slice(refspec.lastIndexOf(":") + 1) === destination
-      ? [{ flag: parts[0]!, summary: parts.slice(2).join("\t") }] : [];
-  });
-  return matches.length === 1 ? matches[0]! : null;
-}
+
 function publicationBatchResponses(
   stdout: string, refs: readonly PublicationReferenceResult[],
 ): Map<string, { flag: string; summary: string } | null> {
@@ -654,21 +582,24 @@ function publicationBatchResponses(
   return responses;
 }
 
-async function publishRepository(repository: PublicationRepositoryPlan, refs: PublicationReferenceResult[],
-  onCredential?: Git.CredentialHandler): Promise<void> {
+const atomicUnsupportedDiagnostic = /^(?:(?:fatal|error): )?(?:the (?:receiving end|remote(?: end)?) does not support (?:--)?atomic push|atomic push is not supported for this transport)\b/im;
+
+async function publishRepository(repository: Pick<PublicationRepositoryPlan, "name" | "directory" | "remoteName" | "remoteUrl">,
+  refs: PublicationReferenceResult[], onCredential?: Git.CredentialHandler): Promise<string | undefined> {
   for (const ref of refs) ref.status = "unknown";
-  const remoteUrl = repository.remoteUrl!;
+  const remote = { name: repository.remoteName!, url: repository.remoteUrl! };
   const refspecs = refs.map((ref) => ref.expectedCommit + ":" + ref.destination);
+  const options = repository.name === "docs" ? ["--atomic", "--porcelain", "--no-follow-tags"] : ["--porcelain", "--no-follow-tags"];
   const pushed = await publicationGit(repository.directory,
-    ["push", "--porcelain", "--no-follow-tags", "--", remoteUrl, ...refspecs],
-    { url: remoteUrl, purpose: "write" }, onCredential);
+    ["push", ...options, "--", remote.name, ...refspecs], remote, onCredential);
   if (!pushed.ok) {
+    const unsupported = repository.name === "docs" && pushed.code === "GIT_FAILED" && atomicUnsupportedDiagnostic.test(pushed.error);
     for (const ref of refs) {
-      ref.status = pushed.code === "GIT_FAILED" ? "unknown" : "failed";
+      ref.status = pushed.code === "GIT_FAILED" && !unsupported ? "unknown" : "failed";
       ref.code = pushed.code;
       ref.error = pushed.error;
     }
-    return;
+    return unsupported ? pushed.error : undefined;
   }
 
   const { stdout, stderr, exitCode, signal, failureKind } = pushed.data;
@@ -678,28 +609,43 @@ async function publishRepository(repository: PublicationRepositoryPlan, refs: Pu
   const failureCode = failureKind === "authentication" ? "GIT_AUTH_REJECTED" :
     failureKind === "permission" ? "GIT_REMOTE_ACCESS_DENIED" : "GIT_FAILED";
   const diagnostic = stderr.trim();
+  const rejected = (response: { flag: string; summary: string } | null | undefined) =>
+    response?.flag === "!" && /^\[(?:remote )?rejected\](?:\s|$)/.test(response.summary);
+  const rejection = repository.name === "docs" ? Array.from(responses.values()).find(rejected) : undefined;
+  const atomicUnsupported = repository.name === "docs" && !completed && atomicUnsupportedDiagnostic.test(diagnostic);
+  const atomicRejected = atomicUnsupported || rejection != null || (repository.name === "docs" &&
+    !completed && /^error: atomic push failed for ref refs\//im.test(diagnostic));
   for (const ref of refs) {
     const response = responses.get(ref.destination);
-    if (response?.flag === "!") {
-      ref.status = "failed";
-      ref.code = failureCode;
-      ref.error = diagnostic ? response.summary + "\n" + diagnostic : response.summary;
-    } else if (response) {
-      // A different ref can cause a nonzero exit after this ref succeeded.
-      ref.status = response.flag === "=" ? "nothing" : "pushed";
+    if (response?.flag === "=" && (completed || atomicRejected)) {
+      ref.status = "nothing";
       ref.observedCommit = ref.expectedCommit;
-    } else if (completed) {
-      ref.code = "PUSH_REMOTE_UNVERIFIED";
-      ref.error = "Git did not report the expected non-force publication ref result";
+    } else if (atomicRejected || rejected(response) || (accessDenied && responses.size === 0)) {
+      ref.status = "failed";
+      ref.code = atomicUnsupported ? "GIT_FAILED" : failureCode;
+      const summary = rejected(response) ? response?.summary : rejection?.summary;
+      ref.error = [summary, diagnostic].filter(Boolean).join("\n") || "Git rejected publication";
+    } else if (completed && (response?.flag === " " || response?.flag === "*")) {
+      ref.status = "pushed";
+      ref.observedCommit = ref.expectedCommit;
     } else {
-      if (accessDenied && responses.size === 0) ref.status = "failed";
-      ref.code = failureCode;
-      ref.error = diagnostic || "Git publication failed without a successful ref result";
+      ref.code = completed ? "PUSH_REMOTE_UNVERIFIED" : failureCode;
+      ref.error = diagnostic || response?.summary || (completed
+        ? "Git did not report the expected non-force publication ref result"
+        : "Git publication failed without a successful ref result");
     }
   }
+  return atomicUnsupported ? diagnostic : undefined;
 }
-function finalizePublicationRepository(result: PublicationRepositoryResult): void {
+
+function finalizePublicationRepository(result: PublicationRepositoryResult, atomicError?: string): void {
   if (result.status === "not-applicable") return;
+  if (atomicError !== undefined) {
+    result.status = "failed";
+    result.code = "GIT_FAILED";
+    result.error = atomicError;
+    return;
+  }
   const good = result.refs.filter((ref) => ref.status === "pushed" || ref.status === "nothing");
   const bad = result.refs.find((ref) => !["pushed", "nothing"].includes(ref.status));
   result.status = bad === undefined ? result.refs.some((ref) => ref.status === "pushed") ? "pushed" : "nothing"
@@ -740,15 +686,16 @@ async function executePublicationPlan(plan: PublicationPlan, onCredential?: Git.
     } else {
       result.codePrerequisite.state = "not-applicable"; result.codePrerequisite.verifiedAt = new Date().toISOString();
     }
+    let atomicError: string | undefined;
     if (["verified", "not-applicable"].includes(result.codePrerequisite.state)) {
-      await publishRepository(docs, docsResult.refs, onCredential);
+      atomicError = await publishRepository(docs, docsResult.refs, onCredential);
     } else {
       for (const ref of docsResult.refs) {
         ref.code = "PUSH_PREREQUISITE_FAILED";
         ref.error = "Git did not confirm publication of the host branch";
       }
     }
-    finalizePublicationRepository(docsResult);
+    finalizePublicationRepository(docsResult, atomicError);
     result.complete = result.repositories.every((repository) => ["pushed", "nothing", "not-applicable"].includes(repository.status)) &&
       ["verified", "not-applicable"].includes(result.codePrerequisite.state);
     return { ok: true, data: result };

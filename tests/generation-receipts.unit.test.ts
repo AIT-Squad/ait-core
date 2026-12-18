@@ -1464,7 +1464,7 @@ describe("unit_generation_receipts | indexed migration retirement", () => {
     const retiredPath = path.join(project.cwd, retired.target);
     const originalBytes = "require('node:assert/strict').equal(require('../src/retirement-value.cjs'), 'before');\n";
     const docsRepository = path.dirname(project.docsRoot);
-    writeRepositories(project.cwd, { hostUrl: project.cwd, docsUrl: docsRepository, hostBranch: "main", docsBranch: "main" });
+    writeRepositories(project.cwd, { hostUrl: ".", docsUrl: "project-docs", hostBranch: "main", docsBranch: "main" });
     execFileSync("git", ["add", "--", ".meta/repositories.yaml"], { cwd: docsRepository, stdio: "ignore" });
     execFileSync("git", ["commit", "-m", "Record fixture repository locations"], { cwd: docsRepository, stdio: "ignore" });
     const writeReceipt = async (owner: { tdd: string } | { owner: string }, content: string) => {
@@ -4884,7 +4884,7 @@ describe("unit_generation_receipts | ordinary reuse", () => {
       execFileSync("git", ["init", "-b", "main"], { cwd, stdio: "ignore" });
     }
     fs.writeFileSync(path.join(root.cwd, ".gitignore"), "/project-docs/\n", "utf8");
-    writeRepositories(root.cwd, { hostUrl: root.cwd, docsUrl: root.root, hostBranch: "main", docsBranch: "main" });
+    writeRepositories(root.cwd, { hostUrl: ".", docsUrl: "project-docs", hostBranch: "main", docsBranch: "main" });
     for (const cwd of [root.cwd, root.root]) {
       execFileSync("git", ["add", "--all"], { cwd, stdio: "ignore" });
       execFileSync("git", ["commit", "-m", "initialize isolated legacy reuse repository"], { cwd, stdio: "ignore" });

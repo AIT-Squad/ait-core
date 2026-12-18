@@ -714,7 +714,7 @@ async function initializeGenerationRepositories(
   if (graph === "ait-specgraph/1") writeEmptyHistoricalGraph(project);
   fs.writeFileSync(path.join(cwd, ".gitignore"), "/project-docs/\n");
   if (bindLocalRepositories) {
-    writeRepositories(cwd, { hostUrl: cwd, docsUrl: docs, hostBranch: "main", docsBranch: "main" });
+    writeRepositories(cwd, { hostUrl: ".", docsUrl: "project-docs", hostBranch: "main", docsBranch: "main" });
   }
   // initializeProject already committed the documentation repository. Stage it again only for fixture inputs added above.
   const repositories = graph === "ait-specgraph/1" || bindLocalRepositories ? [cwd, docs] : [cwd];
@@ -1877,7 +1877,7 @@ describe("module_generation_orchestration_tests | v031_retiring_profile", () => 
       execFileSync("git", ["init", "-b", "main"], { cwd, stdio: "ignore" });
     }
     fs.writeFileSync(path.join(root.cwd, ".gitignore"), "/project-docs/\n", "utf8");
-    writeRepositories(root.cwd, { hostUrl: root.cwd, docsUrl: root.root, hostBranch: "main", docsBranch: "main" });
+    writeRepositories(root.cwd, { hostUrl: ".", docsUrl: "project-docs", hostBranch: "main", docsBranch: "main" });
     for (const cwd of [root.cwd, root.root]) {
       execFileSync("git", ["add", "--all"], { cwd, stdio: "ignore" });
       execFileSync("git", ["commit", "-m", "Initialize legacy retirement fixture"], { cwd, stdio: "ignore" });

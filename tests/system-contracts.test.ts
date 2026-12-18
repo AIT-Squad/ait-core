@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { parse, stringify } from "yaml";
 import type { CoreResult, GraphChanges } from "../src/api/types.js";
 import { parseSpecDocument, readChunk } from "../src/doc-model/chunk-parser.js";
@@ -7862,7 +7862,7 @@ if(conversion){
   assert.equal(cloned.resumed,false);
   assert.equal(path.relative(process.cwd(),cloned.directory),'');
   assert.equal(path.relative(path.resolve('project-docs'),cloned.docs.path),'');
-  assert.equal(cloned.docs.url,configuration.clone.docsUrl);
+  assert.equal(path.relative(path.resolve(configuration.clone.docsUrl),cloned.docs.url),'');
   assert.ok(fs.statSync(cloned.wrapper).isFile());
   assert.deepEqual({host:cloned.host.commit,docs:cloned.docs.commit},configuration.expectedHeads);
 }
@@ -8330,21 +8330,34 @@ describe("quality_dogfood_tests", () => {
 		return {git, docs, heads};
 	}
 
+	function fixtureRepositoryAddress(cwd: string, remote: string): string {
+		return path.relative(cwd, remote).split(path.sep).join("/");
+	}
+
+	function expectFixtureRepositoryAddresses(project: string, hostRemote: string, docsRemote: string): void {
+		const config = parse(fs.readFileSync(path.join(project, "project-docs", ".meta", "repositories.yaml"), "utf8"));
+		expect(config).toMatchObject({
+			host: { url: fixtureRepositoryAddress(project, hostRemote) },
+			docs: { url: fixtureRepositoryAddress(project, docsRemote) },
+		});
+	}
+
 	async function prepareRoleHistory(installation: Installation) {
 		const {git, docs, heads} = fixtureRepositoryReader(installation.env);
 		const project = makeFixtureDirectory(), control = makeFixtureDirectory();
 		const hostRemote = makeFixtureDirectory(), docsRemote = makeFixtureDirectory();
 		for (const directory of [hostRemote, docsRemote]) await git(directory, ["init", "--bare", "--initial-branch=main", "--template="]);
-		const repositories = { hostUrl: pathToFileURL(hostRemote).href, docsUrl: pathToFileURL(docsRemote).href,
+		const repositories = { hostUrl: fixtureRepositoryAddress(project, hostRemote), docsUrl: fixtureRepositoryAddress(project, docsRemote),
 			hostBranch: "main", docsBranch: "main" } as const;
 		const result = await installedCycle(installation, project, "node", "v1.0", 1, control, null, { roleScenario: "historical", repositories });
 		expect(result).toMatchObject({ graphSchema: "ait-specgraph/1", outcome: { ran: true, passed: true, exitCode: 0 } });
+		expectFixtureRepositoryAddresses(project, hostRemote, docsRemote);
 		const commits = await heads(project);
 		const hostFiles = treeSnapshot(path.join(project, "src"));
 		const testFiles = treeSnapshot(path.join(project, "tests"));
 		await git(project, ["push", "--", repositories.hostUrl, "refs/heads/main"]);
-		await git(docs(project), ["push", "--", repositories.docsUrl, "refs/heads/main", "refs/tags/v1.0"]);
-		return {project, repositories, commits, hostFiles, testFiles, documents: treeSnapshot(path.join(docs(project), "docs")), result};
+		await git(docs(project), ["push", "--", fixtureRepositoryAddress(docs(project), docsRemote), "refs/heads/main", "refs/tags/v1.0"]);
+		return {project, hostRemote, docsRemote, commits, hostFiles, testFiles, documents: treeSnapshot(path.join(docs(project), "docs")), result};
 	}
 
 	async function runNestedFresh(installation: Installation): Promise<Data> {
@@ -8397,18 +8410,22 @@ describe("quality_dogfood_tests", () => {
 			for (const args of [["init", "--initial-branch=main", "--template="], ["add", "--", ".gitignore"], ["-c", "commit.gpgSign=false", "commit", "-m", "root fixture infrastructure"]]) {
 				await git(bootstrap, args);
 			}
-			const repositories = { hostUrl: pathToFileURL(hostRemote).href, docsUrl: pathToFileURL(docsRemote).href,
+			const repositories = { hostUrl: fixtureRepositoryAddress(bootstrap, hostRemote), docsUrl: fixtureRepositoryAddress(bootstrap, docsRemote),
 				hostBranch: "main", docsBranch: "main" } as const;
 			const first = await installedCycle(installation, bootstrap, mode, "v0.1", 1, control, null, { repositories });
 			expect(first).toMatchObject({ merged: true, mode, profile: 1, cloned: false });
+			expectFixtureRepositoryAddresses(bootstrap, hostRemote, docsRemote);
 			const headsA = await heads(bootstrap);
 			const docsA = treeSnapshot(path.join(docs(bootstrap), "docs"));
 			const sourceA = fs.readFileSync(path.join(bootstrap, "src/greeting.mjs"));
 			const compatibleArtifact = fs.readFileSync(path.join(bootstrap, "src/obsolete.mjs"));
 			await git(bootstrap, ["push", "--", repositories.hostUrl, "refs/heads/main"]);
-			await git(docs(bootstrap), ["push", "--", repositories.docsUrl, "refs/heads/main", "refs/tags/v0.1"]);
-			const second = await installedCycle(installation, project, mode, "v0.2", 2, control, "v0.1", { clone: { docsUrl: repositories.docsUrl }, expectedHeads: headsA });
+			await git(docs(bootstrap), ["push", "--", fixtureRepositoryAddress(docs(bootstrap), docsRemote), "refs/heads/main", "refs/tags/v0.1"]);
+			const second = await installedCycle(installation, project, mode, "v0.2", 2, control, "v0.1", {
+				clone: { docsUrl: fixtureRepositoryAddress(project, docsRemote) }, expectedHeads: headsA,
+			});
 			expect(second).toMatchObject({ cloned: true, merged: true, basedOn: "v0.1" });
+			expectFixtureRepositoryAddresses(project, hostRemote, docsRemote);
 			expect(new Set(second.decisions as string[])).toEqual(new Set(["modify", "add"]));
 			expect(second.reused).toEqual(["[TDD]-product_obsolete"]);
 			expect(fs.readFileSync(path.join(project, "src/obsolete.mjs"))).toEqual(compatibleArtifact);
@@ -8464,8 +8481,9 @@ describe("quality_dogfood_tests", () => {
 			const freshResult = mode === "node" ? await runNestedFresh(installation) :
 				await installedCycle(installation, makeFixtureDirectory(), mode, "v1.0", 1, roleControl, null, { roleScenario: "fresh" });
 			const converted = await installedCycle(installation, convertedProject, mode, "v1.1", 1, roleControl, "v1.0", {
-				roleScenario: "conversion", clone: { docsUrl: history.repositories.docsUrl }, expectedHeads: history.commits,
+				roleScenario: "conversion", clone: { docsUrl: fixtureRepositoryAddress(convertedProject, history.docsRemote) }, expectedHeads: history.commits,
 			});
+			expectFixtureRepositoryAddresses(convertedProject, history.hostRemote, history.docsRemote);
 			const iteration = await installedCycle(installation, convertedProject, mode, "v1.2", 1, roleControl, "v1.1", { roleScenario: "iteration" });
 			expect(iteration).toMatchObject({ graphSchema: "ait-specgraph/2", basedOn: "v1.1", decisions: [{ id: "[PRD]-roles:greet", action: "modify" }] });
 			for (const result of mode === "node" ? [converted] : [freshResult, converted]) {

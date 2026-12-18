@@ -124,7 +124,7 @@ type R<T extends object> = Promise<ApiResult<T>>;
 | `acceptance.run()` | `data.ran`、`data.passed`、`data.exitCode` |
 | `graph.validateNewModel()` | 现行规格项目无阻断项时 `data.passed` 为 `true`，旧项目无结构违规时为 `true`。查看 `data.violations`、`data.policy_violations`、`data.warnings`、`data.target_file_missing` 和 `data.derives_residue`。 |
 | `generation.verifyReceipts(...)` | `data.passed`、`data.enforcement`、`data.findings`；`report` 策略可带发现通过 |
-| `publish.push(...)` | `data.host.status` 与 `data.docs.status`；单仓可能为 `failed` |
+| `publish.push(...)` | 分别检查 `data.host.status` 与 `data.docs.status`。有 `data.publication` 时，用 `publication.complete` 及逐仓、逐引用结果判断实际发布是否完成。 |
 
 例如 `{ ok: true, data: { ran: true, passed: false, exitCode: 1 } }` 表示验收命令已运行但未通过。不要仅凭外层 `ok` 进入合入步骤。
 
@@ -186,9 +186,9 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 | details.issues | `{code:string,message:string,chunk_id?:string,file?:string}[]`；保留全部可公开定位，不含秘密。 |
 | TRANSPORT_RESULT_UNKNOWN | 严格为 `{ok:false,code:"TRANSPORT_RESULT_UNKNOWN",error:string}`，没有 details。宿主没有收到可信终态，不能据此推断无效果或重启可能仍在执行的验收/Git。先等待已启动工作结束，再读取公开业务状态。 |
 | 已知验收未通过 | `acceptance.run` 可返回成功信封但 `passed=false`。legacy-v019 的 `version.confirm` 若取得无启动错误/信号且正整数退出码的确定验收终态，返回 `ACCEPTANCE_FAILED` 并省略 details；命令可能已改文件，省略不代表无副作用。 |
-| clone | 子进程非交互；已有匹配凭据直接使用，确有需要才调用宿主凭据界面。失败保留实际现场，再次显式 clone 只复用来源、分支和目录均匹配的真实仓库。 |
+| clone | 子进程非交互。接收合法的网络地址或相对于宿主项目根的路径。已有匹配凭据直接使用，确有需要才调用宿主凭据界面。失败保留实际现场，再次显式 clone 只复用来源、分支和目录均匹配的真实仓库。 |
 | 主动 revert | 显式选择整版本或非空的文件属主列表，仅制品操作按所选版本的真实绑定定位。预览只读；执行需 confirm:true，提供的指纹必须匹配。分层返工保留正文。 |
-| 发布 | host 后 docs，各仓/各 ref 分别报告；保留 partial/unknown/not-run。远端推送非原子，失败不回滚已经发布的远端，不 force。 |
+| 发布 | 代码分支推送成功或已同步后，文档分支和全部已登记版本标签在文档仓一次原子推送。两仓分别报告每个引用的结果，可能出现跨仓部分成功、结果未知或未执行。文档发布失败时保留已成功发布的代码，可修正原因后显式重试。 |
 
 参数、来源、关系和阶段在效果前检查；普通规格、图/索引、交付/回执、状态和 TEST 不为底层校验调用 Git。Git 只用于明确版本与仓库业务。一次命令期间按单写者约定执行，不建立外围持续监测、持久续作或通用补偿协议。只读查询不隐式修复、sync、reindex 或推进确认。
 
@@ -293,17 +293,17 @@ if (ready) {
 | 项目 | 规约 |
 | --- | --- |
 | 调用签名 | `core.project.clone(input: CloneInput): R<CloneResult>` |
-| 调用与缺省语义 | `docsUrl: string`；`hostUrl?: string`；`branch?: string`，代码仓分支；`docsBranch?: string`，文档仓分支。地址支持严格的 HTTPS/SSH URL、SCP 形式、完整 file URL 或绝对本地路径；不接受相对路径、畸形 URL 或内嵌凭据 |
-| 返回语义 | 在 client 绑定的空目录中先克隆文档仓，再按共享配置恢复代码仓；返回目录、是否复用已存在的匹配仓库、两仓原始 origin URL/分支/提交、wrapper 路径及警告 |
-| 错误、前置条件与副作用 | 写两套 Git 工作区、忽略项和 wrapper，并执行项目检查。常见 `CLONE_DIRECTORY_NOT_EMPTY`、`CLONE_REPOSITORY_MISMATCH`、`CLONE_PATH_CONFLICT`、`CLONE_GIT_FAILED`、`CLONE_BRANCH_NOT_FOUND`、`CLONE_STATE_INVALID`、`CLONE_PROJECT_INVALID` |
-| Node 用法 | `await core.project.clone({docsUrl:"https://example.com/team/product-docs.git"})`；实际 ID/版本/令牌取本轮公开来源，先判断结果信封。 |
+| 调用与缺省语义 | `docsUrl: string`、`hostUrl?: string`、代码分支 `branch?: string`、文档分支 `docsBranch?: string`。接受合法 HTTPS、SSH、SCP 形式的 Git 网络仓库地址，或相对于宿主项目根、以 `/` 分段的路径。相对路径支持空格和 Unicode。从宿主项目根定位两仓的相对地址，包括从文档仓共享配置读取的 `host.url`。所有平台都拒绝机器绝对路径、根路径、Windows 盘符地址、UNC、`file` URL、畸形地址及内嵌凭据。 |
+| 返回语义 | 在 client 绑定的空目录中先克隆文档仓，再按共享配置或本次显式 `hostUrl` 恢复代码仓。返回宿主项目根、是否复用匹配仓库、两仓实际 `origin` 地址及分支和提交、本机 wrapper 路径与警告。 |
+| 错误、前置条件与副作用 | 非法的显式仓库地址在克隆前返回 `REPOSITORIES_INVALID`，项目目录不产生克隆写入。已取得文档仓后，如共享仓库地址非法，保留文档仓并报告配置文件、具体字段和允许的格式。正常执行写入两套 Git 工作区、忽略项和 wrapper，并检查项目就绪性。Git 失败的消息定位实际仓库、阶段和脱敏地址。另见 `CLONE_DIRECTORY_NOT_EMPTY`、`CLONE_REPOSITORY_MISMATCH`、`CLONE_PATH_CONFLICT`、`CLONE_GIT_FAILED`、`CLONE_BRANCH_NOT_FOUND`、`CLONE_STATE_INVALID`、`CLONE_PROJECT_INVALID`。 |
+| Node 用法 | `await core.project.clone({docsUrl:"../共享 仓库/文档.git"})`。从目标宿主项目根调用，路径指向已存在的文档仓，先判断结果信封。 |
 | CLI 调用 | `ait clone <docs-url> [--host-url <url>] [--branch <host-branch>] [--docs-branch <branch>] [--git-username <account>]` |
 | CLI 与 Node 的既有差异 | CLI --git-username 进入本次 client 的 gitUsername，不是 CloneInput 字段；命令当前目录就是最终项目根，没有额外目标目录位置参数。 |
 
 | 输入字段 | 类型 | 必填性 | 默认值及说明 |
 | --- | --- | --- | --- |
-| input.docsUrl | `string` | 必填 | 文档仓地址；clone 的初始来源由调用者明确提供。 |
-| input.hostUrl | `string \| undefined` | 可省略 | 源码仓地址；clone 省略时读文档仓共享关联，setRepositories 中必填。 |
+| input.docsUrl | `string` | 必填 | 明确提供文档仓地址。相对地址从 client 绑定的宿主项目根定位。 |
+| input.hostUrl | `string \| undefined` | 可省略 | 源码仓地址。省略时读共享配置 `host.url`，显式提供则只覆盖本次克隆的源码来源。两种地址均从同一宿主根定位。 |
 | input.branch | `string \| undefined` | 可省略 | 本次代码仓分支；省略先用共享 host.branch，再用远端 HEAD。 |
 | input.docsBranch | `string \| undefined` | 可省略 | 本次文档仓分支；省略用文档远端 HEAD，不由共享 docs.branch 覆盖。 |
 
@@ -311,8 +311,8 @@ if (ready) {
 | --- | --- | --- | --- |
 | data.directory | `string` | 所有成功结果 | 恢复项目的实际宿主根绝对路径。 |
 | data.resumed | `boolean` | 所有成功结果 | 本次是否复用了来源/分支均匹配的已有真实仓库。 |
-| data.host | `ClonedRepository` | 所有成功结果 | 宿主仓结果；读取 status/detail 或 path/url/branch/commit，取决于本方法定义。 |
-| data.docs | `ClonedRepository` | 所有成功结果 | 文档仓结果，必须与 host 分别判断，不用一个外层 ok 代替两仓结果。 |
+| data.host | `ClonedRepository` | 所有成功结果 | 宿主仓的实际工作区 `path`、原始 `origin` 的 `url`、`branch`、`commit`。 |
+| data.docs | `ClonedRepository` | 所有成功结果 | 文档仓的实际工作区 `path`、原始 `origin` 的 `url`、`branch`、`commit`。 |
 | data.wrapper | `string` | 所有成功结果 | 当前机器项目入口的绝对路径。 |
 | data.warnings | `string[]` | 所有成功结果 | 当前未阻断的诊断，不是可以无视的测试结果。 |
 
@@ -320,14 +320,30 @@ if (ready) {
 | --- | --- | --- |
 | 空项目目录或完全匹配的可续做现场 | 完整双仓可读 | 失败保留现场；只用相同来源/分支重试，身份不符停止 |
 
+已有两个同级镜像仓库时，可在接手用的空目录中调用下例。`../共享 仓库/文档.git` 与 `../共享 仓库/源码.git` 先从该空目录定位，文档仓检出到其中的 `project-docs`。文档仓须包含有效基线和下文示例登记的共享关联。使用网络仓库时，传实际 HTTPS、SSH 或 SCP 地址。AIT 保留合法网络地址原文，Git 的 `insteadOf` 映射仍用于实际传输与来源比对。
+
+```ts
+import { createCoreApi } from "ait-core";
+
+export async function cloneProjectFromMirrors() {
+  const core = createCoreApi();
+  const cloned = await core.project.clone({ docsUrl: "../共享 仓库/文档.git" });
+  if (!cloned.ok) throw Object.assign(new Error(cloned.error), { code: cloned.code, details: cloned.details });
+  return cloned.data;
+}
+```
+
+`data.host.url` 与 `data.docs.url` 描述本机 Git 工作区的 `origin`。从相对地址克隆后，本机 `origin` 可以是解析得到的绝对路径。跨机器交接时继续使用共享配置中的可移植地址。文档已取得但源码克隆失败时，修正报告的原因，在同一宿主项目根显式重试。
+
+
 ### `core.project.getRepositories`
 
 | 项目 | 规约 |
 | --- | --- |
 | 调用签名 | `core.project.getRepositories(): R<RepositoriesResult>` |
 | 调用与缺省语义 | 无额外缺省规则；输入按下表及该方法语义。 |
-| 返回语义 | 读取 `project-docs/.meta/repositories.yaml`，返回 `{ path, repositories }`；配置包含 `schema_version: 1`、`host` 与固定 `path: "project-docs"` 的 `docs` |
-| 错误、前置条件与副作用 | 只读；不存在报 `REPOSITORIES_NOT_FOUND`，损坏、路径链接或非法地址/分支报 `REPOSITORIES_INVALID` |
+| 返回语义 | 读取 `project-docs/.meta/repositories.yaml`，返回 `{ path, repositories }`，包含 `schema_version: 1`、`host` 与固定 `path: "project-docs"` 的 `docs`。`host.url` 和 `docs.url` 保留共享配置中登记的地址原文。 |
+| 错误、前置条件与副作用 | 只读。不存在报 `REPOSITORIES_NOT_FOUND`，损坏、路径链接或非法地址、分支报 `REPOSITORIES_INVALID`。旧机器地址的错误指出配置文件、`host.url` 或 `docs.url` 的具体字段及允许的地址格式。原配置保留至显式更正，使用 `core.project.setRepositories` 一次提交两个合法地址和需要保留的分支。 |
 | Node 用法 | `await core.project.getRepositories()`；实际 ID/版本/令牌取本轮公开来源，先判断结果信封。 |
 | CLI 调用 | `ait repos show` |
 
@@ -341,16 +357,16 @@ if (ready) {
 | 项目 | 规约 |
 | --- | --- |
 | 调用签名 | `core.project.setRepositories(input: SetRepositoriesInput): R<RepositoriesResult>` |
-| 调用与缺省语义 | `hostUrl: string`；`docsUrl: string`；`hostBranch?: string`；`docsBranch?: string`。完整替换共享仓库配置，不做部分更新 |
-| 返回语义 | 校验后原子写入完整共享仓库配置并返回同形结果；分支字段省略即不记录 |
-| 错误、前置条件与副作用 | 写 `project-docs/.meta/repositories.yaml`；不验证远端存在或切换当前分支。路径或内容非法报 `REPOSITORIES_INVALID` |
-| Node 用法 | `await core.project.setRepositories({hostUrl:"https://example.com/team/product.git",docsUrl:"https://example.com/team/product-docs.git"})`；实际 ID/版本/令牌取本轮公开来源，先判断结果信封。 |
+| 调用与缺省语义 | `hostUrl: string`、`docsUrl: string` 必填，`hostBranch?: string`、`docsBranch?: string` 可省略。地址接受合法 HTTPS、SSH、SCP 形式的 Git 网络仓库地址，或从宿主项目根定位、以 `/` 分段的相对路径。相对路径支持空格和 Unicode。所有平台都拒绝机器绝对路径、根路径、Windows 盘符地址、UNC、`file` URL、畸形地址及内嵌凭据。 |
+| 返回语义 | 校验后原子写入完整共享仓库配置，保留地址原文，并返回 `{ path, repositories }`。省略的分支字段从新配置中省略。 |
+| 错误、前置条件与副作用 | 写入 `project-docs/.meta/repositories.yaml`。路径或内容非法报 `REPOSITORIES_INVALID`。一次调用完整替换配置，可用于更正报错定位的旧地址。此调用不验证远端存在、不切换分支、不修改现有 Git remote。 |
+| Node 用法 | `await core.project.setRepositories({hostUrl:"../共享 仓库/源码.git",docsUrl:"../共享 仓库/文档.git"})`。从宿主项目根调用，先判断结果信封。 |
 | CLI 调用 | `ait repos set --host-url <url> --docs-url <url> [--host-branch <branch>] [--docs-branch <branch>]` |
 
 | 输入字段 | 类型 | 必填性 | 默认值及说明 |
 | --- | --- | --- | --- |
-| input.hostUrl | `string` | 必填 | 必填的共享仓库地址；本方法完整替换配置，不验证远端存在、不切换当前分支。 |
-| input.docsUrl | `string` | 必填 | 必填的共享仓库地址；本方法完整替换配置，不验证远端存在、不切换当前分支。 |
+| input.hostUrl | `string` | 必填 | 共享源码仓地址。使用合法网络地址或宿主项目根相对路径。 |
+| input.docsUrl | `string` | 必填 | 共享文档仓地址。使用与 `hostUrl` 相同的地址规则，基准也是宿主项目根。 |
 | input.hostBranch | `string \| undefined` | 可省略 | 可省略；共享配置中不记录该分支，不读取远端 HEAD，也不保留上一次配置值。 |
 | input.docsBranch | `string \| undefined` | 可省略 | 可省略；共享配置中不记录该分支，不读取远端 HEAD，也不保留上一次配置值。 |
 
@@ -359,15 +375,34 @@ if (ready) {
 | path | `string`，实际共享配置绝对路径。 |
 | repositories | `RepositoriesConfig`；`schema_version:1;host:RepositoryReference;docs:RepositoryReference & {path:"project-docs"}`；每仓含 url:string、可选 branch:string。 |
 
+在已初始化的宿主项目根目录登记两个实际存在的同级镜像仓库。两台机器若保持相同的相对布局，可共享这组地址。使用同一接口更正旧配置时，若要保留原分支选择，显式提供原来有效的 `hostBranch`、`docsBranch`。把更正后的共享关联随文档仓发布，接手者才会读到新值。各工作区用于实际推送的 Git 上游仍由各仓配置。
+
+```ts
+import { createCoreApi } from "ait-core";
+
+export async function configureRepositoryMirrors() {
+  const core = createCoreApi();
+  const configured = await core.project.setRepositories({
+    hostUrl: "../共享 仓库/源码.git",
+    docsUrl: "../共享 仓库/文档.git",
+  });
+  if (!configured.ok) {
+    throw Object.assign(new Error(configured.error), { code: configured.code, details: configured.details });
+  }
+  return configured.data.repositories;
+}
+```
+
+
 ### `core.publish.push`
 
 | 项目 | 规约 |
 | --- | --- |
 | 调用签名 | `core.publish.push(input?: PushInput): R<PushReport>` |
 | 调用与缺省语义 | `dryRun?: boolean = false` |
-| 返回语义 | 实际发布先推宿主代码分支。远端接受或报告已同步后，文档仓在一次推送中发送当前分支和全部已登记的版本标签。分别返回两仓状态，支持发布详情时也返回各目标引用的结果。`dryRun:true` 只读取本地计划。 |
-| 错误、前置条件与副作用 | 各仓的当前分支使用已配置的上游。缺远端或上游时报告实际仓库及原因。预览和实际发布均批量读取已登记的本地文档标签及其直接指向的提交。已登记的本地标签缺失或未直接指向提交时，预检在推送前报错。未提交改动只作提示。推送问题在各仓 `status/detail` 中报告。不创建远端或上游，不强推，不回滚已成功的远端更新。 |
-| Node 用法 | `await core.publish.push({dryRun:true})`；实际 ID/版本/令牌取本轮公开来源，先判断结果信封。 |
+| 返回语义 | 实际发布先推宿主代码分支。远端接受或报告已同步后，文档仓将当前分支和全部已登记的版本标签一次原子推送。分别返回两仓状态，支持发布详情时也返回各目标引用的结果。`dryRun:true` 只读取本地计划。 |
+| 错误、前置条件与副作用 | 各仓的当前分支使用已配置的上游。缺远端或上游时报告实际仓库及原因。预览和实际发布均批量读取已登记的本地文档标签及其直接指向的提交。已登记的本地标签缺失或未直接指向提交时，预检在推送前报错。未提交改动只作提示。文档仓原子推送发生引用冲突时整批不更新，远端不支持原子推送时明确失败。各仓 `status/detail` 保留实际结果。不创建远端或上游，不强推，不回滚已成功的远端更新。 |
+| Node 用法 | `await core.publish.push({dryRun:true})` 预览本地待推内容。确认后显式调用 `await core.publish.push()` 实际发布，依次检查外层 `ok`、各仓结果和可用的 `publication`。 |
 | CLI 调用 | `ait push [--dry-run] [--git-username <account>]` |
 | CLI 与 Node 的既有差异 | CLI --git-username 进入认证选项，PushInput 只有 dryRun；--dry-run 不实际推送或触发认证。 |
 
@@ -379,22 +414,41 @@ if (ready) {
 | --- | --- | --- | --- |
 | data.host | `PushResult` | 所有成功结果 | 宿主仓的 `status` 与 `detail`。宿主确实没有适用的 Git 仓时为 `not_applicable`，仍可发布文档。应存在但缺失或损坏的宿主仓按错误报告。 |
 | data.docs | `PushResult` | 所有成功结果 | 文档仓结果，必须与 host 分别判断，不用一个外层 ok 代替两仓结果。 |
+| data.publication | `PublicationResult` | `publication_details === 1` 时必有 | `complete` 表示整体发布完成，预览固定为 `false`。`repositories` 分仓记录状态和 `refs`，用每项 `code`、`error` 定位原因。 |
 
 | 前置状态 | 成功状态 | 重试及失败处理 |
 | --- | --- | --- |
-| 仓库有已提交状态及上游 | 逐仓pushed/nothing/failed | 部分推送不回滚远端；核对每仓结果后可补推 |
+| 仓库有已提交状态及上游 | 逐仓 `pushed` 或 `nothing`，纯文档项目的宿主为 `not_applicable` | 代码已推送但文档失败时保留代码结果，解除冲突或处理失败后再次显式调用。 |
 
 | spec-evolution/1调用补充 | 完整规约 |
 | --- | --- |
 | v1 能力 | 方法名和PushInput(dryRun默认false)保持；governance.getPolicy.capabilities.publication_details===1时data必有publication:PublicationResult。旧host/docs字段保留：内部not-run/partial/unknown映射旧status=failed，完整机器含义读取publication，不解析detail。 |
-| v1执行 | `dryRun:true` 只读取本地引用，不访问远端或触发认证。此时 `publication.dryRun=true`、`complete=false`、`codePrerequisite.state="unverified"`。实际发布先将代码当前分支推至已配置的上游。Git 返回推送成功或已同步后，文档仓将当前分支与全部已登记的版本标签在一次推送中共同发送。未登记标签不在推送范围内。正常双仓发布每仓各推送一次。代码分支推送失败或结果无法确认时，文档仓不执行。 |
+| v1执行 | `dryRun:true` 只读取本地引用，不访问远端或触发认证。此时 `publication.dryRun=true`、`complete=false`、`codePrerequisite.state="unverified"`。实际发布先将代码当前分支推至已配置的上游。Git 返回推送成功或已同步后，文档仓将当前分支与全部已登记的版本标签在一次推送中共同发送，使用 Git 原子推送。未登记标签不在推送范围内。正常双仓发布每仓各推送一次。代码分支推送失败或结果无法确认时，文档仓不执行。 |
 | 代码绑定 | `version.confirm` 建立本版代码提交绑定，`version.merge` 核对绑定并生成文档提交和版本标签。预览和发布只使用各仓当前分支及已登记的版本标签，不重读本版或历版的 `code_result`，也不复查代码提交的可达性。 |
 | 代码分支结果 | `publication.codePrerequisite` 表示实际代码分支推送的结果。`verified` 表示推送成功或上游已同步，`observedCommit` 给出 Git 报告推送成功或已同步的代码分支提交。`failed` 阻止发布文档。`not-applicable` 只用于确实不适用的宿主 Git 仓。兼容字段 `requiredCommits` 始终为 `[]`。 |
-| v1失败 | 执行阶段用成功信封返回真实的逐仓及逐引用结果，发布不完整时 `publication.complete=false`。预检或输入错误用失败信封。代码分支推送失败或结果未知时，文档仓及其目标引用均为 `not-run`，原因见宿主结果。文档仓同批各目标的结果见 `publication.repositories[].refs`。`pushed` 表示已推送，`nothing` 表示已同步，`failed` 表示明确失败，`unknown` 表示结果无法确认。失败或未知的原因见相应引用的 `code` 和 `error`。同批既有已推送或已同步的引用，也有失败或结果未知的引用时，文档仓报告 `partial`。已成功的远端更新保留。修正原因后可再次调用同一方法，即使文档分支已同步也能补齐远端缺失的已登记标签。CLI `ait push` 输出同一扩展数据。 |
+| v1失败 | 执行阶段用成功信封返回真实的逐仓及逐引用结果，发布不完整时 `publication.complete=false`。预检或输入错误用失败信封。代码分支推送失败或结果未知时，文档仓及其目标引用均为 `not-run`，原因见宿主结果。文档仓同批各目标的结果见 `publication.repositories[].refs`。`pushed` 表示已推送，`nothing` 表示已同步，`failed` 表示明确失败，`unknown` 表示结果无法确认。失败或未知的原因见相应引用的 `code` 和 `error`。任一引用被拒绝时，文档仓本批全部引用均不更新。远端不支持原子推送时，文档仓报告 `failed` 和 `GIT_FAILED`，不降级为非原子推送。同批原本已同步的引用保留 `nothing`，与失败或结果未知的引用共存时，文档仓报告 `partial`。已成功的远端更新保留，代码仓已经成功的推送不撤回。修正原因后可再次调用同一方法，即使文档分支已同步也能补齐远端缺失的已登记标签。CLI `ait push` 输出同一扩展数据。 |
 
 | 扩展签名 | 接口状态 |
 | --- | --- |
 | `push(input?:PushInput):R<PushReport & {publication?:PublicationResult}>` | 需 capability 的 spec-evolution/1 扩展；类型及本方法各结果分支随公共接口交付。旧签名保留为0.4.1兼容基准。 |
+
+以下示例从已配置各仓 Git 上游的宿主项目根运行，默认只预览。确认发布时调用 `publishConfiguredBranches(false)`，以返回的 `complete` 判断整体结果。若存在详细结果，按 `publication.repositories` 查看各仓及其 `refs`。例如，文档分支原已同步、登记标签冲突时，文档仓可能为 `partial`，分支是 `nothing`，待推标签是 `failed`，本次文档引用没有更新。若连接中断导致引用结果无法判定，查看标记为 `unknown` 的引用及其原因。处理冲突或核对远端状态后显式重试，API 会按实际状态补齐。
+
+```ts
+import { createCoreApi } from "ait-core";
+
+export async function publishConfiguredBranches(dryRun = true) {
+  const core = createCoreApi();
+  const pushed = await core.publish.push({ dryRun });
+  if (!pushed.ok) throw Object.assign(new Error(pushed.error), { code: pushed.code, details: pushed.details });
+  const { host, docs, publication } = pushed.data;
+  const hostReady = host.status === "pushed" || host.status === "nothing" || host.status === "not_applicable";
+  const docsReady = docs.status === "pushed" || docs.status === "nothing";
+  const complete = publication?.complete ?? (!dryRun && hostReady && docsReady);
+  return { complete, host, docs, publication };
+}
+```
+
 
 ### `core.version.create`
 
@@ -2071,7 +2125,7 @@ const moduleTest: TestBinding = {
 
 签收一个分组 TEST 时，`list` 可用 Vitest 的 JSON 用例列表，其中每条包含 `name` 与 `file`。也可用项目脚本标准输出一个对象，如 `{"groups":[{"id":"orders-read","cases":["returns existing orders"]}]}`。实际列表须覆盖该文件上的全部已声明组，组身份唯一，每组至少有一个实际用例。已声明的组和组内用例应按稳定身份可重复定位，列表失败、空组、歧义与错绑由签收拒绝。整文件运行使用 `file`。分组的列举与签收在生成阶段完成。
 
-完成各层确认、各制品生成及签收后，先用 `acceptance.show()` 读取当前图运行项，再用 `version.confirm({version})` 进入首次最终确认。检查 `acceptance.layered.evidence` 每项真实执行、全项通过及 `complete`，随后 `version.merge({version})`。接手已合入项目时，用 `project.clone({docsUrl})` 获得该机的 `directory` 与 `wrapper`，再在同一宿主根开下一版并逐层推进。共享项目运行定义可继续使用，本机须提供定义引用的工具和项目输入。历史结果用 `version.inspect({version:previousVersion})` 查询。
+完成各层确认、各制品生成及签收后，先用 `acceptance.show()` 读取当前图运行项，再用 `version.confirm({version})` 进入首次最终确认。检查 `acceptance.layered.evidence` 每项真实执行、全项通过及 `complete`，随后 `version.merge({version})`。接手已发布项目时，从目标宿主项目根调用 `project.clone({docsUrl})`，其中 `docsUrl` 取实际网络地址或相对于该宿主根的路径。用返回的 `directory` 与 `wrapper` 在同一宿主根开下一版并逐层推进。共享项目运行定义可继续使用，本机须提供定义引用的工具和项目输入。历史结果用 `version.inspect({version:previousVersion})` 查询。
 
 下列调用可在同一项目工作区执行。初次开版后的配置和绑定按上一段完成，`version` 使用本轮实际开放版本的 ID。它根据最终确认的真实失败分支返回可核对的状态，修正环境后可再次调用，已经进行的有效轮次由 AIT 识别。
 
@@ -2109,7 +2163,7 @@ export async function confirmConfiguredVersion(version: string) {
 
 #### 旧显式计划的跨平台接手
 
-先在原机器完成 `version.confirm`、`version.merge` 和已配置的双仓发布。接手者在另一台 Windows、Linux 或 macOS 机器的空目录中创建 client，通过 `core.project.clone({docsUrl})` 获取文档基线和绑定的宿主仓。成功结果中的 `directory` 是本机项目根，`wrapper` 是本机 CLI 入口的绝对路径。需要使用 CLI 时，从 `directory` 调用返回的入口。依赖和 TEST 所需工具由接手机器按项目要求准备。交接依据是已合入的文档标签和绑定的代码提交，本轮未合入的工作态和机器专用 TEST 配置留在原机器。
+先在原机器完成 `version.confirm`、`version.merge` 和已配置的双仓发布。接手者在另一台 Windows、Linux 或 macOS 机器的空目录中创建 client，通过 `core.project.clone({docsUrl})` 获取文档基线和绑定的宿主仓。`docsUrl` 用实际网络地址，或从该空目录定位的相对地址，例如 `../共享 仓库/文档.git`。成功结果中的 `directory` 是本机项目根，`wrapper` 是本机 CLI 入口的绝对路径。需要使用 CLI 时，从 `directory` 调用返回的入口。依赖和 TEST 所需工具由接手机器按项目要求准备。交接依据是已合入的文档标签和绑定的代码提交，本轮未合入的工作态和机器专用 TEST 配置留在原机器。
 
 接手后，可用 `core.version.inspect({version:previousVersion})` 核对已合入版本的文档和代码绑定。调用 `core.version.create({version:nextVersion})` 并检查 `data.based_on` 是所接手的版本。新一轮从 PRD 讨论开始，按本页完整流程完成 FSD、TDD、必要的生成和回执。历史计划和结果可继续查询，新版本用当前机器登记并实际执行自己的计划。
 

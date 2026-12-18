@@ -52,7 +52,7 @@ npm install --global ait-core
 | `acceptance run` | `data.ran`、`data.passed`、`data.exitCode`、新格式的 `data.layered.complete` |
 | `specgraph validate-new-model` | `data.passed`、`data.violations`，以及独立的 `data.policy_violations`、`data.warnings` |
 | `codegen verify` | `data.enforcement`、`data.passed`、`data.findings` |
-| `push` | `data.host.status` 和 `data.docs.status` |
+| `push` | `data.host.status`、`data.docs.status`。若返回 `data.publication`，以 `complete` 和各仓、各引用的实际状态判断发布是否完成。 |
 
 例如验收失败可返回以下结果，AIT 进程退出码仍为 `0`：
 
@@ -141,8 +141,8 @@ ait clone <docs-url> [--host-url <url>] [--branch <branch>] [--docs-branch <bran
 
 | 参数 | 必填/默认/语义 |
 | --- | --- |
-| `<docs-url>` | 必填，文档原URL；不能含秘密。 |
-| `--host-url <url>` | 缺省读取文档.meta中的host.url；仅本次覆盖。 |
+| `<docs-url>` | 必填，文档仓地址。接受合法网络地址或从最终宿主项目根定位的相对路径。 |
+| `--host-url <url>` | 缺省读取文档仓的共享 `host.url`。显式地址采用相同规则，仅覆盖本次选择。 |
 | `--branch <branch>` | 源码：显式值→共享host.branch→远端HEAD。 |
 | `--docs-branch <branch>` | 文档：显式值→文档远端HEAD；共享docs.branch只用于诊断。 |
 | `--git-username <account>` | 可省略，HTTP账户匹配提示，不是密码。 |
@@ -153,7 +153,7 @@ ait clone <docs-url> [--host-url <url>] [--branch <branch>] [--docs-branch <bran
 | 成功data | {directory,resumed,host:{path,url,branch,commit},docs:{path,url,branch,commit},wrapper,warnings:string[]}。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
-| 副作用/错误/重试 | 空最终 cwd，先 docs 后原地 host init/fetch/checkout。部分失败保留现场；再次显式调用仅复用来源、分支与目录匹配的真实仓库，已完成不拉新提交。 通用输入错误为 `USAGE_ERROR`；来源损坏保留实际 code 和定位；失败先核对公开业务状态与 details，再决定后续调用。 |
+| 副作用/错误/重试 | 空最终 cwd，先 docs 后原地 host init/fetch/checkout。显式地址非法报 `REPOSITORIES_INVALID`，项目不写入。共享地址非法时指出文件和字段，保留已取得的文档仓。部分失败保留现场。再次显式调用仅复用来源、分支与目录匹配的真实仓库，已完成不拉新提交。通用输入错误为 `USAGE_ERROR`。来源损坏保留实际 code 和定位。 |
 
 Git保持非交互，凭据由AIT准备；已有匹配credential直接使用，缺少时终端由AIT询问信息并引导标准helper，只有明确同意才配置明文store。公共匿名读取不强制凭据，SSH沿现key/agent；没有GCM要求。认证取消/无TTY有稳定码，不用Git子进程提示密码。
 
@@ -175,7 +175,7 @@ ait repos show
 | 成功data | {path,repositories:{schema_version:1,host:{url,branch?},docs:{url,branch?,path:"project-docs"}}}。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
-| 副作用/错误/重试 | 只读，不认证远端，不更新Git remote；缺失REPOSITORIES_NOT_FOUND，损坏REPOSITORIES_INVALID。 通用输入错误为 `USAGE_ERROR`；来源损坏保留实际 code 和定位；失败先核对公开业务状态与 details，再决定后续调用。 |
+| 副作用/错误/重试 | 只读，不认证远端，不更新 Git remote。缺失报 `REPOSITORIES_NOT_FOUND`，损坏或地址非法报 `REPOSITORIES_INVALID`。旧机器地址的诊断包含配置文件、具体字段和可用地址格式。通用输入错误为 `USAGE_ERROR`。来源损坏保留实际 code 和定位。 |
 
 ### `repos set`
 
@@ -185,8 +185,8 @@ ait repos set --host-url <url> --docs-url <url> [--host-branch <branch>] [--docs
 
 | 参数 | 必填/默认/语义 |
 | --- | --- |
-| `--host-url <url>` | 必填，源码原URL。 |
-| `--docs-url <url>` | 必填，文档原URL。 |
+| `--host-url <url>` | 必填，源码仓的合法网络地址或宿主项目根相对路径。 |
+| `--docs-url <url>` | 必填，文档仓的合法网络地址或宿主项目根相对路径。 |
 | `--host-branch <branch>` | 可省略；省略即删除此前可选值。 |
 | `--docs-branch <branch>` | 可省略；省略即删除此前可选值。 |
 
@@ -196,7 +196,7 @@ ait repos set --host-url <url> --docs-url <url> [--host-branch <branch>] [--docs
 | 成功data | 同repos show。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
-| 副作用/错误/重试 | 完整验证后原子替换共享 repositories 配置，不改 remote、不 commit/push，不保存凭据。 通用输入错误为 `USAGE_ERROR`；来源损坏保留实际 code 和定位；失败先核对公开业务状态与 details，再决定后续调用。 |
+| 副作用/错误/重试 | 完整验证后原子替换共享 repositories 配置，保留地址原文。不改 Git remote、不 commit/push，不保存凭据。路径或内容非法报 `REPOSITORIES_INVALID`，通用输入错误为 `USAGE_ERROR`。失败先核对公开业务状态与 details，再决定后续调用。 |
 
 ### `version create`
 
@@ -1466,7 +1466,7 @@ ait acceptance set --runner-file <path>
 
 #### 以已合入版本跨平台交接
 
-上一台机器先完成 `version confirm` 和 `version merge`，再用 `ait push` 发布到已配置的双仓远端。接手者使用自己的空项目目录，运行 `ait clone "$docs_url"`（PowerShell 中变量写作 `$DocsUrl`，均填写实际已发布的文档仓地址）。如分支不同，用 `clone` 的原有分支参数选择。两仓 Git 历史、文档标签和绑定的代码提交随项目取得，已经合入的共享项目运行器随文档仓获得。未合入工作态和旧显式模式的本地输入留在原机器。接手机器按项目要求准备本机依赖、工具和数据。
+上一台机器先完成 `version confirm` 和 `version merge`，再用 `ait push` 发布到已配置的双仓上游并核对发布结果。接手者在空的最终宿主项目根运行 `ait clone "$docs_url"`（PowerShell 中变量写作 `$DocsUrl`，均填写实际已发布的文档仓地址）。使用相对仓库地址时，从接手机器的宿主项目根定位两仓来源。如分支不同，用 `clone` 的原有分支参数选择。两仓 Git 历史、文档标签和绑定的代码提交随项目取得，已经合入的共享项目运行器随文档仓获得。未合入工作态和旧显式模式的本地输入留在原机器。接手机器按项目要求准备本机依赖、工具和数据。
 
 在克隆返回的 `data.directory` 中使用当前平台的 wrapper。`previous_version` / `$PreviousVersion` 取前一台机器成功合入的 `data.version`，`next_version` / `$NextVersion` 由接手者选择。先查看 `version status --inspect` 的原文档和代码绑定，再开版并核对 `version create` 返回的 `data.based_on`。新一轮从 PRD 讨论开始，按[完整调用模板](#完整-powershell-调用模板)完成逐层确认及所需生成回执。采用已继承的项目运行器时，通过 `acceptance show` 读取当前图清单，再直接执行本版最终确认。若已按下表完成开版，从模板的 PRD 步骤继续。
 
@@ -1617,11 +1617,13 @@ ait push [--dry-run] [--git-username <account>]
 
 `version confirm` 建立版本与宿主代码提交的绑定。`version merge` 核对绑定，提交文档仓并创建对应的短标签。
 
-实际发布先将宿主仓当前代码分支推送到已配置的上游。只有宿主分支推送成功或远端已同步，文档仓才向已配置的上游推送其当前分支，并在同一次推送中发送全部已登记的版本短标签。正常双仓发布各执行一次推送。宿主分支推送失败或结果未知时，文档仓不执行。宿主目录确非 Git 仓库时，仅发布文档并报告宿主仓不适用。预览和实际推送都沿用确认及合入结果，不重新检查版本元数据中的绑定或代码提交可达性。
+实际发布先将宿主仓当前代码分支推送到已配置的上游。只有宿主分支推送成功或远端已同步，文档仓才向已配置的上游推送其当前分支，并在同一次推送中发送全部已登记的版本短标签。文档仓以一次原子推送完成整批更新。正常双仓发布各执行一次推送。宿主分支推送失败或结果未知时，文档仓不执行。宿主目录确非 Git 仓库时，仅发布文档并报告宿主仓不适用。预览和实际推送都沿用确认及合入结果，不重新检查版本元数据中的绑定或代码提交可达性。
+
+文档仓任一引用被明确拒绝，本次原子推送整批不更新。远端不支持原子推送时，文档仓报告 `failed`（`GIT_FAILED`），不会降级为非原子推送。未登记的标签排除在批次外。发布使用各仓当前分支的已配置上游。登记的标签缺失或未直接指向提交时，预检在推送前报告具体标签。若缺远端或上游，命令指出对应仓库，诊断可见 `PUSH_NO_REMOTE` 或 `PUSH_NO_UPSTREAM`，并保留现有上游配置。未提交的改动仅提示。
 
 | 参数 | 必填/默认/语义 |
 | --- | --- |
-| `--dry-run` | 缺省 `false`。仅根据本地引用预览各仓的待推内容，不联系远端、不认证、不推送。`publication.complete` 为 `false`。 |
+| `--dry-run` | 缺省 `false`。仅根据本地引用预览各仓的待推内容，不联系远端、不认证、不推送。`publication.dryRun` 为 `true`，`publication.complete` 为 `false`，代码前置状态为 `unverified`。 |
 | `--git-username <account>` | 可省略，仅HTTP账户提示。 |
 
 | 结果与执行 | 规约 |
@@ -1631,7 +1633,19 @@ ait push [--dry-run] [--git-username <account>]
 | `publication.codePrerequisite` | 反映宿主分支的推送结果。`requiredCommits` 固定为 `[]`。推送成功或远端已同步时，`observedCommit` 是远端宿主分支的提交。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
-| 副作用/错误/重试 | 逐仓报告实际结果。`publication.repositories[].refs` 分别记录分支和标签已推送、已同步、明确拒绝、结果未知（`unknown`）或未执行（`not-run`），失败原因见 `code` 和 `error`。同一批次部分成功时，仓库可返回 `partial`，`publication.complete` 为 `false`。结果保留已确认成功的引用，远端推送不回滚。先核对公开业务状态、`details`（如有）、远端状态及失败原因，再显式重试 `ait push`。即使分支已经同步，仍可补齐远端缺失的已登记标签。命令不强推，也不扫描任意 `v*` 标签。通用输入错误为 `USAGE_ERROR`。来源损坏保留实际 code 和定位。 |
+| 副作用/错误/重试 | 逐仓报告实际结果。`publication.repositories[].refs` 分别记录分支和标签已推送、已同步、明确拒绝、结果未知（`unknown`）或未执行（`not-run`），失败原因见 `code` 和 `error`。跨仓部分成功时，例如代码已推送、文档失败，`publication.complete` 为 `false`。文档仓原子推送失败后，原来就已同步的引用仍为 `nothing`，这些引用与失败项共存时该仓可返回 `partial`。同批待更新的引用不会标为已推送。连接中断且无法确认结果时保留 `unknown`。结果保留已确认成功的引用，远端推送不回滚，已发布的宿主代码不撤回。先核对公开业务状态、`details`（如有）、远端状态及失败原因，再显式重试 `ait push`。即使分支已经同步，仍可补齐远端缺失的已登记标签。命令不强推，也不扫描任意 `v*` 标签。通用输入错误为 `USAGE_ERROR`。预检或输入错误以失败信封返回，来源损坏保留实际 code 和定位。 |
+
+当前实现的 `publication_details` 为 `1` 时，成功信封包含 `publication`。兼容字段 `host.status` 和 `docs.status` 将 `not-run`、`partial`、`unknown` 投影为 `failed`。程序分支直接读取 `publication` 的结构化结果。
+
+```sh
+ait push --dry-run
+```
+
+审阅本地预览后，在同一项目根运行实际发布并检查结果。两仓均已同步也是正常的完成结果。
+
+```sh
+ait push
+```
 
 ## 仓库布局与 Git 认证
 
@@ -1653,9 +1667,11 @@ ait push [--dry-run] [--git-username <account>]
 | `--branch <host-branch>` | 宿主分支优先级为：显式 `--branch` > 共享配置 `host.branch` > 宿主远端默认分支；不硬编码 `main` 或 `master` |
 | `--git-username <account>` | 可选的本次 Git 账号提示，用于从标准 credential helper 精确选择账号或预填 AIT 凭据提示；不写入共享配置，不枚举或轮试所有账号 |
 
-仓库地址支持完整的 `https://authority/path`、`ssh://authority/path`、scp 样式、完整 `file://` URL 和绝对本地路径。`https`/`ssh` 地址必须明确包含 `://`、authority 和路径；单斜杠或无斜杠形式（例如 `https:/host/x`、`https:host/x`）、反斜杠、未编码空白和 Markdown 链接包装都会被拒绝，不能依赖 URL 解析器自动纠正后再把畸形原文交给 Git。相对路径、以 `-` 开头、含控制字符、内嵌凭据、查询参数或片段的 URL，以及 `ext::` 等 external remote helper 地址也会被拒绝；SSH 的普通用户名可用。Windows 绝对本地路径中的空格、中文和反斜杠按本地路径处理，不套用远端 URL 规则。分支名必须是安全 Git ref，不能是选项或 `@{-1}` 一类历史表达式。
+仓库地址接受 `https://authority/path`、`ssh://authority/path`、scp 样式的 `git@host:team/repo.git` 和项目相对路径，例如 `../仓库 镜像/项目文档.git`。两仓相对地址都从宿主项目根定位，也就是调用 `clone` 的最终目录。分段用 `/`，允许空格和 Unicode，传参时按 shell 规则引用整个地址。在所有平台，机器本地绝对路径、盘符地址、UNC 和 `file://` URL 一律拒绝。
 
-CLI 将通过校验的地址原样交给 Git；规范化只用于身份比较，不改写传输参数。来源核对及成功结果中的 `host.url` / `docs.url` 读取各仓本地配置里唯一的 `remote.origin.url` 原始值。Git 可按用户已有的 `url.*.insteadOf` 配置选择实际传输端点，但这种传输重写不会改变声明的 origin，也不会改变仓库来源身份；AIT 不禁用、修改或保存该映射。若原始 `remote.origin.url` 被真实改动、缺失、重复或变得非法，身份核对仍会拒绝。
+HTTPS 和 SSH URL 必须有 `://`、authority 和路径。单斜杠或无斜杠形式（如 `https:/host/x`、`https:host/x`）、反斜杠、未编码空白和 Markdown 链接包装均被拒绝。地址不得以 `-` 开头、含控制字符或内嵌秘密。URL 不接受查询参数和片段，`ext::` 等 external remote helper 形式也会被拒绝。SSH 的普通用户名可用。分支名必须是安全的 Git ref，排除选项以及 `@{-1}` 一类历史表达式。
+
+CLI 原样传递合法网络地址，并从宿主项目根定位项目相对地址。共享配置保留声明的原文。Git 可用已有的 `url.*.insteadOf` 配置选择实际传输端点，AIT 保留声明的来源身份和现有映射。来源核对及成功结果中的 `host.url` / `docs.url` 读取各仓本地配置里唯一的 `remote.origin.url` 原始值。核对现有 origin 时按其实际 Git 传输含义解释本机地址。原始 `remote.origin.url` 被真实改动、缺失、重复或无法解释时，身份核对仍会拒绝。
 
 首次执行要求目录为空，并拒绝卷根、用户根、符号链接/重解析路径、已有祖先 Git 工作树中的意外嵌套，以及宿主树中会与 `project-docs` 冲突的路径。获取完整分支和 tags，不提供 shallow、force、submodule 递归或固定 AIT `--version` 选项。成功后保留两仓各自的历史、分支、upstream 和 origin，生成当前平台 wrapper，并验证项目结构、基线索引和规格图；不会运行验收命令，也不声称文档分支与代码分支属于同一 AIT 发布。
 
@@ -1680,14 +1696,15 @@ CLI 将通过校验的地址原样交给 Git；规范化只用于身份比较，
 
 文档仓成功而宿主初始化、fetch、checkout 或项目验证失败时，已成功的 `project-docs/` 和可能已创建的父 `.git` 会保留，错误文字包含失败阶段及位置；修正外部原因后，以相同 clone 参数再次调用，由 AIT 核对现场后决定可继续的实际步骤。已完成后重复调用只核对并返回当前两仓 HEAD，不拉取新提交、不覆盖后来编辑；若真实状态已变化，可以拒绝而不是改写。
 
+以下示例假定 `./仓库 镜像/` 已有两个可读的 Git 仓库 `项目文档.git` 和 `项目源码.git`。文档仓应包含已提交的 AIT 项目。在 `仓库 镜像` 的同级位置创建空项目目录，再从新项目根定位两个相对地址。
+
 ```powershell
 New-Item -ItemType Directory -Path 'restored-project' | Out-Null
 Set-Location 'restored-project'
-ait clone 'https://example.invalid/team/project-docs.git' `
-    --host-url 'git@example.invalid:team/project.git' `
-    --branch 'release' --docs-branch 'docs-release' `
-    --git-username 'release-bot'
+ait clone '../仓库 镜像/项目文档.git' --host-url '../仓库 镜像/项目源码.git'
 ```
+
+如果文档仓共享配置中已有适用的 `host.url`，可省略 `--host-url`。显式提供两个地址时也须确保共享配置中的已有字段有效。
 
 ### Git 认证准备
 
@@ -1707,23 +1724,23 @@ CLI 只在 stdin 与 stderr 都是 TTY 时显示凭据准备界面。用户名�
 {path:string,repositories:{schema_version:1,host:{url,branch?},docs:{url,branch?,path:"project-docs"}}}
 ```
 
-`path` 是 `project-docs/.meta/repositories.yaml` 的绝对路径。文件缺失报 `REPOSITORIES_NOT_FOUND`；未知键、坏 YAML、错误 schema、非法地址/分支、`docs.path` 不是 `project-docs`，或 `.meta`/配置文件是符号链接或越界路径时，报 `REPOSITORIES_INVALID`。既有项目没有该文件不影响其它旧命令。
+`path` 是 `project-docs/.meta/repositories.yaml` 的绝对路径。文件缺失报 `REPOSITORIES_NOT_FOUND`。未知键、坏 YAML、错误 schema、非法地址或分支、`docs.path` 不是 `project-docs`，或 `.meta` 或配置文件为符号链接或越界路径时，报 `REPOSITORIES_INVALID`。既有项目没有该文件不影响其它旧命令。
+
+遇到旧机器地址时，检查错误指出的配置文件与字段（`host.url` 或 `docs.url`）。配置原件保留到明确更正。用 `ait repos set` 一次提供两仓的有效地址，并重新提供需要保留的可选分支。若在 `clone` 中发现共享字段无效，保留已经取得的文档仓。在接手目录完整更正已取得的关联后，用原参数显式重试。需要在其他机器继续使用同一来源时，由源项目维护者把修正提交到文档仓。
 
 ### `ait repos set --host-url <url> --docs-url <url> [--host-branch <branch>] [--docs-branch <branch>]`
 
 `--host-url` 和 `--docs-url` 都必需。命令完整验证后原子替换共享配置；它不合并旧的可选分支，因此省略 `--host-branch` 或 `--docs-branch` 会从新配置中删除对应旧值。成功返回与 `repos show` 相同的 `{path,repositories}`。
 
-此命令只修改 `project-docs/.meta/repositories.yaml`，不修改两仓 Git remote，不 checkout 分支，不自动 commit 或 push。地址和分支采用与 `clone` 相同的安全规则；配置不得保存密码、私钥或带 token 的查询 URL。
+此命令只修改 `project-docs/.meta/repositories.yaml`，不修改两仓 Git remote，不 checkout 分支，不自动 commit 或 push，也不验证远端是否可达。地址和分支采用与 `clone` 相同的规则。配置不得保存密码、私钥或带 token 的查询 URL。
 
-`repos show` 显示共享配置声明的地址，`clone` 结果显示实际仓库记录的原始 origin；两者都不是 Git 经 `insteadOf` 展开的传输地址。配置读取与 Git 的传输重写彼此独立，AIT 不据此修改用户 Git 配置。
+`repos show` 显示共享配置声明的地址原文，`clone` 结果显示实际仓库记录的原始 origin。Git 通过 `insteadOf` 选择传输地址时，两个结果均保留各自原值。
 
 ```powershell
-# 维护者从项目根登记双仓关系；文件保存到文档仓，随后审阅并提交。
+# 从宿主项目根完整替换配置。两个相对地址指向该根相邻的仓库镜像。
 ait repos set `
-    --host-url 'git@example.invalid:team/project.git' `
-    --docs-url 'git@example.invalid:team/project-docs.git' `
-    --host-branch 'release' `
-    --docs-branch 'docs-release'
+    --host-url '../仓库 镜像/项目源码.git' `
+    --docs-url '../仓库 镜像/项目文档.git'
 ait repos show
 ```
 
@@ -2960,6 +2977,6 @@ $reverted=Invoke-Ait @('version','revert',$preview.version,'--confirm',
 | 源损坏 | SOURCE_MISSING/SOURCE_INVALID/READ_FAILED/CONFIG_UNREADABLE等保留定位，不当空状态，不sync/reindex洗掉。 |
 | 图与接口 | IMPACT_UNRESOLVED/INTERFACE_REVIEW_REQUIRED/INVALID/STALE/BLOCKED按实际完整关联与审阅处理。 |
 | 回执与验收 | GENERATION_ARTIFACT_MISSING/UNREADABLE/CHANGED与ACCEPTANCE_FAILED不伪造hash/通过；ran:false不是新执行成功。 |
-| Git认证 | 原始URL送Git，显示脱敏不替换argv；缺凭据、拒绝、权限不足与传输失败区分，不改TLS/全局网络设置。 |
+| Git认证 | 合法网络地址原样送 Git，项目相对地址从宿主根定位。显示脱敏不替换网络地址 argv。缺凭据、拒绝、权限不足与传输失败区分，不改 TLS 或全局网络设置。 |
 
-.meta的docs_ref用简单vx.x短名，在文档提交之前写定，标签直接读取该commit内值创建；code_result绑定实际源码commit。文档Git提交记录不是版本身份的唯一来源。整版本revert a让文档和代码同时到a自身状态；缺tag、目标代码commit或受保护原关系时先拒绝，不能回a父提交或只回文档。push仅选原记录允许的tag/ref，不扫描任意v*，不force，不保证双远端原子性。
+.meta的docs_ref用简单vx.x短名，在文档提交之前写定，标签直接读取该commit内值创建；code_result绑定实际源码commit。文档Git提交记录不是版本身份的唯一来源。整版本revert a让文档和代码同时到a自身状态；缺tag、目标代码commit或受保护原关系时先拒绝，不能回a父提交或只回文档。发布先推宿主代码分支，再将文档分支和已登记短标签原子推送。跨仓分别报告结果，并保留已发布的代码。只选择登记允许的标签和引用，不扫描任意 `v*`，不强推。

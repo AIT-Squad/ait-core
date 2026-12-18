@@ -1275,9 +1275,13 @@ describe("unit_cli_docs", () => {
     expect(push).toMatch(
       /宿主分支推送成功或远端已同步[^。]*文档仓才[^。]*当前分支[^。]*同一次推送[^。]*全部已登记的版本短标签/u,
     );
+    expect(push).toMatch(/文档仓以一次原子推送完成整批更新/u);
     expect(push).toMatch(/正常双仓发布各执行一次推送/u);
     expect(push).toMatch(/宿主分支推送失败或结果未知[^。]*文档仓不执行/u);
     expect(push).toMatch(/沿用[^。]*确认及合入结果[^。]*不重新检查[^。]*代码提交可达性/u);
+    expect(push).toMatch(/任一引用被明确拒绝[^。]*原子推送整批不更新/u);
+    expect(push).toMatch(/远端不支持原子推送[^。]*failed[^。]*GIT_FAILED[^。]*不会降级为非原子推送/u);
+    expect(push).toMatch(/未登记的标签排除在批次外/u);
     expect(documentedMethodRow(CLI_DOC, "push", "--dry-run")).toMatch(/仅根据本地引用[^。]*不联系远端[^。]*不推送/u);
     const prerequisite = documentedMethodRow(CLI_DOC, "push", "publication.codePrerequisite");
     expect(prerequisite).toMatch(/requiredCommits\s*(?:固定为|始终为)\s*\[\]/u);
@@ -1286,10 +1290,32 @@ describe("unit_cli_docs", () => {
     expect(pushEffects).toMatch(
       /publication\.repositories\[\]\.refs[^。]*分支和标签已推送、已同步、明确拒绝、结果未知（unknown）或未执行（not-run）/u,
     );
-    expect(pushEffects).toMatch(/部分成功[^。]*partial[^。]*publication\.complete[^。]*false/u);
-    expect(pushEffects).toMatch(/保留已确认成功的引用[^。]*远端推送不回滚/u);
+    expect(pushEffects).toMatch(/跨仓部分成功[^。]*publication\.complete[^。]*false/u);
+    expect(pushEffects).toMatch(/原来就已同步的引用仍为 nothing[^。]*partial/u);
+    expect(pushEffects).toMatch(/同批待更新的引用不会标为已推送/u);
+    expect(pushEffects).toMatch(/连接中断且无法确认结果时保留 unknown/u);
+    expect(pushEffects).toMatch(/保留已确认成功的引用[^。]*远端推送不回滚[^。]*已发布的宿主代码不撤回/u);
+    expect(pushEffects).toMatch(/显式重试 ait push/u);
     expect(pushEffects).toMatch(/分支已经同步[^。]*补齐远端缺失的已登记标签/u);
     expect(pushEffects).toMatch(/不(?:强推|force)/u);
+
+    const clone = documentedMethodSection(CLI_DOC,
+      "ait clone <docs-url> [--host-url <url>] [--branch <host-branch>] [--docs-branch <docs-branch>] [--git-username <account>]");
+    expect(clone).toMatch(/仓库地址接受[^。]*项目相对路径/u);
+    expect(clone).toMatch(/两仓相对地址都从宿主项目根定位/u);
+    expect(clone).toMatch(/允许空格和 Unicode/u);
+    expect(clone).toMatch(/在所有平台，机器本地绝对路径、盘符地址、UNC 和 `file:\/\/` URL 一律拒绝/u);
+    expect(clone).toMatch(/原样传递合法网络地址/u);
+    expect(clone).toMatch(/Git[^。]*`url\.\*\.insteadOf`[^。]*选择实际传输端点[^。]*保留声明的来源身份和现有映射/u);
+    const repositoriesShow = documentedMethodSection(CLI_DOC, "ait repos show");
+    expect(repositoriesShow).toMatch(/旧机器地址[^。]*配置文件与字段（`host\.url` 或 `docs\.url`）/u);
+    expect(repositoriesShow).toMatch(/用 `ait repos set` 一次提供两仓的有效地址/u);
+    expect(repositoriesShow).toMatch(/在接手目录完整更正已取得的关联后，用原参数显式重试/u);
+    const repositoriesSet = documentedMethodSection(CLI_DOC,
+      "ait repos set --host-url <url> --docs-url <url> [--host-branch <branch>] [--docs-branch <branch>]");
+    expect(repositoriesSet).toMatch(/完整验证后原子替换共享配置/u);
+    expect(repositoriesSet).toMatch(/不修改两仓 Git remote/u);
+    expect(repositoriesSet).toMatch(/地址和分支采用与 `clone` 相同的规则/u);
     expect(documentedMethodRow(CLI_DOC, "baseline-summary", "成功data")).toMatch(/默认直接YAML.*无JSON信封/u);
     expect(text).toMatch(/认证准备是 stderr 的明确例外[^\n]*stdout 仍只包含最终单行结果信封/u);
     expect(text).toMatch(/TRANSPORT_RESULT_UNKNOWN[^\n]*只有 ok\/code\/error[^\n]*无 details/u);

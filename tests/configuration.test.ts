@@ -249,8 +249,8 @@ describe("module_configuration_configuration_tests", () => {
     dataOf(await writeRepositories({
       project: fixture.project,
       value: {
-        hostUrl: path.join(fixture.root, "host.git"),
-        docsUrl: path.join(fixture.root, "docs.git"),
+        hostUrl: "host.git",
+        docsUrl: "docs.git",
       },
     }));
     const repositoriesPath = path.join(fixture.project.metaRoot, "repositories.yaml");
@@ -406,7 +406,7 @@ describe("module_configuration_configuration_tests", () => {
     writeBytes(fixture.localPath, localBytes);
     dataOf(await writeRepositories({
       project: fixture.project,
-      value: { hostUrl: path.join(fixture.root, "host.git"), docsUrl: path.join(fixture.root, "docs.git") },
+      value: { hostUrl: "host.git", docsUrl: "docs.git" },
     }));
     const repositoriesPath = path.join(fixture.project.metaRoot, "repositories.yaml");
     const repositoriesBytes = fs.readFileSync(repositoriesPath);

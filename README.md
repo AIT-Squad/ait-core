@@ -57,11 +57,19 @@ cd restored-project
 ait clone <docs-url> [--host-url <url>] [--branch <host-branch>] [--docs-branch <docs-branch>] [--git-username <account>]
 ```
 
-`clone` 不接受额外的目标目录参数。它先把文档仓检出到当前目录的 `project-docs/`，再读取 `project-docs/.meta/repositories.yaml`，在其父层，也就是当前目录，就地恢复代码仓。`--host-url`、`--branch` 只覆盖本次调用；代码分支依次取显式参数、共享 `host.branch`、代码远端默认分支。文档分支取 `--docs-branch`，省略时取文档远端默认分支，不由共享 `docs.branch` 覆盖，也不假定 `main` 或 `master`。
+从空的最终项目根执行 `clone` 时，可用网络地址，也可用从该项目根定位的相对地址。若上一级目录的 `镜像 仓库/` 中已有文档仓和代码仓，下面的命令用引号保留路径中的空格和 Unicode。省略 `--host-url` 时，代码仓地址取自文档仓的共享配置，同样从宿主项目根解析。
+
+```sh
+ait clone "../镜像 仓库/产品文档.git" --host-url "../镜像 仓库/产品代码.git"
+```
+
+`clone` 不接受额外的目标目录参数。它先把文档仓检出到当前目录的 `project-docs/`，再读取 `project-docs/.meta/repositories.yaml`，在其父层，也就是当前目录，就地恢复代码仓。`--host-url`、`--branch` 只覆盖本次调用。代码分支依次取显式参数、共享 `host.branch`、代码远端默认分支。文档分支取 `--docs-branch`，省略时取文档远端默认分支，不由共享 `docs.branch` 覆盖，也不假定 `main` 或 `master`。
 
 仓库身份核对和成功结果使用 Git 本地配置中记录的原始 `remote.origin.url`。Git 仍可按用户已有的 `url.*.insteadOf` 规则把该地址重写为实际传输端点，但重写后的地址不替代原始 origin，也不会造成恢复身份的误判。Git 失败信息会保留经过安全处理的正常地址主机与路径以便定位，并遮蔽 userinfo、查询参数、片段等可能含凭据的部分；显示内容不是传给 Git 的占位符，也不能据此断言网络或 TLS 故障的根因。
 
-克隆不安装项目依赖、不运行验收命令或仓库脚本。中途失败会报告实际阶段和位置，并保留已创建的 `project-docs/` 或宿主 `.git`。修正原因、确认已启动工作结束后，可以在同一目录以相同来源和分支明确再次调用 `clone`。AIT 依据两仓实际 origin、分支、Git 根和工作区状态判断可复用的步骤；来源不符、未知仓库或脏现场会拒绝覆盖。成功后再次调用只核对并返回当前两仓 HEAD，拉取后续提交由调用方另行管理。
+显式克隆地址不合法时，`clone` 返回 `REPOSITORIES_INVALID` 并保持项目目录原样。若文档仓已取得，随后发现旧共享地址不合法，则保留已取得的文档仓并报告文件及字段，由维护者按下文更正共享配置。
+
+克隆不安装项目依赖、不运行验收命令或仓库脚本。中途失败会报告实际仓库、阶段和位置，并保留已创建的 `project-docs/` 或宿主 `.git`。修正原因、确认已启动工作结束后，可以在同一目录以相同来源和分支明确再次调用 `clone`。AIT 依据两仓实际 origin、分支、Git 根和工作区状态判断可复用的步骤。来源不符、未知仓库或脏现场会拒绝覆盖。成功后再次调用只核对并返回当前两仓 HEAD，拉取后续提交由调用方另行管理。
 
 ### Git 凭据与非交互传输
 
@@ -77,7 +85,7 @@ ait clone <docs-url> [--host-url <url>] [--branch <host-branch>] [--docs-branch 
 
 CLI 仅在 stdin 和 stderr 都是 TTY 时显示用户名及隐藏的密码/token 提示；取消返回 `GIT_AUTH_CANCELLED`。在 CI、管道或其他非 TTY 环境中不会提示，缺少凭据时稳定返回 `GIT_AUTH_REQUIRED`。`ait clone` 和 `ait push` 可用 `--git-username <account>` 选择或约束账号；该值只是本次调用的账号提示，不会枚举或轮试凭据库中的所有账号。多账号环境中，如果已有账号被拒绝或没有权限，最多允许调用方明确选择另一个账号并重试一次。
 
-Node 集成默认同样不提示。需要准备凭据时，使用 `createCoreApi({ gitUsername, onCredential })`；回调收到安全 URL、读写操作、原因、账号提示、尝试次数和 `canStore`。已有 helper 时 `canStore:true`，回调返回 `{username,password}` 或 `null`。缺少 helper 时 `canStore:false`；宿主只有在已经取得用户对上述仓库作用域明文 Git store 的知情同意后，才应返回 `{username,password,storage:"store"}`。省略 `storage` 不会配置 helper，`null` 表示取消且不写配置或凭据。回调只在宿主主线程执行，可以是异步函数；不得从该回调重入同一 AIT 写操作。SSH、scp 和本地/file 远端不请求 HTTP 用户名密码，继续使用预配置的 SSH key 或 agent，并保持非交互。
+Node 集成默认同样不提示。需要准备凭据时，使用 `createCoreApi({ gitUsername, onCredential })`；回调收到安全 URL、读写操作、原因、账号提示、尝试次数和 `canStore`。已有 helper 时 `canStore:true`，回调返回 `{username,password}` 或 `null`。缺少 helper 时 `canStore:false`；宿主只有在已经取得用户对上述仓库作用域明文 Git store 的知情同意后，才应返回 `{username,password,storage:"store"}`。省略 `storage` 不会配置 helper，`null` 表示取消且不写配置或凭据。回调只在宿主主线程执行，可以是异步函数；不得从该回调重入同一 AIT 写操作。SSH、scp 地址继续使用预配置的 SSH key 或 agent。SSH、scp 以及现有 Git remote 使用的本地路径或 file URL 均保持非交互，不请求 HTTP 用户名密码。
 
 认证相关稳定错误码包括 `GIT_AUTH_REQUIRED`、`GIT_AUTH_CANCELLED`、`GIT_AUTH_REJECTED`、`GIT_REMOTE_ACCESS_DENIED`、`GIT_REMOTE_ACCESS_UNDETERMINED`、`GIT_CREDENTIAL_HELPER_REQUIRED` 和 `GIT_CREDENTIAL_STORE_FAILED`。明确的权限拒绝不会删除已有凭据；404、repository-not-found、TLS、连接失败等不能安全判断为“密码错误”的情况不会触发盲目换号或擦除凭据。`clone` 的认证码作为操作错误向上传递；`push` 仍按宿主仓与文档仓分别把失败码和原因写入各自的 `detail`，调用方必须逐仓检查结果。
 
@@ -99,7 +107,16 @@ ait repos set --host-url <host-url> --docs-url <docs-url> [--host-branch <branch
 ait repos show
 ```
 
-`repos set` 是完整替换，省略的可选分支不会从旧配置合并回来。它只原子写入 `project-docs/.meta/repositories.yaml`，不修改 Git remote，也不自动 commit 或 push。因此要让新机器的 `clone` 读到配置，必须由维护者事先将该文件提交并推送到文档仓。共享配置不得包含 token、密码或私钥。
+共享配置和 `clone` 使用相同的地址规则。合法网络地址可用 HTTPS（`https://example.com/team/product.git`）、SSH（`ssh://git@example.com/team/product.git`）或 scp 形式（`git@example.com:team/product.git`），按原文保留。相对路径用 `/` 分段，以包含 `project-docs/` 的宿主项目根为起点，支持 Unicode 和空格。所有平台均拒绝机器绝对路径（如 `/srv/git/product.git`）、盘符路径（如 `C:/git/product.git`）、UNC 路径和 `file://` URL。地址不得包含密码、token 或私钥。
+
+旧配置里的本机地址会使 `ait repos show` 报 `REPOSITORIES_INVALID`，诊断指出 `project-docs/.meta/repositories.yaml`、具体字段 `host.url` 或 `docs.url` 及可用格式。原配置保留到明确更正。若两仓位于项目根上一级的 `镜像 仓库/` 中，可从项目根提交一组完整替换值。
+
+```sh
+ait repos set --host-url "../镜像 仓库/产品代码.git" --docs-url "../镜像 仓库/产品文档.git"
+ait repos show
+```
+
+`repos set`（Node 为 `core.project.setRepositories`）完整替换 `project-docs/.meta/repositories.yaml`。两仓地址均须传入，需要保留的分支也须显式填写。命令不改已有 Git remote 或当前分支，也不自动 commit 或 push。Git remote 中已有的本机传输地址独立于共享配置。为使新的 `clone` 读到更正后的配置，维护者需要将该文件提交并推送到文档仓。
 
 ## 公共 Node 接口
 
@@ -429,11 +446,26 @@ ait version merge "<实际版本>"
 
 `version confirm` 核对各层确认、完整规格和图、接口审阅、待办及实际生成、复用或已有退役义务，然后按自己的验收轮取得全部必要 TEST 的真实通过，再保存最终确认并绑定实际代码提交。独立验收的通过结果不抵扣最终确认。即使分析和各层确认后没有制品变化，新版本也须完成本轮最终验收。确认失败时先检查实际状态，处理原因后用同一入口补验。
 
-`version merge` 消费仍有效的最终确认，无须重新运行 TEST。确认依据变化时先重新确认。合入按受理记录取每个 ID 最后仍有效的正文和图差异，写入 `project-docs/docs/` 的完整新基线，同步索引与图并提交文档仓。`project-docs/versions/<version>/` 保存该轮改动文件和记录，未变规格从基线继承。下一轮承接这次实际合入形成的基线，各自记录增量。
-
-合入不推送远端；`ait push` 单独发布，先代码仓、后文档仓及明确绑定标签。检查各仓和各 ref 的实际结果；双远端不原子，已发布侧不会自动撤回，也不 force。`--dry-run` 只查看本地计划，不证明远端代码前置已验证。
+`version merge` 消费仍有效的最终确认并核对其中的代码提交绑定，无须重新运行 TEST。确认依据变化时先重新确认。合入按受理记录取每个 ID 最后仍有效的正文和图差异，写入 `project-docs/docs/` 的完整新基线，同步索引与图，建立文档提交及其登记的版本短标签。`project-docs/versions/<version>/` 保存该轮改动文件和记录，未变规格从基线继承。下一轮承接这次实际合入形成的基线，各自记录增量。
 
 **旧显式验收入口。** 沿用旧显式配置的项目可使用 `ait acceptance set <command> --plan-file <UTF-8 JSON>` 或 `core.acceptance.set({command,plan})`。从同版 `layered.required_runs` 按真实 `id` 和 `test_chunk` 填写 `id/testChunkId`，旧图按实际 `test_tdd_root` 定位测试制品。`plan.version` 可用 `"current"` 在登记时绑定活动版本。每项 `argv` 的首元素为本机工具名，参数原样传递，路径相对项目根解析。`argv` 与该项的 `command` 互斥。已启用共享运行器的直接 TEST 图使用图推导的清单。
+
+### 发布代码与文档
+
+从宿主项目根先预览，再执行发布。Node 对应 `core.publish.push({dryRun:true})` 和 `core.publish.push()`。
+
+```sh
+ait push --dry-run
+ait push
+```
+
+`--dry-run` 只读取本地引用并列出待推内容，不访问远端或准备认证。预览的 `publication.dryRun` 为 `true`，`publication.complete` 为 `false`，代码前置仍为 `unverified`。预览与发布均在本地检查已登记的文档标签。标签缺失或未直接指向提交时，AIT 会在推送前报告。实际发布使用各仓当前分支已配置的上游，缺少 remote 或上游时会指出对应仓库。未提交的改动不会随推送发布。发布沿用确认与合入的绑定结果，无须重新核验本版或历史版本的制品提交绑定。
+
+1. 先推送代码仓当前分支。代码仓推送成功或远端报告已同步后，才开始推送文档仓。代码结果为失败或未知时，文档仓为 `not-run`。合法的纯文档项目直接推送文档仓。
+2. 文档仓把当前分支与全部已登记版本标签一次原子推送。未登记的标签不会推送。任何待更新引用遭到拒绝（例如同名标签已指向不同提交），本批文档引用都不会更新。远端不支持原子推送时，结果为 `failed`，失败码为 `GIT_FAILED`，不会退回逐引用或非原子推送。
+3. 分别查看两仓及每个分支、标签的实际结果。文档仓整批被拒时，原来已同步的引用仍记为 `nothing`，与失败项并存时仓库可为 `partial`。连接中断且无法确定结果时记为 `unknown`，调用方不能视为完成。若代码已发布而文档未完成，代码侧的成功结果保留。修正问题后显式再次执行 `ait push`，AIT 按实际状态补齐缺失项，分支已同步时仍可发布缺失标签。两仓均已同步也是正常结果。发布不强推，也不撤回已成功推送的代码。
+
+先检查外层 `ok`。在 `capabilities.publication_details` 为 `1` 时，从 `publication.complete`、逐仓和逐引用状态判断结果。`codePrerequisite` 反映代码分支的实际结果，`requiredCommits` 为空，`observedCommit` 按实际响应报告。原有 `host.status`、`docs.status` 与各自的 `detail` 仍可读取，旧状态会将 `not-run`、`partial`、`unknown` 映射为 `failed`。完整字段和命令参数见 [Node API 参考](docs/node-api.md)和 [CLI 参考](docs/cli.md)。
 
 ### 返工与主动回退
 

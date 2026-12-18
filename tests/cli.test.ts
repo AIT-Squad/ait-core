@@ -3384,7 +3384,9 @@ describe("module_api_cli_cli_authentication_tests", () => {
     git(source, ["commit", "-m", "Host fixture"]);
     const docs = path.join(source, "project-docs"), remote = "https://cli-auth.example.invalid/project-docs";
     const docsBranch = git(docs, ["symbolic-ref", "--short", "HEAD"]);
-    const repositories = await runCredentialCli(source, env, ["repos", "set", "--host-url", source, "--docs-url", remote,
+    // The source and clone destinations are sibling fixture roots.
+    const hostUrl = path.posix.join("..", path.basename(source));
+    const repositories = await runCredentialCli(source, env, ["repos", "set", "--host-url", hostUrl, "--docs-url", remote,
       "--host-branch", "main", "--docs-branch", docsBranch]);
     expect(repositories.status, repositories.stdout).toBe(0);
     expect(parseSingleJson(repositories.stdout).ok).toBe(true);
@@ -3445,7 +3447,7 @@ describe("module_api_cli_cli_authentication_tests", () => {
       if (address === null || typeof address === "string") throw new Error("Missing fixture listener address");
       const endpoint = "http://127.0.0.1:" + address.port + "/project-docs";
       git(home, ["config", "--global", "url." + endpoint + ".insteadOf", remote]);
-      const argv = ["clone", remote, "--docs-branch", docsBranch, "--host-url", source, "--branch", "main"];
+      const argv = ["clone", remote, "--docs-branch", docsBranch, "--host-url", hostUrl, "--branch", "main"];
       const consentPrompt = /Enable it in user Git config/u;
       const credentials = (username: string, secret: string) => [[/Git username:/u, username], [/Git password or token:/u, secret]] as const;
       const runClone = async (destination: string, status: number, replies?: ReadonlyArray<readonly [RegExp, string]>) => {

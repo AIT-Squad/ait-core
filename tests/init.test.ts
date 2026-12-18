@@ -425,6 +425,15 @@ function projectClient(cwd: string, options?: CoreApiOptions): CoreApi {
   try { return createCoreApi(options); } finally { process.chdir(previous); }
 }
 
+function relativeRepositoryAddress(cwd: string, repository: string): string {
+  return path.relative(cwd, repository).split(path.sep).join("/");
+}
+
+function expectLocalOrigin(cwd: string, actualUrl: string, repository: string): void {
+  expect(fixtureGit(cwd, ["config", "--local", "--get", "remote.origin.url"])).toBe(actualUrl);
+  expect(path.resolve(cwd, actualUrl)).toBe(repository);
+}
+
 function restoreEnvironment(previous: Map<string, string | undefined>): void {
   for (const [key, value] of previous) {
     if (value === undefined) delete process.env[key];
@@ -1093,30 +1102,41 @@ interface Fixture {
 
 async function makeFixture(options: {
   hostBranch?: string; docsBranch?: string; hostTree?: Record<string, string>; rootLabel?: string;
-  omitBranches?: boolean; historicalGraph?: boolean;
+  omitBranches?: boolean; historicalGraph?: boolean; sharedHostBranch?: string; sharedDocsBranch?: string;
 } = {}): Promise<Fixture> {
   const root = directory(options.rootLabel ?? "remotes"), hostBranch = options.hostBranch ?? "trunk-host", docsBranch = options.docsBranch ?? "specs-live";
   const hostWork = path.join(root, "host work"), docsWork = path.join(root, "docs work");
-  const hostRemote = path.join(root, "host remote.git"), docsRemote = path.join(root, "docs remote.git");
+  const hostRemote = path.join(root, "host remote.git"), docsRemote = path.join(root, "docs 文档 remote.git");
   fs.mkdirSync(hostWork); git(hostWork, "init", "-b", hostBranch);
   for (const [relative, content] of Object.entries(options.hostTree ?? { "README.md": "host repository\n", "src/value.txt": "value\n" })) {
     writeFile(hostWork, relative, content);
   }
   git(hostWork, "add", "."); git(hostWork, "commit", "-m", "host baseline");
   git(root, "clone", "--bare", hostWork, hostRemote); git(hostRemote, "symbolic-ref", "HEAD", "refs/heads/" + hostBranch);
+  if (options.sharedHostBranch !== undefined) git(hostRemote, "branch", options.sharedHostBranch, "HEAD");
   fs.mkdirSync(docsWork);
   unwrap(await projectClient(docsWork).project.init({ name: "clone_fixture" }));
   if (options.historicalGraph) installHistoricalGraph(cloneContext(docsWork));
   const repositories = path.join(docsWork, "project-docs", ".meta", "repositories.yaml");
-  const repositoryInput = { hostUrl: hostRemote, docsUrl: docsRemote, ...(options.omitBranches ? {} : { hostBranch, docsBranch }) };
+  const repositoryInput = {
+    hostUrl: relativeRepositoryAddress(docsWork, hostRemote), docsUrl: relativeRepositoryAddress(docsWork, docsRemote),
+    ...(options.omitBranches ? {} : { hostBranch: options.sharedHostBranch ?? hostBranch, docsBranch: options.sharedDocsBranch ?? docsBranch }),
+  };
   unwrap(await projectClient(docsWork).project.setRepositories(repositoryInput));
   fs.writeFileSync(path.join(docsWork, "project-docs", ".gitattributes"), ".meta/repositories.yaml -text\n");
   const docs = path.join(docsWork, "project-docs");
   git(docs, "checkout", "-B", docsBranch); git(docs, "add", "."); git(docs, "commit", "-m", "associate repositories");
   git(docs, "tag", "docs-v1"); git(root, "clone", "--bare", docs, docsRemote);
   git(docsRemote, "symbolic-ref", "HEAD", "refs/heads/" + docsBranch);
+  if (options.sharedDocsBranch !== undefined) git(docsRemote, "branch", options.sharedDocsBranch, "HEAD");
+  const committed = gitBuffer(docs, ["show", "HEAD:.meta/repositories.yaml"]);
+  expect(committed).toEqual(fs.readFileSync(repositories));
   return { root, hostRemote, docsRemote, hostBranch, docsBranch, hostHead: git(hostWork, "rev-parse", "HEAD"),
-    docsHead: git(docs, "rev-parse", "HEAD"), repositories: fs.readFileSync(repositories, "utf8") };
+    docsHead: git(docs, "rev-parse", "HEAD"), repositories: committed.toString("utf8") };
+}
+
+function checkoutDirectory(fixture: Fixture, label: string): string {
+  return fs.mkdtempSync(path.join(fixture.root, label + "-"));
 }
 
 const POPULATED_CLONE_VERSION = "v1.0";
@@ -1147,7 +1167,7 @@ const timer=setInterval(()=>{if(!fs.existsSync(cfg.ready)||fs.existsSync(cfg.sto
 `;
 
 async function makePopulatedCloneFixture(): Promise<Fixture> {
-  const fixture = await makeFixture({ historicalGraph: true });
+  const fixture = await makeFixture({ historicalGraph: true, omitBranches: true });
   const work = path.join(fixture.root, "docs work"), docs = path.join(work, "project-docs"), core = projectClient(work);
   git(work, "init", "-b", fixture.hostBranch); fs.writeFileSync(path.join(work, ".gitignore"), "/project-docs/\n");
   fs.writeFileSync(path.join(work, "README.md"), "real populated clone host\n"); git(work, "add", ".gitignore", "README.md"); git(work, "commit", "-m", "real populated host start");
@@ -1292,10 +1312,115 @@ async function cloneHttpBackend(fixture: Fixture) {
     } };
 }
 
+describe("portable repository associations", () => {
+  it("uses the committed host association and docs default, then applies a one-time fork and explicit branches", { timeout: 120_000 }, async () => {
+    const sharedHostBranch = "shared-code", sharedDocsBranch = "alternate-docs";
+    const fixture = await makeFixture({ sharedHostBranch, sharedDocsBranch });
+    const cwd = checkoutDirectory(fixture, "默认 checkout");
+    const docsUrl = relativeRepositoryAddress(cwd, fixture.docsRemote);
+    const client = projectClient(cwd);
+    const acquired = unwrap(await client.project.clone({ docsUrl }));
+    expect(acquired).toMatchObject({ resumed: false, host: { branch: sharedHostBranch, commit: fixture.hostHead },
+      docs: { branch: fixture.docsBranch, commit: fixture.docsHead } });
+    expectLocalOrigin(cwd, acquired.host.url, fixture.hostRemote);
+    expectLocalOrigin(acquired.docs.path, acquired.docs.url, fixture.docsRemote);
+    const shared = { schema_version: 1, host: { url: relativeRepositoryAddress(cwd, fixture.hostRemote), branch: sharedHostBranch },
+      docs: { url: docsUrl, branch: sharedDocsBranch, path: "project-docs" } };
+    expect(unwrap(await client.project.getRepositories()).repositories).toEqual(shared);
+
+    const forkWork = checkoutDirectory(fixture, "fork work");
+    git(forkWork, "clone", "--", fixture.hostRemote, ".");
+    git(forkWork, "checkout", "-b", "fork-code");
+    writeFile(forkWork, "src/value.txt", "one-time fork content\n");
+    const forkCommit = commitAll(forkWork, "distinct code from fork");
+    const forkRemote = path.join(fixture.root, "代码 fork remote.git");
+    git(fixture.root, "clone", "--bare", "--", forkWork, forkRemote);
+    git(forkRemote, "symbolic-ref", "HEAD", "refs/heads/" + fixture.hostBranch);
+    const forkCwd = checkoutDirectory(fixture, "接手 fork");
+    const forkClient = projectClient(forkCwd);
+    const fork = unwrap(await forkClient.project.clone({ docsUrl: relativeRepositoryAddress(forkCwd, fixture.docsRemote),
+      hostUrl: relativeRepositoryAddress(forkCwd, forkRemote), branch: "fork-code", docsBranch: sharedDocsBranch }));
+    expect(fork).toMatchObject({ resumed: false, host: { branch: "fork-code", commit: forkCommit },
+      docs: { branch: sharedDocsBranch, commit: fixture.docsHead } });
+    expect(fs.readFileSync(path.join(forkCwd, "src", "value.txt"))).toEqual(Buffer.from("one-time fork content\n"));
+    expectLocalOrigin(forkCwd, fork.host.url, forkRemote);
+    expectLocalOrigin(fork.docs.path, fork.docs.url, fixture.docsRemote);
+    expect(unwrap(await forkClient.project.getRepositories()).repositories).toEqual(shared);
+    for (const docs of [acquired.docs.path, fork.docs.path]) {
+      const committed = gitBuffer(docs, ["show", "HEAD:.meta/repositories.yaml"]);
+      expect(committed).toEqual(Buffer.from(fixture.repositories));
+      expect(fs.readFileSync(path.join(docs, ".meta", "repositories.yaml"))).toEqual(committed);
+    }
+  });
+
+  it("rejects machine addresses before clone writes or association replacement, and preserves raw Git origins", { timeout: 120_000 }, async () => {
+    const fixture = await makeFixture();
+    const source = path.join(fixture.root, "docs work"), docs = path.join(source, "project-docs");
+    const configuration = path.join(docs, ".meta", "repositories.yaml");
+    git(source, "init", "-b", fixture.hostBranch);
+    git(source, "remote", "add", "origin", fixture.hostRemote);
+    git(docs, "remote", "add", "origin", fixture.docsRemote);
+    const sourceClient = projectClient(source);
+    const valid = { hostUrl: relativeRepositoryAddress(source, fixture.hostRemote), docsUrl: relativeRepositoryAddress(source, fixture.docsRemote) };
+    const before = treeHash(source);
+    const checkout = checkoutDirectory(fixture, "address validation");
+    const empty = treeHash(checkout);
+    const machineAddresses = ["/local/host.git", "C:/local/host.git", "C:host.git", String.raw`\\machine\share\host.git`, "file:///C:/local/host.git"];
+    for (const invalid of machineAddresses) {
+      for (const field of ["hostUrl", "docsUrl"] as const) {
+        expect(await sourceClient.project.setRepositories({ ...valid, [field]: invalid })).toMatchObject({
+          ok: false, code: "REPOSITORIES_INVALID", error: expect.stringContaining(field), details: { effect: "none" },
+        });
+        const failed = await failedClone(checkout, { docsUrl: relativeRepositoryAddress(checkout, fixture.docsRemote), [field]: invalid });
+        expect(failed).toMatchObject({ code: "REPOSITORIES_INVALID", details: { effect: "none" } });
+        expect(treeHash(checkout)).toBe(empty);
+      }
+    }
+    expect(treeHash(source)).toBe(before);
+    expect(fs.readFileSync(configuration, "utf8")).toBe(fixture.repositories);
+    const replacement = { hostUrl: "https://git.example.invalid/team/source.git", docsUrl: valid.docsUrl };
+    const updated = unwrap(await sourceClient.project.setRepositories(replacement));
+    expect(updated).toEqual({ path: configuration, repositories: { schema_version: 1,
+      host: { url: replacement.hostUrl }, docs: { url: replacement.docsUrl, path: "project-docs" } } });
+    expect(unwrap(await sourceClient.project.getRepositories())).toEqual(updated);
+    expectLocalOrigin(source, fixture.hostRemote, fixture.hostRemote);
+    expectLocalOrigin(docs, fixture.docsRemote, fixture.docsRemote);
+  });
+
+  it("retains the acquired docs with an invalid committed association even with an explicit host override", { timeout: 120_000 }, async () => {
+    const fixture = await makeFixture();
+    const source = path.join(fixture.root, "docs work"), docs = path.join(source, "project-docs");
+    const relative = ".meta/repositories.yaml", configuration = path.join(docs, relative);
+    const invalid = { schema_version: 1, host: { url: "C:/foreign/host.git" },
+      docs: { url: relativeRepositoryAddress(source, fixture.docsRemote), path: "project-docs" } };
+    writeFile(docs, relative, JSON.stringify(invalid) + "\n");
+    const committed = commitAll(docs, "legacy association with a machine address");
+    git(docs, "push", fixture.docsRemote, "HEAD:refs/heads/" + fixture.docsBranch);
+    const badBytes = gitBuffer(docs, ["show", committed + ":" + relative]);
+    const stored = await projectClient(source).project.getRepositories();
+    expect(stored).toMatchObject({ ok: false, code: "REPOSITORIES_INVALID" });
+    if (stored.ok) throw new Error("Invalid association unexpectedly loaded");
+    for (const detail of [configuration, "host.url", "HTTPS", "相对路径"]) expect(stored.error).toContain(detail);
+    expect(fs.readFileSync(configuration)).toEqual(badBytes);
+
+    const cwd = checkoutDirectory(fixture, "legacy machine address");
+    const error = await failedClone(cwd, { docsUrl: relativeRepositoryAddress(cwd, fixture.docsRemote),
+      hostUrl: relativeRepositoryAddress(cwd, fixture.hostRemote) });
+    const checkoutDocs = path.join(cwd, "project-docs");
+    expect(error).toMatchObject({ code: "REPOSITORIES_INVALID", details: { effect: "partial" } });
+    for (const detail of [path.join(checkoutDocs, relative), "host.url", "HTTPS", "相对路径"]) expect(error.message).toContain(detail);
+    expect(git(checkoutDocs, "rev-parse", "HEAD")).toBe(committed);
+    expect(fs.readFileSync(path.join(checkoutDocs, relative))).toEqual(badBytes);
+    expect(fs.existsSync(path.join(cwd, ".git"))).toBe(false);
+    expect(fs.existsSync(currentWrapperPath(cwd))).toBe(false);
+  });
+});
+
 describe("actual non-interactive authentication", () => {
   it("prepares credentials without a helper, preserves docs on rejection and succeeds on a later explicit call", { timeout: 240_000 }, async () => {
-    const fixture = await makeFixture(), server = await cloneHttpBackend(fixture), cwd = directory("http-auth");
-    const input = { docsUrl: fixture.docsRemote, hostUrl: server.url }, requests: GitCredentialRequest[] = [];
+    const fixture = await makeFixture(), server = await cloneHttpBackend(fixture), cwd = checkoutDirectory(fixture, "http-auth");
+    const input = { docsUrl: relativeRepositoryAddress(cwd, fixture.docsRemote), hostUrl: server.url };
+    const requests: GitCredentialRequest[] = [];
     try {
       const failed = await withGitAuthentication({ onCredential: async (request) => { requests.push(request); return server.credential; } },
         () => failedClone(cwd, input));
@@ -1314,6 +1439,7 @@ describe("actual non-interactive authentication", () => {
       const result = await withGitAuthentication({ onCredential: async (request) => { requests.push(request); return server.credential; } },
         () => cloneProject(cwd, input));
       expect(result).toMatchObject({ resumed: true, host: { url: server.url, commit: fixture.hostHead }, docs: { commit: docsHead } });
+      expectLocalOrigin(docs, result.docs.url, fixture.docsRemote);
       expect(git(cwd, "config", "--local", "--get", "remote.origin.url")).toBe(server.url);
       expect(git(cwd, "remote", "get-url", "origin")).toBe(server.transportUrl);
       expect(fs.readFileSync(path.join(docs, ".meta", "repositories.yaml"), "utf8")).toBe(fixture.repositories);
@@ -1325,11 +1451,14 @@ describe("actual non-interactive authentication", () => {
 
 describe("populated full baseline", () => {
   it("clones a merged populated profile and reads its saved TEST results without console logs", { timeout: 510_000 }, async () => {
-    const fixture = await makePopulatedCloneFixture(), cwd = directory("populated 中文 space"), input = { docsUrl: fixture.docsRemote };
+    const fixture = await makePopulatedCloneFixture(), cwd = checkoutDirectory(fixture, "populated 中文 space");
+    const input = { docsUrl: relativeRepositoryAddress(cwd, fixture.docsRemote) };
     const expected = git(fixture.docsRemote, "ls-tree", "-r", "HEAD").split(/\r?\n/u).filter(Boolean);
     const result = await cloneProject(cwd, input), docs = path.join(cwd, "project-docs");
     expect(result).toMatchObject({ resumed: false, host: { commit: fixture.hostHead, branch: fixture.hostBranch },
       docs: { commit: fixture.docsHead, branch: fixture.docsBranch } });
+    expectLocalOrigin(cwd, result.host.url, fixture.hostRemote);
+    expectLocalOrigin(docs, result.docs.url, fixture.docsRemote);
     const snapshot = cloneOwnerData(await readMutationSnapshot({ project: cloneContext(cwd), version: { kind: "baseline" } }), "cloned populated baseline");
     expect(snapshot.semantic.profile).toBe("spec-evolution/1"); expect(snapshot.semantic.chunks.length).toBeGreaterThan(0);
     expect(snapshot.semantic.graphSchema).toBeUndefined();
@@ -1657,7 +1786,8 @@ async function buildManagedPublication(fixture: NewPublicationFixture) {
   const cwd = fixture.root, project = fixture.project;
   const client = projectClient(cwd);
   publicData(await client.project.setRepositories({
-    hostUrl: fixture.hostRemote!, docsUrl: fixture.docsRemote, hostBranch: "main", docsBranch: "main",
+    hostUrl: relativeRepositoryAddress(cwd, fixture.hostRemote!),
+    docsUrl: relativeRepositoryAddress(cwd, fixture.docsRemote), hostBranch: "main", docsBranch: "main",
   }), "actual shared publication association");
   const docsDirectory = path.dirname(project.docsRoot);
   git(docsDirectory, ["add", "--", ".meta/repositories.yaml"]);
@@ -1911,6 +2041,27 @@ describe("publication outcomes", () => {
     expect(git(docs, ["remote"])).toBe("");
   });
 
+  it("reports that the docs remote does not support atomic publication and leaves its branch unchanged", { timeout: 180_000 }, async () => {
+    await withNewPublication(async (fixture) => {
+      const docs = path.dirname(fixture.project.docsRoot);
+      const branch = "refs/heads/main", upstream = "refs/remotes/origin/main";
+      const before = git(fixture.docsRemote, ["rev-parse", branch]);
+      git(fixture.docsRemote, ["config", "receive.advertiseAtomic", "false"]);
+      writeFile(docs, "release-note.txt", "pending document commit\n");
+      const pending = commitAll(docs, "document change before atomic capability rejection");
+      const failed = publicData(await projectClient(fixture.root).publish.push(), "publish to an actual remote without atomic capability");
+      expect(failed.publication).toMatchObject({ complete: false, repositories: [
+        { name: "host", status: "not-applicable" },
+        { name: "docs", status: "failed", code: "GIT_FAILED", error: expect.stringMatching(/atomic push/i), refs: [
+          { kind: "branch", destination: branch, status: "failed", code: "GIT_FAILED", expectedCommit: pending, observedCommit: null },
+        ] },
+      ] });
+      expect(git(fixture.docsRemote, ["rev-parse", branch])).toBe(before);
+      expect(git(docs, ["rev-parse", upstream])).toBe(before);
+      expect(git(docs, ["rev-parse", "HEAD"])).toBe(pending);
+    }, { host: false });
+  });
+
   it("publishes only docs when the project has no host repository or shared host configuration", { timeout: 180_000 }, async () => {
     await withNewPublication(async (fixture) => {
       const docs = path.dirname(fixture.project.docsRoot); writeFile(docs, "release-note.txt", "actual docs-only change\n"); const expected = commitAll(docs, "docs-only publication");
@@ -1931,7 +2082,8 @@ describe("custom branches and restored version", () => {
       writeFile(fixture.root, HOST_PATH, "custom host branch bytes\n");
       const hostCommit = commitAll(fixture.root, "custom host publication");
       publicData(await projectClient(fixture.root).project.setRepositories({
-        hostUrl: fixture.hostRemote!, docsUrl: fixture.docsRemote, hostBranch: "code-main", docsBranch: "docs-main",
+        hostUrl: relativeRepositoryAddress(fixture.root, fixture.hostRemote!),
+        docsUrl: relativeRepositoryAddress(fixture.root, fixture.docsRemote), hostBranch: "code-main", docsBranch: "docs-main",
       }), "share the two actual custom branch destinations");
       writeFile(docs, "release-note.txt", "custom docs branch bytes\n");
       const docsCommit = commitAll(docs, "custom docs publication");
@@ -1951,7 +2103,7 @@ describe("custom branches and restored version", () => {
 
       const cloneRoot = temporaryRoot("ait-publication-retry-clone-");
       const client = projectClient(cloneRoot);
-      const input = { docsUrl: fixture.docsRemote, docsBranch: "docs-main", branch: "code-retry" };
+      const input = { docsUrl: relativeRepositoryAddress(cloneRoot, fixture.docsRemote), docsBranch: "docs-main", branch: "code-retry" };
       const failed = await client.project.clone(input);
       expect(failed).toMatchObject({ ok: false, code: "CLONE_BRANCH_NOT_FOUND", error: expect.stringContaining("code-retry"),
         details: { effect: "partial" } });
@@ -1963,9 +2115,13 @@ describe("custom branches and restored version", () => {
       git(fixture.root, ["push", "origin", "HEAD:refs/heads/code-retry"]);
       const retried = publicData(await client.project.clone(input), "repeat clone after the requested code branch is available");
       expect(retried).toMatchObject({ resumed: true,
-        host: { url: fixture.hostRemote, branch: "code-retry", commit: hostCommit },
-        docs: { url: fixture.docsRemote, branch: "docs-main", commit: docsCommit },
+        host: { branch: "code-retry", commit: hostCommit },
+        docs: { branch: "docs-main", commit: docsCommit },
       });
+      expectLocalOrigin(cloneRoot, retried.host.url, fixture.hostRemote!);
+      expectLocalOrigin(checkoutDocs, retried.docs.url, fixture.docsRemote);
+      expect(gitBuffer(checkoutDocs, ["show", "HEAD:.meta/repositories.yaml"]))
+        .toEqual(gitBuffer(docs, ["show", docsCommit + ":.meta/repositories.yaml"]));
       expect(git(checkoutDocs, ["rev-parse", "HEAD"])).toBe(docsCommit);
       expect(fs.readFileSync(path.join(checkoutDocs, "local-note.txt"))).toEqual(localNote);
       expect(fs.readFileSync(path.join(cloneRoot, HOST_PATH), "utf8")).toBe("custom host branch bytes\n");
@@ -2204,49 +2360,103 @@ describe("custom branches and restored version", () => {
         .split(/\r?\n/u).filter(Boolean);
       installPublicationHooks(hostRemote, events, "host");
       const docsUpdateHook = installPublicationHooks(fixture.docsRemote, events, "docs", legacyShortRef);
-      const partial = publicData(await client.publish.push(), "ordered publication with actual tag rejection");
-      if (partial.publication === undefined) throw new Error("Detailed publication result missing");
-      expect(partial).toMatchObject({ host: { status: "pushed" }, docs: { status: "failed" } });
-      expect(partial.publication).toMatchObject({ complete: false, codePrerequisite: { state: "verified", observedCommit: codeCommit }, repositories: [
-        { name: "host", status: "pushed", refs: [{ status: "pushed", expectedCommit: codeCommit, observedCommit: codeCommit }] },
-        { name: "docs", status: "partial", refs: [
-          { ...docsBranch, status: "pushed", observedCommit: docsCommit },
-          { ...legacyTagResult, status: "failed", code: "GIT_FAILED", observedCommit: null },
-          { ...managedTagResult, status: "pushed", observedCommit: docsCommit },
-        ] },
-      ] });
-      expect(partial.publication.repositories[1]?.refs.find((ref) => ref.destination === legacyShortRef)?.error)
+      const rejectedBatch = publicData(await client.publish.push(), "atomic document publication with actual tag rejection");
+      if (rejectedBatch.publication === undefined) throw new Error("Detailed publication result missing");
+      expect(rejectedBatch).toMatchObject({ host: { status: "pushed" }, docs: { status: "failed" } });
+      expect(rejectedBatch.publication).toMatchObject({ complete: false,
+        codePrerequisite: { state: "verified", observedCommit: codeCommit }, repositories: [
+          { name: "host", status: "pushed", refs: [{ status: "pushed", expectedCommit: codeCommit, observedCommit: codeCommit }] },
+          { name: "docs", status: "failed", code: "GIT_FAILED", refs: [docsBranch, legacyTagResult, managedTagResult]
+            .map((ref) => ({ ...ref, status: "failed", code: "GIT_FAILED", observedCommit: null })) },
+        ],
+      });
+      expect(rejectedBatch.publication.repositories[1]?.refs.find((ref) => ref.destination === legacyShortRef)?.error)
         .toMatch(/owned-publication-tag-rejected|hook declined|reject/i);
-      expect(git(hostRemote, ["rev-parse", "refs/heads/main"])).toBe(codeCommit);
-      expect(git(fixture.docsRemote, ["rev-parse", "refs/heads/main"])).toBe(docsCommit);
-      expect(remoteTags()).toEqual([managedTagRef + " " + docsCommit]);
-      const partialBatches = [
-        ["host", "refs/heads/main"],
-        ["docs", "refs/heads/main", legacyShortRef, managedTagRef],
-      ];
-      expect(receiveBatches()).toEqual(partialBatches);
+      const main = "refs/heads/main", trackingMain = "refs/remotes/origin/main";
+      expect(git(hostRemote, ["rev-parse", main])).toBe(codeCommit);
+      expect(git(fixture.docsRemote, ["rev-parse", main])).toBe(docsBeforePush);
+      expect(remoteTags()).toEqual([]);
+      expect(git(fixture.root, ["rev-parse", trackingMain])).toBe(codeCommit);
+      expect(git(docs, ["rev-parse", trackingMain])).toBe(docsBeforePush);
+      const docsBatch = ["docs", main, legacyShortRef, managedTagRef];
+      const rejectedBatches = [["host", main], docsBatch];
+      expect(receiveBatches()).toEqual(rejectedBatches);
       checkHost();
       checkDocs();
+
       fs.unlinkSync(docsUpdateHook);
-      git(fixture.root, ["fetch", "--no-tags", "origin"]);
-      git(docs, ["fetch", "--no-tags", "origin"]);
+      const retryPreview = publicData(await client.publish.push({ dryRun: true }), "preview after the atomic docs rejection");
+      expect(retryPreview.host.detail).toContain("pending commits 0");
+      expect(retryPreview.docs.detail).toContain(docsCommit);
+      expect(retryPreview.publication).toMatchObject({ complete: false, dryRun: true,
+        codePrerequisite: { state: "unverified", observedCommit: null, requiredCommits: [] },
+        repositories: [{ name: "host", status: "not-run" }, { name: "docs", status: "not-run", refs: docsNotRun }],
+      });
+      expect(receiveBatches()).toEqual(rejectedBatches);
+
+      const retried = publicData(await client.publish.push(), "retry the full document branch and tag batch");
+      expect(retried.publication).toMatchObject({ complete: true,
+        codePrerequisite: { state: "verified", observedCommit: codeCommit, requiredCommits: [] }, repositories: [
+          { name: "host", status: "nothing", refs: [{ status: "nothing", observedCommit: codeCommit }] },
+          { name: "docs", status: "pushed", refs: [
+            { ...docsBranch, status: "pushed", observedCommit: docsCommit },
+            { ...legacyTagResult, status: "pushed", observedCommit: legacyDocsCommit },
+            { ...managedTagResult, status: "pushed", observedCommit: docsCommit },
+          ] },
+        ],
+      });
+      const publishedTags = [legacyShortRef + " " + legacyDocsCommit, managedTagRef + " " + docsCommit];
+      expect(git(hostRemote, ["rev-parse", main])).toBe(codeCommit);
+      expect(git(fixture.docsRemote, ["rev-parse", main])).toBe(docsCommit);
+      expect(git(docs, ["rev-parse", trackingMain])).toBe(docsCommit);
+      expect(remoteTags()).toEqual(publishedTags);
+      const retriedBatches = [...rejectedBatches, docsBatch];
+      expect(receiveBatches()).toEqual(retriedBatches);
+
+      git(fixture.docsRemote, ["update-ref", "-d", legacyShortRef, legacyDocsCommit]);
+      expect(remoteTags()).toEqual([managedTagRef + " " + docsCommit]);
       const tagRefs = data(await readPublicationRefs({ project: fixture.project }), "registered short tag selection");
       expect(tagRefs.docsTags).toEqual(registeredTags);
       const tagPlan = data(await planPublication({ project: fixture.project, refs: tagRefs }), "tag-only plan");
-      expect(tagPlan.repositories.every((repository) => repository.commits.length === 0)).toBe(true);
-      const completed = publicData(await client.publish.push(), "publish the missing short tag");
-      expect(completed.publication).toMatchObject({ complete: true,
-        codePrerequisite: { state: "verified", observedCommit: codeCommit, requiredCommits: [] }, repositories: [
-        { name: "host", status: "nothing", refs: [{ status: "nothing" }] },
-        { name: "docs", status: "pushed", refs: [
+      expect(tagPlan.remoteVerification).toBe("required-at-execution");
+      expect(tagPlan.repositories.map((repository) => repository.commits)).toEqual([[], []]);
+      const tagPreview = publicData(await client.publish.push({ dryRun: true }), "preview with both upstream branches synchronized");
+      expect(tagPreview.host.detail).toContain("pending commits 0");
+      expect(tagPreview.docs.detail).toContain("pending commits 0");
+      expect(tagPreview.docs.detail).toContain(legacyShortRef);
+      expect(tagPreview.docs.detail).toContain(managedTagRef);
+      expect(tagPreview.publication).toMatchObject({ dryRun: true, complete: false,
+        repositories: [{ name: "host", status: "not-run" }, { name: "docs", status: "not-run", refs: docsNotRun }],
+      });
+      expect(receiveBatches()).toEqual(retriedBatches);
+      const tagUpdateHook = installPublicationHooks(fixture.docsRemote, events, "docs", legacyShortRef);
+      const tagRejected = publicData(await client.publish.push(), "reject the missing tag on the already synchronized docs branch");
+      expect(tagRejected.publication).toMatchObject({ complete: false, repositories: [
+        { name: "host", status: "nothing" },
+        { name: "docs", status: "partial", refs: [
           { ...docsBranch, status: "nothing", observedCommit: docsCommit },
-          { ...legacyTagResult, status: "pushed", observedCommit: legacyDocsCommit },
+          { ...legacyTagResult, status: "failed", code: "GIT_FAILED", observedCommit: null },
           { ...managedTagResult, status: "nothing", observedCommit: docsCommit },
         ] },
       ] });
-      const publishedTags = [legacyShortRef + " " + legacyDocsCommit, managedTagRef + " " + docsCommit];
+      expect(git(fixture.docsRemote, ["rev-parse", main])).toBe(docsCommit);
+      expect(remoteTags()).toEqual([managedTagRef + " " + docsCommit]);
+      const tagRejectedBatches = [...retriedBatches, ["docs", legacyShortRef]];
+      expect(receiveBatches()).toEqual(tagRejectedBatches);
+      fs.unlinkSync(tagUpdateHook);
+      const completed = publicData(await client.publish.push(), "fill the missing tag on the already synchronized docs branch");
+      expect(completed.publication).toMatchObject({ complete: true,
+        codePrerequisite: { state: "verified", observedCommit: codeCommit, requiredCommits: [] }, repositories: [
+          { name: "host", status: "nothing", refs: [{ status: "nothing", observedCommit: codeCommit }] },
+          { name: "docs", status: "pushed", refs: [
+            { ...docsBranch, status: "nothing", observedCommit: docsCommit },
+            { ...legacyTagResult, status: "pushed", observedCommit: legacyDocsCommit },
+            { ...managedTagResult, status: "nothing", observedCommit: docsCommit },
+          ] },
+        ],
+      });
       expect(remoteTags()).toEqual(publishedTags);
-      const completedBatches = [...partialBatches, ["docs", legacyShortRef]];
+      const completedBatches = [...tagRejectedBatches, ["docs", legacyShortRef]];
       expect(receiveBatches()).toEqual(completedBatches);
       const repeated = publicData(await client.publish.push(), "repeat completed publication");
       expect(repeated.publication).toMatchObject({ complete: true, repositories: [
@@ -2275,15 +2485,18 @@ describe("custom branches and restored version", () => {
       expect(cloneHome).not.toBe(fixture.home);
       git(cloneHome, ["config", "--global", "core.autocrlf", "true"]);
       const cloneClient = projectClient(cloneRoot);
-      const cloned = publicData(await cloneClient.project.clone({ docsUrl: fixture.docsRemote }), "docs-first clone of published version");
+      const cloneInput = { docsUrl: relativeRepositoryAddress(cloneRoot, fixture.docsRemote) };
+      const cloned = publicData(await cloneClient.project.clone(cloneInput), "docs-first clone of published version");
+      const cloneDocs = path.join(cloneRoot, "project-docs");
       expect(cloned).toMatchObject({ resumed: false,
-        host: { path: cloneRoot, url: hostRemote, branch: "main", commit: codeCommit },
-        docs: { path: path.join(cloneRoot, "project-docs"), url: fixture.docsRemote, branch: "main", commit: docsCommit },
+        host: { path: cloneRoot, branch: "main", commit: codeCommit },
+        docs: { path: cloneDocs, branch: "main", commit: docsCommit },
       });
+      expectLocalOrigin(cloneRoot, cloned.host.url, hostRemote);
+      expectLocalOrigin(cloneDocs, cloned.docs.url, fixture.docsRemote);
       expect(git(path.join(cloneRoot, "project-docs"), ["tag", "--list"]).split(/\r?\n/u)).toEqual(registeredTags);
       expect(git(cloneRoot, ["rev-parse", "--abbrev-ref", "@{upstream}"])).toBe("origin/main");
       expect(git(path.join(cloneRoot, "project-docs"), ["rev-parse", "--abbrev-ref", "@{upstream}"])).toBe("origin/main");
-      const cloneDocs = path.join(cloneRoot, "project-docs");
       expect(git(cloneDocs, ["config", "--get", "core.autocrlf"])).toBe("false");
       expect(git(cloneRoot, ["config", "--get", "core.autocrlf"])).toBe("true");
       expect(git(cloneDocs, ["rev-parse", "refs/tags/" + managed.version + "^{commit}"])).toBe(docsCommit);
@@ -2331,7 +2544,7 @@ describe("custom branches and restored version", () => {
         expect(seen.has(managed.prd)).toBe(true);
         expect(cloneSemantic.artifacts.filter((entry) => entry.target === binding.target)).toHaveLength(1);
       }
-      expect(publicData(await cloneClient.project.clone({ docsUrl: fixture.docsRemote }), "repeat completed clone").resumed).toBe(true);
+      expect(publicData(await cloneClient.project.clone(cloneInput), "repeat completed clone").resumed).toBe(true);
       expect(git(cloneRoot, ["rev-parse", "HEAD"])).toBe(codeCommit);
       expect(git(path.join(cloneRoot, "project-docs"), ["rev-parse", "HEAD"])).toBe(docsCommit);
       for (const [target, bytes] of checkedOutArtifacts) expect(fs.readFileSync(path.resolve(cloneRoot, target))).toEqual(bytes);

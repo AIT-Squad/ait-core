@@ -3608,8 +3608,8 @@ async function e2LegacyMigrationFixture(options?: { artifact?: boolean; indexOnl
 }> {
   const { root } = makeEnv();
   writeRepositories(root.cwd, {
-    hostUrl: root.cwd,
-    docsUrl: root.root,
+    hostUrl: ".",
+    docsUrl: "project-docs",
     hostBranch: "main",
     docsBranch: "main",
   });
@@ -5104,7 +5104,7 @@ async function e4MigrationReady(): Promise<{ fixture: E4Fixture; plan: E4Accepta
   // This source is explicitly legacy product output. New successful migration
   // state below is established only by current lifecycle APIs and real receipts.
   const { root } = makeEnv();
-  writeRepositories(root.cwd, { hostUrl: root.cwd, docsUrl: root.root, hostBranch: "main", docsBranch: "main" });
+  writeRepositories(root.cwd, { hostUrl: ".", docsUrl: "project-docs", hostBranch: "main", docsBranch: "main" });
   const auxiliary = "project-docs/docs/legacy-note.txt";
   fs.writeFileSync(path.join(root.cwd, auxiliary), "old unchunked note, explicitly archived later\n");
   gitCommitAll(root.root, "E4 legacy repository identity and auxiliary source");
@@ -5172,7 +5172,7 @@ describe("module_versioning_versioning_tests | ordinary migration", () => {
       const { project, root } = fixture;
       const next = { kind: "version", id: migrating ? "v1.1" : e3VERSION } as const;
       if (migrating) {
-        await dispatchOk(root.cwd, ["repos", "set", "--host-url", root.cwd, "--docs-url", root.root,
+        await dispatchOk(root.cwd, ["repos", "set", "--host-url", ".", "--docs-url", "project-docs",
           "--host-branch", "main", "--docs-branch", "main"]);
         git(root.root, ["add", "--", ".meta/repositories.yaml"]);
         git(root.root, ["commit", "-m", "Record the module source fixture repository identities"]);
@@ -8433,7 +8433,7 @@ function fixtureRepositories(): { root: ProjectRoot; project: Protocol.ProjectCo
   fs.writeFileSync(path.join(base, ".gitignore"), "project-docs/\n");
   fs.writeFileSync(path.join(docs, ".gitignore"), ".meta/snapshots/\n.ait/\nconfig.local.yaml\n.meta/acceptance/**/plan.local.json\n");
   initRepository(base); commit(base, "initial host"); initRepository(docs); commit(docs, "initial documentation");
-  writeRepositories(base, { hostUrl: base, docsUrl: docs, hostBranch: "main", docsBranch: "main" }); commit(docs, "repository identities");
+  writeRepositories(base, { hostUrl: ".", docsUrl: "project-docs", hostBranch: "main", docsBranch: "main" }); commit(docs, "repository identities");
   return { root, project: { cwd: base, docsRoot: root.docs, metaRoot: root.meta } };
 }
 

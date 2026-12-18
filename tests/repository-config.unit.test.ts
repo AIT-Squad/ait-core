@@ -6,9 +6,10 @@ import { pathToFileURL } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import { executeGit, runGit, runGitSync } from "../src/git/runner.js";
 import {
-  readRepositories, validateBranchName, validateRepositoryUrl, writeRepositories,
+  canonicalRepositoryUrl, readRepositories, validateBranchName, validateRepositoryUrl, writeRepositories,
+  type RepositoriesResult,
 } from "../src/init/repository-config.js";
-import type { ProjectContext } from "../src/protocol/types.js";
+import type { ProjectContext, Result } from "../src/protocol/types.js";
 
 vi.mock("../src/git/runner.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../src/git/runner.js")>(),
@@ -19,6 +20,54 @@ vi.mock("../src/git/runner.js", async (importOriginal) => ({
 
 const TEMP = path.resolve(os.tmpdir());
 const CONFIG_FILE = "repositories.yaml";
+const FIXTURE_SECRET = "fixture-private-value";
+const PORTABLE_ADDRESSES = [
+  "https://github.com/AIT-Squad/ait-core.git",
+  "https://[::1]/repo.git",
+  "ssh://git@example.invalid/team/repo.git",
+  "git@example.invalid:team/repo.git",
+  "remotes/团队 仓/docs.git",
+  "./remotes/团队 仓/docs.git",
+  "../团队 仓/docs.git",
+  "../relative.git",
+];
+const REJECTED_PROJECT_ADDRESSES = [
+  "/srv/repositories/docs.git",
+  "D:/repositories/docs.git",
+  "D:\\repositories\\docs.git",
+  "D:repositories/docs.git",
+  "//server/share/docs.git",
+  "\\\\server\\share\\docs.git",
+  "\\repositories\\docs.git",
+  "file:///srv/repositories/docs.git",
+  "remotes\\docs.git",
+  "~/repositories/docs.git",
+  "http://example.invalid/repo.git",
+  "ext::unknown-command",
+  "https:example.invalid/repo.git",
+  "https:/example.invalid/repo.git",
+  "https:\\example.invalid\\repo.git",
+  "https://example.invalid/",
+  "https://example.invalid/repo name.git",
+  "[repo](https://example.invalid/repo.git)",
+  "<https://example.invalid/repo.git>",
+  '"https://example.invalid/repo.git"',
+  "'https://example.invalid/repo.git'",
+  "https://user@example.invalid/docs.git",
+  "https://user:" + FIXTURE_SECRET + "@example.invalid/docs.git",
+  "ssh://git:" + FIXTURE_SECRET + "@example.invalid/docs.git",
+  "https://example.invalid/docs.git?token=" + FIXTURE_SECRET,
+  "https://example.invalid/docs.git#fragment",
+  "--upload-pack=bad",
+  "../line\nfeed.git",
+  "../nul\u0000byte.git",
+  " ../remotes/docs.git",
+  "../remotes/docs.git ",
+];
+const ADDRESS_FIELDS = [
+  ["host", "hostUrl"],
+  ["docs", "docsUrl"],
+] as const;
 
 async function withProject(work: (project: ProjectContext, directory: string) => Promise<void>): Promise<void> {
   const directory = fs.mkdtempSync(path.join(TEMP, "ait-repository-config-"));
@@ -40,16 +89,79 @@ function expectNoGit(): void {
   expect(runGitSync).not.toHaveBeenCalled();
 }
 
+function thrownError(operation: () => unknown): Error {
+  try {
+    operation();
+  } catch (error) {
+    if (error instanceof Error) return error;
+    throw error;
+  }
+  throw new Error("Expected a repository configuration error");
+}
+
+function expectAddressDiagnostic(message: string, locations: string[], address: string): void {
+  for (const location of locations) expect(message).toContain(location);
+  for (const format of ["HTTPS", "SSH", "scp", "相对路径"]) expect(message).toContain(format);
+  expect(message).not.toContain(address);
+  expect(message).not.toContain(FIXTURE_SECRET);
+}
+
+function expectSharedAddressRejection(
+  result: Result<RepositoriesResult>,
+  legacyError: Error,
+  locations: string[],
+  address: string,
+): void {
+  expect(result).toMatchObject({ ok: false, code: "REPOSITORIES_INVALID", details: { effect: "none" } });
+  expect(legacyError).toMatchObject({ code: "REPOSITORIES_INVALID" });
+  if (!result.ok) expectAddressDiagnostic(result.error, locations, address);
+  expectAddressDiagnostic(legacyError.message, locations, address);
+  expect(JSON.stringify(result)).not.toContain(FIXTURE_SECRET);
+}
+
 describe("unit_repository_config", () => {
   it("preserves supported URL spellings and rejects malformed or secret-bearing values", () => {
-    const local = path.join(TEMP, "space 中文", "repo.git");
-    for (const url of ["https://github.com/AIT-Squad/ait-core.git", "https://[::1]/repo.git", "ssh://git@example.invalid/team/repo.git",
-      "git@example.invalid:team/repo.git", pathToFileURL(local).href, local]) expect(validateRepositoryUrl(url)).toBe(url);
-    for (const url of ["ext::unknown-command", "../relative.git", "https:example.invalid/repo.git", "https:/example.invalid/repo.git",
-      "https:\\example.invalid\\repo.git", "https://example.invalid/repo name.git", "[repo](https://example.invalid/repo.git)",
-      "<https://example.invalid/repo.git>", "https://user:FIXTURE_SECRET@example.invalid/docs.git", "https://example.invalid/docs.git?token=secret"]) {
-      expect(() => validateRepositoryUrl(url)).toThrowError(expect.objectContaining({ code: "REPOSITORIES_INVALID" }));
+    for (const url of PORTABLE_ADDRESSES) {
+      expect(validateRepositoryUrl(url)).toBe(url);
+      expect(validateRepositoryUrl(url, "project")).toBe(url);
     }
+    for (const url of ["", ...REJECTED_PROJECT_ADDRESSES]) {
+      const failure = { code: "REPOSITORIES_INVALID" };
+      const implicit = thrownError(() => validateRepositoryUrl(url));
+      expect(implicit).toMatchObject(failure);
+      expect(implicit.message).not.toContain(FIXTURE_SECRET);
+      expect(() => validateRepositoryUrl(url, "project")).toThrowError(expect.objectContaining(failure));
+    }
+    expectNoGit();
+  });
+
+  it("preserves native transport addresses and canonical comparison semantics", () => {
+    const local = path.join(TEMP, "space 中文", "repo.git");
+    const fileUrl = pathToFileURL(local).href;
+    for (const address of [local, fileUrl]) {
+      expect(validateRepositoryUrl(address, "transport")).toBe(address);
+      expect(() => validateRepositoryUrl(address)).toThrowError(expect.objectContaining({ code: "REPOSITORIES_INVALID" }));
+    }
+    for (const address of [
+      "file:/srv/docs.git",
+      fileUrl + "?query=bad",
+      fileUrl + "#fragment",
+      fileUrl.replace("%20", " "),
+      fileUrl.replace("repo.git", "encoded%2Fseparator.git"),
+      "D:repositories/docs.git",
+      "ext::unknown-command",
+    ]) {
+      expect(() => validateRepositoryUrl(address, "transport")).toThrowError(expect.objectContaining({ code: "REPOSITORIES_INVALID" }));
+    }
+
+    const normalizedLocal = process.platform === "win32" ? local.toLowerCase() : local;
+    const canonicalFileUrl = pathToFileURL(normalizedLocal).href;
+    expect(canonicalRepositoryUrl(local)).toBe(canonicalFileUrl);
+    expect(canonicalRepositoryUrl(fileUrl)).toBe(canonicalFileUrl);
+    expect(canonicalRepositoryUrl("HTTPS://EXAMPLE.INVALID:443/team/repo.git/")).toBe("https://example.invalid/team/repo.git");
+    expect(canonicalRepositoryUrl("ssh://Git@EXAMPLE.INVALID/team/repo.git/")).toBe("ssh://Git@example.invalid/team/repo.git");
+    expect(canonicalRepositoryUrl("Git@EXAMPLE.INVALID:Team/仓.git")).toBe("Git@example.invalid:Team/仓.git");
+    expect(() => canonicalRepositoryUrl("../团队 仓/docs.git")).toThrowError(expect.objectContaining({ code: "REPOSITORIES_INVALID" }));
     expectNoGit();
   });
 
@@ -79,8 +191,8 @@ describe("unit_repository_config", () => {
       expect(await writeRepositories({ project, value: original })).toEqual(first);
       expect(fs.readFileSync(file)).toEqual(originalBytes);
 
-      const hostUrl = path.join(project.cwd, "host.git");
-      const docsUrl = path.join(project.cwd, "docs.git");
+      const hostUrl = "./remotes/团队 仓/host.git";
+      const docsUrl = "../团队 仓/docs.git";
       const replaced = writeRepositories(project.cwd, { hostUrl, docsUrl });
       expect(replaced).toEqual({ path: file, repositories: { schema_version: 1,
         host: { url: hostUrl }, docs: { url: docsUrl, path: "project-docs" },
@@ -89,11 +201,82 @@ describe("unit_repository_config", () => {
       expect(replacementBytes).not.toEqual(originalBytes);
       expect(readRepositories(project.cwd)).toEqual(replaced);
       expect(await readRepositories({ project })).toEqual({ ok: true, data: replaced });
+      expect(await writeRepositories({ project, value: { hostUrl, docsUrl } })).toEqual({ ok: true, data: replaced });
       expect(fs.readFileSync(file)).toEqual(replacementBytes);
 
       expect(await writeRepositories({ project, value: original })).toEqual(first);
       expect(fs.readFileSync(file)).toEqual(originalBytes);
       expect(await readRepositories({ project })).toEqual(first);
+      expect(fs.readdirSync(project.metaRoot)).toEqual([CONFIG_FILE]);
+      expectNoGit();
+    });
+  });
+
+  it("rejects nonportable shared addresses on writes through both entry points", async () => {
+    await withProject(async (project) => {
+      const file = path.join(project.metaRoot, CONFIG_FILE);
+      const portable = { hostUrl: "https://example.invalid/host.git", docsUrl: "../团队 仓/docs.git" };
+      const machineAddress = { ...portable, docsUrl: path.join(project.cwd, "docs.git") };
+      const firstFailure = await writeRepositories({ project, value: machineAddress });
+      expect(fs.readdirSync(project.metaRoot)).toEqual([]);
+      const legacyFailure = thrownError(() => writeRepositories(project.cwd, machineAddress));
+      expectSharedAddressRejection(firstFailure, legacyFailure, ["docsUrl"], machineAddress.docsUrl);
+      expect(fs.readdirSync(project.metaRoot)).toEqual([]);
+
+      const first = writeRepositories(project.cwd, portable);
+      const originalBytes = fs.readFileSync(file);
+      for (const [, parameter] of ADDRESS_FIELDS) {
+        for (const address of REJECTED_PROJECT_ADDRESSES) {
+          const value = { ...portable, [parameter]: address };
+          const failure = await writeRepositories({ project, value });
+          expect(fs.readFileSync(file)).toEqual(originalBytes);
+          const legacy = thrownError(() => writeRepositories(project.cwd, value));
+          expectSharedAddressRejection(failure, legacy, [parameter], address);
+          expect(fs.readFileSync(file)).toEqual(originalBytes);
+        }
+      }
+      expect(fs.readdirSync(project.metaRoot)).toEqual([CONFIG_FILE]);
+      expect(await readRepositories({ project })).toEqual({ ok: true, data: first });
+      expectNoGit();
+    });
+  });
+
+  it("reports invalid stored addresses without rewriting them and accepts an explicit repair", async () => {
+    await withProject(async (project) => {
+      const file = path.join(project.metaRoot, CONFIG_FILE);
+      const hostUrl = "https://example.invalid/host.git";
+      const docsUrl = "../团队 仓/docs.git";
+      for (const [field] of ADDRESS_FIELDS) {
+        for (const address of REJECTED_PROJECT_ADDRESSES) {
+          const originalBytes = Buffer.from([
+            "# Existing association",
+            "schema_version: 1",
+            "host:",
+            "  url: " + JSON.stringify(field === "host" ? address : hostUrl),
+            "  branch: legacy-host",
+            "docs:",
+            "  url: " + JSON.stringify(field === "docs" ? address : docsUrl),
+            "  branch: legacy-docs",
+            "  path: project-docs",
+            "",
+          ].join("\n"));
+          fs.writeFileSync(file, originalBytes);
+          const failure = await readRepositories({ project });
+          expect(fs.readFileSync(file)).toEqual(originalBytes);
+          const legacy = thrownError(() => readRepositories(project.cwd));
+          expectSharedAddressRejection(failure, legacy, [file, field + ".url"], address);
+          expect(fs.readFileSync(file)).toEqual(originalBytes);
+        }
+      }
+
+      const originalBytes = fs.readFileSync(file);
+      const expected = { path: file, repositories: { schema_version: 1,
+        host: { url: hostUrl }, docs: { url: docsUrl, path: "project-docs" },
+      } };
+      expect(await writeRepositories({ project, value: { hostUrl, docsUrl } })).toEqual({ ok: true, data: expected });
+      expect(fs.readFileSync(file)).not.toEqual(originalBytes);
+      expect(readRepositories(project.cwd)).toEqual(expected);
+      expect(await readRepositories({ project })).toEqual({ ok: true, data: expected });
       expect(fs.readdirSync(project.metaRoot)).toEqual([CONFIG_FILE]);
       expectNoGit();
     });
@@ -151,6 +334,9 @@ describe("unit_repository_config", () => {
       expect(await readRepositories({ project })).toMatchObject({ ok: false,
         code: "REPOSITORIES_NOT_FOUND", error: expect.stringContaining(file), details: { effect: "none" },
       });
+      expect(thrownError(() => readRepositories(project.cwd))).toMatchObject({
+        code: "REPOSITORIES_NOT_FOUND", message: expect.stringContaining(file),
+      });
       expect(fs.readdirSync(project.metaRoot)).toEqual([]);
       const secret = "yaml-private-value";
       const badYaml = Buffer.from("host: [https://user:" + secret + "@example.invalid/repo\n");
@@ -160,7 +346,41 @@ describe("unit_repository_config", () => {
         error: expect.stringContaining(file), details: { effect: "none" },
       });
       expect(JSON.stringify(failed)).not.toContain(secret);
+      const legacy = thrownError(() => readRepositories(project.cwd));
+      expect(legacy).toMatchObject({ code: "REPOSITORIES_INVALID", message: expect.stringContaining(file) });
+      expect(legacy.message).not.toContain(secret);
       expect(fs.readFileSync(file)).toEqual(badYaml);
+      expectNoGit();
+    });
+  });
+
+  it("rejects unknown YAML keys and invalid stored fields without repairing them", async () => {
+    await withProject(async (project) => {
+      const file = path.join(project.metaRoot, CONFIG_FILE);
+      const portable = {
+        schema_version: 1,
+        host: { url: "https://example.invalid/host.git" },
+        docs: { url: "https://example.invalid/docs.git", path: "project-docs" },
+      };
+      for (const invalid of [
+        { ...portable, unexpected: FIXTURE_SECRET },
+        { ...portable, host: { ...portable.host, unexpected: FIXTURE_SECRET } },
+        { ...portable, docs: { ...portable.docs, unexpected: FIXTURE_SECRET } },
+        { ...portable, host: { ...portable.host, branch: "release/../main" } },
+        { ...portable, docs: { ...portable.docs, path: "different-docs" } },
+      ]) {
+        const originalBytes = Buffer.from(JSON.stringify(invalid, null, 2) + "\n");
+        fs.writeFileSync(file, originalBytes);
+        const failure = await readRepositories({ project });
+        expect(failure).toMatchObject({ ok: false, code: "REPOSITORIES_INVALID",
+          error: expect.stringContaining(file), details: { effect: "none" },
+        });
+        expect(JSON.stringify(failure)).not.toContain(FIXTURE_SECRET);
+        const legacy = thrownError(() => readRepositories(project.cwd));
+        expect(legacy).toMatchObject({ code: "REPOSITORIES_INVALID", message: expect.stringContaining(file) });
+        expect(legacy.message).not.toContain(FIXTURE_SECRET);
+        expect(fs.readFileSync(file)).toEqual(originalBytes);
+      }
       expectNoGit();
     });
   });
@@ -180,6 +400,7 @@ describe("unit_repository_config", () => {
         expect(await writeRepositories({ project, value: replacement })).toMatchObject({
           ok: false, code, details: { effect: "none" },
         });
+        expect(thrownError(() => writeRepositories(project.cwd, replacement))).toMatchObject({ code });
         expect(fs.readFileSync(file)).toEqual(before);
       }
 
@@ -190,6 +411,8 @@ describe("unit_repository_config", () => {
       expect(await writeRepositories({ project, value })).toMatchObject({
         ok: false, code: "REPOSITORIES_INVALID", details: { effect: "none" },
       });
+      expect(thrownError(() => readRepositories(project.cwd))).toMatchObject({ code: "REPOSITORIES_INVALID" });
+      expect(thrownError(() => writeRepositories(project.cwd, value))).toMatchObject({ code: "REPOSITORIES_INVALID" });
       expect(fs.lstatSync(project.metaRoot).isSymbolicLink()).toBe(true);
       expect(fs.readFileSync(path.join(actualMeta, CONFIG_FILE))).toEqual(before);
       expectNoGit();

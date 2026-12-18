@@ -303,7 +303,7 @@ async function e2WithFixtureHome<T>(work: () => Promise<T>): Promise<T> {
 async function e2LegacyMigrationFixture(): Promise<{ root: ProjectRoot; project: Protocol.ProjectContext }> {
   const { root } = makeEnv();
   writeRepositories(root.cwd, {
-    hostUrl: root.cwd, docsUrl: root.root, hostBranch: "main", docsBranch: "main",
+    hostUrl: ".", docsUrl: "project-docs", hostBranch: "main", docsBranch: "main",
   });
   gitCommitAll(root.root, "record repository identities");
   await advanceToMerged(root);

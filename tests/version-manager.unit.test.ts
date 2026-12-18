@@ -584,8 +584,8 @@ async function e2LegacyMigrationFixture(base: string, options?: { artifact?: boo
 }> {
   const { root } = makeEnv(base);
   writeRepositories(root.cwd, {
-    hostUrl: root.cwd,
-    docsUrl: root.root,
+    hostUrl: ".",
+    docsUrl: "project-docs",
     hostBranch: "main",
     docsBranch: "main",
   });
@@ -2632,7 +2632,7 @@ describe("unit_version_manager | current lifecycle and ordinary state", () => {
     await withVersionWorkspace(async (base) => {
       const { root } = makeEnv(base);
       const project = { cwd: root.cwd, docsRoot: root.docs, metaRoot: root.meta };
-      writeRepositories(root.cwd, { hostUrl: root.cwd, docsUrl: root.root, hostBranch: "main", docsBranch: "main" });
+      writeRepositories(root.cwd, { hostUrl: ".", docsUrl: "project-docs", hostBranch: "main", docsBranch: "main" });
       gitCommitAll(root.root, "version identity fixture repositories");
       const historical = "v0.1", marker = "ordinary historical plan body Ω: version: v9.9 phase: empty\n";
       const content = PRD_DOC + "\n\n" + marker.repeat(1024);
@@ -3379,7 +3379,7 @@ describe("unit_version_manager | actual TEST and final binding", () => {
       initRepo(base);
       gitCommitAll(base, "direct TEST host before generation");
       fs.appendFileSync(path.join(root.root, ".gitignore"), ".meta/acceptance/**/plan.local.json\n");
-      writeRepositories(base, { hostUrl: base, docsUrl: root.root, hostBranch: "main", docsBranch: "main" });
+      writeRepositories(base, { hostUrl: ".", docsUrl: "project-docs", hostBranch: "main", docsBranch: "main" });
       gitCommitAll(root.root, "record direct TEST fixture repositories");
       const baseline = e4Data(await readMutationSnapshot({ project, version: { kind: "baseline" } }), "real /2 baseline");
       const fixture: E4Fixture = { base, project, root, baseline, startBytes: Buffer.alloc(0) };
@@ -3758,7 +3758,7 @@ describe("unit_version_manager | actual TEST and final binding", () => {
       initRepo(base);
       gitCommitAll(base, "host before the first generation");
       fs.appendFileSync(path.join(root.root, ".gitignore"), ".meta/acceptance/**/plan.local.json\n");
-      writeRepositories(base, { hostUrl: base, docsUrl: root.root, hostBranch: "main", docsBranch: "main" });
+      writeRepositories(base, { hostUrl: ".", docsUrl: "project-docs", hostBranch: "main", docsBranch: "main" });
       gitCommitAll(root.root, "configure the correction fixture repositories");
       const baseline = e4Data(await readMutationSnapshot({ project, version: { kind: "baseline" } }), "empty /2 baseline");
       const fixture: E4Fixture = { base, project, root, baseline, startBytes: Buffer.alloc(0) };
@@ -4834,7 +4834,7 @@ describe("unit_version_manager_continuity", () => {
   it("retries a failed TEST round, restores its actual parent, and continues through unchanged and converted baselines", { timeout: 600_000 }, async () => {
     await withVersionWorkspace(async (base) => {
       const fixture = await e4OpenFixture(base), { project, root } = fixture;
-      writeRepositories(root.cwd, { hostUrl: root.cwd, docsUrl: root.root, hostBranch: "main", docsBranch: "main" });
+      writeRepositories(root.cwd, { hostUrl: ".", docsUrl: "project-docs", hostBranch: "main", docsBranch: "main" });
       gitCommitAll(root.root, "record repositories for the merged source chain");
       const second = "v0.9", followup = "v1.1", restoredRound = "v2.3";
       const snapshot = async (version: Protocol.VersionRef) =>

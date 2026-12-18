@@ -212,8 +212,8 @@ describe("unit_config_store", () => {
       writeBytes(fixture.sharedPath, sharedBytes);
       writeBytes(fixture.localPath, localBytes);
       dataOf(await replaceRepositoryFixture(fixture.project, {
-        hostUrl: path.join(fixture.root, "host.git"),
-        docsUrl: path.join(fixture.root, "docs.git"),
+        hostUrl: "host.git",
+        docsUrl: "docs.git",
       }));
       const repositoriesPath = path.join(fixture.project.metaRoot, "repositories.yaml");
       const repositoriesBytes = fs.readFileSync(repositoriesPath);

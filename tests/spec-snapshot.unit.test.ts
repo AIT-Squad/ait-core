@@ -1727,7 +1727,7 @@ async function withE1InheritedIndex(run: (input: E1ProjectFixture & {
         fs.mkdirSync(path.dirname(file), { recursive: true });
         fs.writeFileSync(file, "export {};\n");
       }
-      writeRepositories(project.cwd, { hostUrl: project.cwd, docsUrl: docsCwd });
+      writeRepositories(project.cwd, { hostUrl: ".", docsUrl: "project-docs" });
       gitIn(project.cwd, "add", "--", ".gitignore", ...parentSnapshot.artifacts.map(({ target }) => target));
     }
 

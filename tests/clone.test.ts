@@ -110,6 +110,15 @@ function git(cwd: string, ...args: string[]): string {
   }).trim();
 }
 
+function projectUrl(projectRoot: string, repository: string): string {
+  return path.relative(projectRoot, repository).split(path.sep).join("/");
+}
+
+function expectLocalOrigin(repository: { path: string; url: string }, remote: string): void {
+  expect(git(repository.path, "config", "--local", "--get", "remote.origin.url")).toBe(repository.url);
+  expect(path.resolve(repository.path, repository.url)).toBe(remote);
+}
+
 function api(cwd: string): CoreApi {
   const before = process.cwd(); process.chdir(cwd);
   try { return createCoreApi(); } finally { process.chdir(before); }
@@ -208,7 +217,8 @@ function seedLegacyBaseline(cwd: string): void {
 }
 
 interface Fixture {
-  root: string; hostRemote: string; docsRemote: string; hostBranch: string; docsBranch: string;
+  root: string; docsWork: string; docsUrl: string;
+  hostRemote: string; docsRemote: string; hostBranch: string; docsBranch: string;
   hostHead: string; docsHead: string; repositories: string;
 }
 
@@ -217,7 +227,7 @@ async function makeFixture(options: {
   omitBranches?: boolean; profile?: "legacy-v019";
 } = {}): Promise<Fixture> {
   const root = directory(options.rootLabel ?? "remotes"), hostBranch = options.hostBranch ?? "trunk-host", docsBranch = options.docsBranch ?? "specs-live";
-  const hostWork = path.join(root, "host work"), docsWork = path.join(root, "docs work");
+  const hostWork = path.join(root, "host work"), docsWork = directory("docs-work");
   const hostRemote = path.join(root, "host remote.git"), docsRemote = path.join(root, "docs remote.git");
   fs.mkdirSync(hostWork); git(hostWork, "init", "-b", hostBranch);
   for (const [relative, content] of Object.entries(options.hostTree ?? { "README.md": "host repository\n", "src/value.txt": "value\n" })) {
@@ -226,7 +236,6 @@ async function makeFixture(options: {
   }
   git(hostWork, "add", "."); git(hostWork, "commit", "-m", "host baseline");
   git(root, "clone", "--bare", hostWork, hostRemote); git(hostRemote, "symbolic-ref", "HEAD", "refs/heads/" + hostBranch);
-  fs.mkdirSync(docsWork);
   if (options.profile === "legacy-v019") seedLegacyBaseline(docsWork);
   const core = api(docsWork);
   const initialized = unwrap(await core.project.init({ name: "clone-fixture" }));
@@ -236,20 +245,22 @@ async function makeFixture(options: {
     });
   }
   const repositories = path.join(docsWork, "project-docs", ".meta", "repositories.yaml");
-  const repositoryInput = { hostUrl: hostRemote, docsUrl: docsRemote, ...(options.omitBranches ? {} : { hostBranch, docsBranch }) };
+  // Source project and clone targets are siblings, so each resolves the same shared addresses.
+  const docsUrl = projectUrl(docsWork, docsRemote), hostUrl = projectUrl(docsWork, hostRemote);
+  const repositoryInput = { hostUrl, docsUrl, ...(options.omitBranches ? {} : { hostBranch, docsBranch }) };
   unwrap(await core.project.setRepositories(repositoryInput));
   fs.writeFileSync(path.join(docsWork, "project-docs", ".gitattributes"), ".meta/repositories.yaml -text\n");
   const docs = path.join(docsWork, "project-docs");
   git(docs, "checkout", "-B", docsBranch); git(docs, "add", "."); git(docs, "commit", "-m", "associate repositories");
   git(docs, "tag", "docs-v1"); git(root, "clone", "--bare", docs, docsRemote);
   git(docsRemote, "symbolic-ref", "HEAD", "refs/heads/" + docsBranch);
-  return { root, hostRemote, docsRemote, hostBranch, docsBranch, hostHead: git(hostWork, "rev-parse", "HEAD"),
+  return { root, docsWork, docsUrl, hostRemote, docsRemote, hostBranch, docsBranch, hostHead: git(hostWork, "rev-parse", "HEAD"),
     docsHead: git(docs, "rev-parse", "HEAD"), repositories: fs.readFileSync(repositories, "utf8") };
 }
 
 describe("quality_clone_tests", () => {
   it("uses an isolated HOME and rejects unknown public and owner inputs before any effect", async () => {
-    const cwd = directory("invalid-input"), before = treeHash(cwd), docsUrl = path.join(os.homedir(), "unused.git");
+    const cwd = directory("invalid-input"), before = treeHash(cwd), docsUrl = projectUrl(cwd, path.join(os.homedir(), "unused.git"));
     const relative = path.relative(path.resolve(HERE, ".."), cwd);
     expect(path.isAbsolute(relative) || relative === ".." || relative.startsWith(".." + path.sep)).toBe(true);
     rejection(await api(cwd).project.clone({ docsUrl, force: true } as Parameters<CoreApi["project"]["clone"]>[0]), "USAGE_ERROR", "none");
@@ -302,12 +313,13 @@ describe("unit_clone_manager", { timeout: 120_000 }, () => {
     const fixture = await makeFixture({ omitBranches: true }), cwd = directory("empty-skeleton 中文 space");
     const remotePaths = git(fixture.docsRemote, "ls-tree", "-r", "--name-only", "HEAD").split(/\r?\n/).filter(Boolean);
     expect(remotePaths.some((relative) => relative.startsWith("docs/") || relative.startsWith(".meta/versions/") || relative.endsWith(".gitkeep"))).toBe(false);
-    const work = path.join(fixture.root, "docs work", "project-docs");
+    const work = path.join(fixture.docsWork, "project-docs");
     const hashes = new Map(remotePaths.map((relative) => [relative, createHash("sha256").update(fs.readFileSync(path.join(work, relative))).digest("hex")]));
     gitObservation.calls = [];
-    const result = await cloneProject(cwd, { docsUrl: fixture.docsRemote }), docs = path.join(cwd, "project-docs");
+    const result = await cloneProject(cwd, { docsUrl: fixture.docsUrl }), docs = path.join(cwd, "project-docs");
     expect(result).toMatchObject({ resumed: false, host: { commit: fixture.hostHead }, docs: { commit: fixture.docsHead } });
-    const docsCall = gitObservation.calls.findIndex((call) => call.args[0] === "clone" && call.args.includes(fixture.docsRemote));
+    const docsCall = gitObservation.calls.findIndex((call) => call.cwd === docs && call.args[0] === "clone"
+      && path.resolve(call.cwd, call.args.at(-2)!) === fixture.docsRemote);
     const hostCall = gitObservation.calls.findIndex((call) => call.cwd === cwd && call.args[0] === "init");
     expect(docsCall).toBeGreaterThanOrEqual(0); expect(hostCall).toBeGreaterThan(docsCall);
     for (const relative of [".meta/versions", "docs/prd", "docs/fsd", "docs/tdd"]) {
@@ -323,12 +335,12 @@ describe("unit_clone_manager", { timeout: 120_000 }, () => {
 
   it.each([false, true])("preserves docs checkout bytes and host attributes under core.autocrlf=true (resume=%s)", async (resume) => {
     git(os.homedir(), "config", "--global", "core.autocrlf", "false");
-    const fixture = await makeFixture({ profile: "legacy-v019", hostTree: {
+    const fixture = await makeFixture({ profile: "legacy-v019", rootLabel: "relative remotes 中文", hostTree: {
       ".gitattributes": "explicit-lf.txt text eol=lf\n",
       "explicit-lf.txt": "host keeps LF\n",
       "default.txt": "host uses its Git settings\n",
     } });
-    const sourceDocs = path.join(fixture.root, "docs work", "project-docs");
+    const sourceDocs = path.join(fixture.docsWork, "project-docs");
     const prd = "docs/prd/[PRD]-clone_fixture.md";
     const fsd = "docs/fsd/[FSD]-clone_fixture.md";
     const index = ".meta/chunks-index.yaml";
@@ -342,11 +354,13 @@ describe("unit_clone_manager", { timeout: 120_000 }, () => {
     git(sourceDocs, "push", fixture.docsRemote, "HEAD:refs/heads/" + fixture.docsBranch);
     const expectedDocs = [prd, fsd, index].map((relative) => [relative, fs.readFileSync(path.join(sourceDocs, relative))] as const);
     const cwd = directory("autocrlf 中文 space"), docs = path.join(cwd, "project-docs");
+    expect(process.cwd()).not.toBe(cwd);
+    const docsOrigin = projectUrl(docs, fixture.docsRemote);
     git(os.homedir(), "config", "--global", "core.autocrlf", "true");
     if (resume) {
       fs.mkdirSync(docs);
       git(docs, "init", "-b", fixture.docsBranch);
-      git(docs, "remote", "add", "origin", fixture.docsRemote);
+      git(docs, "remote", "add", "origin", docsOrigin);
       git(docs, "config", "--local", "core.autocrlf", "true");
       git(docs, "fetch", "origin");
       expect(fs.readdirSync(docs)).toEqual([".git"]);
@@ -354,8 +368,11 @@ describe("unit_clone_manager", { timeout: 120_000 }, () => {
       git(cwd, "config", "--local", "core.autocrlf", "true");
     }
 
-    const result = await cloneProject(cwd, { docsUrl: fixture.docsRemote });
+    const result = await cloneProject(cwd, { docsUrl: fixture.docsUrl });
     expect(result).toMatchObject({ resumed: resume, docs: { commit: docsHead }, host: { commit: fixture.hostHead } });
+    expectLocalOrigin(result.docs, fixture.docsRemote);
+    expectLocalOrigin(result.host, fixture.hostRemote);
+    if (resume) expect(result.docs.url).toBe(docsOrigin);
     expect(git(docs, "config", "--local", "--get", "core.autocrlf")).toBe("false");
     expect(git(cwd, "config", "--get", "core.autocrlf")).toBe("true");
     const hostLineEndings = git(cwd, "config", "--local", "--list").split(/\r?\n/)
@@ -381,7 +398,7 @@ describe("unit_clone_manager", { timeout: 120_000 }, () => {
     const dirtyDocs = Buffer.from("local docs edit\r\n"), dirtyHost = Buffer.from("local host edit\n");
     fs.writeFileSync(attributedDoc, dirtyDocs);
     fs.writeFileSync(path.join(cwd, "explicit-lf.txt"), dirtyHost);
-    const repeated = await cloneProject(cwd, { docsUrl: fixture.docsRemote });
+    const repeated = await cloneProject(cwd, { docsUrl: fixture.docsUrl });
     expect(repeated).toMatchObject({ resumed: true, docs: result.docs, host: result.host, wrapper: result.wrapper });
     expect(fs.readFileSync(path.join(docs, ".git", "config"))).toEqual(docsConfig);
     expect(fs.readFileSync(path.join(cwd, ".git", "config"))).toEqual(hostConfig);
@@ -410,14 +427,15 @@ describe("unit_clone_manager", { timeout: 120_000 }, () => {
     const cwd = directory("destination with space 中文");
     let credentialCalls = 0;
     const result = await withGitAuthentication({ onCredential: async () => { credentialCalls++; return null; } },
-      async () => unwrap(await api(cwd).project.clone({ docsUrl: fixture.docsRemote })));
+      async () => unwrap(await api(cwd).project.clone({ docsUrl: fixture.docsUrl })));
     expect(credentialCalls).toBe(0);
     expect(result.directory).toBe(cwd); expect(result.resumed).toBe(false); expect(result.warnings).toEqual([]);
-    expect(result.host).toEqual({ path: cwd, url: fixture.hostRemote, branch: fixture.hostBranch, commit: fixture.hostHead });
-    expect(result.docs).toEqual({ path: path.join(cwd, "project-docs"), url: fixture.docsRemote, branch: fixture.docsBranch, commit: fixture.docsHead });
+    expect(result.host).toEqual({ path: cwd, url: expect.any(String), branch: fixture.hostBranch, commit: fixture.hostHead });
+    expect(result.docs).toEqual({ path: path.join(cwd, "project-docs"), url: expect.any(String), branch: fixture.docsBranch, commit: fixture.docsHead });
     expect(path.isAbsolute(result.wrapper)).toBe(true); expect(fs.readFileSync(result.wrapper).length).toBeGreaterThan(0);
-    for (const [root, url, branch] of [[cwd, fixture.hostRemote, fixture.hostBranch], [path.join(cwd, "project-docs"), fixture.docsRemote, fixture.docsBranch]] as const) {
-      expect(git(root, "config", "--local", "--get", "remote.origin.url")).toBe(url);
+    expectLocalOrigin(result.host, fixture.hostRemote);
+    expectLocalOrigin(result.docs, fixture.docsRemote);
+    for (const { path: root, branch } of [result.host, result.docs]) {
       expect(git(root, "rev-parse", "--abbrev-ref", "@{upstream}")).toBe("origin/" + branch);
       expect(git(root, "status", "--porcelain", "--untracked-files=all")).toBe("");
     }
@@ -436,10 +454,12 @@ describe("unit_clone_manager", { timeout: 120_000 }, () => {
     const overrideHead = git(overrideWork, "rev-parse", "HEAD");
     git(configured.root, "clone", "--bare", overrideWork, overrideRemote);
     const result = unwrap(await api(cwd).project.clone({
-      docsUrl: configured.docsRemote, hostUrl: overrideRemote, branch: overrideBranch, docsBranch: configured.docsBranch,
+      docsUrl: configured.docsUrl, hostUrl: projectUrl(cwd, overrideRemote), branch: overrideBranch, docsBranch: configured.docsBranch,
     }));
-    expect(result.host).toMatchObject({ url: overrideRemote, branch: overrideBranch, commit: overrideHead });
-    expect(result.docs).toMatchObject({ url: configured.docsRemote, branch: configured.docsBranch, commit: configured.docsHead });
+    expect(result.host).toMatchObject({ path: cwd, branch: overrideBranch, commit: overrideHead });
+    expect(result.docs).toMatchObject({ path: path.join(cwd, "project-docs"), branch: configured.docsBranch, commit: configured.docsHead });
+    expectLocalOrigin(result.host, overrideRemote);
+    expectLocalOrigin(result.docs, configured.docsRemote);
     expect(git(cwd, "rev-parse", "--abbrev-ref", "@{upstream}")).toBe("origin/" + overrideBranch);
     expect(git(path.join(cwd, "project-docs"), "rev-parse", "--abbrev-ref", "@{upstream}")).toBe("origin/" + configured.docsBranch);
     expect(fs.readFileSync(path.join(cwd, "project-docs", ".meta", "repositories.yaml"), "utf8")).toBe(configured.repositories);
@@ -447,7 +467,7 @@ describe("unit_clone_manager", { timeout: 120_000 }, () => {
 
   it("runs the real CLI and generated wrapper with one JSON stdout and progress on stderr", async () => {
     const fixture = await makeFixture(), cwd = directory("cli");
-    const run = await runBin(cwd, ["clone", fixture.docsRemote]);
+    const run = await runBin(cwd, ["clone", fixture.docsUrl]);
     expect(run.status, run.stderr).toBe(0); expect(run.stdout.trim().split(/\r?\n/)).toHaveLength(1);
     expect(JSON.parse(run.stdout)).toMatchObject({ ok: true, data: { host: { commit: fixture.hostHead }, docs: { commit: fixture.docsHead } } });
     for (const stage of ["git", "read", "validate", "persist"]) expect(run.stderr).toContain(stage);
@@ -461,23 +481,45 @@ describe("unit_clone_manager", { timeout: 120_000 }, () => {
   });
 
   it("rejects missing, extra and unknown CLI arguments and malformed URLs before writing", async () => {
-    const cwd = directory("bad-cli"), before = treeHash(cwd), docsUrl = path.join(os.homedir(), "unused.git");
+    const cwd = directory("bad-cli"), before = treeHash(cwd), docsUrl = projectUrl(cwd, path.join(os.homedir(), "unused.git"));
     for (const args of [["clone"], ["clone", docsUrl, "extra-directory"], ["clone", docsUrl, "--unknown"], ["clone", docsUrl, "--branch", "--bad"]]) {
       const run = await runBin(cwd, args);
       expect(run.status).toBe(1); expect(JSON.parse(run.stdout)).toMatchObject({ ok: false, code: "USAGE_ERROR" }); expect(treeHash(cwd)).toBe(before);
     }
-    for (const malformed of ["https:example.invalid/repo.git", "[repo](https://example.invalid/repo.git)", "https://user:PRIVATE_URL_SECRET@example.invalid/docs.git"]) {
+    const absolute = path.join(os.homedir(), "unused.git");
+    for (const malformed of ["https:example.invalid/repo.git", "[repo](https://example.invalid/repo.git)",
+      "https://user:PRIVATE_URL_SECRET@example.invalid/docs.git", absolute]) {
       const failed = await api(cwd).project.clone({ docsUrl: malformed });
       rejection(failed, "REPOSITORIES_INVALID", "none"); expect(JSON.stringify(failed)).not.toContain("PRIVATE_URL_SECRET");
       const run = await runBin(cwd, ["clone", malformed]);
       expect(run.status).toBe(1); expect(JSON.parse(run.stdout)).toMatchObject({ ok: false, code: "REPOSITORIES_INVALID" });
       expect(run.stdout + run.stderr).not.toContain("PRIVATE_URL_SECRET"); expect(treeHash(cwd)).toBe(before);
     }
+    const host = await runBin(cwd, ["clone", docsUrl, "--host-url", absolute]);
+    expect(host.status).toBe(1);
+    expect(JSON.parse(host.stdout)).toMatchObject({ ok: false, code: "REPOSITORIES_INVALID", details: { effect: "none" } });
+    expect(treeHash(cwd)).toBe(before);
+  });
+
+  it("rejects either explicit machine-local address before Git or writes", async () => {
+    const cwd = directory("machine-addresses"), before = treeHash(cwd), core = api(cwd);
+    const nativeAbsolute = path.join(os.homedir(), "remote.git");
+    const relative = projectUrl(cwd, nativeAbsolute);
+    const machineAddresses = [nativeAbsolute, "/srv/docs.git", "D:/docs.git", "D:docs.git",
+      String.raw`\\server\share\docs.git`, pathToFileURL(nativeAbsolute).href];
+    for (const address of machineAddresses) {
+      for (const input of [{ docsUrl: address, hostUrl: relative }, { docsUrl: relative, hostUrl: address }]) {
+        rejection(await core.project.clone(input), "REPOSITORIES_INVALID", "none");
+        expect(await failedClone(cwd, input)).toMatchObject({ code: "REPOSITORIES_INVALID", details: { effect: "none" } });
+        expect(gitObservation.calls).toEqual([]);
+        expect(treeHash(cwd)).toBe(before);
+      }
+    }
   });
 
   it("refuses nonempty destinations and host paths colliding with project-docs without overwriting", async () => {
     const fixture = await makeFixture({ hostTree: { "Project-Docs/owned.txt": "collision\n" } });
-    const nonempty = directory("nonempty"), input = { docsUrl: fixture.docsRemote };
+    const nonempty = directory("nonempty"), input = { docsUrl: fixture.docsUrl };
     fs.writeFileSync(path.join(nonempty, "valuable.txt"), "keep\n");
     const before = treeHash(nonempty);
     rejection(await api(nonempty).project.clone(input), "CLONE_DIRECTORY_NOT_EMPTY", "none");
@@ -491,7 +533,7 @@ describe("unit_clone_manager", { timeout: 120_000 }, () => {
 
   it("preserves acquired docs and protects an unborn host before retrying a missing host remote", async () => {
     const fixture = await makeFixture(), cwd = directory("explicit-retry"), missingHost = path.join(fixture.root, "temporarily-missing.git");
-    const input = { docsUrl: fixture.docsRemote, hostUrl: missingHost };
+    const input = { docsUrl: fixture.docsUrl, hostUrl: projectUrl(cwd, missingHost) };
     const first = await api(cwd).project.clone(input); rejection(first, "CLONE_GIT_FAILED", "partial");
     if (first.ok) throw new Error("Expected real host failure");
     expect(first.error).toContain("代码仓拉取失败"); expect(first.error).toContain(missingHost);
@@ -507,12 +549,13 @@ describe("unit_clone_manager", { timeout: 120_000 }, () => {
     fs.unlinkSync(userFile);
     fs.renameSync(fixture.hostRemote, missingHost);
     const result = unwrap(await api(cwd).project.clone(input));
-    expect(result).toMatchObject({ resumed: true, host: { url: missingHost, commit: fixture.hostHead }, docs: { commit: head } });
+    expect(result).toMatchObject({ resumed: true, host: { commit: fixture.hostHead }, docs: { commit: head } });
+    expectLocalOrigin(result.host, missingHost);
     expect(fs.readFileSync(path.join(docs, ".meta", "repositories.yaml"), "utf8")).toBe(fixture.repositories);
   });
 
   it("keeps completed repeats and later user changes, HEADs, origins and wrapper bytes unchanged", async () => {
-    const fixture = await makeFixture(), cwd = directory("repeat"), input = { docsUrl: fixture.docsRemote };
+    const fixture = await makeFixture(), cwd = directory("repeat"), input = { docsUrl: fixture.docsUrl };
     const first = unwrap(await api(cwd).project.clone(input)), docs = path.join(cwd, "project-docs");
     const wrapper = fs.readFileSync(first.wrapper);
     fs.appendFileSync(path.join(cwd, "README.md"), "my tracked edit\n");
@@ -525,7 +568,7 @@ describe("unit_clone_manager", { timeout: 120_000 }, () => {
   });
 
   it("rejects mismatched actual origins without changing completed local content", async () => {
-    const fixture = await makeFixture(), cwd = directory("repository-mismatch"), input = { docsUrl: fixture.docsRemote };
+    const fixture = await makeFixture(), cwd = directory("repository-mismatch"), input = { docsUrl: fixture.docsUrl };
     unwrap(await api(cwd).project.clone(input));
     git(cwd, "remote", "set-url", "origin", path.join(fixture.root, "other-origin.git"));
     const changed = treeHash(cwd);
@@ -535,7 +578,7 @@ describe("unit_clone_manager", { timeout: 120_000 }, () => {
 
   it("reports a real docs transport failure at its actual URL and directory before host initialization", async () => {
     const cwd = directory("missing-docs"), missing = path.join(cwd, "missing-source.git");
-    const failed = await api(cwd).project.clone({ docsUrl: missing }); rejection(failed, "CLONE_GIT_FAILED", "partial");
+    const failed = await api(cwd).project.clone({ docsUrl: projectUrl(cwd, missing) }); rejection(failed, "CLONE_GIT_FAILED", "partial");
     if (failed.ok) throw new Error("Expected real docs failure");
     expect(failed.error).toContain("文档仓克隆失败"); expect(failed.error).toContain(missing); expect(failed.error).toContain(path.join(cwd, "project-docs"));
     expect(failed.error).not.toContain("<repository-url>"); expect(failed.error).not.toContain("clone clone");
@@ -544,9 +587,9 @@ describe("unit_clone_manager", { timeout: 120_000 }, () => {
 
   it("rejects missing docs branches before writing and retries a host branch after it becomes available", async () => {
     const fixture = await makeFixture(), docsMissing = directory("missing-docs-branch"), before = treeHash(docsMissing);
-    rejection(await api(docsMissing).project.clone({ docsUrl: fixture.docsRemote, docsBranch: "absent-docs" }), "CLONE_BRANCH_NOT_FOUND");
+    rejection(await api(docsMissing).project.clone({ docsUrl: fixture.docsUrl, docsBranch: "absent-docs" }), "CLONE_BRANCH_NOT_FOUND");
     expect(treeHash(docsMissing)).toBe(before);
-    const hostMissing = directory("missing-host-branch"), input = { docsUrl: fixture.docsRemote, branch: "future-branch" };
+    const hostMissing = directory("missing-host-branch"), input = { docsUrl: fixture.docsUrl, branch: "future-branch" };
     rejection(await api(hostMissing).project.clone(input), "CLONE_BRANCH_NOT_FOUND", "partial");
     const docs = path.join(hostMissing, "project-docs"), head = git(docs, "rev-parse", "HEAD");
     git(fixture.hostRemote, "update-ref", "refs/heads/future-branch", fixture.hostHead);
@@ -555,16 +598,27 @@ describe("unit_clone_manager", { timeout: 120_000 }, () => {
     expect(git(hostMissing, "rev-parse", "--abbrev-ref", "@{upstream}")).toBe("origin/future-branch");
   });
 
-  it("rejects corrupt shared metadata before any host initialization", async () => {
-    const fixture = await makeFixture(), work = path.join(fixture.root, "corrupt-docs");
+  it.each(["schema_version", "host.url", "docs.url"] as const)("rejects corrupt shared metadata (%s) before any host initialization", async (field) => {
+    const fixture = await makeFixture(), work = path.join(fixture.root, "corrupt-docs"), cwd = directory("invalid-metadata");
+    const hostUrl = projectUrl(cwd, fixture.hostRemote), docsUrl = projectUrl(cwd, work);
     git(fixture.root, "clone", fixture.docsRemote, work);
-    fs.writeFileSync(path.join(work, ".meta", "repositories.yaml"), "schema_version: nope\n");
-    git(work, "add", ".meta/repositories.yaml"); git(work, "commit", "-m", "corrupt metadata");
-    const cwd = directory("invalid-metadata"), failed = await api(cwd).project.clone({ docsUrl: work });
+    const repositories = ".meta/repositories.yaml";
+    const invalid = field === "schema_version" ? "schema_version: nope\n" : stringify({
+      schema_version: 1,
+      host: { url: field === "host.url" ? fixture.hostRemote : hostUrl, branch: fixture.hostBranch },
+      docs: { url: field === "docs.url" ? pathToFileURL(fixture.docsRemote).href : fixture.docsUrl, branch: fixture.docsBranch, path: "project-docs" },
+    });
+    fs.writeFileSync(path.join(work, repositories), invalid);
+    git(work, "add", repositories); git(work, "commit", "-m", "corrupt metadata");
+    const failed = await api(cwd).project.clone({ docsUrl, ...(field === "schema_version" ? {} : { hostUrl }) });
     rejection(failed, "REPOSITORIES_INVALID", "partial");
     if (failed.ok) throw new Error("Expected invalid repository metadata");
-    expect(failed.error).toContain(path.join(cwd, "project-docs", ".meta", "repositories.yaml"));
-    expect(fs.existsSync(path.join(cwd, ".git"))).toBe(false); expect(fs.existsSync(path.join(cwd, "project-docs", ".git"))).toBe(true);
+    const docs = path.join(cwd, "project-docs");
+    expect(failed.error).toContain(path.join(docs, repositories));
+    expect(failed.error).toContain(field);
+    expect(fs.existsSync(path.join(cwd, ".git"))).toBe(false);
+    expect(git(docs, "rev-parse", "HEAD")).toBe(git(work, "rev-parse", "HEAD"));
+    expect(fs.readFileSync(path.join(docs, repositories), "utf8")).toBe(invalid);
   });
 
   it("rejects missing baseline storage and tracked wrappers without synthesizing or overwriting them", async () => {
@@ -577,7 +631,7 @@ describe("unit_clone_manager", { timeout: 120_000 }, () => {
         git(work, "add", "-f", ".ait/ait-cli.cmd");
       }
       git(work, "commit", "-m", kind);
-      const cwd = directory(kind), failed = await api(cwd).project.clone({ docsUrl: work });
+      const cwd = directory(kind), failed = await api(cwd).project.clone({ docsUrl: projectUrl(cwd, work) });
       rejection(failed, kind === "missing-index" ? "SOURCE_MISSING" : "CLONE_PATH_CONFLICT", "partial");
       if (kind === "missing-index") expect(fs.existsSync(path.join(cwd, "project-docs", ".meta", "chunks-index.yaml"))).toBe(false);
       else expect(fs.readFileSync(path.join(cwd, "project-docs", ".ait", "ait-cli.cmd"), "utf8")).toBe("shared-wrapper-do-not-overwrite\n");
@@ -591,22 +645,23 @@ describe("unit_clone_manager", { timeout: 120_000 }, () => {
     const graph = path.join(work, ".meta", "specgraph.yaml"), original = fs.readFileSync(graph, "utf8");
     fs.writeFileSync(graph, original.replace(/^edges:[\s\S]*$/m, "edges: []\n"));
     git(work, "add", ".meta/specgraph.yaml"); git(work, "commit", "-m", "remove derives edge");
-    rejection(await api(directory("invalid-graph")).project.clone({ docsUrl: work }), "SOURCE_INVALID", "partial");
+    const invalidGraph = directory("invalid-graph");
+    rejection(await api(invalidGraph).project.clone({ docsUrl: projectUrl(invalidGraph, work) }), "SOURCE_INVALID", "partial");
     const parent = directory("linked-parent"), outside = directory("outside"), link = path.join(parent, "linked");
     fs.writeFileSync(path.join(outside, "valuable.txt"), "outside unchanged\n");
     fs.symlinkSync(outside, link, process.platform === "win32" ? "junction" : "dir");
     const before = treeHash(outside);
-    expect(await failedClone(link, { docsUrl: fixture.docsRemote })).toMatchObject({ code: "CLONE_PATH_CONFLICT" }); expect(treeHash(outside)).toBe(before);
+    expect(await failedClone(link, { docsUrl: projectUrl(link, fixture.docsRemote) })).toMatchObject({ code: "CLONE_PATH_CONFLICT" }); expect(treeHash(outside)).toBe(before);
     const target = directory("linked-docs");
     fs.symlinkSync(outside, path.join(target, "project-docs"), process.platform === "win32" ? "junction" : "dir");
-    rejection(await api(target).project.clone({ docsUrl: fixture.docsRemote }), "CLONE_PATH_CONFLICT"); expect(treeHash(outside)).toBe(before);
+    rejection(await api(target).project.clone({ docsUrl: fixture.docsUrl }), "CLONE_PATH_CONFLICT"); expect(treeHash(outside)).toBe(before);
   });
 
   it("preserves raw configured URLs while insteadOf chooses the actual offline transports", async () => {
     const fixture = await makeFixture(), cwd = directory("url-mapping"), config = path.join(fixture.root, "isolated-git-config"), trace = path.join(fixture.root, "git-trace.jsonl");
     const docsAlias = "https://offline.invalid/docs.git", hostAlias = "https://offline.invalid/host.git";
-    const docsParent = path.join(fixture.root, "docs work"), docsWork = path.join(docsParent, "project-docs");
-    unwrap(await api(docsParent).project.setRepositories({ hostUrl: hostAlias, docsUrl: docsAlias, hostBranch: fixture.hostBranch, docsBranch: fixture.docsBranch }));
+    const docsWork = path.join(fixture.docsWork, "project-docs");
+    unwrap(await api(fixture.docsWork).project.setRepositories({ hostUrl: hostAlias, docsUrl: docsAlias, hostBranch: fixture.hostBranch, docsBranch: fixture.docsBranch }));
     git(docsWork, "add", ".meta/repositories.yaml"); git(docsWork, "commit", "-m", "public URLs for offline mapping");
     git(docsWork, "push", fixture.docsRemote, "HEAD:refs/heads/" + fixture.docsBranch);
     const metadata = fs.readFileSync(path.join(docsWork, ".meta", "repositories.yaml"));

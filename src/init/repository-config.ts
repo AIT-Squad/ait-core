@@ -69,84 +69,100 @@ function localAbsolutePath(value: string): string | undefined {
   return undefined;
 }
 
-function fileUrlPath(value: string): string {
-  if (!/^file:\/\//i.test(value)) throw invalid("file URL 必须使用完整 file:// 形式");
-  if (/[\\\s]/.test(value)) throw invalid("file URL 包含反斜杠或未编码空白");
-  let parsed: URL;
-  try {
-    parsed = new URL(value);
-  } catch (error) {
-    throw invalid("file URL 无法解析", error);
+function isAbsoluteTransportPath(value: string): boolean {
+  if (/^[\\/]{2}/.test(value)) {
+    return /^[\\/]{2}(?![?.][\\/])[^\\/]+[\\/][^\\/]+/.test(value) && !/[:?*"<>|]/.test(value);
   }
-  if (parsed.protocol !== "file:") throw invalid("仅支持 file URL");
-  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
-    throw invalid("file URL 不得包含凭据、查询参数或片段");
-  }
-  try {
-    return fileURLToPath(parsed);
-  } catch (error) {
-    throw invalid("file URL 路径非法", error);
-  }
+  if (/^[A-Za-z]:[\\/]/.test(value)) return !/[:?*"<>|]/.test(value.slice(2));
+  return path.posix.isAbsolute(value);
 }
 
-function isMarkdownWrapped(value: string): boolean {
+function fileUrlPath(value: string): string {
+  if (!/^file:\/\/[^@:/?#|\\\s]*\/(?!\/)[^?#|\\\s]*$/i.test(value)) {
+    throw invalid("file URL 必须使用完整 file:// 形式，且不得包含反斜杠、未编码空白、查询参数或片段");
+  }
+  let local: string;
+  try {
+    local = fileURLToPath(value);
+  } catch {
+    throw invalid("file URL 路径非法");
+  }
+  if (!isAbsoluteTransportPath(local) || /\p{Cc}/u.test(local)) throw invalid("file URL 路径非法");
+  return local;
+}
+
+function isWrappedAddress(value: string): boolean {
   return (
+    (value.startsWith('"') && value.endsWith('"')) ||
+    (value.startsWith("'") && value.endsWith("'")) ||
     (value.startsWith("<") && value.endsWith(">")) ||
     (value.startsWith("`") && value.endsWith("`")) ||
-    /^\[[^\]]+\]\([^)]+\)$/.test(value)
+    /^\[[^\]]+\]\(.*\)$/.test(value)
   );
 }
 
-function parseRemoteUrl(value: string): URL {
-  // WHATWG URL parsing deliberately repairs inputs such as `https:/host/x`,
-  // `https:host/x`, and backslash-separated URLs. Reject those spellings before
-  // parsing because Git must receive the exact string that was validated.
-  if (!/^(?:https|ssh):\/\/[^/?#\\\s]+\/[^?#\\\s]+$/i.test(value)) {
-    throw invalid("仓库 URL 必须使用完整 scheme://authority/path，且不得包含反斜杠、未编码空白或 Markdown 包装");
+const SCP_REPOSITORY_URL = /^(?:([A-Za-z0-9._-]+)@)?([\p{L}\p{M}\p{N}._-]+):(.+)$/u;
+const PROJECT_REPOSITORY_FORMATS = "请使用 HTTPS、SSH、scp 或以宿主项目根为基准且使用 '/' 分段的相对路径";
+
+function validateRemoteUrl(value: string): void {
+  // The URL parser repairs incomplete spellings that Git would receive as-is.
+  const parts = /^(?:https|ssh):\/\/([^/?#\\\s]+)\/[^?#\\\s]+$/i.exec(value);
+  if (parts === null) {
+    throw invalid("仓库 URL 必须使用完整 scheme://authority/path，且不得包含反斜杠、未编码空白、查询参数或片段");
   }
+  let parsed: URL;
   try {
-    return new URL(value);
-  } catch (error) {
-    throw invalid("仓库 URL 无法解析", error);
+    parsed = new URL(value);
+  } catch {
+    throw invalid("仓库 URL 无法解析");
+  }
+  if (!parsed.hostname || !/[^/]/.test(parsed.pathname)) throw invalid("仓库 URL 缺少主机或仓库路径");
+
+  const authority = parts[1]!;
+  const userInfoEnd = authority.lastIndexOf("@");
+  if (userInfoEnd !== -1 && (parsed.protocol === "https:" || !parsed.username || /[:@]/.test(authority.slice(0, userInfoEnd)))) {
+    throw invalid("仓库 URL 不得包含凭据");
   }
 }
 
-/** Validate a clone-safe repository reference while preserving its spelling. */
-export function validateRepositoryUrl(value: string): string {
+/** Validate a repository reference for shared project data or actual Git transport. */
+export function validateRepositoryUrl(value: string, purpose: "project" | "transport" = "project"): string {
   if (typeof value !== "string" || value.length === 0) throw invalid("仓库地址必须是非空字符串");
   if (value.trim() !== value) throw invalid("仓库地址不得包含首尾空白");
-  if (CONTROL.test(value)) throw invalid("仓库地址不得包含控制字符");
+  if (/\p{Cc}/u.test(value)) throw invalid("仓库地址不得包含控制字符");
   if (value.startsWith("-")) throw invalid("仓库地址不得以 '-' 开头");
+  if (isWrappedAddress(value)) throw invalid("仓库地址不得包含外层引号或 Markdown 包装");
   if (/^[A-Za-z][A-Za-z0-9+.-]*::/.test(value)) throw invalid("不支持 Git external remote helper 地址");
 
-  if (localAbsolutePath(value) !== undefined) return value;
-  if (isMarkdownWrapped(value)) throw invalid("仓库地址不得包含 Markdown 包装");
+  if (/^[A-Za-z]:/.test(value) || /^[\\/]/.test(value)) {
+    if (purpose === "transport" && isAbsoluteTransportPath(value)) return value;
+    throw invalid("仓库地址不能使用绝对路径、根路径、UNC 或 Windows 盘符路径");
+  }
   if (/[<>{}]/.test(value)) throw invalid("仓库地址不得包含占位符");
-  if (/^[A-Za-z]:[^\\/]/.test(value)) throw invalid("不允许 Windows 盘符相对路径");
   if (/^file:/i.test(value)) {
+    if (purpose !== "transport") throw invalid("项目仓库地址不能使用 file URL");
     fileUrlPath(value);
     return value;
   }
-
-  if (/^https:/i.test(value) || /^ssh:/i.test(value)) {
-    const parsed = parseRemoteUrl(value);
-    const protocol = parsed.protocol.toLowerCase();
-    if (protocol !== "https:" && protocol !== "ssh:") throw invalid("仅支持 https、ssh、scp、file 或绝对本地路径");
-    if (!parsed.hostname || !parsed.pathname || parsed.pathname === "/") throw invalid("仓库 URL 缺少主机或仓库路径");
-    if (parsed.password || (protocol === "https:" && parsed.username)) throw invalid("仓库 URL 不得包含凭据");
-    if (parsed.search || parsed.hash) throw invalid("仓库 URL 不得包含查询参数或片段");
+  if (/^(?:https|ssh):/i.test(value)) {
+    validateRemoteUrl(value);
     return value;
   }
+  if (value.includes("\\")) throw invalid("仓库地址不得包含反斜杠");
+  if (value.startsWith("~")) throw invalid("仓库地址不能使用用户主目录路径");
+  if (/^(?:http|git|ftp|ftps|sftp|rsync):\//i.test(value)) throw invalid("不支持该仓库 URL 协议");
 
-  // SCP-like syntax: [user@]host:path. Deliberately require a non-empty
-  // host/path and exclude slash-prefixed relative-path lookalikes.
-  const scp = /^(?:([A-Za-z0-9._-]+)@)?([^/:\s]+):(.+)$/.exec(value);
-  if (scp !== null && scp[2] !== undefined && scp[3] !== undefined && !scp[3].startsWith("//")) {
-    if (scp[3].startsWith("-") || CONTROL.test(scp[3])) throw invalid("scp 仓库路径非法");
+  // Git also permits an SCP-style host without an explicit username.
+  const scp = SCP_REPOSITORY_URL.exec(value);
+  if (scp !== null) {
+    const repositoryPath = scp[3]!;
+    if (repositoryPath.startsWith("-") || repositoryPath.startsWith("//") || !/[^/]/.test(repositoryPath)) {
+      throw invalid("scp 仓库路径非法");
+    }
     return value;
   }
-
-  throw invalid("仅支持 https、ssh、scp、file URL 或绝对本地路径；相对路径不允许");
+  if (/[:?*"|]/.test(value)) throw invalid("仓库地址包含非法路径字符或不支持的协议");
+  return value;
 }
 
 /** Validate a branch name before it can be passed to Git as an argument. */
@@ -171,7 +187,7 @@ export function validateBranchName(value: string): string {
 
 /** Canonical comparison form; the original value is always retained in config. */
 export function canonicalRepositoryUrl(value: string): string {
-  const valid = validateRepositoryUrl(value);
+  const valid = validateRepositoryUrl(value, "transport");
   let local = localAbsolutePath(valid);
   if (/^file:/i.test(valid)) local = fileUrlPath(valid);
   if (local !== undefined) {
@@ -187,7 +203,8 @@ export function canonicalRepositoryUrl(value: string): string {
     return parsed.href.replace(/\/$/, "");
   }
 
-  const scp = /^(?:([A-Za-z0-9._-]+)@)?([^/:\s]+):(.+)$/.exec(valid)!;
+  const scp = SCP_REPOSITORY_URL.exec(valid);
+  if (scp === null) throw invalid("比较本地仓库地址前须按实际目录解析为绝对路径");
   const user = scp[1] === undefined ? "" : `${scp[1]}@`;
   return `${user}${scp[2]!.toLowerCase()}:${scp[3]}`;
 }
@@ -251,13 +268,17 @@ function configurationFile(cwd: string, requireFile: boolean): string {
   return file;
 }
 
-function validateStoredReference(reference: RepositoryReference, field: string, file: string): void {
+function validateProjectAddress(value: string, location: string): string {
   try {
-    validateRepositoryUrl(reference.url);
+    return validateRepositoryUrl(value);
   } catch (error) {
     if (!(error instanceof RepositoriesError)) throw error;
-    throw invalid(file + " 字段 " + field + ".url：" + error.message);
+    throw new RepositoriesError(error.code, location + "：" + error.message + "。" + PROJECT_REPOSITORY_FORMATS);
   }
+}
+
+function validateStoredReference(reference: RepositoryReference, field: string, file: string): void {
+  validateProjectAddress(reference.url, file + " 字段 " + field + ".url");
   if (reference.branch !== undefined) {
     try {
       validateBranchName(reference.branch);
@@ -289,7 +310,8 @@ function parseRepositories(file: string): RepositoriesConfig {
     if (!(error instanceof z.ZodError)) throw error;
     const issue = error.issues[0];
     const field = issue?.path.join(".") || "(root)";
-    throw invalid(file + " 字段 " + field + " 结构无效（" + (issue?.code ?? "SCHEMA_VALIDATION_ERROR") + "）");
+    const formats = field === "host.url" || field === "docs.url" ? "。" + PROJECT_REPOSITORY_FORMATS : "";
+    throw invalid(file + " 字段 " + field + " 结构无效（" + (issue?.code ?? "SCHEMA_VALIDATION_ERROR") + "）" + formats);
   }
   validateStoredReference(repositories.host, "host", file);
   validateStoredReference(repositories.docs, "docs", file);
@@ -321,11 +343,11 @@ function repositoryCandidate(input: SetRepositoriesInput): RepositoriesConfig {
   return {
     schema_version: 1,
     host: {
-      url: validateRepositoryUrl(input.hostUrl),
+      url: validateProjectAddress(input.hostUrl, "写入参数 hostUrl"),
       ...(input.hostBranch === undefined ? {} : { branch: validateBranchName(input.hostBranch) }),
     },
     docs: {
-      url: validateRepositoryUrl(input.docsUrl),
+      url: validateProjectAddress(input.docsUrl, "写入参数 docsUrl"),
       ...(input.docsBranch === undefined ? {} : { branch: validateBranchName(input.docsBranch) }),
       path: "project-docs",
     },

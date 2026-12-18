@@ -731,12 +731,19 @@ describe("unit_api_docs", () => {
     expect(documentedMethodRow(NODE_REFERENCE, publish, "input.dryRun")).toMatch(/缺省\s*false/u);
     expect(documentedMethodRow(NODE_REFERENCE, publish, "data.host")).toMatch(/status[^。]*detail。[^。]*not_applicable[^。]*仍可发布文档。[^。]*缺失或损坏[^。]*错误/u);
     expect(documentedMethodRow(NODE_REFERENCE, publish, "data.docs")).toMatch(/PushResult.*host 分别判断/u);
+    for (const method of ["core.project.clone", "core.project.setRepositories"]) {
+      const addressRules = documentedMethodRow(NODE_REFERENCE, method, "调用与缺省语义");
+      expect(addressRules).toMatch(/合法 HTTPS、SSH、(?:SCP|scp)[^。]*(?:相对于宿主项目根[^。]*路径|从宿主项目根定位[^。]*相对路径)/u);
+      expect(addressRules).toMatch(/空格[^。]*Unicode/u);
+      expect(addressRules).toMatch(/拒绝[^。]*绝对[^。]*盘符[^。]*UNC[^。]*file URL/u);
+      expect(documentedMethodRow(NODE_REFERENCE, method, "Node 用法")).toMatch(/\.\.\/共享 仓库/u);
+    }
     expect(documentedMethodRow(NODE_REFERENCE, publish, "v1 能力"))
       .toMatch(/publication_details\s*===\s*1.*publication:\s*PublicationResult.*status\s*=\s*failed/u);
     const execution = documentedMethodRow(NODE_REFERENCE, publish, "v1执行");
     expect(execution).toMatch(/dryRun:true[^。]*只读取本地引用[^。]*不访问远端或触发认证/u);
     expect(execution).toMatch(/publication\.dryRun=true.*complete=false.*codePrerequisite\.state="unverified"/u);
-    expect(execution).toMatch(/先[^。]*代码当前分支[^。]*已配置的上游。[^。]*成功或已同步后[^。]*文档仓[^。]*当前分支[^。]*全部已登记的版本标签[^。]*一次推送中共同发送/u);
+    expect(execution).toMatch(/先[^。]*代码当前分支[^。]*已配置的上游。[^。]*成功或已同步后[^。]*文档仓[^。]*当前分支[^。]*全部已登记的版本标签[^。]*一次推送中共同发送[^。]*使用 Git 原子推送/u);
     expect(execution).toMatch(/未登记标签不在推送范围内。[^。]*双仓[^。]*每仓各推送一次/u);
     expect(execution).toMatch(/代码分支推送失败或结果无法确认时[^。]*文档仓不执行/u);
     expect(documentedMethodRow(NODE_REFERENCE, publish, "代码绑定"))
@@ -751,7 +758,9 @@ describe("unit_api_docs", () => {
     expect(failure).toMatch(/文档仓同批各目标的结果见\s*publication\.repositories\[\]\.refs/u);
     expect(failure).toMatch(/pushed 表示已推送，nothing 表示已同步，failed 表示明确失败，unknown 表示结果无法确认/u);
     expect(failure).toMatch(/失败或未知的原因[^。]*相应引用的 code 和 error/u);
-    expect(failure).toMatch(/同批[^。]*已推送或已同步[^。]*失败或结果未知[^。]*文档仓报告\s*partial。已成功的远端更新保留/u);
+    expect(failure).toMatch(/任一引用被拒绝时[^。]*文档仓本批全部引用均不更新/u);
+    expect(failure).toMatch(/远端不支持原子推送时[^。]*文档仓报告\s*failed\s*和\s*GIT_FAILED[^。]*不降级为非原子推送/u);
+    expect(failure).toMatch(/同批原本已同步的引用保留\s*nothing[^。]*与失败或结果未知的引用共存时[^。]*文档仓报告\s*partial。已成功的远端更新保留[^。]*代码仓已经成功的推送不撤回/u);
     expect(failure).toMatch(/修正原因后可再次调用[^。]*文档分支已同步也能补齐[^。]*已登记标签/u);
     expect(documentedMethodRow(NODE_REFERENCE, "core.version.merge", "前置与副作用"))
       .toMatch(/标签短名直接取\s*D\s*内\s*\.meta\.docs_ref[^。]*vx\.x/u);

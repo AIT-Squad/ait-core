@@ -643,8 +643,8 @@ async function e2LegacyMigrationFixture(base: string, options?: { artifact?: boo
 }> {
   const { root } = makeEnv(base);
   writeRepositories(root.cwd, {
-    hostUrl: root.cwd,
-    docsUrl: root.root,
+    hostUrl: ".",
+    docsUrl: "project-docs",
     hostBranch: "main",
     docsBranch: "main",
   });

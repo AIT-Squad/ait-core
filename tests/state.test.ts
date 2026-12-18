@@ -390,7 +390,7 @@ async function openHistoricalStateFixture(project: Protocol.ProjectContext): Pro
   await stateFixtureGit(project.cwd, "init", "--template=", "--initial-branch=main");
   await stateFixtureGit(project.cwd, "add", "-A");
   await stateFixtureGit(project.cwd, "commit", "--no-gpg-sign", "--no-verify", "-m", "isolated historical host");
-  stateData(await writeRepositories({ project, value: { hostUrl: project.cwd, docsUrl: docs, hostBranch: "main", docsBranch: "main" } }),
+  stateData(await writeRepositories({ project, value: { hostUrl: ".", docsUrl: "project-docs", hostBranch: "main", docsBranch: "main" } }),
     "bind the isolated historical repositories");
   fs.appendFileSync(path.join(docs, ".gitignore"), ".meta/acceptance/**/plan.local.json\n");
   await stateFixtureGit(docs, "add", ".gitignore", ".meta/specgraph.yaml", ".meta/repositories.yaml");
