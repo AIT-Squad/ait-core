@@ -1645,6 +1645,13 @@ describe("unit_api_operations", () => {
     expect(validGraphConfirmation.acceptance?.evidence).toEqual(expect.arrayContaining(graphAcceptance.evidence));
     assertGraphScope(validGraphConfirmation.acceptance);
     expect(fs.readFileSync(oldPlanPath)).toEqual(oldPlanBytes);
+    expect(graphConfirmed.warnings).toEqual([]);
+    const graphConfirmationBytes = fs.readFileSync(confirmationPath);
+    const retainedVersion = "v0.1";
+    const retainedDirectory = "project-docs/.meta/evidence/" + retainedVersion;
+    const retainedFile = retainedDirectory + "/local-evidence.txt";
+    const retainedBytes = Buffer.from("Evidence without a recoverable version tag\n");
+    writeFile(root, retainedFile, retainedBytes);
     const executionsAtMerge = recordedRuns();
     const observedMerge = await probe("version.merge", () => client.version.merge({ version }));
     const merged = publicData(observedMerge.result, "merge the direct TEST baseline");
@@ -1660,8 +1667,13 @@ describe("unit_api_operations", () => {
     expect(meta).toMatchObject({ version, phase: "merged", code_result: codeCommit,
       revert_anchor: { docs_ref: version, code_result: codeCommit } });
     expect(merged).toMatchObject({ version, commit: docsCommit, git: "committed", tag_created: true,
-      plan_fingerprint: meta.lifecycle?.mutationRevision, warnings: [],
-      generation_receipts: generation });
+      plan_fingerprint: meta.lifecycle?.mutationRevision, generation_receipts: generation });
+    expect(merged.warnings).toEqual([...graphConfirmed.warnings, {
+      code: "EVIDENCE_RETAINED", enforcement: "warn", file: retainedDirectory,
+      message: expect.stringContaining(`Historical version tag is missing: refs/tags/${retainedVersion}`),
+    }]);
+    expect(fs.readFileSync(path.join(root, retainedFile))).toEqual(retainedBytes);
+    expect(fs.readFileSync(confirmationPath)).toEqual(graphConfirmationBytes);
     const afterMerge = bytes(root);
     const historical = publicData(await client.version.inspect({ version }), "read merged confirmation history");
     expect(historical.phase).toBe("merged");

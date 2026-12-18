@@ -265,7 +265,7 @@ ait version status --capabilities
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
 | 副作用/错误/重试 | 只读；`--capabilities` 与 `--inspect` 互斥；`--include-review-context` 仅与 inspect 同用；全部选项拒绝重复，显式版本不存在报 `VERSION_NOT_FOUND`。 通用输入错误为 `USAGE_ERROR`；来源损坏保留实际 code 和定位；失败先核对公开业务状态与 details，再决定后续调用。 |
 
-普通/inspect 可附 pending_origins 完整原来源数组；旧缺字段保持缺失，不伪造空完成。每项 id/root_id/file/layer 明确所待层，仅 active 图下层为空不能当完成。inspect 的 recovery 仅为旧历史只读摘要，新格式固定 `{state:"none",phase:null,diagnostic:null}`。普通状态及 JSON `state` 的 `by_action` 统计所查版本实际登记的变更。新普通版本只记录实际 `add` 和 `modify`，省略的块不计数，旧版 `keep` 和 `delete` 仍按原记录解释。历史 TEST 从所查版本的 `acceptance.evidence` 读取，当时的命令、实际版本与运行项在 `acceptance.plan` 中按原记录查询。
+普通/inspect 可附 pending_origins 完整原来源数组；旧缺字段保持缺失，不伪造空完成。每项 id/root_id/file/layer 明确所待层，仅 active 图下层为空不能当完成。inspect 的 recovery 仅为旧历史只读摘要，新格式固定 `{state:"none",phase:null,diagnostic:null}`。普通状态及 JSON `state` 的 `by_action` 统计所查版本实际登记的变更。新普通版本只记录实际 `add` 和 `modify`，省略的块不计数，旧版 `keep` 和 `delete` 仍按原记录解释。历史 TEST 从所查版本的 `acceptance.evidence` 读取，当时的命令、实际版本与运行项在 `acceptance.plan` 中按原记录查询。 已移出工作树的记录按所查版本的原文档提交读取，条件和失败处理见[同轮补验、再次确认与历史结果](#同轮补验再次确认与历史结果)。
 
 ### `version confirm`
 
@@ -313,6 +313,8 @@ ait version merge <version>
 | 副作用/错误/重试 | 消费最近仍有效的最终确认，合入规格并提交文档仓，直接使用确认中的有效 TEST 证据。读取该提交内预写的 `docs_ref` 并创建同名短标签。缺少或失效的确认分别报 `CONFIRMATION_REQUIRED`、`CONFIRMATION_STALE`。标签冲突或写入失败应读实际结果及公开版本状态。 |
 
 合入不会启动 TEST。独立 `acceptance run` 通过、历史 TEST 通过或较早已失效的确认都无法满足此门禁。最终确认失败后，再次取得有效最终确认才可合入。`version status <version> --inspect` 的 `confirmation.state` 为 `valid` 表示当前确认有效。
+
+每次成功合入后，工作树保留刚形成的基线证据及未完成工作。AIT 只移出可从该版原文档标签和提交精确读回的旧版证据，且本地证据须与原提交等价、没有独立改动。制品回退原件、版本目录和规格变更批次继续保留。旧证据目录有本地改动、含不明材料或来源无法核验时，AIT 保留该目录，并在 `data.warnings` 中按版本返回 `EVIDENCE_RETAINED`。该项的 `enforcement` 为 `warn`，`file` 定位 `project-docs/.meta/evidence/<v>`，`message` 包含版本和保留原因。
 
 ### `version revert`
 
@@ -1176,7 +1178,7 @@ ait codegen verify --version <v>
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
 | 副作用/错误/重试 | 只读；检查策略与全部findings，不能只看外层ok或report下passed。历史绑定与current drift分开。 通用输入错误为 `USAGE_ERROR`；来源损坏保留实际 code 和定位；失败先核对公开业务状态与 details，再决定后续调用。 |
 
-基线设计与文件绑定通过 `ait specgraph export` 只读查询。已合入版本可用实际版本 ID 调用 `specgraph export --version <v>`、`version status <v>` 和 `codegen verify --version <v>` 查询该版设计、绑定和回执核验。
+基线设计与文件绑定通过 `ait specgraph export` 只读查询。已合入版本可用实际版本 ID 调用 `specgraph export --version <v>`、`version status <v>` 和 `codegen verify --version <v>` 查询该版设计、绑定和回执核验。 已移出的生成证据按[历史读取规则](#同轮补验再次确认与历史结果)取回。
 
 当前工作版仍满足生成门禁时，按核验发现的 `target_file` 选择确需重新写入的文件。先用发现的实际属主准备该文件，按上文核验并读完交付后处理唯一目标，然后用本次新令牌登记回执并再次做整版核验。
 
@@ -2842,6 +2844,8 @@ $confirmed.acceptance.layered.evidence |
 ```
 
 取得双仓的另一份工作副本后，从项目根指定实际历史版本查询。例如 `$RecordedVersion` 可取合入成功结果的 `version`。查询不运行 TEST，也不要求从原机器搬运控制台日志。
+
+查询已移出的审阅、生成或验收证据时，使用包含对应原文档标签和原提交的完整 `project-docs` 仓库。AIT 按所查版本从原文档提交按需只读取回证据，不向工作树回填。原标签或原提交不可用，或所需记录缺失、损坏时，按查询返回的实际错误码和来源定位处理。历史结果为空或省略对应字段，须符合该版本原先确无该记录的情形。
 
 ```powershell
 $historical=Invoke-Ait @('version','status',$RecordedVersion,'--inspect')

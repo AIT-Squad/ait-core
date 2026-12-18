@@ -3,6 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { TextDecoder } from "node:util";
 
+import { VersionMetaSchema } from "../doc-model/schemas.js";
+import { decodeRecord } from "../foundation/yaml.js";
+import { runGitSync } from "../git/runner.js";
 import type * as Foundation from "../foundation/types.js";
 import type * as Protocol from "../protocol/types.js";
 import { sourceProjection, validateManifest } from "./source-manifest.js";
@@ -16,6 +19,12 @@ const UTC_TIMESTAMP_PATTERN =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z$/;
 const RECORD_ENVELOPE_SCHEMA = "ait-evidence-record/1" as const;
 const INVALIDATION_ENVELOPE_SCHEMA = "ait-evidence-invalidation/1" as const;
+const OBJECT_ID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const EVIDENCE_ROOT = "project-docs/.meta/evidence";
+const HISTORY_REFERENCE_SCHEMA = "ait-evidence-ref/1";
+const HISTORICAL_LEDGER = Symbol("historical evidence ledger");
+const HISTORY_BATCH_SIZE = 128;
+const HISTORY_BATCH_BYTES = 16 * 1024 * 1024;
 const INDEX_SCHEMA = "ait-evidence-index/1" as const;
 const ACCEPTANCE_INDEX_SCHEMA = "ait-evidence-index/2" as const;
 const ACCEPTANCE_PURPOSES = ["acceptance.run", "version.confirm"] as const;
@@ -194,6 +203,7 @@ interface IndexCapture<V extends EvidenceVersion> {
   scope: LedgerScope<V>;
   projectReal: Protocol.AbsolutePath;
   baseExists: boolean;
+  history?: HistoricalLedger;
   indexPath: Protocol.ProjectPath;
   loaded: { index: LedgerIndex<V>; file: FileCapture } | null;
 }
@@ -201,6 +211,22 @@ interface IndexCapture<V extends EvidenceVersion> {
 interface FileCapture {
   bytes: Uint8Array;
   sha256: Protocol.Sha256;
+}
+
+interface HistoricalTreeEntry {
+  mode: string;
+  type: "blob" | "tree" | "commit";
+  oid: string;
+}
+
+interface HistoricalLedger {
+  cwd: string;
+  entries: Map<Protocol.ProjectPath, HistoricalTreeEntry>;
+}
+
+interface HistoricalBlob {
+  oid: string;
+  file: Protocol.ProjectPath;
 }
 
 interface LedgerLayout {
@@ -247,6 +273,15 @@ function withIssueFile(error: Protocol.Failure, file: Protocol.ProjectPath): Pro
       issues: error.details.issues.map(issue => issue.file === undefined ? { ...issue, file } : issue),
     },
   };
+}
+
+function isHistoricalSnapshot(value: unknown): boolean {
+  return value !== null && typeof value === "object" && Object.hasOwn(value, HISTORICAL_LEDGER);
+}
+
+function markHistoricalSnapshot<T extends object>(snapshot: T, historical: boolean): T {
+  if (historical) Object.defineProperty(snapshot, HISTORICAL_LEDGER, { value: true });
+  return snapshot;
 }
 
 function snapshotObject(value: unknown): DataObject | null {
@@ -634,7 +669,7 @@ function invalidationProjection(
 }
 
 function ledgerBase(version: EvidenceVersion, kind: RecordKind): string {
-  return `project-docs/.meta/evidence/${evidenceVersionScopeKey(version)}/${kind}`;
+  return `${EVIDENCE_ROOT}/${evidenceVersionScopeKey(version)}/${kind}`;
 }
 
 function ledgerIndexPath(
@@ -888,20 +923,32 @@ function withAcceptanceRounds<V extends EvidenceVersion>(index: LedgerIndex<V>, 
 function snapshotFingerprint<V extends EvidenceVersion>(
   value: Omit<LedgerSnapshot<V>, "fingerprint">,
 ): string {
-  return sha256(
-    canonicalJson({
-      project: projectProjection(value.project),
-      version: evidenceVersionProjection(value.version),
-      kind: value.kind,
-      records: value.records.map(recordProjection),
-      invalidations: value.invalidations.map(invalidationProjection),
-      activeIds: [...value.activeIds],
-      index: {
-        path: value.index.path,
-        before: beforeProjection(value.index.before),
-      },
-    }),
-  );
+  const digest = createHash("sha256");
+  const writeArray = <T>(values: readonly T[], project: (entry: T) => Foundation.JsonValue): void => {
+    digest.update("[");
+    for (const [i, entry] of values.entries()) {
+      if (i !== 0) digest.update(",");
+      digest.update(canonicalJson(project(entry)));
+    }
+    digest.update("]");
+  };
+  // The keys and projections retain the canonical JSON hash of the snapshot.
+  // Stream individual records so a full history needs no second, joined copy.
+  digest.update('{"activeIds":');
+  digest.update(canonicalJson(value.activeIds));
+  digest.update(',"index":');
+  digest.update(canonicalJson({ path: value.index.path, before: beforeProjection(value.index.before) }));
+  digest.update(',"invalidations":');
+  writeArray(value.invalidations, invalidationProjection);
+  digest.update(',"kind":');
+  digest.update(canonicalJson(value.kind));
+  digest.update(',"project":');
+  digest.update(canonicalJson(projectProjection(value.project)));
+  digest.update(',"records":');
+  writeArray(value.records, recordProjection);
+  digest.update(',"version":');
+  digest.update(canonicalJson(evidenceVersionProjection(value.version)));
+  return digest.update("}").digest("hex");
 }
 
 function validateLedgerSnapshot(
@@ -1166,7 +1213,7 @@ function validateLedgerSnapshot(
     );
   }
   return success({
-    snapshot: { ...snapshotWithoutFingerprint, fingerprint },
+    snapshot: markHistoricalSnapshot({ ...snapshotWithoutFingerprint, fingerprint }, isHistoricalSnapshot(value)),
     records: encodedRecords,
     invalidations: encodedInvalidations,
     index,
@@ -1605,22 +1652,40 @@ async function listDirectoryNames(
   }
 }
 
-async function inspectLedgerBase(
+function historyReferencePath(version: EvidenceVersion): Protocol.ProjectPath {
+  return EVIDENCE_ROOT + "/" + evidenceVersionScopeKey(version) + ".ref.json";
+}
+
+async function inspectLedgerLocation(
   project: Protocol.ProjectContext,
   rootReal: Protocol.AbsolutePath,
   version: EvidenceVersion,
   kind: RecordKind,
-): Protocol.AsyncResult<boolean> {
-  for (const relative of [
-    "project-docs/.meta/evidence",
-    `project-docs/.meta/evidence/${evidenceVersionScopeKey(version)}`,
-    ledgerBase(version, kind),
-  ]) {
-    const state = await optionalLedgerDirectory(path.join(project.cwd, ...relative.split("/")), relative, rootReal);
-    if (!state.ok) return state;
-    if (state.data === "absent") return success(false);
+): Protocol.AsyncResult<{ baseExists: boolean; versionExists: boolean; historyCandidate: boolean; reference: FileCapture | null }> {
+  const evidence = await optionalLedgerDirectory(path.join(project.cwd, EVIDENCE_ROOT), EVIDENCE_ROOT, rootReal);
+  if (!evidence.ok) return evidence;
+  if (evidence.data === "absent") return success({ baseExists: false, versionExists: false, historyCandidate: true, reference: null });
+
+  const versionPath = EVIDENCE_ROOT + "/" + evidenceVersionScopeKey(version);
+  const versionDir = await optionalLedgerDirectory(path.join(project.cwd, versionPath), versionPath, rootReal);
+  if (!versionDir.ok) return versionDir;
+  const referencePath = historyReferencePath(version);
+  if (versionDir.data === "loaded") {
+    const ref = await lstatOptional(path.join(project.cwd, referencePath), referencePath);
+    if (!ref.ok) return ref;
+    if (ref.data !== null) {
+      return failure("SOURCE_INVALID", "Evidence version has both a local directory and a historical reference", { file: referencePath });
+    }
+    const base = ledgerBase(version, kind);
+    const state = await optionalLedgerDirectory(path.join(project.cwd, base), base, rootReal);
+    return state.ok ? success({ baseExists: state.data === "loaded", versionExists: true, historyCandidate: state.data === "absent", reference: null }) : state;
   }
-  return success(true);
+  const reference = await readRegularFile(project, rootReal, referencePath);
+  if (!reference.ok) return reference;
+  if (reference.data !== null && typeof version !== "string") {
+    return failure("SOURCE_INVALID", "Baseline evidence cannot use a historical reference", { file: referencePath });
+  }
+  return success({ baseExists: false, versionExists: false, historyCandidate: true, reference: reference.data });
 }
 
 async function inspectLedgerLayout(
@@ -1749,6 +1814,399 @@ async function readRegularFile(
   }
 }
 
+function runEvidenceGit(
+  cwd: string,
+  args: readonly string[],
+  file: Protocol.ProjectPath,
+  options: { allowed?: readonly number[]; input?: string } = {},
+): Protocol.Result<{ stdout: string; status: number }> {
+  const result = runGitSync(cwd, ["--no-replace-objects", "--literal-pathspecs", ...args], {
+    env: { GIT_ALLOW_PROTOCOL: "", GIT_OPTIONAL_LOCKS: "0" },
+    config: ["protocol.allow=never"],
+    timeoutMs: 120_000,
+    ...(options.input === undefined ? {} : { input: options.input }),
+  });
+  if (result.error !== undefined || result.signal !== null || result.status === null ||
+      !(options.allowed ?? [0]).includes(result.status)) {
+    const cause = result.error?.code ?? result.signal ?? result.status ?? "unavailable";
+    return failure("GIT_FAILED", "Git " + args[0] + " could not read historical evidence (" + cause + "): " + file, { file });
+  }
+  return success({ stdout: result.stdout, status: result.status });
+}
+
+function gitEvidenceTree(
+  cwd: string,
+  object: string,
+  directory: Protocol.ProjectPath,
+  names?: readonly string[],
+): Protocol.Result<Map<string, HistoricalTreeEntry>> {
+  const result = runEvidenceGit(cwd, ["ls-tree", "-z", ...(names === undefined ? ["-r", "-t"] : []),
+    object, "--", ...(names ?? [])], directory);
+  if (!result.ok) return result;
+  const output = result.data.stdout;
+  const rows = output === "" ? [] : output.split("\0");
+  if (rows.length > 0 && rows.pop() !== "") {
+    return failure("GIT_FAILED", "Incomplete Git tree listing: " + directory, { file: directory });
+  }
+  const entries = new Map<string, HistoricalTreeEntry>();
+  for (const row of rows) {
+    const parsed = /^([0-7]{6}) (tree|blob|commit) ([0-9a-f]{40}|[0-9a-f]{64})\t([^\0]+)$/u.exec(row);
+    if (parsed === null || entries.has(parsed[4]!)) {
+      return failure("SOURCE_INVALID", "Invalid Git tree listing: " + directory, { file: directory });
+    }
+    entries.set(parsed[4]!, { mode: parsed[1]!, type: parsed[2] as HistoricalTreeEntry["type"], oid: parsed[3]! });
+  }
+  return success(entries);
+}
+
+function isHistoryTree(entry: HistoricalTreeEntry | undefined): entry is HistoricalTreeEntry {
+  return entry?.type === "tree" && entry.mode === "040000";
+}
+
+function historyBlob(entry: HistoricalTreeEntry | undefined, file: Protocol.ProjectPath): Protocol.Result<HistoricalBlob> {
+  if (entry === undefined) return failure("SOURCE_MISSING", "Historical evidence source is missing: " + file, { file });
+  if (entry.type !== "blob" || entry.mode !== "100644" && entry.mode !== "100755") {
+    return failure("SOURCE_INVALID", "Historical evidence source is not an ordinary file: " + file, { file });
+  }
+  return success({ oid: entry.oid, file });
+}
+
+function missingHistoricalObject(file: Protocol.ProjectPath): Protocol.Failure {
+  return failure("SOURCE_MISSING", "Historical Git object is unavailable: " + file, { file });
+}
+
+function checkHistoricalObject(
+  cwd: string, oid: string, type: HistoricalTreeEntry["type"], file: Protocol.ProjectPath,
+): Protocol.Result<null> {
+  const result = runEvidenceGit(cwd, ["cat-file", "--batch-check"], file, { input: oid + "\n" });
+  if (!result.ok) return result;
+  if (result.data.stdout === oid + " missing\n") return missingHistoricalObject(file);
+  const [id, objectType, size] = result.data.stdout.trimEnd().split(" ");
+  if (id !== oid || objectType !== type || size === undefined || !/^\d+$/u.test(size)) {
+    return failure("SOURCE_INVALID", "Historical Git object does not match its expected identity and type: " + file, { file });
+  }
+  return success(null);
+}
+
+function gitBlobId(bytes: Buffer, oid: string): string {
+  return createHash(oid.length === 40 ? "sha1" : "sha256").update("blob " + bytes.length + "\0").update(bytes).digest("hex");
+}
+
+function visitHistoricalBlobs(
+  cwd: string,
+  files: readonly HistoricalBlob[],
+  visit: (file: Protocol.ProjectPath, captured: FileCapture) => Protocol.Result<null>,
+): Protocol.Result<null> {
+  type SizedBlob = HistoricalBlob & { size: number };
+  const read = (batch: readonly SizedBlob[]): Protocol.Result<null> => {
+    const first = batch[0]!;
+    const result = runEvidenceGit(cwd, ["cat-file", "--batch"], first.file, {
+      input: batch.map(file => file.oid).join("\n") + "\n",
+    });
+    if (!result.ok) return result;
+    // Ledger blobs are UTF-8. Rehash the underlying bytes before accepting the
+    // runner's UTF-8 output so a lossy conversion cannot change the source.
+    const output = Buffer.from(result.data.stdout, "utf8");
+    let offset = 0;
+    for (const file of batch) {
+      const lineEnd = output.indexOf(10, offset);
+      const header = lineEnd < 0 ? "" : output.toString("ascii", offset, lineEnd);
+      if (header === file.oid + " missing") return missingHistoricalObject(file.file);
+      const start = lineEnd + 1;
+      const end = start + file.size;
+      if (header !== file.oid + " blob " + file.size || output[end] !== 10) {
+        return failure("SOURCE_INVALID", "Historical Git blob has invalid framing: " + file.file, { file: file.file });
+      }
+      const bytes = output.subarray(start, end);
+      if (gitBlobId(bytes, file.oid) !== file.oid) {
+        return failure("SOURCE_INVALID", "Historical Git blob does not match its object identity: " + file.file, { file: file.file });
+      }
+      const captured = visit(file.file, { bytes, sha256: sha256Bytes(bytes) });
+      if (!captured.ok) return captured;
+      offset = end + 1;
+    }
+    return offset === output.length ? success(null) :
+      failure("GIT_FAILED", "Unexpected bytes after historical Git blobs", { file: first.file });
+  };
+
+  for (let from = 0; from < files.length; from += HISTORY_BATCH_SIZE) {
+    const window = files.slice(from, from + HISTORY_BATCH_SIZE);
+    const result = runEvidenceGit(cwd, ["cat-file", "--batch-check"], window[0]!.file, {
+      input: window.map(file => file.oid).join("\n") + "\n",
+    });
+    if (!result.ok) return result;
+    const sizes = result.data.stdout.split("\n");
+    if (sizes.pop() !== "" || sizes.length !== window.length) {
+      return failure("GIT_FAILED", "Incomplete historical Git object sizes", { file: window[0]!.file });
+    }
+    let batch: SizedBlob[] = [];
+    let total = 0;
+    for (const [i, file] of window.entries()) {
+      const header = sizes[i]!;
+      if (header === file.oid + " missing") return missingHistoricalObject(file.file);
+      const match = /^([0-9a-f]+) blob (\d+)$/u.exec(header);
+      const size = Number(match?.[2]);
+      if (match?.[1] !== file.oid || !Number.isSafeInteger(size)) {
+        return failure("SOURCE_INVALID", "Historical Git object is not the expected blob: " + file.file, { file: file.file });
+      }
+      if (batch.length > 0 && total + size + 128 > HISTORY_BATCH_BYTES) {
+        const visited = read(batch);
+        if (!visited.ok) return visited;
+        batch = [];
+        total = 0;
+      }
+      batch.push({ ...file, size });
+      total += size + 128;
+    }
+    const visited = read(batch);
+    if (!visited.ok) return visited;
+  }
+  return success(null);
+}
+
+function readHistoricalMetadataPaths(cwd: string, commit: string, version: string): Protocol.Result<{
+  evidence: HistoricalTreeEntry | undefined;
+  reference: HistoricalTreeEntry | undefined;
+  metadata: HistoricalTreeEntry | undefined;
+}> {
+  const directory = ".meta/evidence/" + version;
+  const reference = directory + ".ref.json";
+  const metadata = ".meta/versions/" + version + ".yaml";
+  const entries = gitEvidenceTree(cwd, commit, "project-docs/.meta", [directory, reference, metadata]);
+  if (!entries.ok) return entries;
+  if (!entries.data.has(metadata)) {
+    for (const parent of [".meta", ".meta/versions"]) {
+      const dirs = gitEvidenceTree(cwd, commit, "project-docs/" + parent, [parent]);
+      if (!dirs.ok) return dirs;
+      const entry = dirs.data.get(parent);
+      if (entry !== undefined && !isHistoryTree(entry)) {
+        return failure("SOURCE_INVALID", "Historical metadata path is not a tree", { file: "project-docs/" + parent });
+      }
+    }
+  }
+  if (!entries.data.has(directory) && !entries.data.has(reference)) {
+    const parent = gitEvidenceTree(cwd, commit, EVIDENCE_ROOT, [".meta/evidence"]);
+    if (!parent.ok) return parent;
+    const entry = parent.data.get(".meta/evidence");
+    if (entry !== undefined && !isHistoryTree(entry)) {
+      return failure("SOURCE_INVALID", "Historical evidence path is not a tree", { file: EVIDENCE_ROOT });
+    }
+  }
+  return success({ evidence: entries.data.get(directory), reference: entries.data.get(reference), metadata: entries.data.get(metadata) });
+}
+
+function decodeHistoryReference(bytes: Uint8Array, file: string, version: string): Protocol.Result<{ commit: string; tree: string }> {
+  const decoded = decodeJson(bytes, file);
+  if (!decoded.ok) return decoded;
+  const ref = snapshotObject(decoded.data);
+  if (ref === null || !hasExactKeys(ref, ["schema", "version", "commit", "tree"]) ||
+      ref.schema !== HISTORY_REFERENCE_SCHEMA || ref.version !== version ||
+      typeof ref.commit !== "string" || !OBJECT_ID_PATTERN.test(ref.commit) ||
+      typeof ref.tree !== "string" || !OBJECT_ID_PATTERN.test(ref.tree) || ref.commit.length !== ref.tree.length ||
+      !bytesEqual(bytes, Buffer.from(JSON.stringify({ schema: HISTORY_REFERENCE_SCHEMA, version, commit: ref.commit, tree: ref.tree }) + "\n"))) {
+    return failure("SOURCE_INVALID", "Invalid historical evidence reference: " + file, { file });
+  }
+  return success({ commit: ref.commit, tree: ref.tree });
+}
+
+async function readHistoricalSource(
+  scope: LedgerScope<Protocol.VersionId>,
+  rootReal: string,
+  reference: FileCapture | null,
+  versionExists: boolean,
+): Protocol.AsyncResult<HistoricalLedger | null> {
+  const { project, version, kind } = scope;
+  const versionPath = EVIDENCE_ROOT + "/" + version;
+  const referencePath = historyReferencePath(version);
+  const metadataDir = "project-docs/.meta/versions";
+  const metadataPath = metadataDir + "/" + version + ".yaml";
+  const metadataRoot = await optionalLedgerDirectory(path.join(project.cwd, metadataDir), metadataDir, rootReal);
+  if (!metadataRoot.ok) return metadataRoot;
+  const metadata = metadataRoot.data === "loaded" ? await readRegularFile(project, rootReal, metadataPath) : success(null);
+  if (!metadata.ok) return metadata;
+  if (metadata.data === null) {
+    return reference === null ? success(null) : failure("SOURCE_MISSING", "Version metadata is missing: " + metadataPath, { file: metadataPath });
+  }
+  const metadataFile = metadata.data;
+  const decoded = decodeRecord({ format: "yaml", bytes: metadataFile.bytes });
+  if (!decoded.ok) return withIssueFile(decoded, metadataPath);
+  const parsed = VersionMetaSchema.safeParse(decoded.data.value);
+  if (!parsed.success || parsed.data.version !== version) {
+    return failure("SOURCE_INVALID", "Invalid evidence version metadata: " + metadataPath, { file: metadataPath });
+  }
+  const meta = parsed.data;
+  if (meta.phase !== "merged" && meta.merged_at === null) {
+    return reference === null ? success(null) :
+      failure("SOURCE_INVALID", "Active evidence cannot use a historical reference", { file: referencePath });
+  }
+  if (meta.phase !== "merged" || meta.merged_at === null) {
+    return failure("SOURCE_INVALID", "Inconsistent merge state for historical evidence", { file: metadataPath });
+  }
+  const anchor = meta.revert_anchor;
+  // Legacy versions without a registered short tag have no managed history reference.
+  if (reference === null && (anchor === null || anchor.docs_ref !== version)) return success(null);
+  if (anchor === null || anchor.docs_ref !== version || anchor.code_result !== meta.code_result ||
+      meta.code_result !== null && !OBJECT_ID_PATTERN.test(meta.code_result)) {
+    return failure("SOURCE_INVALID", "Version metadata does not bind the registered document tag and code", { file: metadataPath });
+  }
+  const ref = reference === null ? success(null) : decodeHistoryReference(reference.bytes, referencePath, version);
+  if (!ref.ok) return ref;
+
+  const cwd = path.join(project.cwd, "project-docs");
+  const gitPath = "project-docs/.git";
+  const gitMarker = await lstatOptional(path.join(cwd, ".git"), gitPath);
+  if (!gitMarker.ok) return gitMarker;
+  if (gitMarker.data === null) {
+    // A legacy short anchor alone does not establish that a ledger was registered.
+    if (reference === null && !versionExists && meta.docs_commit === null && meta.confirmed_plan === null) {
+      const confirmationDir = "project-docs/.meta/spec-confirmations";
+      const confirmations = await optionalLedgerDirectory(path.join(project.cwd, confirmationDir), confirmationDir, rootReal);
+      if (!confirmations.ok) return confirmations;
+      if (confirmations.data === "absent") return success(null);
+      const confirmationPath = confirmationDir + "/" + version + ".json";
+      const confirmation = await lstatOptional(path.join(project.cwd, confirmationPath), confirmationPath);
+      if (!confirmation.ok) return confirmation;
+      if (confirmation.data === null) return success(null);
+    }
+    return failure("GIT_FAILED", "Historical evidence requires the exact document repository and its HEAD", { file: referencePath });
+  }
+  if (gitMarker.data.isSymbolicLink() || !gitMarker.data.isDirectory() && !gitMarker.data.isFile()) {
+    return failure("SOURCE_INVALID", "Historical evidence requires a document Git directory or gitfile", { file: gitPath });
+  }
+  const headResult = runEvidenceGit(cwd, ["rev-parse", "--show-toplevel", "HEAD"], referencePath);
+  if (!headResult.ok) return headResult;
+  const [top, head] = headResult.data.stdout.trimEnd().split("\n");
+  const expectedRoot = path.join(rootReal, "project-docs");
+  if (top === undefined || !samePath(top, expectedRoot) || head === undefined || !OBJECT_ID_PATTERN.test(head)) {
+    return failure("GIT_FAILED", "Historical evidence requires the exact document repository and its HEAD", { file: referencePath });
+  }
+  const current = readHistoricalMetadataPaths(cwd, head, version);
+  if (!current.ok) return current;
+  if (current.data.evidence !== undefined && !isHistoryTree(current.data.evidence)) {
+    return failure("SOURCE_INVALID", "HEAD evidence version path is not a tree", { file: versionPath });
+  }
+  if (reference === null) {
+    if (current.data.reference !== undefined) {
+      const tracked = historyBlob(current.data.reference, referencePath);
+      return tracked.ok ? failure("SOURCE_MISSING", "Committed historical evidence reference is missing from the work tree", { file: referencePath }) : tracked;
+    }
+    if (current.data.evidence !== undefined) {
+      const base = ledgerBase(version, kind);
+      const currentKind = gitEvidenceTree(cwd, current.data.evidence.oid, versionPath, [kind]);
+      if (!currentKind.ok) return currentKind;
+      const entry = currentKind.data.get(kind);
+      if (entry !== undefined) {
+        if (!isHistoryTree(entry)) return failure("SOURCE_INVALID", "Committed evidence kind is not a tree", { file: base });
+        return failure("SOURCE_MISSING", "Committed evidence ledger is missing from the work tree", { file: base });
+      }
+    }
+  } else if (current.data.evidence !== undefined) {
+    return failure("SOURCE_INVALID", "HEAD still contains the historical evidence directory", { file: versionPath });
+  }
+  const currentMetadata = historyBlob(current.data.metadata, metadataPath);
+  if (!currentMetadata.ok) return currentMetadata;
+  const committedReference = reference === null ? success(null) : historyBlob(current.data.reference, referencePath);
+  if (!committedReference.ok) return committedReference;
+  if (committedReference.data !== null && gitBlobId(Buffer.from(reference!.bytes), committedReference.data.oid) !== committedReference.data.oid) {
+    return failure("SOURCE_INVALID", "Historical evidence reference differs from HEAD", { file: referencePath });
+  }
+
+  const tagPath = "refs/tags/" + version;
+  const tag = runEvidenceGit(cwd, ["rev-parse", "--verify", "--quiet", tagPath], tagPath, { allowed: [0, 1] });
+  if (!tag.ok) return tag;
+  if (tag.data.status === 1) return missingHistoricalObject(tagPath);
+  const commit = tag.data.stdout.trim();
+  if (!OBJECT_ID_PATTERN.test(commit) || ref.data !== null && ref.data.commit !== commit) {
+    return failure("SOURCE_INVALID", "Registered version tag differs from the evidence reference", { file: tagPath });
+  }
+  if (meta.docs_commit !== null && meta.docs_commit !== commit) {
+    return failure("SOURCE_INVALID", "Version metadata names a different document commit", { file: metadataPath });
+  }
+  const commitType = checkHistoricalObject(cwd, commit, "commit", tagPath);
+  if (!commitType.ok) return commitType;
+  const ancestor = runEvidenceGit(cwd, ["merge-base", "--is-ancestor", commit, head], tagPath, { allowed: [0, 1] });
+  if (!ancestor.ok) return ancestor;
+  if (ancestor.data.status === 1) {
+    return failure("SOURCE_INVALID", "Registered version commit is outside the current document history", { file: tagPath });
+  }
+  const original = head === commit ? current : readHistoricalMetadataPaths(cwd, commit, version);
+  if (!original.ok) return original;
+  const originalMetadata = historyBlob(original.data.metadata, metadataPath);
+  if (!originalMetadata.ok) return originalMetadata;
+  if (originalMetadata.data.oid !== currentMetadata.data.oid || original.data.metadata?.mode !== current.data.metadata?.mode) {
+    return failure("SOURCE_INVALID", "Committed version metadata differs from its original merge binding", { file: metadataPath });
+  }
+  if (original.data.reference !== undefined) {
+    return failure("SOURCE_INVALID", "Original merge commit contains a historical reference for itself", { file: referencePath });
+  }
+  const committedFiles = [originalMetadata.data];
+  if (committedReference.data !== null) committedFiles.push(committedReference.data);
+  const verified = visitHistoricalBlobs(cwd, committedFiles, (file, captured) => {
+    const working = file === referencePath ? reference! : metadataFile;
+    return bytesEqual(captured.bytes, working.bytes) ? success(null) :
+      failure("SOURCE_INVALID", "Historical evidence binding differs from the committed bytes: " + file, { file });
+  });
+  if (!verified.ok) return verified;
+  const tree = original.data.evidence;
+  if (tree === undefined) {
+    return reference === null ? success(null) : missingHistoricalObject(versionPath);
+  }
+  if (!isHistoryTree(tree)) return failure("SOURCE_INVALID", "Original evidence version path is not a tree", { file: versionPath });
+  if (ref.data !== null && tree.oid !== ref.data.tree) return failure("SOURCE_INVALID", "Historical evidence tree differs from its registered commit", { file: referencePath });
+
+  const base = ledgerBase(version, kind);
+  const kinds = gitEvidenceTree(cwd, tree.oid, versionPath, [kind]);
+  if (!kinds.ok) {
+    const treeObject = checkHistoricalObject(cwd, tree.oid, "tree", versionPath);
+    return treeObject.ok ? kinds : treeObject;
+  }
+  const selected = kinds.data.get(kind);
+  if (ref.data === null) {
+    if (selected === undefined) return success(null);
+    if (!isHistoryTree(selected)) return failure("SOURCE_INVALID", "Original evidence kind is not a tree", { file: base });
+    return failure("SOURCE_MISSING", "Original evidence ledger is missing without a historical reference", { file: base });
+  }
+  const entries = new Map<Protocol.ProjectPath, HistoricalTreeEntry>();
+  if (selected !== undefined) {
+    if (!isHistoryTree(selected)) return failure("SOURCE_INVALID", "Historical ledger kind is not a tree", { file: base });
+    const ledger = gitEvidenceTree(cwd, selected.oid, base);
+    if (!ledger.ok) {
+      const kindObject = checkHistoricalObject(cwd, selected.oid, "tree", base);
+      return kindObject.ok ? ledger : kindObject;
+    }
+    for (const [name, entry] of ledger.data) entries.set(base + "/" + name, entry);
+    if (!entries.has(ledgerIndexPath(version, kind))) return missingHistoricalObject(ledgerIndexPath(version, kind));
+  }
+  return success({ cwd, entries });
+}
+
+function inspectHistoricalLayout(history: HistoricalLedger, base: Protocol.ProjectPath): Protocol.Result<LedgerLayout> {
+  const layout: LedgerLayout = { indexExists: false, recordNames: [], invalidationNames: [] };
+  for (const [file, entry] of history.entries) {
+    const name = file.slice(base.length + 1);
+    if (name === "records" || name === "invalidations") {
+      if (!isHistoryTree(entry)) return failure("SOURCE_INVALID", "Historical ledger child is not a tree", { file });
+      continue;
+    }
+    const valid = historyBlob(entry, file);
+    if (!valid.ok) return valid;
+    if (name === "index.json") {
+      layout.indexExists = true;
+      continue;
+    }
+    const child = /^(records|invalidations)\/([0-9a-f]{64}\.json)$/u.exec(name);
+    if (child === null) return failure("SOURCE_INVALID", "Unrecognized historical ledger path: " + file, { file });
+    const names = child[1] === "records" ? layout.recordNames : layout.invalidationNames;
+    names.push(child[2]!);
+  }
+  return success(layout);
+}
+
+function rejectHistoricalWrite(version: EvidenceVersion): Protocol.Failure {
+  const file = historyReferencePath(version);
+  return failure("SOURCE_INVALID", "Historical evidence is read-only: " + file, { file });
+}
+
 function emptyWriteSet(project: Protocol.ProjectContext): Foundation.WriteSet {
   return { scope: { root: project.cwd }, changes: [] };
 }
@@ -1771,20 +2229,43 @@ function validateLedgerScope<V extends EvidenceVersion>(input: unknown): Protoco
 async function readLedgerIndex<V extends EvidenceVersion>(scope: LedgerScope<V>): Protocol.AsyncResult<IndexCapture<V>> {
   const projectReal = await inspectProject(scope.project);
   if (!projectReal.ok) return projectReal;
-  const base = await inspectLedgerBase(scope.project, projectReal.data, scope.version, scope.kind);
-  if (!base.ok) return base;
+  const selected = await inspectLedgerLocation(scope.project, projectReal.data, scope.version, scope.kind);
+  if (!selected.ok) return selected;
   const indexPath = ledgerIndexPath(scope.version, scope.kind);
-  const location = { scope, projectReal: projectReal.data, baseExists: base.data, indexPath };
-  if (!base.data) return success({ ...location, loaded: null });
-  const file = await readRegularFile(scope.project, projectReal.data, indexPath);
-  if (!file.ok) return file;
-  if (file.data === null) return success({ ...location, loaded: null });
-  const decoded = decodeIndex(file.data.bytes, indexPath);
-  if (!decoded.ok) return decoded;
+  const location = { scope, projectReal: projectReal.data, baseExists: selected.data.baseExists, indexPath };
+  let file: FileCapture | null = null;
+  let history: HistoricalLedger | null = null;
+  if (selected.data.historyCandidate && typeof scope.version === "string") {
+    const historical = await readHistoricalSource(
+      { ...scope, version: scope.version }, projectReal.data, selected.data.reference, selected.data.versionExists,
+    );
+    if (!historical.ok) return historical;
+    history = historical.data;
+    const index = history?.entries.get(indexPath);
+    if (history !== null && index !== undefined) {
+      const source = historyBlob(index, indexPath);
+      if (!source.ok) return source;
+      const result: FileCapture[] = [];
+      const read = visitHistoricalBlobs(history.cwd, [source.data], (_, captured) => {
+        result.push(captured);
+        return success(null);
+      });
+      if (!read.ok) return read;
+      file = result[0]!;
+    }
+  } else if (location.baseExists) {
+    const local = await readRegularFile(scope.project, projectReal.data, indexPath);
+    if (!local.ok) return local;
+    file = local.data;
+  }
+  const capture = { ...location, ...(history === null ? {} : { history }) };
+  if (file === null) return success({ ...capture, loaded: null });
+  const decoded = decodeIndex(file.bytes, indexPath);
+  if (!decoded.ok) return history === null ? decoded : withIssueFile(decoded, indexPath);
   if (!sameEvidenceVersion(decoded.data.version, scope.version) || decoded.data.kind !== scope.kind) {
     return failure("SOURCE_INVALID", "Evidence index belongs to another ledger", { file: indexPath });
   }
-  return success({ ...location, loaded: { index: { ...decoded.data, version: scope.version }, file: file.data } });
+  return success({ ...capture, loaded: { index: { ...decoded.data, version: scope.version }, file } });
 }
 
 /** List the owning index and every immutable file it references. */
@@ -1824,12 +2305,19 @@ async function readLedgerEntries<V extends EvidenceVersion>(capture: IndexCaptur
     records: Record<V>[];
     invalidations: Invalidation<V>[];
   }> {
-  const { scope, projectReal } = capture;
+  const { scope, projectReal, history } = capture;
   const checkRoundBindings = capture.loaded?.index.acceptanceRounds === true;
   if (checkDirectories) {
     for (const [directory, count] of [["records", records.length], ["invalidations", invalidations.length]] as const) {
       if (count === 0) continue;
       const relative = `${ledgerBase(scope.version, scope.kind)}/${directory}`;
+      if (history !== undefined) {
+        const entry = history.entries.get(relative);
+        if (entry !== undefined && !isHistoryTree(entry)) {
+          return failure("SOURCE_INVALID", "Historical ledger child is not a tree", { file: relative });
+        }
+        continue;
+      }
       const state = await optionalLedgerDirectory(path.join(scope.project.cwd, ...relative.split("/")), relative, projectReal);
       if (!state.ok) return state;
       if (state.data === "absent") {
@@ -1841,56 +2329,76 @@ async function readLedgerEntries<V extends EvidenceVersion>(capture: IndexCaptur
       }
     }
   }
+  const requests = [
+    ...records.map(reference => ({ reference, type: "record" as const, file: recordFilePath(scope.version, scope.kind, reference.id) })),
+    ...invalidations.map(reference => ({ reference, type: "invalidation" as const, file: invalidationFilePath(scope.version, scope.kind, reference.id) })),
+  ];
   const capturedRecords: Record<V>[] = [];
-  for (const reference of records) {
-    const relative = recordFilePath(scope.version, scope.kind, reference.id);
-    const file = await readRegularFile(scope.project, projectReal, relative);
-    if (!file.ok) return file;
-    if (file.data === null) {
-      return failure(checkDirectories ? "SOURCE_INVALID" : "STALE_INPUT", `Indexed record is missing: ${relative}`, { file: relative });
-    }
-    if (file.data.sha256 !== reference.sha256) {
-      return failure("SOURCE_INVALID", `Indexed record has an invalid hash: ${relative}`, { file: relative });
-    }
-    const record = decodeRecordEnvelope(file.data.bytes, relative);
-    if (!record.ok) return withIssueFile(record, relative);
-    if (record.data.id !== reference.id || !sameEvidenceVersion(record.data.version, scope.version) || record.data.kind !== scope.kind) {
-      return failure("SOURCE_INVALID", `Indexed record identity is invalid: ${relative}`, { file: relative });
-    }
-    if (checkRoundBindings) {
-      const round = acceptanceRoundReference(record.data);
-      if (!round.ok) return withIssueFile(round, relative);
-      if (!sameRoundReference(round.data, reference.round)) {
-        return failure("SOURCE_INVALID", `Indexed record round binding is invalid: ${relative}`, { file: relative });
-      }
-    }
-    capturedRecords.push(record.data as Record<V>);
-  }
   const capturedInvalidations: Invalidation<V>[] = [];
-  for (const reference of invalidations) {
-    const relative = invalidationFilePath(scope.version, scope.kind, reference.id);
-    const file = await readRegularFile(scope.project, projectReal, relative);
-    if (!file.ok) return file;
-    if (file.data === null || file.data.sha256 !== reference.sha256) {
-      return failure(file.data === null && !checkDirectories ? "STALE_INPUT" : "SOURCE_INVALID", `Indexed invalidation is missing or has an invalid hash: ${relative}`, { file: relative });
+  const consume = (request: (typeof requests)[number], file: FileCapture | null): Protocol.Result<null> => {
+    const { reference, file: relative } = request;
+    if (file === null) {
+      const code = history !== undefined ? "SOURCE_MISSING" : checkDirectories ? "SOURCE_INVALID" : "STALE_INPUT";
+      return failure(code, "Indexed " + request.type + " is missing: " + relative, { file: relative });
     }
-    const event = decodeInvalidationEnvelope(file.data.bytes, relative);
-    if (!event.ok) return event;
-    if (event.data.id !== reference.id || !sameEvidenceVersion(event.data.version, scope.version) || event.data.kind !== scope.kind ||
-        reference.recordIds !== undefined && (event.data.recordIds.length !== reference.recordIds.length ||
-          event.data.recordIds.some((id, i) => id !== reference.recordIds![i]))) {
-      return failure("SOURCE_INVALID", `Indexed invalidation identity is invalid: ${relative}`, { file: relative });
+    if (file.sha256 !== reference.sha256) {
+      return failure("SOURCE_INVALID", "Indexed " + request.type + " has an invalid hash: " + relative, { file: relative });
     }
-    capturedInvalidations.push(event.data as Invalidation<V>);
+    if (request.type === "record") {
+      const record = decodeRecordEnvelope(file.bytes, relative);
+      if (!record.ok) return withIssueFile(record, relative);
+      if (record.data.id !== reference.id || !sameEvidenceVersion(record.data.version, scope.version) || record.data.kind !== scope.kind) {
+        return failure("SOURCE_INVALID", "Indexed record identity is invalid: " + relative, { file: relative });
+      }
+      if (checkRoundBindings) {
+        const round = acceptanceRoundReference(record.data);
+        if (!round.ok) return withIssueFile(round, relative);
+        if (!sameRoundReference(round.data, request.reference.round)) {
+          return failure("SOURCE_INVALID", "Indexed record round binding is invalid: " + relative, { file: relative });
+        }
+      }
+      capturedRecords.push(record.data as Record<V>);
+    } else {
+      const event = decodeInvalidationEnvelope(file.bytes, relative);
+      if (!event.ok) return history === undefined ? event : withIssueFile(event, relative);
+      const expectedIds = request.reference.recordIds;
+      if (event.data.id !== reference.id || !sameEvidenceVersion(event.data.version, scope.version) || event.data.kind !== scope.kind ||
+          expectedIds !== undefined && (event.data.recordIds.length !== expectedIds.length ||
+            event.data.recordIds.some((id, i) => id !== expectedIds[i]))) {
+        return failure("SOURCE_INVALID", "Indexed invalidation identity is invalid: " + relative, { file: relative });
+      }
+      capturedInvalidations.push(event.data as Invalidation<V>);
+    }
+    return success(null);
+  };
+  if (history === undefined) {
+    for (const entry of requests) {
+      const file = await readRegularFile(scope.project, projectReal, entry.file);
+      if (!file.ok) return file;
+      const decoded = consume(entry, file.data);
+      if (!decoded.ok) return decoded;
+    }
+  } else {
+    const blobs: HistoricalBlob[] = [];
+    for (const entry of requests) {
+      const blob = historyBlob(history.entries.get(entry.file), entry.file);
+      if (!blob.ok) return blob;
+      blobs.push(blob.data);
+    }
+    let i = 0;
+    const read = visitHistoricalBlobs(history.cwd, blobs, (_, file) => consume(requests[i++]!, file));
+    if (!read.ok) return read;
   }
   return success({ records: capturedRecords, invalidations: capturedInvalidations });
 }
 
 async function readCompleteLedger<V extends EvidenceVersion>(capture: IndexCapture<V>): Protocol.AsyncResult<LedgerSnapshot<V>> {
-  const { scope: captured, indexPath, loaded, projectReal, baseExists } = capture;
-  const layout = baseExists
-    ? await inspectLedgerLayout(captured.project, projectReal, captured.version, captured.kind)
-    : success<LedgerLayout>({ indexExists: false, recordNames: [], invalidationNames: [] });
+  const { scope: captured, indexPath, loaded, projectReal, baseExists, history } = capture;
+  const layout = history !== undefined
+    ? inspectHistoricalLayout(history, ledgerBase(captured.version, captured.kind))
+    : baseExists
+      ? await inspectLedgerLayout(captured.project, projectReal, captured.version, captured.kind)
+      : success<LedgerLayout>({ indexExists: false, recordNames: [], invalidationNames: [] });
   if (!layout.ok) return layout;
   if (layout.data.indexExists !== (loaded !== null)) {
     return failure("STALE_INPUT", `Evidence index changed during read: ${indexPath}`, { file: indexPath });
@@ -1902,7 +2410,7 @@ async function readCompleteLedger<V extends EvidenceVersion>(capture: IndexCaptu
     const empty: Omit<LedgerSnapshot<V>, "fingerprint"> = {
       ...captured, records: [], invalidations: [], activeIds: [], index: { path: indexPath, before: { state: "absent" } },
     };
-    return success({ ...empty, fingerprint: snapshotFingerprint(empty) });
+    return success(markHistoricalSnapshot({ ...empty, fingerprint: snapshotFingerprint(empty) }, history !== undefined));
   }
   const { index, file } = loaded;
   const expectedRecordNames = new Set(
@@ -1926,18 +2434,23 @@ async function readCompleteLedger<V extends EvidenceVersion>(capture: IndexCaptu
     for (const name of expectedRecordNames) {
       if (present.has(name)) continue;
       const relative = `${ledgerBase(captured.version, captured.kind)}/records/${name}`;
-      return failure("SOURCE_INVALID", `Indexed record is missing: ${relative}`, { file: relative });
+      return failure(history === undefined ? "SOURCE_INVALID" : "SOURCE_MISSING", `Indexed record is missing: ${relative}`, { file: relative });
     }
   }
   if (layout.data.invalidationNames.length !== expectedInvalidationNames.size) {
+    if (history !== undefined) {
+      const missing = index.invalidations.map(entry => invalidationFilePath(captured.version, captured.kind, entry.id))
+        .find(file => !history.entries.has(file));
+      if (missing !== undefined) return missingHistoricalObject(missing);
+    }
     return failure("SOURCE_INVALID", "Evidence index references missing history files", {
       file: indexPath,
     });
   }
 
-  const history = await readLedgerEntries(capture, index.records, index.invalidations, false);
-  if (!history.ok) return history;
-  const { records, invalidations } = history.data;
+  const capturedEntries = await readLedgerEntries(capture, index.records, index.invalidations, false);
+  if (!capturedEntries.ok) return capturedEntries;
+  const { records, invalidations } = capturedEntries.data;
 
   const snapshotWithoutFingerprint: Omit<
     LedgerSnapshot<V>,
@@ -1954,23 +2467,29 @@ async function readCompleteLedger<V extends EvidenceVersion>(capture: IndexCaptu
       before: { state: "loaded", sha256: file.sha256 },
     },
   };
-  const candidate: LedgerSnapshot<V> = {
-    ...snapshotWithoutFingerprint,
-    fingerprint: snapshotFingerprint(snapshotWithoutFingerprint),
-  };
-  const validated = validateLedgerSnapshot(candidate, "ledger", {
-    project: captured.project,
-    version: captured.version,
-    kind: captured.kind,
-  });
-  if (!validated.ok) return validated;
-  if (!bytesEqual(file.bytes, validated.data.indexBytes)) {
-    return failure("SOURCE_INVALID", "Evidence index does not match its referenced files", {
-      file: indexPath,
-    });
+  // The canonical index and each ordered entry have been checked against one
+  // another. Version 1 still needs the active set derived from event bodies.
+  if (!index.acceptanceRounds) {
+    const ids = new Set(records.map(entry => entry.id));
+    const inactive = new Set<string>();
+    for (const event of invalidations) {
+      for (const id of event.recordIds) {
+        if (!ids.has(id)) {
+          return failure("SOURCE_INVALID", "Indexed invalidation refers to an unknown record", {
+            file: invalidationFilePath(captured.version, captured.kind, event.id),
+          });
+        }
+        inactive.add(id);
+      }
+    }
+    const expected = records.map(entry => entry.id).filter(id => !inactive.has(id));
+    if (expected.length !== index.activeIds.length || expected.some((id, i) => id !== index.activeIds[i])) {
+      return failure("SOURCE_INVALID", "Evidence index active IDs do not match its invalidations", { file: indexPath });
+    }
   }
-
-  return success(validated.data.snapshot as LedgerSnapshot<V>);
+  return success(markHistoricalSnapshot({
+    ...snapshotWithoutFingerprint, fingerprint: snapshotFingerprint(snapshotWithoutFingerprint),
+  }, history !== undefined));
 }
 
 function selectedRoundEntries(index: LedgerIndex, purpose: AcceptanceRoundPurpose | undefined): {
@@ -2012,7 +2531,7 @@ export async function readAcceptanceRound(input: {
   if (!project.ok) return project;
   const captured = await readLedgerIndex({ project: project.data, version: object.version, kind: "acceptance" });
   if (!captured.ok) return captured;
-  const { loaded, indexPath, scope } = captured.data;
+  const { loaded, indexPath, scope, history: historical } = captured.data;
   if (loaded === null || !loaded.index.acceptanceRounds) return readCompleteLedger(captured.data);
   const purpose = object.purpose;
   const selected = selectedRoundEntries(loaded.index, purpose);
@@ -2024,8 +2543,8 @@ export async function readAcceptanceRound(input: {
     activeIds: selected.activeIds,
     index: { path: indexPath, before: { state: "loaded", sha256: loaded.file.sha256 } },
   };
-  return success({ ...snapshot, fingerprint: roundSnapshotFingerprint(snapshot, purpose),
-    roundWindow: { indexBytes: loaded.file.bytes, ...(purpose === undefined ? {} : { purpose }) } });
+  return success(markHistoricalSnapshot({ ...snapshot, fingerprint: roundSnapshotFingerprint(snapshot, purpose),
+    roundWindow: { indexBytes: loaded.file.bytes, ...(purpose === undefined ? {} : { purpose }) } }, historical !== undefined));
 }
 
 function proposeAppendedRecords(appendValues: unknown[], existing: LedgerIndex,
@@ -2272,6 +2791,7 @@ export function proposeTransition<V extends EvidenceVersion>(input: {
     return success(emptyWriteSet(project.data));
   }
 
+  if (isHistoricalSnapshot(existing.data.snapshot)) return rejectHistoricalWrite(existing.data.snapshot.version);
   const nextIndex = proposeIndexUpdate(existing.data.index, newRecords, newInvalidations, existing.data.records, existing.data.invalidations);
   if (!nextIndex.ok) return nextIndex;
   const changes: Foundation.Write[] = [
@@ -2402,7 +2922,8 @@ export function proposeAcceptanceRound(input: {
     return failure("SOURCE_INVALID", "Acceptance round append requires a version acceptance ledger", { field: "input.existing" });
   }
   if (!Object.hasOwn(existing, "roundWindow")) {
-    return proposeTransition({ project: project.data, existing: existing as unknown as LedgerSnapshot,
+    return proposeTransition({ project: project.data,
+      existing: markHistoricalSnapshot(existing, isHistoricalSnapshot(object.existing)) as unknown as LedgerSnapshot,
       append: object.append as Record[], invalidations: [] });
   }
   const window = validateAcceptanceWindow(existing, project.data);
@@ -2412,6 +2933,7 @@ export function proposeAcceptanceRound(input: {
   const appended = proposeAppendedRecords(append, window.data.index, window.data.records);
   if (!appended.ok) return appended;
   if (appended.data.length === 0) return success(emptyWriteSet(project.data));
+  if (isHistoricalSnapshot(object.existing)) return rejectHistoricalWrite(existing.version);
   const nextIndex = proposeIndexUpdate(window.data.index, appended.data, []);
   if (!nextIndex.ok) return nextIndex;
   const changes: Foundation.Write[] = appended.data.map(entry => ({

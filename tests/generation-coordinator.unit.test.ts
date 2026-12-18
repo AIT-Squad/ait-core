@@ -35,6 +35,7 @@ import {
   createLifecycleWorkspace,
   emptyGraph as e3EmptyGraph,
   git,
+  gitBuffer,
   initializeRepository as initRepo,
   isolatedGitEnvironment,
   node as e3Node,
@@ -2409,7 +2410,7 @@ describe("unit_generation_coordinator | unit_version_manager | module_versioning
       const aConfirmed = await e4Confirm(fixture, "v036 A final confirmation");
       e4ExpectFullPass(aPlan, aConfirmed.acceptance, aRun.evidence);
       e4ExpectProcesses(fixture, aEvents, aPlan);
-      e4Data(await mergeVersion({ project, version: e3VERSION, accepted: true,
+      const { binding: aBinding } = e4Data(await mergeVersion({ project, version: e3VERSION, accepted: true,
         confirmationToken: aConfirmed.confirmationToken }), "v036 A migration merge");
       await expectGenerationGate(project, "NO_ACTIVE_VERSION",
         () => prepareGeneration({ project, version: e3VERSION, tdd: e3IMPL_FILE }));
@@ -2422,6 +2423,39 @@ describe("unit_generation_coordinator | unit_version_manager | module_versioning
       expect(e4Data(await readVersionSnapshot({ project, version: V }), "v036 actual predecessor remains legacy").phase).toBe("merged");
       const ledgerDirectory = path.join(root.cwd, path.dirname(aRecords.ledger.index.path));
       const ledgerBytes = treeDigest(ledgerDirectory);
+      const evidenceDirectory = path.dirname(ledgerDirectory);
+      const evidencePath = path.relative(root.root, evidenceDirectory).split(path.sep).join("/");
+      const evidenceDigests = treeDigest(evidenceDirectory);
+      const evidenceBytes = new Map([...evidenceDigests.keys()].map((file) =>
+        [file, fs.readFileSync(path.join(evidenceDirectory, file))]));
+      const assertRemovedLedger = () => {
+        expect(fs.existsSync(evidenceDirectory)).toBe(false);
+        const tree = git(root.root, ["rev-parse", aBinding.docsCommit + ":" + evidencePath]);
+        expect(JSON.parse(fs.readFileSync(evidenceDirectory + ".ref.json", "utf8"))).toEqual({
+          schema: "ait-evidence-ref/1", version: e3VERSION, commit: aBinding.docsCommit, tree,
+        });
+        const entries = gitBuffer(root.root, ["ls-tree", "-r", "-l", "-z", tree]).toString("utf8").split("\0").filter(Boolean)
+          .map((row) => {
+            const entry = /^(?:100644|100755) blob ([0-9a-f]+) +(\d+)\t([^\0]+)$/u.exec(row);
+            if (entry === null) throw new Error("Expected a regular committed evidence file: " + row);
+            return { oid: entry[1]!, size: Number(entry[2]), file: path.normalize(entry[3]!) };
+          });
+        expect(entries.map(({ file }) => file).sort()).toEqual([...evidenceBytes.keys()].sort());
+        const blobs = gitBuffer(root.root, ["cat-file", "--batch"], entries.map(({ oid }) => oid).join("\n") + "\n");
+        let offset = 0;
+        for (const { file, size, oid } of entries) {
+          const header = Buffer.from(oid + " blob " + size + "\n");
+          const start = offset + header.length;
+          const end = start + size;
+          expect(blobs.subarray(offset, start), file).toEqual(header);
+          expect(blobs[end], file).toBe(0x0a);
+          const bytes = blobs.subarray(start, end);
+          expect(bytes, file).toEqual(evidenceBytes.get(file));
+          expect(e3Sha256(bytes), file).toBe(evidenceDigests.get(file));
+          offset = end + 1;
+        }
+        expect(offset).toBe(blobs.length);
+      };
       const receiptFile = path.join(ledgerDirectory, "records", e3Sha256(receipt.id) + ".json");
       const receiptBytes = fs.readFileSync(receiptFile);
       const historicalFiles = metaHistoryDigests(root.meta);
@@ -2460,7 +2494,8 @@ describe("unit_generation_coordinator | unit_version_manager | module_versioning
         const history = e4Data(await readGenerationRecords({ project, version: { kind: "version", id: e3VERSION }, mode: "historical" }), "v036 original A ledger is still readable");
         expect(history.ledger).toEqual(aRecords.ledger);
         expect(history.receipts.find((entry) => entry.id === receipt.id)).toEqual(receipt);
-        expectSameDigest(ledgerBytes, treeDigest(ledgerDirectory));
+        if (version === "v1.1") expectSameDigest(evidenceDigests, treeDigest(evidenceDirectory));
+        else assertRemovedLedger();
         expectSameDigest(aHistory, treeDigest(path.join(root.root, "versions", e3VERSION)));
         for (const [file, hash] of historicalFiles) expect(metaHistoryDigests(root.meta).get(file)).toBe(hash);
         for (const [file, bytes] of optional) expect(fs.readFileSync(path.join(root.cwd, file))).toEqual(bytes);
@@ -2516,6 +2551,7 @@ describe("unit_generation_coordinator | unit_version_manager | module_versioning
         expect(await assertHistoricalDeletion(version)).toEqual(current);
         e4Data(await mergeVersion({ project, version, accepted: true,
           confirmationToken: confirmed.confirmationToken }), "v036 successor merge without another deletion");
+        expect(fs.existsSync(evidenceDirectory)).toBe(false);
         previous = current;
       }
 
@@ -2548,7 +2584,7 @@ describe("unit_generation_coordinator | unit_version_manager | module_versioning
       expect(after.semantic.continuation).toBeUndefined();
       const currentRecords = e4Data(await readGenerationRecords({ project, version: { kind: "version", id: version } }), "v036 no new ordinary delete receipt");
       expect(currentRecords.receipts.some((entry) => entry.artifactAction === "delete")).toBe(false);
-      expectSameDigest(ledgerBytes, treeDigest(ledgerDirectory));
+      assertRemovedLedger();
       for (const [file, hash] of legacyFiles) expect(metaHistoryDigests(root.meta).get(file)).toBe(hash);
     });
   });

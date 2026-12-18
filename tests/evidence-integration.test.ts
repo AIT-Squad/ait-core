@@ -26,7 +26,7 @@ import { planDeliveryFromArtifact, prepareDelivery } from "../src/orchestration/
 import { inspectArtifact, readGenerationRecords, resolveGenerationToken, verifyGeneration } from "../src/orchestration/generation-receipts.js";
 
 import {
-  createLifecycleWorkspace, git, graph, managedRunnerCommand, node, readTrace, writeFile, type LifecycleWorkspace,
+  createLifecycleWorkspace, git, gitBuffer, graph, managedRunnerCommand, node, readTrace, writeFile, type LifecycleWorkspace,
 } from "./fixtures/lifecycle.js";
 
 const ORIGINAL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -1198,9 +1198,22 @@ describe("module_evidence_evidence_integration_tests", () => {
       const confirmedRoot = firstConfirmation.acceptance.evidence.find(({ runId }) => runId === "root_dogfood")!;
       const confirmedEnvelope = envelopePath(fixture, "acceptance", confirmedRoot.id);
       const originalBytes = fs.readFileSync(confirmedEnvelope);
-      expect(data(await mergeVersion({ project: fixture.project, version: VERSION, accepted: true,
-        confirmationToken: firstConfirmation.confirmationToken }), "merge the first actual confirmation").merged).toBe(true);
+      const firstMerge = data(await mergeVersion({ project: fixture.project, version: VERSION, accepted: true,
+        confirmationToken: firstConfirmation.confirmationToken }), "merge the first actual confirmation");
+      expect(firstMerge.merged).toBe(true);
       expect(events(fixture)).toEqual(firstVersionEvents);
+
+      const historyInput = { project: fixture.project, version: VERSION, mode: "historical" } as const;
+      expect(fs.readFileSync(confirmedEnvelope)).toEqual(originalBytes);
+      try {
+        fs.appendFileSync(confirmedEnvelope, "damaged original result\n");
+        failure(await Acceptance.readAcceptanceView(historyInput), "SOURCE_INVALID");
+      } finally {
+        fs.writeFileSync(confirmedEnvelope, originalBytes);
+      }
+      const restoredHistory = data(await Acceptance.readAcceptanceView(historyInput), "read the restored local result before the second merge");
+      expect(restoredHistory.check.passed).toBe(true);
+      expect(restoredHistory.evidence).toContainEqual(confirmedRoot);
 
       const artifactBytes = new Map(generated.receipts.map((receipt) => [receipt.target, fs.readFileSync(path.join(fixture.project.cwd, receipt.target))]));
       await advanceUnchangedVersion(fixture);
@@ -1234,18 +1247,29 @@ describe("module_evidence_evidence_integration_tests", () => {
         confirmationToken: secondConfirmation.confirmationToken }), "merge the second actual confirmation").merged).toBe(true);
       expect(events(fixture)).toEqual(secondVersionEvents);
       expect(data(await readVersionSnapshot({ project: fixture.project, version: NEXT_VERSION }), "read actual merged successor").phase).toBe("merged");
-      const historyInput = { project: fixture.project, version: VERSION, mode: "historical" } as const;
+      const firstEvidenceDir = path.join(fixture.project.metaRoot, "evidence", VERSION);
+      expect(fs.existsSync(firstEvidenceDir)).toBe(false);
       expect(fs.existsSync(path.join(fixture.project.metaRoot, "acceptance", VERSION, "logs"))).toBe(false);
       const history = data(await Acceptance.readAcceptanceView(historyInput), "read confirmed first-version evidence without its logs");
       expect(history.check.passed).toBe(true);
       expect(history.evidence).toContainEqual(confirmedRoot);
-      expect(fs.readFileSync(confirmedEnvelope)).toEqual(originalBytes);
+      expect(fs.existsSync(firstEvidenceDir)).toBe(false);
+
+      const docs = path.dirname(fixture.project.docsRoot);
+      const committedEnvelope = path.relative(docs, confirmedEnvelope).replace(/\\/g, "/");
+      const { docsCommit } = firstMerge.binding;
+      if (docsCommit === null) throw new Error("Expected the first merge to bind its documentation commit");
+      expect(gitBuffer(docs, ["show", docsCommit + ":" + committedEnvelope])).toEqual(originalBytes);
+
+      const reference = firstEvidenceDir + ".ref.json";
+      const referenceBytes = fs.readFileSync(reference);
       try {
-        fs.appendFileSync(confirmedEnvelope, "damaged original result\n");
+        fs.appendFileSync(reference, "damaged historical evidence reference\n");
         failure(await Acceptance.readAcceptanceView(historyInput), "SOURCE_INVALID");
       } finally {
-        fs.writeFileSync(confirmedEnvelope, originalBytes);
+        fs.writeFileSync(reference, referenceBytes);
       }
+      expect(fs.existsSync(firstEvidenceDir)).toBe(false);
       expect(events(fixture)).toEqual(secondVersionEvents);
     }, 1, true);
   });

@@ -859,12 +859,20 @@ async function e4Confirm(fixture: E4Fixture, _label = "confirm", version = e3VER
   return e4Data(await confirmVersion({ project: fixture.project, version, accepted: true }), "final confirm");
 }
 
-async function e4ObserveMerge<T>(project: Protocol.ProjectContext, version: string, invoke: () => Promise<T>) {
+function e4EvidenceFilePaths(version: string, ledger: ReadonlyMap<string, string>): string[] {
+  expect(ledger.size).toBeGreaterThan(0);
+  return [...ledger.keys()].map((file) => `project-docs/.meta/evidence/${version}/${file.replace(/\\/g, "/")}`);
+}
+
+async function e4ObserveMerge<T>(project: Protocol.ProjectContext, version: string,
+  expectedPriorEvidenceReads: readonly string[], invoke: () => Promise<T>) {
   const VersionManager = await import("../src/versioning/version-manager.js");
   const Snapshot = await import("../src/specgraph/snapshot.js");
   const Registry = await import("../src/evidence/registry.js");
   const Files = await import("../src/foundation/io.js");
-  const unrelatedRecordReads: string[] = [];
+  const priorEvidencePaths = new Set(expectedPriorEvidenceReads);
+  const priorEvidenceReads: string[] = [];
+  const unrelatedEvidenceReads: string[] = [];
   const acceptanceReads: string[] = [];
   let validatingConfirmation = false;
   const readConfirmation = VersionManager.readFinalConfirmation;
@@ -878,8 +886,14 @@ async function e4ObserveMerge<T>(project: Protocol.ProjectContext, version: stri
     const [file] = args;
     if (typeof file === "string") {
       const relative = path.relative(project.cwd, file).replace(/\\/g, "/");
-      if (/^project-docs\/\.meta\/evidence\/[^/]+\/(?:review|generation|acceptance)\/(?:records|invalidations)\//u.test(relative)) {
-        if (!validatingConfirmation) unrelatedRecordReads.push(relative);
+      const ledgerFile = /^project-docs\/\.meta\/evidence\/([^/]+)\/(?:review|generation|acceptance)\/(index\.json$|(?:records|invalidations)\/)/u.exec(relative);
+      if (ledgerFile !== null) {
+        const [, owner, entry] = ledgerFile;
+        if (owner !== version && !validatingConfirmation && priorEvidencePaths.has(relative)) {
+          priorEvidenceReads.push(relative);
+        } else if (owner !== version || (!validatingConfirmation && entry !== "index.json")) {
+          unrelatedEvidenceReads.push(relative);
+        }
       }
       if (relative.startsWith(`project-docs/.meta/evidence/${version}/acceptance/records/`)) {
         acceptanceReads.push(relative);
@@ -900,7 +914,8 @@ async function e4ObserveMerge<T>(project: Protocol.ProjectContext, version: stri
     const reads = rawReads.mock.calls.map(([input]) => input.path.replace(/\\/g, "/"));
     const documents = reads.filter((file) => /^project-docs\/(?:docs|versions\/[^/]+)\/(?:prd|fsd|tdd)\/.*\.md$/u.test(file));
     expect(reads.filter((file) => file === `project-docs/.meta/spec-confirmations/${version}.json`)).toHaveLength(1);
-    expect(unrelatedRecordReads).toEqual([]);
+    expect(priorEvidenceReads.sort()).toEqual([...expectedPriorEvidenceReads].sort());
+    expect(unrelatedEvidenceReads).toEqual([]);
     return { value, documents, acceptanceReads };
   } finally {
     rawReads.mockRestore(); indexedPaths.mockRestore(); captures.mockRestore(); recordReads.mockRestore(); confirmation.mockRestore();
@@ -968,6 +983,24 @@ function e4AcceptanceRecordPath(version: string, id: string): string {
   return `project-docs/.meta/evidence/${version}/acceptance/records/${e3Sha256(id)}.json`;
 }
 
+function e4ExpectCommittedEvidence(cwd: string, tree: string, expected: ReadonlyMap<string, string>): void {
+  expect(expected.size).toBeGreaterThan(0);
+  const queries = [...expected.keys()].map((file) => tree + "/" + file.replace(/\\/g, "/"));
+  const blobs = e3GitBytes(cwd, ["cat-file", "--batch"], queries.join("\n") + "\n");
+  let offset = 0;
+  for (const [file, digest] of expected) {
+    const headerEnd = blobs.indexOf(0x0a, offset);
+    const header = headerEnd < 0 ? null : /^[0-9a-f]+ blob ([0-9]+)$/u.exec(blobs.toString("ascii", offset, headerEnd));
+    if (header === null) throw new Error("No committed evidence blob for " + file);
+    const start = headerEnd + 1;
+    const end = start + Number(header[1]);
+    expect(blobs[end], file).toBe(0x0a);
+    expect(e3Sha256(blobs.subarray(start, end)), file).toBe(digest);
+    offset = end + 1;
+  }
+  expect(offset).toBe(blobs.length);
+}
+
 async function e4MergeUnchangedSuccessor(fixture: E4Fixture, parent: Merged, first: FinalConfirmation): Promise<void> {
   const { project, root } = fixture;
   const baseline = treeDigest(root.docs);
@@ -999,8 +1032,10 @@ async function e4MergeUnchangedSuccessor(fixture: E4Fixture, parent: Merged, fir
   expect(confirmed.binding.hostCommit).toBe(parent.binding.hostCommit);
   const beforeMerge = e4ReadEvents(fixture);
   const evidenceDigests = treeDigest(path.join(project.metaRoot, "evidence", next));
+  const parentEvidence = path.join(project.metaRoot, "evidence", parent.version);
+  const priorEvidenceReads = e4EvidenceFilePaths(parent.version, treeDigest(parentEvidence));
   const Api = await import("../src/api/operations.js");
-  const { value: merged, documents, acceptanceReads } = await e4ObserveMerge(project, next, async () =>
+  const { value: merged, documents, acceptanceReads } = await e4ObserveMerge(project, next, priorEvidenceReads, async () =>
     await Api.executeOperation(project.cwd, "version.merge", { version: next }) as VersionMergeResult);
   expect(documents).toEqual([]);
   expect(acceptanceReads).toEqual(expect.arrayContaining(confirmed.acceptance.evidence.map(({ id }) => e4AcceptanceRecordPath(next, id))));
@@ -1009,10 +1044,13 @@ async function e4MergeUnchangedSuccessor(fixture: E4Fixture, parent: Merged, fir
   expect(commit).not.toBe(parent.binding.docsCommit);
   expect(git(root.root, ["rev-parse", "refs/tags/" + next])).toBe(commit);
   expect(e2ReadMeta(project, next).revert_anchor).toEqual({ docs_ref: next, code_result: parent.binding.hostCommit });
-  for (const [file, expectedHash] of evidenceDigests) {
-    const docsPath = `.meta/evidence/${next}/${file.replace(/\\/g, "/")}`;
-    expect(e3Sha256(e3GitBytes(root.root, ["show", commit + ":" + docsPath]))).toBe(expectedHash);
-  }
+  e4ExpectCommittedEvidence(root.root, commit + `:.meta/evidence/${next}`, evidenceDigests);
+  expect(fs.existsSync(parentEvidence)).toBe(false);
+  const historical = e4Data(await E4Acceptance.readAcceptanceView({ project, version: parent.version,
+    mode: "historical" }), "historical TEST after public successor merge");
+  expect(historical.check.passed).toBe(true);
+  expect(historical.evidence).toEqual(first.acceptance.evidence);
+  expect(fs.existsSync(parentEvidence)).toBe(false);
   expect(e4ReadEvents(fixture)).toEqual(beforeMerge);
   expectSameDigest(baseline, treeDigest(root.docs));
   for (const [target, bytes] of originalArtifacts) expect(fs.readFileSync(path.join(project.cwd, target))).toEqual(bytes);
@@ -1247,7 +1285,10 @@ describe("unit_version_manager | actual TEST and final binding", () => {
         }), "original merged TDD confirmation identities");
         expect(firstTddConfirmations).toHaveLength(1);
         const firstMetadata = fs.readFileSync(metaPathOf(root, e3VERSION));
-        const firstLedger = treeDigest(path.join(project.metaRoot, "evidence", e3VERSION));
+        const firstEvidence = path.join(project.metaRoot, "evidence", e3VERSION);
+        const firstEvidenceInDocs = `.meta/evidence/${e3VERSION}`;
+        const referencePath = firstEvidence + ".ref.json";
+        const firstLedger = treeDigest(firstEvidence);
         const implementationPath = path.join(project.cwd, e4IMPL_ARTIFACT);
         const firstCode = fs.readFileSync(implementationPath);
         const firstCodeMode = fs.statSync(implementationPath).mode & 0o777;
@@ -1400,8 +1441,9 @@ describe("unit_version_manager | actual TEST and final binding", () => {
           const file = e4AcceptanceRecordPath(second, id);
           return [file, fs.readFileSync(path.join(project.cwd, file))];
         }));
+        const priorEvidenceReads = e4EvidenceFilePaths(e3VERSION, firstLedger);
         const { value: secondMerge, documents: promotionReads, acceptanceReads } =
-          await e4ObserveMerge(project, second, () => merge(retried));
+          await e4ObserveMerge(project, second, priorEvidenceReads, () => merge(retried));
         expect(acceptanceReads).toEqual(expect.arrayContaining(retried.acceptance.evidence.map(({ id }) => e4AcceptanceRecordPath(second, id))));
         for (const [file, bytes] of earlierRecords) {
           expect(acceptanceReads).not.toContain(file);
@@ -1424,7 +1466,34 @@ describe("unit_version_manager | actual TEST and final binding", () => {
         expect(secondBaseline.semantic.chunks.find((entry) => entry.id === e3PRD_REQ)?.content).toContain(note);
         expect(fs.readFileSync(path.join(project.cwd, e4IMPL_ARTIFACT), "utf8")).toBe(revisedCode);
         expect(fs.readFileSync(metaPathOf(root, e3VERSION))).toEqual(firstMetadata);
-        expectSameDigest(firstLedger, treeDigest(path.join(project.metaRoot, "evidence", e3VERSION)));
+        expect(secondMerge.retainedEvidence).toBeUndefined();
+        expect(fs.existsSync(firstEvidence)).toBe(false);
+        const firstTree = firstBinding.docsCommit + ":" + firstEvidenceInDocs;
+        const referenceBytes = fs.readFileSync(referencePath);
+        expect(JSON.parse(referenceBytes.toString("utf8"))).toEqual({ schema: "ait-evidence-ref/1",
+          version: e3VERSION, commit: firstBinding.docsCommit, tree: git(root.root, ["rev-parse", firstTree]) });
+        expect(e3GitBytes(root.root, ["show", secondBinding.docsCommit + ":" + firstEvidenceInDocs + ".ref.json"]))
+          .toEqual(referenceBytes);
+        expect(gitTry(root.root, ["rev-parse", "--verify", secondBinding.docsCommit + ":" + firstEvidenceInDocs])).toBeNull();
+        e4ExpectCommittedEvidence(root.root, firstTree, firstLedger);
+
+        const beforeReadEvents = e4ReadEvents(fixture);
+        const historical = e4Data(await E4Acceptance.readAcceptanceView({ project, version: e3VERSION,
+          mode: "historical" }), "original TEST after evidence has moved");
+        expect(historical.check.passed).toBe(true);
+        expect(historical.evidence).toEqual(first.acceptance.evidence);
+        const currentIndex = fs.realpathSync(path.join(project.metaRoot, "evidence", second, "acceptance", "index.json"));
+        const localRead = vi.spyOn(fs.promises, "readFile");
+        try {
+          const current = e4Data(await E4Acceptance.readAcceptanceView({ project, version: second,
+            mode: "historical" }), "TEST of the latest merge with a local ledger");
+          expect(current.check.passed).toBe(true);
+          expect(current.evidence).toEqual(retried.acceptance.evidence);
+          expect(localRead).toHaveBeenCalledWith(currentIndex);
+        } finally { localRead.mockRestore(); }
+        expect(e4ReadEvents(fixture)).toEqual(beforeReadEvents);
+        expect(fs.existsSync(firstEvidence)).toBe(false);
+        expect(fs.readFileSync(referencePath)).toEqual(referenceBytes);
 
         expect(e4Data(await openVersion({ project, version: followup }), "open from latest effective merge"))
           .toMatchObject({ basedOn: second, binding: { codeBase: secondBinding.hostCommit } });
@@ -1433,11 +1502,15 @@ describe("unit_version_manager | actual TEST and final binding", () => {
         const selection = { kind: "merged" as const, version: e3VERSION };
         const preview = e4Data(await planRevert({ project, target: selection }), "preview restore of the higher numbered original");
         expect(preview.binding).toEqual(firstBinding);
+        expect(fs.existsSync(firstEvidence)).toBe(false);
+        expect(fs.readFileSync(referencePath)).toEqual(referenceBytes);
         e4Data(await executeRevert({ project, target: selection, confirm: true, expectedFingerprint: preview.fingerprint }), "restore first actual D and C");
         expect(git(root.root, ["rev-parse", "HEAD"])).toBe(firstBinding.docsCommit);
         expect(git(root.cwd, ["rev-parse", "HEAD"])).toBe(firstBinding.hostCommit);
         expect(fs.readFileSync(path.join(project.cwd, e4IMPL_ARTIFACT))).toEqual(firstCode);
         expect(await snapshot({ kind: "baseline" })).toEqual(firstBaseline);
+        expect(fs.existsSync(referencePath)).toBe(false);
+        expectSameDigest(firstLedger, treeDigest(firstEvidence));
         expect(e4Data(await readLayerConfirmations({
           project, version: e3VERSION, layer: "tdd", projection: "identities",
         }), "restored original TDD confirmation identities")).toEqual(firstTddConfirmations);
@@ -1455,6 +1528,11 @@ describe("unit_version_manager | actual TEST and final binding", () => {
     it("reads saved legacy execution and reuse records when the original machine log is absent", { timeout: 300_000 }, async () => {
       await e4WithEnvironment(async (base) => {
         const fixture = await e4OpenFixture(base), { project } = fixture;
+        const registry = await import("../src/evidence/registry.js");
+        const ledger = async (version: string) => e4Data(await registry.readRecords({ project, version,
+          kind: "acceptance" }), "read exact acceptance ledger for the historical fixture");
+        const emptyBeforeExecution = await ledger(e3VERSION);
+        expect(emptyBeforeExecution).toMatchObject({ records: [], invalidations: [], index: { before: { state: "absent" } } });
         await e4Design(fixture);
         await e4Generate(fixture);
         const plan = await e4Configure(fixture);
@@ -1464,9 +1542,6 @@ describe("unit_version_manager | actual TEST and final binding", () => {
           confirmationToken: first.confirmationToken }), "historical fixture source merge");
         const second = "v1.1";
         e4Data(await openVersion({ project, version: second }), "historical fixture reference owner");
-        const registry = await import("../src/evidence/registry.js");
-        const ledger = async (version: string) => e4Data(await registry.readRecords({ project, version,
-          kind: "acceptance" }), "read exact acceptance ledger for the historical fixture");
         const append = async (record: import("../src/evidence/registry.js").Record<string>) => {
           const writes = e4Data(registry.proposeRecord({ project, record, existing: await ledger(record.version) }), "materialize historical fixture record");
           e4Data(await commitWriteSet({ writeSet: writes }), "write historical compatibility input");
@@ -1499,7 +1574,7 @@ describe("unit_version_manager | actual TEST and final binding", () => {
         fs.renameSync(ledgerDirectory, path.join(fixture.base, "current-acceptance-ledger"));
         const legacyRecords = legacyExecutions.map((entry) => entry.record).sort((left, right) =>
           left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
-        const writes = e4Data(registry.proposeTransition({ project, existing: await ledger(e3VERSION),
+        const writes = e4Data(registry.proposeTransition({ project, existing: emptyBeforeExecution,
           append: legacyRecords, invalidations: [] }), "materialize the complete legacy ledger");
         e4Data(await commitWriteSet({ writeSet: writes }), "save the legacy execution records");
         const { instanceId, ...request } = saved.request;

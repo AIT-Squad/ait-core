@@ -20,6 +20,9 @@ import type * as Protocol from "../protocol/types.js";
 
 const OBJECT_ID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 const VERSION_PATTERN = /^v\d+\.\d+$/u;
+const CANONICAL_VERSION_PATTERN = /^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/u;
+const EVIDENCE_KINDS = ["review", "generation", "acceptance"] as const;
+const EVIDENCE_BLOB_BATCH_BYTES = 24 * 1024 * 1024;
 
 type RepositoryName = "docs" | "host";
 type Effect = "none" | "rolled-back" | "partial";
@@ -47,6 +50,7 @@ export interface CommitSpecificationCheckpointInput {
   message: string;
   version: Protocol.VersionId;
   metadataPath: Protocol.ProjectPath;
+  historicalEvidence?: Protocol.VersionId[];
 }
 
 export interface RestoreRepositoriesInput {
@@ -86,6 +90,25 @@ interface TreeLeaf {
   type: "blob" | "commit";
   oid: string;
 }
+
+interface EvidenceFile extends TreeLeaf {
+  size: number;
+  workMode: number;
+}
+
+interface EvidenceRemoval {
+  directory: string;
+  reference: string;
+  metadata: TreeLeaf;
+  bytes: Buffer;
+  files: EvidenceFile[];
+  directories: { path: string; mode: number }[];
+  filesRemoved: number;
+  directoriesRemoved: number;
+  referenceCreated: boolean;
+}
+
+type GitTreeEntry = Omit<TreeLeaf, "type"> & { type: TreeLeaf["type"] | "tree" };
 
 interface RestoreSide {
   repository: Repository;
@@ -152,9 +175,9 @@ function record(value: unknown): value is Record<string, unknown> {
     Object.prototype.toString.call(value) === "[object Object]";
 }
 
-function exact(value: unknown, keys: readonly string[]): value is Record<string, unknown> {
+function exact(value: unknown, keys: readonly string[], optional: readonly string[] = []): value is Record<string, unknown> {
   return record(value) && keys.every((key) => Object.hasOwn(value, key)) &&
-    Object.keys(value).every((key) => keys.includes(key));
+    Object.keys(value).every((key) => keys.includes(key) || optional.includes(key));
 }
 
 function identity(...segments: string[]): string {
@@ -270,13 +293,15 @@ function documentRef(anchor: string): string {
 }
 
 function git(cwd: string, args: readonly string[], options: {
-  input?: string; accepted?: readonly number[]; indexFile?: string; boundObjects?: boolean;
+  input?: string; accepted?: readonly number[]; indexFile?: string; boundObjects?: boolean; localObjects?: boolean;
 } = {}): { status: number; stdout: string } {
   const config = [`core.hooksPath=${process.platform === "win32" ? "NUL" : "/dev/null"}`];
   if (options.indexFile !== undefined) config.push("core.splitIndex=false");
-  const globalOptions = options.boundObjects ? ["--literal-pathspecs", "--no-replace-objects"] : ["--literal-pathspecs"];
+  const globalOptions = options.boundObjects || options.localObjects
+    ? ["--literal-pathspecs", "--no-replace-objects"] : ["--literal-pathspecs"];
   const result = runGitSync(cwd, [...globalOptions, ...args], {
-    env: { GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" },
+    env: { GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0",
+      ...(options.localObjects ? { GIT_ALLOW_PROTOCOL: "" } : {}) },
     config,
     timeoutMs: 120_000,
     ...(options.input === undefined ? {} : { input: options.input }),
@@ -291,7 +316,7 @@ function git(cwd: string, args: readonly string[], options: {
 }
 
 function gitLine(cwd: string, args: readonly string[], options: {
-  input?: string; indexFile?: string;
+  input?: string; indexFile?: string; localObjects?: boolean;
 } = {}): string {
   const line = git(cwd, args, options).stdout.replace(/\r?\n$/u, "");
   if (line.length === 0 || /[\r\n\0]/u.test(line)) reject("GIT_FAILED", `git ${args[0]} returned an invalid value`, { file: cwd });
@@ -390,10 +415,10 @@ function readPathRecords(cwd: string, args: string[], paths: readonly string[]):
   return [...rows];
 }
 
-function readTree(cwd: string, commit: string | null, paths?: readonly string[]): TreeLeaf[] {
+function readTree(cwd: string, commit: string | null, paths?: readonly string[], localObjects = false): TreeLeaf[] {
   if (commit === null) return [];
   const args = ["ls-tree", "-r", "-z", "--full-tree", commit];
-  const rows = paths === undefined ? nulPaths(git(cwd, args).stdout) : readPathRecords(cwd, args, paths);
+  const rows = paths === undefined ? nulPaths(git(cwd, args, { localObjects }).stdout) : readPathRecords(cwd, args, paths);
   return rows.map((row) => {
     const entry = /^([0-7]{6}) (blob|commit) ([0-9a-f]{40}|[0-9a-f]{64})\t([\s\S]+)$/u.exec(row);
     if (entry === null) reject("GIT_FAILED", "Git tree listing is malformed");
@@ -439,13 +464,13 @@ function readSelectedIndex(repository: Repository, paths: readonly string[]): Ma
   return entries;
 }
 
-function readStagedChanges(repository: Repository, paths: string[]): Map<string, TreeLeaf | undefined> {
+function readStagedChanges(repository: Repository, paths: string[], localObjects: boolean): Map<string, TreeLeaf | undefined> {
   const changes = new Map<string, TreeLeaf | undefined>();
   if (repository.state.staged.length === 0) return changes;
   const selected = new Map(paths.map((relative) => [relativeIdentity(relative), relative]));
   // A single staged diff covers removals and both names of renames, including on an unborn branch.
   const rows = nulPaths(git(repository.cwd, ["diff", "--cached", "--raw", "--no-abbrev", "--no-renames",
-    "--ita-invisible-in-index", "-z"]).stdout);
+    "--ita-invisible-in-index", "-z"], { localObjects }).stdout);
   if (rows.length % 2 !== 0) reject("GIT_FAILED", "Git staged diff is malformed", { file: repository.cwd });
   for (let offset = 0; offset < rows.length; offset += 2) {
     const relative = rows[offset + 1]!;
@@ -519,23 +544,23 @@ function installSelectedIndex(repository: Repository, paths: string[], entries: 
   git(repository.cwd, ["update-index", "-z", "--index-info"], { input: rows.join("") });
 }
 
-function commitTree(repository: Repository, tree: string, message: string): string {
+function commitTree(repository: Repository, tree: string, message: string, localObjects: boolean): string {
   return objectId(gitLine(repository.cwd,
     ["commit-tree", tree, ...(repository.state.head === null ? [] : ["-p", repository.state.head]), "-F", "-"],
-    { input: message }), "created commit");
+    { input: message, localObjects }), "created commit");
 }
 
-async function writeCandidateTree(repository: Repository, paths: string[]): Promise<string> {
+async function writeCandidateTree(repository: Repository, paths: string[], localObjects: boolean): Promise<string> {
   const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "ait-commit-index-"));
   const indexFile = path.join(directory, "index");
   let preparationError: unknown;
   try {
     const head = repository.state.head;
-    git(repository.cwd, ["read-tree", head ?? "--empty"], { indexFile });
+    git(repository.cwd, ["read-tree", head ?? "--empty"], { indexFile, localObjects });
     git(repository.cwd, ["add", "-A", "--force", "--pathspec-from-file=-", "--pathspec-file-nul"], {
-      indexFile, input: `${paths.join("\0")}\0`,
+      indexFile, localObjects, input: `${paths.join("\0")}\0`,
     });
-    return objectId(gitLine(repository.cwd, ["write-tree"], { indexFile }), "created tree");
+    return objectId(gitLine(repository.cwd, ["write-tree"], { indexFile, localObjects }), "created tree");
   } catch (error) {
     preparationError = error;
     throw error;
@@ -553,12 +578,12 @@ async function writeCandidateTree(repository: Repository, paths: string[]): Prom
   }
 }
 
-async function prepareCommit(repository: Repository, paths: string[], message: string): Promise<CommitCandidate> {
+async function prepareCommit(repository: Repository, paths: string[], message: string, localObjects = false): Promise<CommitCandidate> {
   const head = repository.state.head;
   const unchanged: CommitCandidate = { commit: head, paths: [], files: [], created: false, entries: [] };
   if (paths.length === 0) return unchanged;
   checkOutsidePaths(repository, paths);
-  const before = new Map(readTree(repository.cwd, head).map((leaf) => [relativeIdentity(leaf.path), leaf]));
+  const before = new Map(readTree(repository.cwd, head, undefined, localObjects).map((leaf) => [relativeIdentity(leaf.path), leaf]));
   const trackedDirectories = new Set<string>();
   for (const relative of before.keys()) {
     let parent = path.posix.dirname(relative);
@@ -593,13 +618,13 @@ async function prepareCommit(repository: Repository, paths: string[], message: s
     }
   }
 
-  const staged = readStagedChanges(repository, paths);
+  const staged = readStagedChanges(repository, paths, localObjects);
   const after = new Map<string, TreeLeaf>();
   let tree: string | null = null;
   if (batch.size > 0) {
     const batchPaths = [...batch.values()].map((entry) => entry.path);
-    tree = await writeCandidateTree(repository, batchPaths);
-    for (const leaf of readTree(repository.cwd, tree)) {
+    tree = await writeCandidateTree(repository, batchPaths, localObjects);
+    for (const leaf of readTree(repository.cwd, tree, undefined, localObjects)) {
       const key = relativeIdentity(leaf.path);
       const expected = batch.get(key);
       if (expected === undefined) continue;
@@ -631,7 +656,7 @@ async function prepareCommit(repository: Repository, paths: string[], message: s
     if (next !== undefined) entries.push(next);
   }
   if (tree === null || files.length === 0) return unchanged;
-  return { commit: commitTree(repository, tree, message), paths: indexPaths, files, created: true, entries };
+  return { commit: commitTree(repository, tree, message, localObjects), paths: indexPaths, files, created: true, entries };
 }
 
 function updateRefs(repository: Repository, commit: string | null, tag?: string): void {
@@ -688,15 +713,16 @@ async function installIndex(repository: Repository, index: FileBefore): Promise<
 
 function issuesOf(error: unknown, file?: string): Protocol.Issue[] {
   const result = failureOf(error);
-  return result.details?.issues ?? [{ code: result.code, message: result.error, severity: "block",
-    ...(file === undefined ? {} : { file }) }];
+  const issues = result.details?.issues ?? [{ code: result.code, message: result.error, severity: "block" as const }];
+  return file === undefined ? issues : issues.map((issue) => ({ file, ...issue }));
 }
 
 function failedAfter(error: unknown, issues: Protocol.Issue[], touched: boolean): Protocol.Failure {
   const original = failureOf(error);
   return failure(original.code, original.error, {
     issues: [...(original.details?.issues ?? issuesOf(error)), ...issues],
-    effect: issues.length > 0 ? "partial" : touched ? "rolled-back" : "none",
+    effect: issues.length > 0 || original.details?.effect === "partial" ? "partial" :
+      touched || original.details?.effect === "rolled-back" ? "rolled-back" : "none",
   });
 }
 
@@ -763,8 +789,8 @@ async function workingMetadata(cwd: string, metadataPath: string, version: strin
 }
 
 function committedMetadata(cwd: string, commit: string, metadataPath: string, version: string,
-  hostCommit: string | null, allowLegacy = false): VersionMeta {
-  const text = git(cwd, ["show", `${commit}:${metadataPath}`]).stdout;
+  hostCommit: string | null, allowLegacy = false, localObjects = false): VersionMeta {
+  const text = git(cwd, ["show", `${commit}:${metadataPath}`], { localObjects }).stdout;
   return parseMetadata(new Uint8Array(Buffer.from(text, "utf8")), version, metadataPath, hostCommit, allowLegacy);
 }
 
@@ -945,14 +971,414 @@ export async function bindArtifactCommit(input: BindArtifactCommitInput): Protoc
   } catch (error) { return failureOf(error); }
 }
 
-/** Merge boundary: commit D, then obtain its tag from the metadata inside D. */
-export async function commitSpecificationCheckpoint(input: CommitSpecificationCheckpointInput): Protocol.AsyncResult<Binding> {
+function evidencePaths(version: string): { directory: string; reference: string; metadata: string } {
+  const directory = `.meta/evidence/${version}`;
+  return { directory, reference: `${directory}.ref.json`, metadata: `.meta/versions/${version}.yaml` };
+}
+
+function canonicalHistoricalEvidence(input: CommitSpecificationCheckpointInput, docsPaths: string[]): string[] {
+  if (!Object.hasOwn(input, "historicalEvidence")) return [];
+  const values: unknown = input.historicalEvidence;
+  if (!Array.isArray(values) || Object.keys(values).some((key) =>
+    !/^(?:0|[1-9]\d*)$/u.test(key) || Number(key) >= values.length)) {
+    reject("USAGE_ERROR", "historicalEvidence must be a dense version array", { field: "historicalEvidence" });
+  }
+  if (values.length === 0) return [];
+  const approved = new Set(docsPaths.map(relativeIdentity));
+  const parents = new Set<string>();
+  for (const relative of approved) {
+    for (let parent = path.posix.dirname(relative); parent !== "."; parent = path.posix.dirname(parent)) {
+      if (parents.has(parent)) break;
+      parents.add(parent);
+    }
+  }
+  const versions = new Set<string>();
+  for (let index = 0; index < values.length; index++) {
+    const value: unknown = values[index];
+    if (!Object.hasOwn(values, index) || typeof value !== "string" || !CANONICAL_VERSION_PATTERN.test(value) ||
+      value === input.version || versions.has(value)) {
+      reject("USAGE_ERROR", "historicalEvidence must contain unique canonical versions other than the merging version",
+        { field: `historicalEvidence[${index}]` });
+    }
+    for (const selected of Object.values(evidencePaths(value))) {
+      const relative = relativeIdentity(selected);
+      if (approved.has(relative) || parents.has(relative)) {
+        reject("INVALID_PATH", `Historical evidence overlaps docsPaths: ${selected}`, { file: selected });
+      }
+      for (let parent = path.posix.dirname(relative); parent !== "."; parent = path.posix.dirname(parent)) {
+        if (approved.has(parent)) reject("INVALID_PATH", `Historical evidence overlaps docsPaths: ${parent}`, { file: parent });
+      }
+    }
+    versions.add(value);
+  }
+  return [...versions];
+}
+
+function evidenceTree(cwd: string, object: string, paths: readonly string[], recursive = false): Map<string, GitTreeEntry> {
+  const rows = nulPaths(git(cwd, ["ls-tree", "-z", "--full-tree", ...(recursive ? ["-r", "-t"] : []),
+    object, "--", ...paths], { localObjects: true }).stdout);
+  const entries = new Map<string, GitTreeEntry>();
+  for (const row of rows) {
+    const entry = /^([0-7]{6}) (blob|commit|tree) ([0-9a-f]{40}|[0-9a-f]{64})\t([\s\S]+)$/u.exec(row);
+    if (entry === null || entries.has(entry[4]!)) reject("GIT_FAILED", "Historical tree listing is malformed");
+    entries.set(entry[4]!, { mode: entry[1]!, type: entry[2] as GitTreeEntry["type"], oid: entry[3]!, path: entry[4]! });
+  }
+  return entries;
+}
+
+function checkEvidenceIndex(cwd: string, paths: string[], expected: Map<string, TreeLeaf>): void {
+  const entries = nulPaths(git(cwd, ["ls-files", "-v", "--stage", "-z", "--", ...paths], { localObjects: true }).stdout);
+  const seen = new Set<string>();
+  for (const row of entries) {
+    const entry = /^H (100644|100755) ([0-9a-f]{40}|[0-9a-f]{64}) 0\t([\s\S]+)$/u.exec(row);
+    const relative = row.slice(row.indexOf("\t") + 1);
+    const leaf = expected.get(relative);
+    if (entry === null || seen.has(relative) || leaf === undefined || leaf.mode !== entry[1] || leaf.oid !== entry[2]) {
+      rejectIndependentStaging(relative);
+    }
+    seen.add(relative);
+  }
+  if (seen.size !== expected.size) {
+    const missing = [...expected.keys()].find((relative) => !seen.has(relative))!;
+    rejectIndependentStaging(missing);
+  }
+}
+
+async function readEvidenceFile(cwd: string, realRoot: string, leaf: TreeLeaf, filemode: boolean): Promise<{
+  bytes: Buffer; workMode: number;
+}> {
+  const stat = await inspectRepositoryFile(cwd, leaf.path);
+  if (stat === null) reject("SOURCE_MISSING", `Historical file is missing: ${leaf.path}`, { file: leaf.path });
+  const real = await fs.promises.realpath(stat.absolute);
+  if (!samePath(real, path.resolve(realRoot, leaf.path)) ||
+    filemode && Boolean(stat.mode & 0o100) !== (leaf.mode === "100755")) {
+    reject("REVERT_PRECHECK_FAILED", `Historical file has a different path or mode: ${leaf.path}`, { file: leaf.path });
+  }
+  const bytes = await fs.promises.readFile(stat.absolute);
+  if (gitBlobId(bytes, leaf.oid) !== leaf.oid) {
+    reject("REVERT_PRECHECK_FAILED", `Historical file bytes differ from the original Git blob: ${leaf.path}`, { file: leaf.path });
+  }
+  return { bytes, workMode: stat.mode };
+}
+
+function invalidLedger(file: string, reason: string): never {
+  return reject("SOURCE_INVALID", `${reason}: ${file}`, { file });
+}
+
+function readLedgerJson(file: string, bytes: Buffer): unknown {
+  const decoded = decodeRecord({ format: "json", bytes });
+  if (!decoded.ok) return invalidLedger(file, "Historical ledger contains invalid UTF-8 JSON");
+  return decoded.data.value;
+}
+
+function digest(bytes: string | Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function ledgerIds(value: unknown, file: string): string[] {
+  if (!Array.isArray(value) || value.some((id, index) => typeof id !== "string" ||
+    !/^[A-Za-z0-9_-]{8,128}$/u.test(id) || index > 0 && (value[index - 1] as string) >= id)) {
+    return invalidLedger(file, "Historical ledger ID list is invalid");
+  }
+  return value as string[];
+}
+
+async function validateEvidenceLedger(cwd: string, realRoot: string, version: string, directory: string,
+  kind: (typeof EVIDENCE_KINDS)[number], tree: Map<string, TreeLeaf>, filemode: boolean): Promise<EvidenceFile[]> {
+  if (tree.size === 0) return [];
+  const base = `${directory}/${kind}`;
+  const indexPath = `${base}/index.json`;
+  const indexLeaf = tree.get(indexPath);
+  if (indexLeaf === undefined) return invalidLedger(indexPath, "Historical ledger files have no index");
+  const { bytes, workMode } = await readEvidenceFile(cwd, realRoot, indexLeaf, filemode);
+  const index = readLedgerJson(indexPath, bytes);
+  if (!exact(index, ["schema", "version", "kind", "records", "invalidations", "activeIds"]) ||
+    !(index.schema === "ait-evidence-index/1" || index.schema === "ait-evidence-index/2" && kind === "acceptance") ||
+    index.version !== version || index.kind !== kind || !Array.isArray(index.records) || !Array.isArray(index.invalidations)) {
+    return invalidLedger(indexPath, "Historical ledger index has invalid identity or shape");
+  }
+  const entries: EvidenceFile[] = [{ ...indexLeaf, size: bytes.length, workMode }];
+  const recordIds = new Set<string>();
+  const invalidationIds = new Set<string>();
+  const inactive = new Set<string>();
+  const indexedInvalidations = index.schema === "ait-evidence-index/2";
+  let previousRecord: string | undefined;
+  for (const section of ["records", "invalidations"] as const) {
+    const isRecord = section === "records";
+    const ids = isRecord ? recordIds : invalidationIds;
+    for (const reference of index[section] as unknown[]) {
+      const required = !isRecord && indexedInvalidations ? ["id", "sha256", "recordIds"] : ["id", "sha256"];
+      if (!exact(reference, required, isRecord && indexedInvalidations ? ["round"] : []) ||
+        typeof reference.id !== "string" || !/^[A-Za-z0-9_-]{8,128}$/u.test(reference.id) ||
+        typeof reference.sha256 !== "string" || !/^[0-9a-f]{64}$/u.test(reference.sha256) ||
+        ids.has(reference.id) || isRecord && previousRecord !== undefined && previousRecord >= reference.id) {
+        return invalidLedger(indexPath, "Historical ledger index has an invalid or duplicate entry");
+      }
+      ids.add(reference.id);
+      if (isRecord) previousRecord = reference.id;
+      const relative = `${base}/${section}/${digest(reference.id)}.json`;
+      const leaf = tree.get(relative);
+      if (leaf === undefined) return invalidLedger(relative, "Historical ledger entry is indexed but missing");
+      const file = await readEvidenceFile(cwd, realRoot, leaf, filemode);
+      if (digest(file.bytes) !== reference.sha256) {
+        return invalidLedger(relative, "Historical ledger entry differs from its index hash");
+      }
+      const envelope = readLedgerJson(relative, file.bytes);
+      const field = isRecord ? "record" : "event";
+      if (!exact(envelope, ["schema", field]) ||
+        envelope.schema !== (isRecord ? "ait-evidence-record/1" : "ait-evidence-invalidation/1")) {
+        return invalidLedger(relative, "Historical ledger entry has an invalid envelope");
+      }
+      const body = envelope[field];
+      if (!record(body) || body.id !== reference.id || body.version !== version || body.kind !== kind) {
+        return invalidLedger(relative, "Historical ledger entry belongs to a different source");
+      }
+      if (!isRecord) {
+        const affected = ledgerIds(body.recordIds, relative);
+        if (affected.length === 0 || affected.some((id) => !recordIds.has(id)) ||
+          indexedInvalidations && !sameStrings(affected, ledgerIds(reference.recordIds, indexPath))) {
+          return invalidLedger(relative, "Historical invalidation refers to an unknown or mismatched record");
+        }
+        for (const id of affected) inactive.add(id);
+      }
+      entries.push({ ...leaf, size: file.bytes.length, workMode: file.workMode });
+    }
+  }
+  if (!sameStrings(ledgerIds(index.activeIds, indexPath), [...recordIds].filter((id) => !inactive.has(id)))) {
+    return invalidLedger(indexPath, "Historical ledger active IDs do not match its invalidations");
+  }
+  if (entries.length !== tree.size) return invalidLedger(indexPath, "Historical ledger contains unindexed files");
+  return entries;
+}
+
+function sameStrings(left: string[], right: string[]): boolean {
+  return left.length === right.length && left.every((entry, index) => entry === right[index]);
+}
+
+// Ledger files are verified UTF-8 JSON. Decode batches through the existing Git
+// runner, then rehash raw payload bytes to detect missing or damaged objects.
+async function visitEvidenceBlobs(cwd: string, files: EvidenceFile[], visit?: (file: EvidenceFile, bytes: Buffer) => Promise<void>): Promise<void> {
+  const readBatch = async (batch: EvidenceFile[]): Promise<void> => {
+    const result = git(cwd, ["cat-file", "--batch"], {
+      input: `${batch.map(({ oid }) => oid).join("\n")}\n`, localObjects: true,
+    });
+    const output = Buffer.from(result.stdout, "utf8");
+    let offset = 0;
+    for (const file of batch) {
+      const header = `${file.oid} blob ${file.size}\n`;
+      const start = offset + header.length;
+      const end = start + file.size;
+      const bytes = output.subarray(start, end);
+      if (output.subarray(offset, start).toString("ascii") !== header || output[end] !== 10 ||
+        gitBlobId(bytes, file.oid) !== file.oid) {
+        reject("SOURCE_INVALID", `Historical Git blob is missing or unreadable: ${file.path}`, { file: file.path });
+      }
+      if (visit !== undefined) await visit(file, bytes);
+      offset = end + 1;
+    }
+    if (offset !== output.length) reject("GIT_FAILED", "Historical Git blob output contains unexpected data");
+  };
+  let batch: EvidenceFile[] = [];
+  let size = 0;
+  for (const file of files) {
+    if (batch.length > 0 && size + file.size + 128 > EVIDENCE_BLOB_BATCH_BYTES) {
+      await readBatch(batch);
+      batch = [];
+      size = 0;
+    }
+    batch.push(file);
+    size += file.size + 128;
+  }
+  if (batch.length > 0) await readBatch(batch);
+}
+
+async function inspectEvidenceDirectory(cwd: string, realRoot: string, relative: string, directories: Set<string>,
+  files: Set<string>, seen: Set<string>, removalOrder: EvidenceRemoval["directories"], emptyOnly = false): Promise<void> {
+  const absolute = path.resolve(cwd, relative);
+  const stat = await pathInfo(absolute);
+  if (stat === null || !stat.isDirectory() || stat.isSymbolicLink() ||
+    !samePath(await fs.promises.realpath(absolute), path.resolve(realRoot, relative))) {
+    reject("REVERT_PRECHECK_FAILED", `Historical evidence has a missing, linked, or invalid directory: ${relative}`, { file: relative });
+  }
+  const directory = await fs.promises.opendir(absolute);
+  for await (const child of directory) {
+    const file = `${relative}/${child.name}`;
+    const trackedDirectory = directories.has(file);
+    // Git omits empty section directories from an indexed ledger.
+    const optionalDirectory = !trackedDirectory && (child.name === "records" || child.name === "invalidations") &&
+      files.has(`${relative}/index.json`);
+    if (!emptyOnly && (trackedDirectory || optionalDirectory) && child.isDirectory() && !child.isSymbolicLink()) {
+      seen.add(file);
+      await inspectEvidenceDirectory(cwd, realRoot, file, directories, files, seen, removalOrder, optionalDirectory);
+    } else if (!emptyOnly && files.has(file) && child.isFile() && !child.isSymbolicLink()) {
+      seen.add(file);
+    } else {
+      reject("REVERT_PRECHECK_FAILED", `Historical evidence contains an unexpected path: ${file}`, { file });
+    }
+  }
+  removalOrder.push({ path: relative, mode: stat.mode & 0o777 });
+}
+
+async function prepareEvidenceRemoval(repository: Repository, version: string): Promise<EvidenceRemoval> {
+  const { cwd } = repository;
+  const { directory, reference, metadata } = evidencePaths(version);
+  const head = repository.state.head;
+  if (head === null) reject("SOURCE_MISSING", "Document repository has no merged history");
+  const tag = `refs/tags/${version}`;
+  const original = git(cwd, ["rev-parse", "--verify", "--quiet", tag], { localObjects: true, accepted: [0, 1] });
+  if (original.status !== 0) reject("SOURCE_MISSING", `Historical version tag is missing: ${tag}`);
+  const commit = objectId(original.stdout.trim(), tag);
+  const commitObject = git(cwd, ["cat-file", "--batch"], { input: `${commit}\n`, localObjects: true }).stdout;
+  if (!commitObject.startsWith(`${commit} commit `)) {
+    reject("SOURCE_INVALID", `Historical version tag does not identify a readable direct commit: ${tag}`);
+  }
+  if (git(cwd, ["merge-base", "--is-ancestor", commit, head], { localObjects: true, accepted: [0, 1] }).status !== 0) {
+    reject("SOURCE_INVALID", `Historical version is outside the merged document history: ${tag}`);
+  }
+
+  const paths = [directory, reference, metadata];
+  const before = evidenceTree(cwd, commit, paths);
+  const current = head === commit ? before : evidenceTree(cwd, head, paths);
+  const tree = before.get(directory);
+  if (tree?.type !== "tree" || tree.mode !== "040000" || current.get(directory)?.oid !== tree.oid ||
+    current.get(directory)?.type !== "tree") {
+    reject("SOURCE_INVALID", `Historical evidence has no matching original and current directory tree: ${directory}`, { file: directory });
+  }
+  const oldMetadata = before.get(metadata);
+  const headMetadata = current.get(metadata);
+  if (oldMetadata?.type !== "blob" || !regularEntry(oldMetadata as TreeLeaf) || headMetadata?.type !== "blob" ||
+    oldMetadata.oid !== headMetadata.oid || oldMetadata.mode !== headMetadata.mode) {
+    reject("SOURCE_INVALID", `Historical version metadata differs from its original binding: ${metadata}`, { file: metadata });
+  }
+  const trackedMetadata: TreeLeaf = { ...oldMetadata, type: "blob" };
+  const parents = new Map<string, boolean>();
+  await inspectParentDirectories(cwd, metadata, parents);
+  await inspectParentDirectories(cwd, `${directory}/index.json`, parents);
+  if (before.has(reference) || current.has(reference) || await pathInfo(path.resolve(cwd, reference)) !== null) {
+    reject("REVERT_PRECHECK_FAILED", `Historical evidence reference already exists: ${reference}`, { file: reference });
+  }
+  const realRoot = await fs.promises.realpath(cwd);
+  const filemode = git(cwd, ["config", "--bool", "--get", "core.filemode"], { accepted: [0, 1] }).stdout.trim() !== "false";
+  const stored = await readEvidenceFile(cwd, realRoot, trackedMetadata, filemode);
+  const versionRecord = VersionMetaSchema.safeParse(take(decodeRecord({ format: "yaml", bytes: stored.bytes })).value);
+  if (!versionRecord.success || versionRecord.data.version !== version ||
+    versionRecord.data.phase !== "merged" || versionRecord.data.merged_at === null ||
+    versionRecord.data.revert_anchor?.docs_ref !== version ||
+    (versionRecord.data.docs_commit !== null && versionRecord.data.docs_commit !== commit) ||
+    versionRecord.data.revert_anchor.code_result !== versionRecord.data.code_result ||
+    versionRecord.data.code_result !== null && !OBJECT_ID_PATTERN.test(versionRecord.data.code_result)) {
+    reject("SOURCE_INVALID", `Historical metadata does not bind the selected merged version: ${metadata}`, { file: metadata });
+  }
+  const allowedDirectories = new Set<string>();
+  const ledgers = new Map(EVIDENCE_KINDS.map((kind) => [kind, new Map<string, TreeLeaf>()]));
+  for (const kind of EVIDENCE_KINDS) {
+    const base = `${directory}/${kind}`;
+    allowedDirectories.add(base).add(`${base}/records`).add(`${base}/invalidations`);
+  }
+  const expected = new Map<string, TreeLeaf>([[metadata, trackedMetadata]]);
+  const trackedDirectories = new Set<string>();
+  for (const [relative, entry] of evidenceTree(cwd, commit, [directory], true)) {
+    const isTree = entry.type === "tree" && entry.mode === "040000";
+    // Recursive path listings include the selected directory and its ancestor trees.
+    if (isTree && (relative === ".meta" || relative === ".meta/evidence" || relative === directory)) continue;
+    if (isTree && allowedDirectories.has(relative)) {
+      trackedDirectories.add(relative);
+      continue;
+    }
+    const match = /^(review|generation|acceptance)\/(?:index\.json|(?:records|invalidations)\/[0-9a-f]{64}\.json)$/u
+      .exec(relative.slice(directory.length + 1));
+    if (!relative.startsWith(`${directory}/`) || match === null || entry.type !== "blob" || !regularEntry(entry as TreeLeaf)) {
+      reject("SOURCE_INVALID", `Historical evidence tree contains an unsupported path: ${relative}`, { file: relative });
+    }
+    const leaf: TreeLeaf = { ...entry, type: "blob" };
+    ledgers.get(match[1] as (typeof EVIDENCE_KINDS)[number])!.set(relative, leaf);
+    expected.set(relative, leaf);
+  }
+  if (expected.size === 1) reject("SOURCE_MISSING", `Historical evidence tree has no ledger files: ${directory}`, { file: directory });
+  checkEvidenceIndex(cwd, paths, expected);
+  const directories: EvidenceRemoval["directories"] = [];
+  const files = new Set([...expected.keys()].filter((file) => file !== metadata));
+  const seen = new Set<string>();
+  await inspectEvidenceDirectory(cwd, realRoot, directory, trackedDirectories, files, seen, directories);
+  for (const relative of [...files, ...trackedDirectories]) {
+    if (!seen.has(relative)) reject("SOURCE_MISSING", `Historical evidence path is missing: ${relative}`, { file: relative });
+  }
+  const verified: EvidenceFile[] = [];
+  for (const [kind, ledger] of ledgers) {
+    for (const file of await validateEvidenceLedger(cwd, realRoot, version, directory, kind, ledger, filemode)) verified.push(file);
+  }
+  await visitEvidenceBlobs(cwd, [{ ...trackedMetadata, size: stored.bytes.length, workMode: stored.workMode }, ...verified]);
+  const bytes = Buffer.from(JSON.stringify({ schema: "ait-evidence-ref/1", version, commit, tree: tree.oid }) + "\n", "utf8");
+  return { directory, reference, metadata: trackedMetadata, bytes, files: verified, directories,
+    filesRemoved: 0, directoriesRemoved: 0, referenceCreated: false };
+}
+
+async function moveEvidence(cwd: string, removal: EvidenceRemoval): Promise<void> {
+  for (const file of removal.files) {
+    await fs.promises.unlink(path.resolve(cwd, file.path));
+    removal.filesRemoved++;
+  }
+  for (const directory of removal.directories) {
+    await fs.promises.rmdir(path.resolve(cwd, directory.path));
+    removal.directoriesRemoved++;
+  }
+  const reference = await fs.promises.open(path.resolve(cwd, removal.reference), "wx");
+  removal.referenceCreated = true;
+  try { await reference.writeFile(removal.bytes); }
+  finally { await reference.close(); }
+}
+
+async function undoEvidence(cwd: string, removal: EvidenceRemoval): Promise<Protocol.Issue[]> {
+  const issues: Protocol.Issue[] = [];
+  if (removal.referenceCreated) {
+    try { await fs.promises.unlink(path.resolve(cwd, removal.reference)); }
+    catch (error) { issues.push(...issuesOf(error, removal.reference)); }
+  }
+  const removedDirectories = removal.directories.slice(0, removal.directoriesRemoved).reverse();
+  for (const directory of removedDirectories) {
+    try { await fs.promises.mkdir(path.resolve(cwd, directory.path), { mode: 0o700 }); }
+    catch (error) { issues.push(...issuesOf(error, directory.path)); }
+  }
   try {
-    if (!exact(input, ["project", "docsPaths", "binding", "message", "version", "metadataPath"])) {
+    await visitEvidenceBlobs(cwd, removal.files.slice(0, removal.filesRemoved), async (file, bytes) => {
+      try {
+        const absolute = path.resolve(cwd, file.path);
+        await fs.promises.writeFile(absolute, bytes, { mode: file.workMode, flag: "wx" });
+        await fs.promises.chmod(absolute, file.workMode);
+      } catch (error) { issues.push(...issuesOf(error, file.path)); }
+    });
+  } catch (error) { issues.push(...issuesOf(error, removal.directory)); }
+  for (const directory of removedDirectories.reverse()) {
+    try { await fs.promises.chmod(path.resolve(cwd, directory.path), directory.mode); }
+    catch (error) { issues.push(...issuesOf(error, directory.path)); }
+  }
+  return issues;
+}
+
+function verifyEvidenceCommit(cwd: string, commit: string, removal: EvidenceRemoval): void {
+  const paths = [removal.directory, removal.reference, removal.metadata.path];
+  const committed = evidenceTree(cwd, commit, paths);
+  const reference = committed.get(removal.reference);
+  const metadata = committed.get(removal.metadata.path);
+  if (committed.has(removal.directory) || reference?.type !== "blob" || reference.mode !== "100644" ||
+    gitBlobId(removal.bytes, reference.oid) !== reference.oid || metadata?.type !== "blob" ||
+    metadata.mode !== removal.metadata.mode || metadata.oid !== removal.metadata.oid) {
+    reject("SOURCE_INVALID", `Document candidate did not preserve the verified historical binding: ${removal.reference}`,
+      { file: removal.reference });
+  }
+}
+
+/** Merge boundary: commit D, then obtain its tag from the metadata inside D. */
+export async function commitSpecificationCheckpoint(input: CommitSpecificationCheckpointInput):
+  Protocol.AsyncResult<Binding & { retainedEvidence?: { version: Protocol.VersionId; reason: string }[] }> {
+  const removals: EvidenceRemoval[] = [];
+  let docsCwd: string | undefined;
+  try {
+    if (!exact(input, ["project", "docsPaths", "binding", "message", "version", "metadataPath"], ["historicalEvidence"])) {
       reject("USAGE_ERROR", "commitSpecificationCheckpoint input is invalid");
     }
     const project = canonicalProject(input.project);
-    const docsCwd = path.dirname(project.docsRoot);
+    docsCwd = path.dirname(project.docsRoot);
     const docsPaths = canonicalPaths(docsCwd, input.docsPaths, "docsPaths");
     const metadataPath = canonicalPaths(docsCwd, [input.metadataPath], "metadataPath")[0]!;
     if (!within(project.metaRoot, path.resolve(docsCwd, metadataPath)) || !docsPaths.includes(metadataPath)) {
@@ -963,6 +1389,10 @@ export async function commitSpecificationCheckpoint(input: CommitSpecificationCh
       (typeof input.binding.hostCommit !== "string" || !OBJECT_ID_PATTERN.test(input.binding.hostCommit))) {
       reject("USAGE_ERROR", "version or code binding is invalid");
     }
+    const historical = canonicalHistoricalEvidence(input, docsPaths);
+    if (historical.length > 0 && !samePath(project.metaRoot, path.join(docsCwd, ".meta"))) {
+      reject("INVALID_PATH", "Historical evidence requires the document repository .meta directory", { field: "project.metaRoot" });
+    }
     const message = canonicalMessage(input.message);
     const docs = await repository("docs", docsCwd);
     if (docs === null) reject("PROJECT_NOT_READY", "Document Git repository is unavailable", { file: docsCwd });
@@ -970,14 +1400,38 @@ export async function commitSpecificationCheckpoint(input: CommitSpecificationCh
     const tag = git(docsCwd, ["show-ref", "--verify", "--quiet", `refs/tags/${input.version}`], { accepted: [0, 1] });
     if (tag.status === 0) reject("REVERT_PRECHECK_FAILED", `Document tag already exists: ${input.version}`);
     await workingMetadata(docsCwd, metadataPath, input.version, input.binding.hostCommit);
-    const candidate = await prepareCommit(docs, docsPaths, message);
+    const retainedEvidence: { version: Protocol.VersionId; reason: string }[] = [];
+    for (const version of historical) {
+      try { removals.push(await prepareEvidenceRemoval(docs, version)); }
+      catch (error) { retainedEvidence.push({ version, reason: failureOf(error).error }); }
+    }
+    const paths = [...docsPaths];
+    for (const removal of removals) {
+      await moveEvidence(docsCwd, removal);
+      for (const file of removal.files) paths.push(file.path);
+      paths.push(removal.reference);
+    }
+    const candidate = await prepareCommit(docs, paths, message, removals.length > 0);
     if (candidate.commit === null) reject("SOURCE_INVALID", "Document merge did not produce a commit");
-    const metadata = committedMetadata(docsCwd, candidate.commit, metadataPath, input.version, input.binding.hostCommit);
+    for (const removal of removals) verifyEvidenceCommit(docsCwd, candidate.commit, removal);
+    const metadata = committedMetadata(docsCwd, candidate.commit, metadataPath, input.version, input.binding.hostCommit,
+      false, removals.length > 0);
     const docsAnchor = metadata.revert_anchor!.docs_ref;
     await applyCommit(docs, candidate, docsAnchor);
-    return success({ version: input.version, docsCommit: candidate.commit,
-      hostCommit: metadata.code_result, docsAnchor });
-  } catch (error) { return failureOf(error); }
+    return success({ version: input.version, docsCommit: candidate.commit, hostCommit: metadata.code_result, docsAnchor,
+      ...(retainedEvidence.length > 0 ? { retainedEvidence } : {}) });
+  } catch (error) {
+    let changed = false;
+    const issues: Protocol.Issue[] = [];
+    if (docsCwd !== undefined) {
+      for (const removal of removals.reverse()) {
+        if (removal.filesRemoved === 0 && removal.directoriesRemoved === 0 && !removal.referenceCreated) continue;
+        changed = true;
+        issues.push(...await undoEvidence(docsCwd, removal));
+      }
+    }
+    return changed ? failedAfter(error, issues, true) : failureOf(error);
+  }
 }
 
 function targetFiles(cwd: string, commit: string, paths: string[]): TreeLeaf[] {

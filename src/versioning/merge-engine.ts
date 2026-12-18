@@ -43,6 +43,7 @@ export interface Merged {
   revision: Protocol.Sha256;
   binding: RepositoryHistory.Binding;
   mergedChunks: Protocol.ChunkId[];
+  retainedEvidence?: { version: Protocol.VersionId; reason: string }[];
 }
 
 const MERGE_VERSION = /^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
@@ -197,6 +198,31 @@ async function restoreMergeFiles(project: Protocol.ProjectContext, saved: MergeF
     effect: issues.length > 0 || reason.details?.effect === "partial" ? "partial" : "rolled-back",
     issues: [...(reason.details?.issues ?? [{ code: reason.code, message: reason.error, severity: "block" as const }]), ...issues],
   });
+}
+
+/** Select candidate names from the evidence root. The repository checks ownership and equivalence. */
+async function listHistoricalEvidenceCandidates(project: Protocol.ProjectContext, version: Protocol.VersionId):
+Protocol.AsyncResult<Protocol.VersionId[]> {
+  const root = "project-docs/.meta/evidence";
+  let file = ".";
+  try {
+    for (const directory of [".", "project-docs", "project-docs/.meta", root]) {
+      file = directory;
+      const state = await fs.promises.lstat(path.join(project.cwd, file));
+      if (state.isSymbolicLink() || !state.isDirectory()) {
+        const message = "Expected a real directory while selecting historical evidence: " + file;
+        return mergeFailure("SOURCE_INVALID", message, { issues: [{ code: "SOURCE_INVALID", message, severity: "block", file }] });
+      }
+    }
+    const entries = await fs.promises.readdir(path.join(project.cwd, root), { withFileTypes: true });
+    const names = new Set(entries.map(({ name }) => process.platform === "win32" ? name.toLowerCase() : name));
+    return mergeSuccess(entries.filter((entry) => entry.isDirectory() && entry.name !== version &&
+      MERGE_VERSION.test(entry.name) && !names.has(entry.name + ".ref.json")).map(({ name }) => name).sort());
+  } catch (error) {
+    if (file === root && isEnoent(error)) return mergeSuccess([]);
+    const message = "Unable to list historical evidence at " + file + ": " + errorMessage(error);
+    return mergeFailure("READ_FAILED", message, { issues: [{ code: "READ_FAILED", message, severity: "block", file }] });
+  }
 }
 
 /** Select normal version sources and evidence, never unrelated directory contents. */
@@ -545,23 +571,28 @@ async function executeConfirmedMerge(input: ConfirmedMergeInput | TokenMergeInpu
       delta: metadata.data.meta.storage_format === "delta/1", archiveMigrationCatalog: proposal.data.archiveMigrationCatalog,
     });
     if (!sources.ok) return sources;
+    const historicalEvidence = await listHistoricalEvidenceCandidates(project, version);
+    if (!historicalEvidence.ok) return historicalEvidence;
     const originals = await captureMergeFiles(project, changes.map((change) => change.path));
     if (!originals.ok) return originals;
     saved = originals.data;
     const applied = await applyFileSets({ fileSets: [{ scope: { root: project.cwd }, changes }] });
     if (!applied.ok) return applied;
     written = true;
-    const binding = await RepositoryHistory.commitSpecificationCheckpoint({
+    const checkpoint = await RepositoryHistory.commitSpecificationCheckpoint({
       project, docsPaths: sources.data.map((entry) => entry.slice("project-docs/".length)),
       binding: { hostCommit },
       message: metadata.data.meta.title ?? "AIT " + version + " merge",
       version, metadataPath: metadata.data.docsPath,
+      ...(historicalEvidence.data.length > 0 ? { historicalEvidence: historicalEvidence.data } : {}),
     });
-    if (!binding.ok) return restoreMergeFiles(project, saved, binding);
+    if (!checkpoint.ok) return restoreMergeFiles(project, saved, checkpoint);
     written = false;
+    const { retainedEvidence, ...binding } = checkpoint.data;
     return mergeSuccess({
       version, merged: true, revision: nextMeta.data.lifecycle!.mutationRevision,
-      binding: binding.data, mergedChunks: proposal.data.touched,
+      binding, mergedChunks: proposal.data.touched,
+      ...(retainedEvidence?.length ? { retainedEvidence } : {}),
       confirmation, generationEnforcement: proposal.data.generationEnforcement,
     });
   } catch (error) {

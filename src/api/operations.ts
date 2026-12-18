@@ -1960,10 +1960,19 @@ async function runControlledDomainOperation(project: Protocol.ProjectContext, ac
     const generation: Public.GenerationVerification = {
       enforcement: result.generationEnforcement, passed: true, findings: [],
     };
+    const warnings = result.confirmation.result.acceptance.issues.filter((issue) => issue.severity === "warning").map(publicFinding);
+    for (const { version: retainedVersion, reason } of result.retainedEvidence ?? []) {
+      warnings.push({
+        code: "EVIDENCE_RETAINED",
+        message: `Evidence for ${retainedVersion} was retained: ${reason}`,
+        file: `project-docs/.meta/evidence/${retainedVersion}`,
+        enforcement: "warn",
+      });
+    }
     return { version: result.version, merged_chunks: result.mergedChunks, commit: result.binding.docsCommit,
       git: result.binding.docsCommit === null ? "unavailable" : "committed", tag_created: result.binding.docsAnchor !== null,
       plan_fingerprint: result.revision, generation_receipts: generation,
-      warnings: result.confirmation.result.acceptance.issues.filter((issue) => issue.severity === "warning").map(publicFinding) };
+      warnings };
   }
   if (operation === "version.revert") {
     const value = parsed as Public.VersionRevertInput, scope = value.rollback ?? { kind: "version" as const };

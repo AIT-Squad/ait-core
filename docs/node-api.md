@@ -598,9 +598,11 @@ export async function migrateLegacy(host:Host,version:string,userRequest:string)
 | commit / git | `string \| null / "committed" \| "unavailable"` | 文档提交及 Git 可用性事实。 |
 | tag_created | `boolean` | 实际标签结果；新格式成功要求其真实创建/合法存在，不用补标签掩盖失败。 |
 | plan_fingerprint | `string` | 所消费确认/实际合入的指纹投影。 |
-| generation_receipts / warnings | `GenerationVerification / GovernanceFinding[]` | 制品核验与未阻断发现。 |
+| generation_receipts / warnings | `GenerationVerification / GovernanceFinding[]` | 制品核验与未阻断发现。旧版证据无法安全移出时，`warnings` 按版本报告 `EVIDENCE_RETAINED`，其中 `enforcement` 为 `"warn"`，`file` 定位 `project-docs/.meta/evidence/<v>`，`message` 说明版本和保留原因。 |
 
 合入只操作本地。失败后读取公开状态，并核对实际本地仓库结果。
+
+每次成功合入保留最新基线的证据和未完成版本的工作。旧版证据只有在原文档标签和提交可核实、能从该提交精确读回，且工作树中的证据与原提交等价、没有本地改动时，才会从日常工作树移出。已有本地修改或无法验证来源时保留该旧版证据目录。制品回退原件、版本目录和规格变更批次仍保留。
 
 ### `core.version.revert`
 
@@ -2361,6 +2363,8 @@ export async function regenerateCandidate(
 #### 只读查询基线设计与历史回执
 
 用 `core.graph.export({version:"baseline"})` 读取正式基线的设计节点及 `metadata.artifact_binding`。历史版本 ID 取 `core.version.list()`。将同一历史 ID 传给 `core.version.inspect({version})` 查看版本绑定，传给 `core.graph.export({version})` 查看该版设计与制品绑定，传给 `core.generation.status({version})` 查看该版记录与当前目标文件状态，或传给 `core.generation.verifyReceipts({version})` 查看核验发现。`receipt_present` 与 `receipt_artifact_sha256` 表示原回执事实，`artifact_state` 与 `artifact_sha256` 表示同路径当前观察。当前文件变化、缺失或不可读时，历史回执保持其原记录。
+
+已移出工作树的接口审阅、生成和验收证据，仍可用上述方法按所属版本查询。查询需要完整的文档 Git 仓库、该版本的原标签及其指向的原提交。AIT 按需从原提交读取所需证据，查询不回填工作树。原本没有记录时，沿用各方法的省略或空值约定。标签、提交或必需记录缺失、损坏或不可读时，查询报告实际来源错误。
 
 ### `core.graph.query`
 

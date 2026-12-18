@@ -1889,8 +1889,12 @@ describe("module-acceptance-historical_results | merged baseline continuity", ()
 
   it("reads three real merged versions without logs and rejects a damaged recorded result", { timeout: 600_000 }, async () => {
     await withMergedBaseline(async (fixture, { plan: baselinePlan, confirmation: firstConfirmation }) => {
-      const readLedger = () => Registry.readRecords({ project: fixture.project, version: VERSION, kind: "acceptance" });
-      const firstLedger = data(await readLedger(), "first merged acceptance records");
+      const readLedger = (version: string) => Registry.readRecords({ project: fixture.project, version, kind: "acceptance" });
+      const evidenceRoot = path.join(fixture.project.metaRoot, "evidence");
+      const referenceFor = (version: string) => path.join(evidenceRoot, version + ".ref.json");
+      const firstLedger = data(await readLedger(VERSION), "first merged acceptance records");
+      expect(fs.statSync(path.join(fixture.project.cwd, firstLedger.index.path)).isFile()).toBe(true);
+      const originalLedgers = new Map([[VERSION, firstLedger]]);
       const counter = events(fixture);
       failure(await mergeVersion({ project: fixture.project, version: VERSION, accepted: true,
         confirmationToken: firstConfirmation.confirmationToken }), "PHASE_NOT_OPEN");
@@ -1910,6 +1914,9 @@ describe("module-acceptance-historical_results | merged baseline continuity", ()
         expect(events(fixture)).toEqual(before);
         const confirmation = await mergeAcceptedVersion(fixture, plan, previous);
         expected.set(version, confirmation.acceptance.evidence);
+        const ledger = data(await readLedger(version), "read the newly merged acceptance ledger");
+        expect(fs.statSync(path.join(fixture.project.cwd, ledger.index.path)).isFile()).toBe(true);
+        originalLedgers.set(version, ledger);
         previous.push(...confirmation.acceptance.evidence);
       }
 
@@ -1917,29 +1924,63 @@ describe("module-acceptance-historical_results | merged baseline continuity", ()
       expect(completed).toHaveLength(counter.length + baselinePlan.runs.length * 2);
       const query = (version: string) => Acceptance.readAcceptanceView({ project: fixture.project, version, mode: "historical" });
       const documents = path.dirname(fixture.project.docsRoot);
+      for (const version of [VERSION, NEXT_VERSION]) {
+        expect(fs.existsSync(path.join(evidenceRoot, version))).toBe(false);
+        expect(fs.statSync(referenceFor(version)).isFile()).toBe(true);
+      }
+      expect(fs.statSync(path.join(evidenceRoot, THIRD_VERSION)).isDirectory()).toBe(true);
+      expect(fs.existsSync(referenceFor(THIRD_VERSION))).toBe(false);
       const beforeReads = tree(documents);
       for (const [version, evidence] of expected) {
         assertNoLogs(fixture, version);
         const historical = data(await query(version), "read the version's own merged execution");
-        expect(historical.check.passed).toBe(true);
+        expect(historical).toMatchObject({ version, mode: "historical", check: { passed: true } });
         expect(evidenceByRun(historical.evidence)).toEqual(evidenceByRun(evidence));
+        expect(data(await readLedger(version), "read original acceptance records after later merges")).toEqual(originalLedgers.get(version));
+        expect(data(await query(version), "repeat merged result query")).toEqual(historical);
       }
-      expect(data(await readLedger(), "first merged acceptance records after later versions")).toEqual(firstLedger);
       expect(tree(documents)).toEqual(beforeReads);
       expect(events(fixture)).toEqual(completed);
 
-      const record = archivedRecordFile(fixture.project, firstLedger, firstConfirmation.acceptance.evidence[0]!.id);
+      const record = archivedRecordFile(fixture.project, originalLedgers.get(THIRD_VERSION)!, expected.get(THIRD_VERSION)![0]!.id);
       const original = fs.readFileSync(record);
       try {
         fs.appendFileSync(record, "corrupt saved acceptance result\n");
         const damaged = fs.readFileSync(record);
-        failure(await query(VERSION), "SOURCE_INVALID");
+        failure(await query(THIRD_VERSION), "SOURCE_INVALID");
         expect(fs.readFileSync(record)).toEqual(damaged);
       } finally {
         fs.writeFileSync(record, original);
       }
-      expect(evidenceByRun(data(await query(VERSION), "restored historical results").evidence))
-        .toEqual(evidenceByRun(firstConfirmation.acceptance.evidence));
+      const restoredBaseline = data(await query(THIRD_VERSION), "restored baseline results");
+      expect(restoredBaseline.check.passed).toBe(true);
+      expect(evidenceByRun(restoredBaseline.evidence)).toEqual(evidenceByRun(expected.get(THIRD_VERSION)!));
+
+      const reference = referenceFor(VERSION);
+      const referencePath = path.relative(fixture.project.cwd, reference).split(path.sep).join("/");
+      const originalReference = fs.readFileSync(reference);
+      const firstBinding = JSON.parse(originalReference.toString("utf8")) as { schema: string; version: string; commit: string; tree: string };
+      const nextBinding = JSON.parse(fs.readFileSync(referenceFor(NEXT_VERSION), "utf8")) as { commit: string; tree: string };
+      expect(nextBinding.commit).not.toBe(firstBinding.commit);
+      const wrongReference = Buffer.from(JSON.stringify({ ...firstBinding, commit: nextBinding.commit, tree: nextBinding.tree }) + "\n");
+      try {
+        fs.unlinkSync(reference);
+        const missing = failure(await query(VERSION), "SOURCE_MISSING");
+        expect(missing.details?.issues).toContainEqual(expect.objectContaining({ file: referencePath }));
+        expect(fs.existsSync(reference)).toBe(false);
+        expect(fs.existsSync(path.join(evidenceRoot, VERSION))).toBe(false);
+
+        fs.writeFileSync(reference, wrongReference);
+        const mismatched = failure(await query(VERSION), "SOURCE_INVALID");
+        expect(mismatched.details?.issues).toContainEqual(expect.objectContaining({ file: referencePath }));
+        expect(fs.readFileSync(reference)).toEqual(wrongReference);
+        expect(fs.existsSync(path.join(evidenceRoot, VERSION))).toBe(false);
+      } finally {
+        fs.writeFileSync(reference, originalReference);
+      }
+      const restoredHistory = data(await query(VERSION), "restored historical results");
+      expect(restoredHistory.check.passed).toBe(true);
+      expect(evidenceByRun(restoredHistory.evidence)).toEqual(evidenceByRun(firstConfirmation.acceptance.evidence));
       expect(tree(documents)).toEqual(beforeReads);
       expect(events(fixture)).toEqual(completed);
     });

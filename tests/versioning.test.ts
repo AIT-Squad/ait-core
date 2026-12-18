@@ -4132,6 +4132,28 @@ function e3GitBytes(cwd: string, args: string[]): Buffer {
 }
 
 
+function committedEvidenceDigest(repository: string, commit: string, version: string): Map<string, string> {
+  const directory = ".meta/evidence/" + version;
+  const files = e3GitBytes(repository, ["ls-tree", "-r", "--name-only", "-z", commit, "--", directory])
+    .toString("utf8").split("\0").filter(Boolean);
+  if (files.length === 0) return new Map();
+  const response = execFileSync("git", ["cat-file", "--batch"], { cwd: repository, windowsHide: true,
+    input: files.map(file => commit + ":" + file).join("\n") + "\n", maxBuffer: 8 * 1024 * 1024 });
+  const evidence = new Map<string, string>();
+  let offset = 0;
+  for (const file of files) {
+    const headerEnd = response.indexOf(10, offset);
+    const header = /^([0-9a-f]{40}|[0-9a-f]{64}) blob (\d+)$/u.exec(response.toString("ascii", offset, headerEnd));
+    if (headerEnd < 0 || header === null) throw new Error("Missing committed evidence blob: " + file);
+    const bodyEnd = headerEnd + 1 + Number(header[2]);
+    if (response[bodyEnd] !== 10) throw new Error("Incomplete committed evidence blob: " + file);
+    evidence.set(path.normalize(file.slice(directory.length + 1)), e3Sha256(response.subarray(headerEnd + 1, bodyEnd)));
+    offset = bodyEnd + 1;
+  }
+  expect(offset).toBe(response.length);
+  return evidence;
+}
+
 const e4OriginalRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 interface E4Fixture extends E3Fixture { root: ProjectRoot; }
 type E4Behavior = "normal" | "controlled" | "skip" | "mutate" | "timeout" | "signal";
@@ -4823,6 +4845,7 @@ describe("module_versioning_versioning_tests | E4 normal reuse unrelated sibling
     expect(git(fixture.root.root, ["rev-parse", "refs/tags/" + e3VERSION])).toBe(merged.binding.docsCommit);
     firstMetadata = fs.readFileSync(metaPathOf(fixture.root, e3VERSION));
     firstHistory = treeDigest(path.join(fixture.project.metaRoot, "evidence", e3VERSION));
+    expect(firstHistory.size).toBeGreaterThan(0);
     baseline = e2LoadedStorage(e4Data(await readMutationSnapshot({ project: fixture.project,
       version: { kind: "baseline" } }), "single-root actual promoted baseline"));
     artifacts = firstSnapshot.semantic.artifacts.map((entry) => {
@@ -5070,7 +5093,15 @@ describe("module_versioning_versioning_tests | E4 normal reuse unrelated sibling
       expect(fs.readFileSync(betaPath, "utf8")).toBe(revisedImplementation);
       expect(fs.readFileSync(path.join(fixture.base, beta.testArtifact), "utf8")).toBe(betaTestProgram);
       expect(fs.readFileSync(metaPathOf(fixture.root, e3VERSION))).toEqual(firstMetadata);
-      expectSameDigest(firstHistory, treeDigest(path.join(fixture.project.metaRoot, "evidence", e3VERSION)));
+      expectSameDigest(firstHistory, committedEvidenceDigest(fixture.root.root, merged.binding.docsCommit, e3VERSION));
+      const firstEvidenceDirectory = path.join(fixture.project.metaRoot, "evidence", e3VERSION);
+      expect(fs.existsSync(firstEvidenceDirectory)).toBe(false);
+      const beforeHistory = e4RepositoryState(fixture.root);
+      const historical = e4Data(await queryHistory({ project: fixture.project, version: e3VERSION }),
+        "single-root original generation and TEST records after the successor merge");
+      expect(historical.generation?.ledger.records).toEqual(firstGeneration.ledger.records);
+      expect(historical.acceptance?.evidence).toEqual(firstConfirmation.acceptance.evidence);
+      e4ExpectRepositoryState(fixture.root, beforeHistory);
       const promoted = e4Data(await readMutationSnapshot({ project: fixture.project,
         version: { kind: "baseline" } }), "latest second promoted baseline");
       const betaDesign = promoted.semantic.chunks.find((entry) => entry.id === beta.implementation!.root);
@@ -5088,6 +5119,7 @@ describe("module_versioning_versioning_tests | E4 normal reuse unrelated sibling
         .toBe(firstSnapshot.semantic.documents.find(({ file }) => file === root.testFile)?.content);
       expectSameDigest(mergedHistory, treeDigest(path.join(fixture.project.metaRoot, "spec-history")));
       expect(fs.readFileSync(metaPathOf(fixture.root, e3VERSION))).toEqual(firstMetadata);
+      expect(fs.existsSync(firstEvidenceDirectory)).toBe(false);
     });
   });
 });
@@ -10226,10 +10258,17 @@ const ok=async(method,input)=>unwrap(await call(method,input));
 const ownerReaders={queryProjectState,queryHistory,readVersionSnapshot};
 const read=(method,input)=>ownerReaders[method](input);
 host.readGraph=version=>call('graph.export',{version,includePendingOrigins:true});
-function git(directory,args){const value=spawnSync('git',['--no-optional-locks',...args],{cwd:directory,encoding:'utf8',windowsHide:true,env:process.env});assert.equal(value.status,0,value.stderr);return value.stdout.trim();}
+function gitBytes(directory,args,input){
+  const result=spawnSync('git',['--no-optional-locks',...args],{cwd:directory,input,windowsHide:true,env:process.env,maxBuffer:8*1024*1024});
+  assert.equal(result.status,0,String(result.error??result.stderr));
+  return result.stdout;
+}
+function git(directory,args){return gitBytes(directory,args).toString('utf8').trim();}
 function tree(directory){const output={};if(!fs.existsSync(directory))return output;function visit(current){for(const item of fs.readdirSync(current,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))){assert.equal(item.isSymbolicLink(),false);const full=path.join(current,item.name);if(item.isDirectory()){if(item.name!=='.git')visit(full);}else output[path.relative(directory,full).replaceAll('\\','/')]=createHash('sha256').update(fs.readFileSync(full)).digest('hex');}}visit(directory);return output;}
 const heads=()=>[process.cwd(),path.resolve('project-docs')].map(directory=>git(directory,['rev-parse','HEAD']));
 const bytes=()=>tree(path.resolve('project-docs'));
+const evidenceDirectory=version=>path.join(project.metaRoot,'evidence',version);
+const evidenceReference=version=>path.join(project.metaRoot,'evidence',version+'.ref.json');
 function noGuidance(value){if(value===null||typeof value!=='object'||value instanceof Uint8Array)return;for(const [key,child]of Object.entries(value)){assert.ok(!['next_action','next_call','required_next_call','NextAction'].includes(key),key);noGuidance(child);}}
 const phasesByLayer=['prd','fsd','tdd'];
 const changesByRound=[
@@ -10680,10 +10719,44 @@ async function finish(version,first,previousEvidence=[]){
 }
 fs.writeFileSync('.gitignore','project-docs/\n');
 for(const directory of [process.cwd(),path.resolve('project-docs')]){if(!fs.existsSync(path.join(directory,'.git')))git(directory,['init','--initial-branch=main','--template=']);git(directory,['config','user.name','readview-fixture']);git(directory,['config','user.email','readview@example.invalid']);git(directory,['config','commit.gpgSign','false']);git(directory,['config','tag.gpgSign','false']);git(directory,['config','core.autocrlf','false']);git(directory,['add','-A']);if(git(directory,['status','--porcelain']))git(directory,['commit','-m','readview fixture baseline']);}
-async function relocatedHistory(updated,unchanged){
+async function relocatedHistory(updated,unchanged,bDocs,cDocs){
   const cwd=path.join(homedir(),'historical copy 空格');
-  fs.cpSync(project.cwd,cwd,{recursive:true,filter:file=>path.basename(file)!=='.git'});
+  fs.cpSync(project.cwd,cwd,{recursive:true,filter:file=>path.basename(file)!=='.git'&&file!==evidenceDirectory(versionC)});
   const copy={cwd,docsRoot:path.join(cwd,'project-docs','docs'),metaRoot:path.join(cwd,'project-docs','.meta')};
+  const withoutGit=tree(cwd);
+  const unavailable=await queryHistory({project:copy,version:versionB});
+  assert.equal(unavailable.ok,false);
+  assert.equal(unavailable.code,'GIT_FAILED');
+  assert.ok(unavailable.details?.issues.some(({file})=>file==='project-docs/.meta/evidence/'+versionB+'.ref.json'));
+  assert.deepEqual(tree(cwd),withoutGit);
+
+  // Restore only the selected original evidence in this independent copy for the legacy codec.
+  const docsRepository=path.dirname(project.docsRoot),copiedDocs=path.dirname(copy.docsRoot);
+  for(const [version,commit] of [[versionB,bDocs],[versionC,cDocs]]){
+    const directory='.meta/evidence/'+version,reference=path.join(copiedDocs,directory+'.ref.json');
+    assert.equal(git(docsRepository,['rev-parse','refs/tags/'+version]),commit);
+    assert.equal(fs.existsSync(path.join(copiedDocs,directory)),false);
+    assert.equal(fs.existsSync(reference),version===versionB);
+    if(version===versionB)fs.unlinkSync(reference);
+    const files=gitBytes(docsRepository,['ls-tree','-r','--name-only','-z',commit,'--',directory])
+      .toString('utf8').split('\0').filter(Boolean);
+    assert.ok(files.includes(directory+'/acceptance/index.json'));
+    const response=gitBytes(docsRepository,['cat-file','--batch'],files.map(file=>commit+':'+file).join('\n')+'\n');
+    let offset=0;
+    for(const file of files){
+      const headerEnd=response.indexOf(10,offset);
+      assert.ok(headerEnd>=0,file);
+      const header=/^([0-9a-f]{40}|[0-9a-f]{64}) blob (\d+)$/u.exec(response.toString('ascii',offset,headerEnd));
+      assert.ok(header,file);
+      const bodyEnd=headerEnd+1+Number(header[2]);
+      assert.equal(response[bodyEnd],10,file);
+      const destination=path.join(copiedDocs,file);
+      fs.mkdirSync(path.dirname(destination),{recursive:true});
+      fs.writeFileSync(destination,response.subarray(headerEnd+1,bodyEnd));
+      offset=bodyEnd+1;
+    }
+    assert.equal(offset,response.length);
+  }
   const copied=tree(cwd);
   for(const [version,expected] of [[versionB,updated],[versionC,unchanged]]){
     const history=unwrap(await queryHistory({project:copy,version}));
@@ -10784,7 +10857,9 @@ async function relocatedHistory(updated,unchanged){
 let roots=await design(versionA,1);await corruptions(versionA);await generate(versionA,roots);
 const unrelated='untouched-by-ait.txt',unrelatedBytes='unrelated worktree content\n';
 fs.writeFileSync(unrelated,unrelatedBytes);git(process.cwd(),['add','--',unrelated]);
-await finish(versionA,true);
+const aHistory=await finish(versionA,true);
+const aEvidence=tree(evidenceDirectory(versionA));
+assert.ok(Object.keys(aEvidence).length>0);
 assert.equal(fs.readFileSync(unrelated,'utf8'),unrelatedBytes);
 assert.equal(git(process.cwd(),['diff','--cached','--name-only']),unrelated);
 assert.equal(git(process.cwd(),['ls-tree','HEAD','--',unrelated]),'');
@@ -10793,6 +10868,7 @@ roots=await design(versionB,2);await generate(versionB,roots);const bHistory=awa
 const b={heads:heads(),docs:tree(path.resolve('project-docs','docs')),src:tree(path.resolve('src')),graph:await ok('graph.export')};
 assert.notDeepEqual(b.docs,a.docs);assert.notDeepEqual(b.src,a.src);
 assert.equal(b.src['obsolete.mjs'],a.src['obsolete.mjs']);
+assert.equal(fs.existsSync(evidenceDirectory(versionA)),false);
 const inheritedArtifacts=Object.values(targets).map(file=>({file,sha256:createHash('sha256').update(fs.readFileSync(file)).digest('hex')}));
 roots=await design(versionC,3);assert.deepEqual(roots,[]);await generate(versionC,roots);
 const unchanged=unwrap(await queryProjectState({project,version:versionC}));
@@ -10810,7 +10886,22 @@ const [cHost,cDocs]=heads();
 assert.equal(cHost,b.heads[0]);assert.notEqual(cDocs,b.heads[1]);
 assert.deepEqual(tree(path.resolve('project-docs','docs')),b.docs);assert.deepEqual(await ok('graph.export'),b.graph);
 for(const {file,sha256} of inheritedArtifacts)assert.equal(createHash('sha256').update(fs.readFileSync(file)).digest('hex'),sha256);
-await relocatedHistory(bHistory,cHistory);
+for(const version of [versionA,versionB]){
+  assert.equal(fs.existsSync(evidenceDirectory(version)),false);
+  assert.equal(fs.existsSync(evidenceReference(version)),true);
+}
+assert.ok(Object.keys(tree(evidenceDirectory(versionC))).length>0);
+const beforeHistory=bytes();
+for(const [version,original] of [[versionA,aHistory],[versionB,bHistory],[versionC,cHistory]]){
+  const history=unwrap(await queryHistory({project,version}));
+  assert.deepEqual(history.generation.ledger.records,original.generation.ledger.records);
+  assert.deepEqual(history.generation.ledger.invalidations,original.generation.ledger.invalidations);
+  assert.deepEqual(history.acceptance.evidence,original.acceptance.evidence);
+  assert.deepEqual(history.acceptance.ledger.records,original.acceptance.ledger.records);
+}
+assert.deepEqual(bytes(),beforeHistory);
+await relocatedHistory(bHistory,cHistory,b.heads[1],cDocs);
+assert.deepEqual(bytes(),beforeHistory);
 let before=bytes(),history=unwrap(await read('queryHistory',{project}));
 assert.deepEqual(history.versions.map(item=>item.version),[versionA,versionC,versionB]);
 assert.equal(history.generation,null);assert.equal(history.acceptance,null);noGuidance(history);assert.deepEqual(bytes(),before);
@@ -10827,11 +10918,19 @@ for(const later of [versionB,versionC]){
   assert.equal((await read('queryHistory',{project,version:later})).code,'VERSION_NOT_FOUND');
 }
 assert.deepEqual(bytes(),before);
+assert.deepEqual(tree(evidenceDirectory(versionA)),aEvidence);
+assert.equal(fs.existsSync(evidenceReference(versionA)),false);
 const returned=unwrap(await read('queryProjectState',{project,version:versionA}));
 assert.equal(returned.version.phase,'merged');assert.equal(returned.acceptance.check.passed,true);assert.equal(returned.generation.check.passed,true);
+assert.deepEqual(returned.acceptance.evidence,aHistory.acceptance.evidence);
 assert.deepEqual(returned.generation,unwrap(await read('queryHistory',{project,version:versionA})).generation);
 const next=await ok('version.create',{version:'v0.4'});assert.equal(next.version,'v0.4');
 const active=unwrap(await readVersionHeader({project}));assert.equal(active.basedOn,versionA);
+assert.deepEqual(tree(evidenceDirectory(versionA)),aEvidence);
+for(const later of [versionB,versionC]){
+  assert.deepEqual(tree(evidenceDirectory(later)),{});
+  assert.equal(fs.existsSync(evidenceReference(later)),false);
+}
 console.log(JSON.stringify({ok:true,reports,observations,returnedToA:true,retainedLaterTagNotActive:true,
   numericHistory:[versionA,versionC,versionB],corruptionCases:5,parentAndChildIndependent:true,relocatedHistory:true}));
 `;
@@ -11328,6 +11427,9 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
       expect(fs.existsSync(versionPlan(VERSION))).toBe(false);
       expect(runEvents()).toEqual(firstRuns);
       expect((await snapshot(baseline)).artifacts).toEqual(activeGraph.artifacts);
+      const originalEvidenceDirectory = path.join(project.metaRoot, "evidence", VERSION);
+      const originalEvidence = treeDigest(originalEvidenceDirectory);
+      expect(originalEvidence.size).toBeGreaterThan(0);
 
       const registerPriorParent = () => completeGeneration({ project, generationToken: priorParentToken, changedFiles: [parentPath] });
       await expectNoGeneration(async () => {
@@ -11664,6 +11766,8 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
       expect(runEvents()).toEqual(finalRuns);
       expect((await versionStatus(next.id)).phase).toBe("merged");
       expect(hash(fs.readFileSync(path.join(root, parentPath)))).toBe(parentHash);
+      expectSameDigest(originalEvidence, committedEvidenceDigest(docsRepository, docsCommit, VERSION));
+      expect(fs.existsSync(originalEvidenceDirectory)).toBe(false);
 
       data(await openVersion({ project, version: work.id }), "open a working version from the merged direct graph");
       const opened = await versionStatus(work.id);
@@ -11700,7 +11804,9 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
       expect(data(await queryProjectState({ project }), "active inherited version").version).toMatchObject({ version: work.id, basedOn: next.id });
       const historical = data(await queryHistory({ project, version: VERSION }), "explicit history while another version is active");
       expect(historical.versions.find(({ version: id }) => id === VERSION)).toMatchObject({ phase: "merged", basedOn: null });
-      expect(historical.generation?.receipts).toEqual(current.generation?.receipts);
+      const receiptFacts = (records: typeof current.generation) => records?.receipts.map(({ active: _active, ...receipt }) => receipt);
+      expect(receiptFacts(historical.generation)).toEqual(receiptFacts(current.generation));
+      expect(historical.generation?.ledger.records).toEqual(current.generation?.ledger.records);
       expect(historical.acceptance?.evidence).toEqual(firstFinal.acceptance.evidence);
       expect((await inspect(VERSION)).acceptance).toMatchObject({ complete: true, required_runs: expect.arrayContaining(requiredRuns),
         evidence: expect.arrayContaining(runs.map(({ id, testChunkId }) => expect.objectContaining({
@@ -11714,6 +11820,7 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
         expect(inheritedArtifacts.find(({ target_file }) => target_file === artifact.target)).toMatchObject(ownerFields(artifact));
       }
       expect(tree(root)).toEqual(readBefore);
+      expect(fs.existsSync(originalEvidenceDirectory)).toBe(false);
     });
   });
 });

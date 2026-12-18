@@ -4860,7 +4860,10 @@ describe("unit_version_manager_continuity", () => {
       }), "original merged TDD confirmation identities");
       expect(firstTddConfirmations).toHaveLength(1);
       const firstMetadata = fs.readFileSync(metaPathOf(root, e3VERSION));
-      const firstLedger = treeDigest(path.join(project.metaRoot, "evidence", e3VERSION));
+      const firstLedgerDirectory = ".meta/evidence/" + e3VERSION;
+      const firstLedgerPath = path.join(root.root, firstLedgerDirectory);
+      const firstLedger = treeDigest(firstLedgerPath);
+      expect(firstLedger.size).toBeGreaterThan(0);
       const originalArtifacts = new Map([e4IMPL_ARTIFACT, e4TEST_ARTIFACT].map((target) =>
         [target, fs.readFileSync(path.join(project.cwd, target))]));
       const firstCode = originalArtifacts.get(e4IMPL_ARTIFACT)!;
@@ -4969,7 +4972,30 @@ describe("unit_version_manager_continuity", () => {
       expect(secondBaseline.semantic.chunks.find((entry) => entry.id === e3PRD_REQ)?.content).toContain(note);
       expect(fs.readFileSync(path.join(project.cwd, e4IMPL_ARTIFACT), "utf8")).toBe(revisedCode);
       expect(fs.readFileSync(metaPathOf(root, e3VERSION))).toEqual(firstMetadata);
-      expectSameDigest(firstLedger, treeDigest(path.join(project.metaRoot, "evidence", e3VERSION)));
+      const ledgerRows = e3GitBytes(root.root, ["ls-tree", "-r", "-l", "-z", firstBinding.docsCommit, "--", firstLedgerDirectory])
+        .toString("utf8").split("\0").filter(Boolean);
+      expect(ledgerRows).toHaveLength(firstLedger.size);
+      const ledgerPrefix = firstLedgerDirectory + "/";
+      const ledgerEntries = ledgerRows.map(row => {
+        const match = /^(?:100644|100755) blob ([0-9a-f]+) +(\d+)\t([^\0]+)$/u.exec(row);
+        if (!match?.[3]?.startsWith(ledgerPrefix)) throw new Error("Expected a regular committed evidence file: " + row);
+        return { oid: match[1]!, size: Number(match[2]), file: path.normalize(match[3].slice(ledgerPrefix.length)) };
+      });
+      const ledgerBlobs = e3GitBytes(root.root, ["cat-file", "--batch"], ledgerEntries.map(({ oid }) => oid).join("\n") + "\n");
+      let offset = 0;
+      const committedLedger = new Map(ledgerEntries.map(({ oid, size, file }) => {
+        const header = Buffer.from(oid + " blob " + size + "\n");
+        const start = offset + header.length;
+        const end = start + size;
+        expect(ledgerBlobs.subarray(offset, start), file).toEqual(header);
+        expect(ledgerBlobs[end], file).toBe(0x0a);
+        offset = end + 1;
+        return [file, e3Sha256(ledgerBlobs.subarray(start, end))] as const;
+      }));
+      expect(offset).toBe(ledgerBlobs.length);
+      expectSameDigest(firstLedger, committedLedger);
+      expect(e3GitBytes(root.root, ["ls-tree", "-r", "-z", secondBinding.docsCommit, "--", firstLedgerDirectory])).toHaveLength(0);
+      expect(treeDigest(firstLedgerPath).size).toBe(0);
 
       expect(e4Data(await openVersion({ project, version: followup }), "open from latest effective merge"))
         .toMatchObject({ basedOn: second, binding: { codeBase: secondBinding.hostCommit } });
@@ -4981,6 +5007,7 @@ describe("unit_version_manager_continuity", () => {
       e4Data(await executeRevert({ project, target: selection, confirm: true, expectedFingerprint: preview.fingerprint }), "restore first actual D and C");
       expect(git(root.root, ["rev-parse", "HEAD"])).toBe(firstBinding.docsCommit);
       expect(git(root.cwd, ["rev-parse", "HEAD"])).toBe(firstBinding.hostCommit);
+      expectSameDigest(firstLedger, treeDigest(firstLedgerPath));
       expect(fs.readFileSync(path.join(project.cwd, e4IMPL_ARTIFACT))).toEqual(firstCode);
       expect(await snapshot({ kind: "baseline" })).toEqual(firstBaseline);
       expect(e4Data(await readLayerConfirmations({

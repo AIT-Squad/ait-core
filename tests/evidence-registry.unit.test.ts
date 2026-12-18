@@ -23,8 +23,11 @@ import {
   type Record as EvidenceRecord,
 } from "../src/evidence/registry.js";
 import { commitWriteSet } from "../src/foundation/io.js";
+import { encodeRecord } from "../src/foundation/yaml.js";
+import * as gitRunner from "../src/git/runner.js";
 import type * as Foundation from "../src/foundation/types.js";
 import type * as Protocol from "../src/protocol/types.js";
+import { git as fixtureGit, isolatedGitEnvironment } from "./fixtures/lifecycle.js";
 
 const VERSION = "v0.21";
 const POLICY_VERSION = "spec-evolution/1";
@@ -348,6 +351,80 @@ function acceptanceInvalidation(id: string, recordId: string): Invalidation {
 
 function invalidationRelative(event: Invalidation): string {
   return `${ledgerBaseRelative(event.kind)}/invalidations/${sha256(event.id)}.json`;
+}
+
+const DOCS_DIRECTORY = "project-docs";
+const DOCS_EVIDENCE_VERSION = ".meta/evidence/" + VERSION;
+const HISTORY_REFERENCE = DOCS_DIRECTORY + "/" + DOCS_EVIDENCE_VERSION + ".ref.json";
+
+interface HistoryReference {
+  schema: "ait-evidence-ref/1";
+  version: string;
+  commit: string;
+  tree: string;
+}
+
+function writeMergedMetadata(fixture: Fixture): void {
+  const file = path.join(fixture.project.metaRoot, "versions", VERSION + ".yaml");
+  const recordedAt = "2026-11-06T00:00:00.000Z";
+  const { bytes } = unwrap(encodeRecord({ format: "yaml", value: {
+    version: VERSION,
+    created_at: recordedAt,
+    merged_at: recordedAt,
+    phase: "merged",
+    code_result: null,
+    revert_anchor: { docs_ref: VERSION, code_result: null },
+  } }));
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, bytes);
+}
+
+function commitOriginalEvidence(fixture: Fixture) {
+  const cwd = absoluteFromRelative(fixture, DOCS_DIRECTORY);
+  const env = isolatedGitEnvironment(fixture.project.cwd);
+  const git = (...args: string[]) => fixtureGit(cwd, [
+    "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false", "-c", "gc.auto=0", ...args,
+  ], env);
+  git("init", "--template=", "--object-format=sha1");
+  writeMergedMetadata(fixture);
+  git("add", "--", ".meta");
+  git("commit", "-m", "Commit original evidence and merge metadata");
+  const commit = git("rev-parse", "HEAD");
+  const tree = git("rev-parse", commit + ":" + DOCS_EVIDENCE_VERSION);
+  git("tag", "--no-sign", VERSION, commit);
+  const reference: HistoryReference = { schema: "ait-evidence-ref/1", version: VERSION, commit, tree };
+  return { cwd, git, reference };
+}
+
+function writeHistoryReference(fixture: Fixture, reference: HistoryReference): void {
+  fs.writeFileSync(absoluteFromRelative(fixture, HISTORY_REFERENCE), JSON.stringify(reference) + "\n");
+}
+
+function commitHistoricalReference(
+  fixture: Fixture,
+  git: (...args: string[]) => string,
+  reference: HistoryReference,
+): void {
+  git("rm", "-r", "--", DOCS_EVIDENCE_VERSION);
+  const versionRoot = path.join(fixture.project.metaRoot, "evidence", VERSION);
+  const ledgerRoots = Object.keys(RECORD_SCHEMAS).map(kind => path.join(versionRoot, kind));
+  const directories = ledgerRoots.flatMap(root => [path.join(root, "records"), path.join(root, "invalidations"), root]);
+  // Git removes tracked files. Remove any empty ledger directories left by the fixture.
+  for (const directory of [...directories, versionRoot]) {
+    const state = fs.lstatSync(directory, { throwIfNoEntry: false });
+    if (state === undefined) continue;
+    if (!state.isDirectory()) throw new Error("Expected an empty fixture directory: " + directory);
+    fs.rmdirSync(directory);
+  }
+  fs.mkdirSync(path.dirname(versionRoot), { recursive: true });
+  writeHistoryReference(fixture, reference);
+  git("add", "--", DOCS_EVIDENCE_VERSION + ".ref.json");
+  git("commit", "-m", "Move evidence out of the working tree");
+}
+
+function gitBlobId(fixture: Fixture, file: Protocol.ProjectPath): string {
+  const bytes = fs.readFileSync(absoluteFromRelative(fixture, file));
+  return createHash("sha1").update("blob " + bytes.length + "\0").update(bytes).digest("hex");
 }
 
 describe("unit_evidence_registry", () => {
@@ -1138,5 +1215,215 @@ describe("unit_evidence_registry", () => {
     expect(history.invalidations).toEqual([event]);
     expect(history.activeIds).toEqual([current.id]);
   });
+
+  it("reads the original complete ledger and selected rounds from Git in batches without materializing evidence", async () => {
+    const fixture = makeFixture();
+    const { project } = fixture;
+    const scope = { project, version: VERSION, kind: "acceptance" } as const;
+    const confirmScope = { project, version: VERSION, purpose: "version.confirm" } as const;
+    const runScope = { project, version: VERSION, purpose: "acceptance.run" } as const;
+    const latestRun = { id: "run-round-latest", purpose: "acceptance.run", recordedAt: "2026-11-06T00:00:00.000000002Z" } as const;
+    const confirmation = makeRoundRecord(fixture, "confirm-result-latest", {
+      id: "confirm-round-latest", purpose: "version.confirm", recordedAt: "2026-11-06T00:00:01Z",
+    });
+    const prerequisite = makeRoundRecord(fixture, "run-latest-prerequisite", latestRun);
+    const result = makeRoundRecord(fixture, "run-latest-result", latestRun, prerequisite);
+    const superseded = makeRoundRecord(fixture, "run-z-older-result", {
+      ...latestRun, id: "run-round-older", recordedAt: "2026-11-06T00:00:00.000000001Z",
+    });
+    const records = [confirmation, prerequisite, result, superseded];
+    const selectedEvent = { ...acceptanceInvalidation("history-event-latest", result.id), reason: "retired \u96ea" };
+    const earlierEvent = acceptanceInvalidation("history-event-older", superseded.id);
+    const invalidations = [selectedEvent, earlierEvent];
+    const empty = await readLedger(fixture, scope.kind);
+    await executeLedgerWrite(unwrap(proposeTransition({ project, existing: empty, append: records, invalidations })));
+
+    const localLedger = await readLedger(fixture, scope.kind);
+    const localRun = unwrap(await readAcceptanceRound(runScope));
+    const localConfirm = unwrap(await readAcceptanceRound(confirmScope));
+    const bodies = [
+      ...records.map(record => recordRelative(scope.kind, record.id)),
+      ...invalidations.map(invalidationRelative),
+    ];
+    const bodyIds = bodies.map(file => gitBlobId(fixture, file));
+    const knownBodies = new Set(bodyIds);
+    const { git, reference } = commitOriginalEvidence(fixture);
+    commitHistoricalReference(fixture, git, reference);
+    const beforeReading = snapshotFiles(project.cwd);
+
+    const reads = vi.spyOn(gitRunner, "runGitSync");
+    const expectBodyBatches = (ids: string[]) => {
+      for (const batchMode of ["--batch-check", "--batch"]) {
+        const batches = reads.mock.calls
+          .filter(([, args]) => args.includes("cat-file") && args.includes(batchMode))
+          .map(([, , options]) => (options?.input ?? "").trimEnd().split("\n").filter(id => knownBodies.has(id)))
+          .filter(batch => batch.length > 0);
+        expect(batches).toEqual(ids.length === 0 ? [] : [ids]);
+      }
+      reads.mockClear();
+    };
+    try {
+      expect(unwrap(await listRecordPaths(scope))).toEqual([localLedger.index.path, ...bodies]);
+      expectBodyBatches([]);
+
+      const historicalLedger = await readLedger(fixture, scope.kind);
+      expect({ ...historicalLedger }).toEqual(localLedger);
+      expect(historicalLedger.records).toEqual(records);
+      expect(historicalLedger.invalidations).toEqual(invalidations);
+      expect(historicalLedger.activeIds).toEqual([confirmation.id, prerequisite.id]);
+      expectBodyBatches(bodyIds);
+
+      const historicalRun = unwrap(await readAcceptanceRound(runScope));
+      expect(historicalRun.records).toEqual([prerequisite, result]);
+      expect(historicalRun.activeIds).toEqual([prerequisite.id]);
+      expect(historicalRun.invalidations).toEqual([selectedEvent]);
+      expectBodyBatches([bodyIds[1]!, bodyIds[2]!, bodyIds[4]!]);
+
+      const historicalConfirm = unwrap(await readAcceptanceRound(confirmScope));
+      expect(historicalConfirm.records).toEqual([confirmation]);
+      expectBodyBatches([bodyIds[0]!]);
+      for (const pair of [[localRun, historicalRun], [localConfirm, historicalConfirm]] as const) {
+        const [{ roundWindow: localWindow, ...local }, { roundWindow: historicalWindow, ...historical }] = pair;
+        expect(historical).toEqual(local);
+        expect(localWindow).toBeDefined();
+        expect(historicalWindow?.purpose).toBe(localWindow?.purpose);
+        expect(Buffer.from(historicalWindow!.indexBytes)).toEqual(Buffer.from(localWindow!.indexBytes));
+      }
+
+      const emptyReview = await readLedger(fixture, "review");
+      expect(emptyReview).toMatchObject({ records: [], invalidations: [], activeIds: [], index: { before: { state: "absent" } } });
+      expectBodyBatches([]);
+
+      const appended = makeRoundRecord(fixture, "run-latest-new-result", latestRun, prerequisite);
+      expectDiagnostic(
+        proposeRecord({ project, existing: historicalLedger, record: appended }),
+        "SOURCE_INVALID", { file: HISTORY_REFERENCE }, "Historical evidence is read-only",
+      );
+      expectDiagnostic(
+        proposeInvalidation({ project, records: historicalLedger, ids: [prerequisite.id], reason: "retired", invalidationId: "history-event-new" }),
+        "SOURCE_INVALID", { file: HISTORY_REFERENCE }, "Historical evidence is read-only",
+      );
+      expectDiagnostic(
+        proposeAcceptanceRound({ project, existing: historicalRun, append: [appended] }),
+        "SOURCE_INVALID", { file: HISTORY_REFERENCE }, "Historical evidence is read-only",
+      );
+      expect(reads).not.toHaveBeenCalled();
+    } finally {
+      reads.mockRestore();
+    }
+    expect(fs.existsSync(absoluteFromRelative(fixture, DOCS_DIRECTORY + "/" + DOCS_EVIDENCE_VERSION))).toBe(false);
+    expect(snapshotFiles(project.cwd)).toEqual(beforeReading);
+  }, 60_000);
+
+  it.each([
+    ["a moved tag", "SOURCE_INVALID", "tag", "Registered version tag differs"],
+    ["a committed wrong tree", "SOURCE_INVALID", "reference", "evidence tree differs"],
+    ["a modified working reference", "SOURCE_INVALID", "reference", "reference differs from HEAD"],
+    ["a missing working reference", "SOURCE_MISSING", "reference", "reference is missing from the work tree"],
+    ["a reference alongside the version directory", "SOURCE_INVALID", "reference", "both a local directory and a historical reference"],
+    ["an original index missing from its tree", "SOURCE_MISSING", "index", "Historical Git object is unavailable"],
+    ["an indexed record missing from its original tree", "SOURCE_MISSING", "record", "Indexed record is missing"],
+    ["an unavailable original record object", "SOURCE_MISSING", "record", "Historical Git object is unavailable"],
+  ] as const)("reports %s at the historical source without repairing it", async (problem, code, location, cause) => {
+    const fixture = makeFixture();
+    const record = makeRecord(fixture, "review", "review-history-original");
+    const { index } = await appendRecord(fixture, record);
+    const file = recordRelative(record.kind, record.id);
+    const recordObject = gitBlobId(fixture, file);
+    if (problem === "an original index missing from its tree") fs.unlinkSync(absoluteFromRelative(fixture, index.path));
+    if (problem === "an indexed record missing from its original tree") fs.unlinkSync(absoluteFromRelative(fixture, file));
+    const { cwd, git, reference } = commitOriginalEvidence(fixture);
+    const wrongTree = problem === "a committed wrong tree" || problem === "a modified working reference"
+      ? git("rev-parse", reference.commit + "^{tree}")
+      : reference.tree;
+    commitHistoricalReference(fixture, git, problem === "a committed wrong tree" ? { ...reference, tree: wrongTree } : reference);
+    switch (problem) {
+      case "a moved tag":
+        git("tag", "--no-sign", "-f", VERSION, "HEAD");
+        break;
+      case "a modified working reference":
+        writeHistoryReference(fixture, { ...reference, tree: wrongTree });
+        break;
+      case "a missing working reference":
+        fs.unlinkSync(absoluteFromRelative(fixture, HISTORY_REFERENCE));
+        break;
+      case "a reference alongside the version directory":
+        fs.mkdirSync(path.join(cwd, DOCS_EVIDENCE_VERSION));
+        break;
+      case "an unavailable original record object":
+        fs.unlinkSync(path.join(cwd, ".git", "objects", recordObject.slice(0, 2), recordObject.slice(2)));
+        break;
+    }
+    const beforeReading = snapshotFiles(fixture.project.cwd);
+    const locations = { tag: "refs/tags/" + VERSION, reference: HISTORY_REFERENCE, index: index.path, record: file };
+    expectDiagnostic(
+      await readRecords({ project: fixture.project, version: VERSION, kind: record.kind }),
+      code, { file: locations[location] }, cause,
+    );
+    expect(snapshotFiles(fixture.project.cwd)).toEqual(beforeReading);
+  }, 30_000);
+
+  it("reads a complete merged ledger from the legacy layout without a Git repository", async () => {
+    const fixture = makeFixture();
+    const record = makeRecord(fixture, "generation", "generation-legacy-original");
+    const original = await appendRecord(fixture, record);
+    writeMergedMetadata(fixture);
+    const beforeReading = snapshotFiles(fixture.project.cwd);
+    expect(await readLedger(fixture, record.kind)).toEqual(original);
+    expect(unwrap(await listRecordPaths({ project: fixture.project, version: VERSION, kind: record.kind }))).toEqual([
+      original.index.path, recordRelative(record.kind, record.id),
+    ]);
+    expect(snapshotFiles(fixture.project.cwd)).toEqual(beforeReading);
+
+    const unregistered = makeFixture();
+    writeMergedMetadata(unregistered);
+    const scope = { project: unregistered.project, version: VERSION, kind: "generation" } as const;
+    const beforeEmptyRead = snapshotFiles(scope.project.cwd);
+    expect(unwrap(await readRecords(scope))).toMatchObject({
+      records: [], invalidations: [], activeIds: [],
+      index: { path: ledgerBaseRelative(scope.kind) + "/index.json", before: { state: "absent" } },
+    });
+    expect(unwrap(await listRecordPaths(scope))).toEqual([]);
+    expect(snapshotFiles(scope.project.cwd)).toEqual(beforeEmptyRead);
+
+    const confirmation = path.join(scope.project.metaRoot, "spec-confirmations", VERSION + ".json");
+    fs.mkdirSync(path.dirname(confirmation), { recursive: true });
+    // The registry uses the presence of the version's confirmation file as a history marker.
+    fs.writeFileSync(confirmation, JSON.stringify({ state: "confirmed", request: { version: VERSION } }) + "\n");
+    expectDiagnostic(
+      await readRecords(scope), "GIT_FAILED", { file: HISTORY_REFERENCE }, "requires the exact document repository",
+    );
+    fs.unlinkSync(confirmation);
+
+    fs.mkdirSync(path.dirname(absoluteFromRelative(unregistered, HISTORY_REFERENCE)), { recursive: true });
+    writeHistoryReference(unregistered, {
+      schema: "ait-evidence-ref/1", version: VERSION, commit: "1".repeat(40), tree: "2".repeat(40),
+    });
+    expectDiagnostic(
+      await readRecords(scope), "GIT_FAILED", { file: HISTORY_REFERENCE }, "requires the exact document repository",
+    );
+  });
+
+  it("reports corrupt and missing local records even when the original Git ledger is intact", async () => {
+    const fixture = makeFixture();
+    const record = makeRecord(fixture, "review", "review-history-intact");
+    await appendRecord(fixture, record);
+    commitOriginalEvidence(fixture);
+    const scope = { project: fixture.project, version: VERSION, kind: record.kind };
+    const file = recordRelative(record.kind, record.id);
+    const absolute = absoluteFromRelative(fixture, file);
+    const reads = vi.spyOn(gitRunner, "runGitSync");
+    try {
+      fs.appendFileSync(absolute, " ");
+      expectDiagnostic(await readRecords(scope), "SOURCE_INVALID", { file }, "Indexed record has an invalid hash");
+      fs.unlinkSync(absolute);
+      expectDiagnostic(await readRecords(scope), "SOURCE_INVALID", { file }, "Indexed record is missing");
+      expect(reads).not.toHaveBeenCalled();
+    } finally {
+      reads.mockRestore();
+    }
+    expect(fs.existsSync(absolute)).toBe(false);
+    expect(fs.existsSync(absoluteFromRelative(fixture, HISTORY_REFERENCE))).toBe(false);
+  }, 30_000);
 
 });

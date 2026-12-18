@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import os from "node:os";
@@ -6,6 +7,9 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseSpecDocument } from "../src/doc-model/chunk-parser.js";
 import { encodeIndexedGraph, encodeIndexedIndex, encodeRetiringRecord, type Graph, type Index } from "../src/doc-model/schemas.js";
+import * as Evidence from "../src/evidence/registry.js";
+import { bindSources } from "../src/evidence/source-manifest.js";
+import { commitWriteSet } from "../src/foundation/io.js";
 import * as GitRunner from "../src/git/runner.js";
 import * as Project from "../src/init/repository-history.js";
 import type * as Protocol from "../src/protocol/types.js";
@@ -425,6 +429,63 @@ function expectCommittedPaths(cwd: string, commit: string, expectedChanges: Read
   expect(changes).toEqual(expectedChanges);
 }
 
+const EVIDENCE_MERGED_AT = "2026-11-12T00:00:00Z";
+
+async function seedHistoricalEvidence(fixture: PublicationFixture, version: string, options: {
+  recordCount?: number;
+  invalidate?: false;
+  withEmptyGeneration?: true;
+  metadata?: string;
+  tag?: boolean;
+} = {}) {
+  const { docsRepository: docs, project, hostA } = fixture;
+  const scope = { project, version, kind: "review" } as const;
+  const existing = data(await Evidence.readRecords(scope), "read the empty review ledger");
+  const manifest = data(bindSources({ policyVersion: "history-fixture/1", sources: [] }), "bind review evidence sources");
+  const append = Array.from({ length: options.recordCount ?? 1 }, (_, index): Evidence.Record => {
+    const id = "review_" + String(index).padStart(3, "0");
+    const payload = Buffer.from("Review evidence for " + version + " / " + id + "\n");
+    return { id, version, kind: "review", schema: "review/1", recordedAt: EVIDENCE_MERGED_AT, payload,
+      payloadHash: createHash("sha256").update(payload).digest("hex"), manifest };
+  });
+  const writeSet = data(Evidence.proposeTransition({ project, existing, append,
+    invalidations: options.invalidate === false ? [] : [{
+      id: "invalidate_000", version, kind: "review", recordIds: [append[0]!.id], reason: "superseded review",
+    }],
+  }), "prepare the original review ledger");
+  data(await commitWriteSet({ writeSet }), "write original historical evidence");
+  const directory = ".meta/evidence/" + version;
+  const reference = directory + ".ref.json";
+  const metadataPath = ".meta/versions/" + version + ".yaml";
+  const metadata = options.metadata ?? versionMetadata(version, hostA) + "merged_at: " + EVIDENCE_MERGED_AT + "\n";
+  writeFile(docs, metadataPath, metadata);
+  const files = writeSet.changes.map(({ path: relative }) => relative.slice("project-docs/".length));
+  const emptyDirectories: string[] = [];
+  if (options.invalidate === false) emptyDirectories.push(directory + "/review/invalidations");
+  if (options.withEmptyGeneration) {
+    const generation = directory + "/generation";
+    const index = generation + "/index.json";
+    writeFile(docs, index, JSON.stringify({ schema: "ait-evidence-index/1", version, kind: "generation",
+      records: [], invalidations: [], activeIds: [] }) + "\n");
+    files.push(index);
+    emptyDirectories.push(generation + "/records", generation + "/invalidations");
+  }
+  expect(files.every((relative) => relative.startsWith(directory + "/"))).toBe(true);
+  const commit = commitAll(docs, "merge evidence for " + version);
+  if (options.tag !== false) git(docs, ["tag", version, commit]);
+  for (const relative of emptyDirectories) fs.mkdirSync(path.join(docs, relative));
+  return { version, directory, reference, metadataPath, metadata, commit, files, emptyDirectories,
+    indexPath: directory + "/review/index.json",
+    recordPath: files.find((relative) => relative.includes("/records/"))! };
+}
+
+function historyCheckpoint(fixture: PublicationFixture, version: string): Project.CommitSpecificationCheckpointInput {
+  const metadataPath = ".meta/versions/" + version + ".yaml";
+  writeFile(fixture.docsRepository, metadataPath, versionMetadata(version, fixture.hostA) + "merged_at: " + EVIDENCE_MERGED_AT + "\n");
+  return { project: fixture.project, version, docsPaths: [metadataPath], metadataPath,
+    binding: { hostCommit: fixture.hostA }, message: "checkpoint with historical evidence for " + version };
+}
+
 describe("unit_repository_history", () => {
   it("proves baseline checkout against the bound Git blob and actual working-tree line endings", { timeout: 180_000 }, () => {
     const { root, project } = createFixture();
@@ -800,6 +861,206 @@ describe("unit_repository_history", () => {
     expect(fs.readFileSync(indexPath)).toEqual(originalIndex);
     expect(fs.readFileSync(path.join(docs, METADATA_PATH), "utf8")).toBe(metadata);
     expect(fs.readFileSync(path.join(docs, DOCS_SPEC_PATH), "utf8")).toBe("approved docs change\n");
+    checkUserChanges();
+  });
+
+  it("moves named historical evidence into verifiable references using batched Git reads", { timeout: 180_000 }, async () => {
+    const fixture = createFixture();
+    const docs = fixture.docsRepository;
+    const moved = await seedHistoricalEvidence(fixture, "v0.31", { recordCount: 24, withEmptyGeneration: true });
+    const unselected = await seedHistoricalEvidence(fixture, "v0.32");
+    const ledgerScope = { project: fixture.project, version: moved.version, kind: "review" } as const;
+    const originalLedger = data(await Evidence.readRecords(ledgerScope), "read the live original review ledger");
+    expect(originalLedger.invalidations).toHaveLength(1);
+    const originalTree = git(docs, ["rev-parse", moved.commit + ":" + moved.directory]);
+    const checkUserChanges = preserveUserChanges(docs, "history move");
+
+    const defaultInput = historyCheckpoint(fixture, "v0.33");
+    const defaultCommit = data(await Project.commitSpecificationCheckpoint(defaultInput), "commit with the default history selection");
+    expect(defaultCommit.retainedEvidence).toBeUndefined();
+    expectCommittedPaths(docs, defaultCommit.docsCommit, new Map([[defaultInput.metadataPath, "A"]]));
+    expect(git(docs, ["rev-parse", "HEAD:" + moved.directory])).toBe(originalTree);
+    expect(fs.readFileSync(path.join(docs, moved.indexPath))).toEqual(gitBuffer(docs, ["show", moved.commit + ":" + moved.indexPath]));
+    expect(fs.existsSync(path.join(docs, moved.reference))).toBe(false);
+    for (const relative of moved.emptyDirectories) expect(fs.readdirSync(path.join(docs, relative))).toEqual([]);
+
+    const input = historyCheckpoint(fixture, "v0.34");
+    const { result, events, commands } = await observeGit(() => Project.commitSpecificationCheckpoint({
+      ...input, historicalEvidence: [moved.version],
+    }));
+    const binding = data(result, "move the named old review ledger");
+    expect(binding).toEqual({ version: input.version, docsCommit: git(docs, ["rev-parse", "HEAD"]),
+      hostCommit: fixture.hostA, docsAnchor: input.version });
+    expect(git(docs, ["rev-parse", "refs/heads/main", "refs/tags/" + input.version]))
+      .toBe([binding.docsCommit, binding.docsCommit].join("\n"));
+    expect(git(docs, ["rev-parse", "refs/tags/" + moved.version])).toBe(moved.commit);
+    expect(git(docs, ["cat-file", "-t", moved.commit])).toBe("commit");
+    expect(git(docs, ["cat-file", "-t", originalTree])).toBe("tree");
+    expect(git(docs, ["rev-parse", moved.commit + ":" + moved.directory])).toBe(originalTree);
+    expect(gitBuffer(docs, ["show", binding.docsCommit + ":" + moved.metadataPath])).toEqual(Buffer.from(moved.metadata));
+    expect(fs.readFileSync(path.join(docs, moved.metadataPath), "utf8")).toBe(moved.metadata);
+
+    const reference = Buffer.from(JSON.stringify({ schema: "ait-evidence-ref/1", version: moved.version,
+      commit: moved.commit, tree: originalTree }) + "\n");
+    expect(fs.existsSync(path.join(docs, moved.directory))).toBe(false);
+    expect(fs.readFileSync(path.join(docs, moved.reference))).toEqual(reference);
+    expect(gitBuffer(docs, ["show", binding.docsCommit + ":" + moved.reference])).toEqual(reference);
+    expect(gitBuffer(docs, ["show", ":" + moved.reference])).toEqual(reference);
+    expectCommittedPaths(docs, binding.docsCommit, new Map([
+      [input.metadataPath, "A"], [moved.reference, "A"], ...moved.files.map((relative): [string, string] => [relative, "D"]),
+    ]));
+    expect(fs.existsSync(path.join(docs, unselected.reference))).toBe(false);
+    expect(fs.readFileSync(path.join(docs, unselected.indexPath)))
+      .toEqual(gitBuffer(docs, ["show", unselected.commit + ":" + unselected.indexPath]));
+    const history = data(await Evidence.readRecords(ledgerScope), "read the original review ledger through its reference");
+    expect(history.records).toEqual(originalLedger.records);
+    expect(history.invalidations).toEqual(originalLedger.invalidations);
+    expect(history.activeIds).toEqual(originalLedger.activeIds);
+    expect(fs.existsSync(path.join(docs, moved.directory))).toBe(false);
+    checkUserChanges();
+
+    const objectReads = events.filter(({ event, argv }) => event === "start" && argv?.includes("cat-file"));
+    expect(objectReads.some(({ argv }) => argv?.includes("--batch"))).toBe(true);
+    const readCommands = new Set(["cat-file", "ls-tree", "ls-files", "show"]);
+    expect(commands.filter(({ name }) => name !== undefined && readCommands.has(name)).length).toBeLessThan(moved.files.length);
+    expect(commands.filter(({ name }) => name === "add")).toHaveLength(1);
+    expect(commands.filter(({ name }) => name === "write-tree")).toHaveLength(1);
+    expect(commands.filter(({ name }) => name === "hash-object" || name === "mktree")).toEqual([]);
+    const refUpdates = events.filter(({ event, argv }) => event === "start" && argv?.includes("update-ref"));
+    expect(refUpdates).toHaveLength(1);
+    expect(refUpdates[0]?.argv).toContain("--stdin");
+  });
+
+  it("retains unverifiable historical versions while moving equivalent evidence from the same request", { timeout: 180_000 }, async () => {
+    const fixture = createFixture();
+    const docs = fixture.docsRepository;
+    const dirty = await seedHistoricalEvidence(fixture, "v0.31");
+    const staged = await seedHistoricalEvidence(fixture, "v0.32");
+    const ignored = await seedHistoricalEvidence(fixture, "v0.33", { invalidate: false });
+    const linked = await seedHistoricalEvidence(fixture, "v0.34");
+    const missingTag = await seedHistoricalEvidence(fixture, "v0.35", { tag: false });
+    const wrongVersion = await seedHistoricalEvidence(fixture, "v0.36", {
+      metadata: versionMetadata("v0.39", fixture.hostA) + "merged_at: " + EVIDENCE_MERGED_AT + "\n",
+    });
+    const incomplete = await seedHistoricalEvidence(fixture, "v0.37", {
+      metadata: versionMetadata("v0.37", fixture.hostA) + "merged_at: null\n",
+    });
+    const missingObject = await seedHistoricalEvidence(fixture, "v0.38");
+    const movable = await seedHistoricalEvidence(fixture, "v0.39", { invalidate: false });
+    expect(fs.readdirSync(path.join(docs, movable.directory, "review", "invalidations"))).toEqual([]);
+    const input = historyCheckpoint(fixture, "v0.40");
+    preserveUserChanges(docs, "history retention");
+
+    const originalDirty = fs.readFileSync(path.join(docs, dirty.indexPath));
+    writeFile(docs, dirty.indexPath, Buffer.concat([originalDirty, Buffer.from("\n")]));
+    const originalStaged = fs.readFileSync(path.join(docs, staged.recordPath));
+    writeFile(docs, staged.recordPath, "independently staged review bytes\n");
+    git(docs, ["add", "--", staged.recordPath]);
+    writeFile(docs, staged.recordPath, originalStaged);
+
+    const extra = ignored.directory + "/review/invalidations/local.ignore";
+    fs.appendFileSync(path.join(docs, ".git", "info", "exclude"), "/" + extra + "\n", "utf8");
+    writeFile(docs, extra, "ignored user bytes\n");
+    expect(git(docs, ["check-ignore", "--", extra])).toBe(extra);
+    const linkedRecords = path.dirname(path.join(docs, linked.recordPath));
+    const linkTarget = path.join(fixture.root, "linked-review-records");
+    fs.renameSync(linkedRecords, linkTarget);
+    fs.symlinkSync(linkTarget, linkedRecords, process.platform === "win32" ? "junction" : "dir");
+    const linkBefore = fs.readlinkSync(linkedRecords);
+    git(docs, ["tag", "-a", "-f", "-m", "fixture tag whose object is unavailable", missingObject.version, missingObject.commit]);
+    const oid = git(docs, ["rev-parse", "refs/tags/" + missingObject.version]);
+    const objectPath = path.join(docs, ".git", "objects", oid.slice(0, 2), oid.slice(2));
+    fs.unlinkSync(objectPath);
+
+    const retained = [dirty, staged, ignored, linked, missingTag, wrongVersion, incomplete, missingObject];
+    const paths = [extra, ...retained.flatMap((old) => [...old.files, old.metadataPath])];
+    const readFiles = () => paths.map((relative) => fs.readFileSync(path.join(docs, relative)));
+    const readIndex = () => gitBuffer(docs, ["ls-files", "--stage", "-z", "--", ...retained.map((old) => old.directory)]);
+    const worktreeBefore = readFiles();
+    const indexBefore = readIndex();
+    const binding = data(await Project.commitSpecificationCheckpoint({
+      ...input, historicalEvidence: [...retained.map((old) => old.version), movable.version],
+    }), "move only the independently verified old review ledger");
+    expect(binding.retainedEvidence?.map(({ version }) => version).sort()).toEqual(retained.map(({ version }) => version));
+    const reasons = new Map(binding.retainedEvidence?.map(({ version, reason }) => [version, reason]));
+    expect(reasons.get(dirty.version)).toMatch(/bytes|blob/i);
+    expect(reasons.get(staged.version)).toMatch(/stag|index/i);
+    expect(reasons.get(ignored.version)).toContain(extra);
+    expect(reasons.get(linked.version)).toMatch(/link|records/i);
+    expect(reasons.get(missingTag.version)).toMatch(/tag|refs\/tags/i);
+    expect(reasons.get(wrongVersion.version)).toMatch(/metadata|selected merged version/i);
+    expect(reasons.get(incomplete.version)).toMatch(/metadata|merge state/i);
+    expect(reasons.get(missingObject.version)).toMatch(/tag|unreadable|object/i);
+
+    expect(readFiles()).toEqual(worktreeBefore);
+    expect(readIndex()).toEqual(indexBefore);
+    expect(fs.readlinkSync(linkedRecords)).toBe(linkBefore);
+    expect(fs.existsSync(objectPath)).toBe(false);
+    for (const old of retained) expect(fs.existsSync(path.join(docs, old.reference))).toBe(false);
+    expect(fs.existsSync(path.join(docs, movable.directory))).toBe(false);
+    expect(fs.existsSync(path.join(docs, movable.reference))).toBe(true);
+    expectCommittedPaths(docs, binding.docsCommit, new Map([
+      [input.metadataPath, "A"], [movable.reference, "A"], ...movable.files.map((relative): [string, string] => [relative, "D"]),
+    ]));
+    expect(git(docs, ["diff", "--cached", "--name-only"]).split("\n").sort()).toEqual([STAGED_PATH, staged.recordPath].sort());
+    expect(gitBuffer(docs, ["show", ":" + STAGED_PATH])).toEqual(Buffer.from("history retention staged\n"));
+    expect(fs.readFileSync(path.join(docs, STAGED_PATH), "utf8")).toBe("history retention staged worktree\n");
+    expect(fs.readFileSync(path.join(docs, WORKTREE_PATH), "utf8")).toBe("history retention worktree\n");
+    expect(fs.readFileSync(path.join(docs, "unrelated/untracked.bin"))).toEqual(Buffer.from([0x75, 0x73, 0x65, 0x72, 0x00, 0xff]));
+  });
+
+  it.each(["commit-tree", "update-ref"] as const)("restores moved historical evidence when Git %s fails", { timeout: 180_000 }, async (command) => {
+    const fixture = createFixture();
+    const docs = fixture.docsRepository;
+    const moved = await seedHistoricalEvidence(fixture, "v0.31", { withEmptyGeneration: true });
+    const input = historyCheckpoint(fixture, "v0.32");
+    const checkUserChanges = preserveUserChanges(docs, "history rollback");
+    const readDocs = () => readRepositoryState(docs, [moved.metadataPath, ...moved.files, input.metadataPath, STAGED_PATH, WORKTREE_PATH]);
+    const original = readDocs();
+    const evidenceRoot = path.join(docs, ".meta", "evidence");
+    const originalNames = fs.readdirSync(evidenceRoot).sort();
+    const originalModes = moved.files.map((relative) => fs.lstatSync(path.join(docs, relative)).mode);
+    const emptyDirectories = moved.emptyDirectories.map((relative) => path.join(docs, relative));
+    const originalDirectoryModes = emptyDirectories.map((directory) => fs.lstatSync(directory).mode);
+    const lockedTag = path.join(docs, ".git", "refs", "tags", input.version + ".lock");
+    const authorDate = process.env.GIT_AUTHOR_DATE;
+    if (command === "commit-tree") setEnvironment("GIT_AUTHOR_DATE", "invalid history fixture date");
+    else fs.writeFileSync(lockedTag, "foreign history tag lock", "utf8");
+
+    const runGitSync = GitRunner.runGitSync;
+    let remainingDirectoriesAtFailure: string[] | undefined;
+    const calls = vi.spyOn(GitRunner, "runGitSync").mockImplementation((cwd, args, options) => {
+      if (cwd === docs && args.includes(command) && remainingDirectoriesAtFailure === undefined) {
+        remainingDirectoriesAtFailure = emptyDirectories.filter((directory) => fs.existsSync(directory));
+      }
+      return runGitSync(cwd, args, options);
+    });
+    try {
+      const result = await Project.commitSpecificationCheckpoint({ ...input, historicalEvidence: [moved.version] });
+      expect(result).toMatchObject({ ok: false, code: "GIT_FAILED", details: { effect: "rolled-back" } });
+      if (result.ok) throw new Error("Git unexpectedly committed despite the fixture failure");
+      expect(result.error).toContain("git " + command + " failed");
+      expect(calls.mock.calls.some(([cwd, args]) => cwd === docs && args.includes(command))).toBe(true);
+      expect(remainingDirectoriesAtFailure).toEqual([]);
+      const temporaryIndexes = new Set(calls.mock.calls.flatMap(([, , options]) =>
+        options?.indexFile === undefined ? [] : [options.indexFile]));
+      expect(temporaryIndexes.size).toBe(1);
+      for (const index of temporaryIndexes) expect(fs.existsSync(path.dirname(index))).toBe(false);
+    } finally {
+      calls.mockRestore();
+      if (command === "commit-tree") {
+        if (authorDate === undefined) clearEnvironment("GIT_AUTHOR_DATE");
+        else setEnvironment("GIT_AUTHOR_DATE", authorDate);
+      }
+    }
+    expect(readDocs()).toEqual(original);
+    expect(moved.files.map((relative) => fs.lstatSync(path.join(docs, relative)).mode)).toEqual(originalModes);
+    expect(emptyDirectories.map((directory) => fs.lstatSync(directory).mode)).toEqual(originalDirectoryModes);
+    for (const directory of emptyDirectories) expect(fs.readdirSync(directory)).toEqual([]);
+    expect(fs.readdirSync(evidenceRoot).sort()).toEqual(originalNames);
+    expect(fs.existsSync(path.join(docs, moved.reference))).toBe(false);
+    expect(git(docs, ["tag", "--list", input.version])).toBe("");
+    if (command === "update-ref") expect(fs.readFileSync(lockedTag, "utf8")).toBe("foreign history tag lock");
     checkUserChanges();
   });
 

@@ -853,7 +853,8 @@ async function withDamagedAcceptanceRecord(project: Protocol.ProjectContext, id:
   finally { fs.writeFileSync(file, original); }
 }
 
-async function installLegacyAcceptanceHistory(fixture: Fixture, plan: Acceptance.Plan): Promise<void> {
+async function installLegacyAcceptanceHistory(fixture: Fixture, plan: Acceptance.Plan,
+  empty: Registry.LedgerSnapshot): Promise<void> {
   const { project } = fixture;
   const scope = { project, version: plan.version, kind: "acceptance" } as const;
   const current = data(await Registry.readRecords(scope), "read actual confirmation executions to build the legacy fixture");
@@ -872,11 +873,10 @@ async function installLegacyAcceptanceHistory(fixture: Fixture, plan: Acceptance
   });
   expect(legacy).toHaveLength(plan.runs.length);
   expect(legacy.some(record => record.manifest.sources.filter(source => source.id.startsWith("acceptance-run:")).length > 1)).toBe(true);
+  const writes = data(Registry.proposeTransition({ project, existing: empty, append: legacy, invalidations: [] }), "encode legacy fixture records");
   // Keep the actual new carrier in the isolated sandbox and install the old encoding of the same confirmed facts.
   const directory = path.dirname(path.join(project.cwd, current.index.path));
   fs.renameSync(directory, path.join(fixture.base, "original-compact-acceptance"));
-  const empty = data(await Registry.readRecords(scope), "read the empty fixture ledger");
-  const writes = data(Registry.proposeTransition({ project, existing: empty, append: legacy, invalidations: [] }), "encode legacy fixture records");
   data(await commitWriteSet({ writeSet: writes }), "install legacy fixture records");
 }
 
@@ -1535,6 +1535,8 @@ describe("unit_acceptance_results | unit_acceptance_engine", () => {
     await withFixture(async (fixture) => {
       const { project } = fixture;
       const { plan, publicPlan } = await configurePublic(fixture);
+      const empty = data(await Registry.readRecords({ project, version: VERSION, kind: "acceptance" }),
+        "read the empty acceptance ledger before confirmation");
       const confirmed = data(await confirmVersion({ project, version: VERSION, accepted: true }), "confirm the legacy version with actual executions");
       assertRealEvidence(confirmed.acceptance, plan);
       expect(data(await mergeVersion({ project, version: VERSION, accepted: true, confirmationToken: confirmed.confirmationToken }),
@@ -1562,7 +1564,7 @@ describe("unit_acceptance_results | unit_acceptance_engine", () => {
         expect(tree(project.cwd)).toEqual(withoutPlanBefore);
       } finally { fs.renameSync(heldPlan, savedPlan); }
       expect(tree(project.cwd)).toEqual(before);
-      await installLegacyAcceptanceHistory(fixture, plan);
+      await installLegacyAcceptanceHistory(fixture, plan, empty);
       const legacyBefore = tree(project.cwd);
       const legacy = data(await Acceptance.readAcceptanceView({ project, version: VERSION, mode: "historical" }), "read the actual legacy expanded execution");
       expect(legacy).toEqual(compact);
@@ -1573,18 +1575,27 @@ describe("unit_acceptance_results | unit_acceptance_engine", () => {
 
   it("resolves two compact historical reference hops and rejects damaged origins without a local plan or logs", { timeout: 600_000 }, async () => {
     await withFixture(async (fixture) => {
+      const cwd = path.join(fixture.base, "copied historical project");
+      const project = { cwd, docsRoot: path.join(cwd, "project-docs", "docs"), metaRoot: path.join(cwd, "project-docs", ".meta") };
+      // Preserve exact acceptance bytes before the next merge archives them. The copy has no document repository.
+      const copyAcceptanceLedger = (ledger: Registry.LedgerSnapshot) => {
+        const directory = path.dirname(ledger.index.path);
+        const source = path.join(fixture.project.cwd, directory);
+        fs.cpSync(source, path.join(cwd, directory), { recursive: true });
+        return path.dirname(source) + ".ref.json";
+      };
       const { plan: baselinePlan } = await configurePublic(fixture);
       const { confirmation: first, records: baseline } = await mergeHistoricalFixture(fixture, baselinePlan);
+      const baselineReferenceFile = copyAcceptanceLedger(baseline.ledger);
       await openHistoricalSuccessor(fixture, NEXT_VERSION, VERSION);
       const { plan } = await configurePublic(fixture, false, NEXT_VERSION);
       const { confirmation: second, records: following } = await mergeHistoricalFixture(fixture, plan, first.acceptance.evidence);
+      const followingReferenceFile = copyAcceptanceLedger(following.ledger);
       await openHistoricalSuccessor(fixture, THIRD_VERSION, NEXT_VERSION);
       const thirdPlan = (await configurePublic(fixture, false, THIRD_VERSION)).plan;
       const { records: latest } = await mergeHistoricalFixture(fixture, thirdPlan, [...first.acceptance.evidence, ...second.acceptance.evidence]);
-      const cwd = path.join(fixture.base, "copied historical project");
-      const project = { cwd, docsRoot: path.join(cwd, "project-docs", "docs"), metaRoot: path.join(cwd, "project-docs", ".meta") };
       fs.cpSync(path.dirname(fixture.project.docsRoot), path.dirname(project.docsRoot), { recursive: true,
-        filter: (file) => path.basename(file) !== ".git",
+        filter: (file) => path.basename(file) !== ".git" && file !== baselineReferenceFile && file !== followingReferenceFile,
       });
       const beforeEvents = events(fixture);
       const runId = "root_dogfood", original = baseline.payloads.get(runId)!, next = following.payloads.get(runId)!;
