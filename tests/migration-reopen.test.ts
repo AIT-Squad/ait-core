@@ -774,6 +774,9 @@ async function e3LegacyMergedHistory(base: string) {
     await versionMerge(root, version);
     bindings.set(version, e3ReadMergedBinding(root, version));
   }
+  for (const cwd of [root.root, root.cwd]) {
+    git(cwd, ["update-ref", "refs/remotes/origin/main", git(cwd, ["rev-parse", "HEAD"])]);
+  }
   return { root, project, bindings };
 }
 
@@ -1481,6 +1484,8 @@ describe("unit_version_recovery | actual merged A B C target", () => {
       const repositories = [root.root, root.cwd];
       const protectedRefs = ["for-each-ref", "--format=%(objectname) %(refname)", "refs/tags", "refs/remotes"];
       const refsBefore = repositories.map((cwd) => git(cwd, protectedRefs));
+      expect(refsBefore[0]!.split("\n")).toContain(bindings.get("v0.3")!.docsCommit + " refs/remotes/origin/main");
+      expect(refsBefore[1]!.split("\n")).toContain(bindings.get("v0.3")!.hostCommit + " refs/remotes/origin/main");
       for (const future of ["v0.2", "v0.3"]) {
         expect(refsBefore[0]!.split("\n")).toContain(bindings.get(future)!.docsCommit + " refs/tags/" + future);
       }
@@ -1502,6 +1507,59 @@ describe("unit_version_recovery | actual merged A B C target", () => {
       expect(preview.files).not.toContain(stagedFile);
       expect(preview.files).not.toContain("project-docs/" + stagedFile);
       e4ExpectRepositoryState(root, before);
+
+      // This managed path is identical in A and C. The independent stage and
+      // worktree bytes must still put it within the restore precheck's scope.
+      const managed = "docs/fsd/[FSD]-demo.md";
+      const managedPath = path.join(root.root, managed);
+      const original = fs.readFileSync(managedPath);
+      expect(original).toEqual(docs.get(managed));
+      expect(preview.files).not.toContain("project-docs/" + managed);
+      const stagedDesign = Buffer.concat([original, Buffer.from("\nIndependent staged design wording.\n")]);
+      const workingDesign = Buffer.concat([original, Buffer.from("\nIndependent working design wording.\n")]);
+      const restore = vi.spyOn(E3Project, "restoreRepositories");
+      try {
+        writeFile(root.root, managed, stagedDesign);
+        git(root.root, ["--literal-pathspecs", "add", "--", managed]);
+        writeFile(root.root, managed, workingDesign);
+        expect(e3GitBytes(root.root, ["show", ":" + managed])).toEqual(stagedDesign);
+        expect(fs.readFileSync(managedPath)).toEqual(workingDesign);
+        const divergent = e4RepositoryState(root);
+        const rejected = await planRevert({ project, target: selection });
+        expect(rejected).toMatchObject({ ok: false, code: "REVERT_PRECHECK_FAILED", details: { effect: "none", issues: [
+          expect.objectContaining({ code: "REVERT_PRECHECK_FAILED", severity: "block", file: managed }),
+        ] } });
+        e4ExpectRepositoryState(root, divergent);
+        expect(repositories.map((cwd) => git(cwd, protectedRefs))).toEqual(refsBefore);
+        expect(await executeRevert({ project, target: selection, expectedFingerprint: preview.fingerprint, confirm: true }))
+          .toEqual(rejected);
+        expect(restore).not.toHaveBeenCalled();
+        e4ExpectRepositoryState(root, divergent);
+        expect(repositories.map((cwd) => git(cwd, protectedRefs))).toEqual(refsBefore);
+
+        fs.writeFileSync(managedPath, original);
+        fs.writeFileSync(path.join(root.root, ".git", "index"), before.docsIndex);
+        e4ExpectRepositoryState(root, before);
+
+        const hostIssue: Protocol.Issue = { code: "GIT_FAILED", severity: "block", file: root.cwd,
+          message: "Unable to switch the host repository ref" };
+        const compensationIssue: Protocol.Issue = { code: "GIT_FAILED", severity: "block", file: root.root,
+          message: "Unable to restore the document repository ref" };
+        for (const effect of ["rolled-back", "partial"] as const) {
+          const failure: Protocol.Failure = { ok: false, code: "GIT_FAILED", error: hostIssue.message,
+            details: { effect, retryable: false, issues: effect === "partial" ? [hostIssue, compensationIssue] : [hostIssue] } };
+          restore.mockResolvedValueOnce(failure);
+          expect(await executeRevert({ project, target: selection, expectedFingerprint: preview.fingerprint, confirm: true }))
+            .toEqual(failure);
+        }
+        expect(restore.mock.calls.map(([input]) => input)).toEqual([
+          { project, target, scope: "both", paths: preview.files },
+          { project, target, scope: "both", paths: preview.files },
+        ]);
+      } finally {
+        restore.mockRestore();
+      }
+
       const restored = e3Data(await executeRevert({ project, target: selection,
         expectedFingerprint: preview.fingerprint, confirm: true }), "restore A");
       expect(restored).toMatchObject({ kind: "merged", restoredVersion: "v0.1", phase: "merged", remoteChanged: false });

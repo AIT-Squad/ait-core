@@ -87,11 +87,6 @@ interface TreeLeaf {
   oid: string;
 }
 
-interface TreeNode {
-  leaves: Map<string, TreeLeaf>;
-  directories: Map<string, TreeNode>;
-}
-
 interface RestoreSide {
   repository: Repository;
   commit: string;
@@ -374,36 +369,31 @@ async function fileBefore(cwd: string, relative: string): Promise<FileBefore> {
   }
 }
 
-function readTree(cwd: string, commit: string | null, paths?: string[]): TreeLeaf[] {
+function readPathRecords(cwd: string, args: string[], paths: readonly string[]): string[] {
+  const rows = new Set<string>();
+  const pathspecBudget = 8_000;
+  let batch: string[] = [];
+  let batchCost = 0;
+  const readBatch = (): void => {
+    for (const row of nulPaths(git(cwd, [...args, "--", ...batch]).stdout)) rows.add(row);
+    batch = [];
+    batchCost = 0;
+  };
+  for (const relative of paths) {
+    // Reserve space for quoting, escaping, and the argument separator.
+    const cost = Math.max(Buffer.byteLength(relative, "utf8"), relative.length) * 2 + 3;
+    if (batch.length > 0 && batchCost + cost > pathspecBudget) readBatch();
+    batch.push(relative);
+    batchCost += cost;
+  }
+  if (batch.length > 0) readBatch();
+  return [...rows];
+}
+
+function readTree(cwd: string, commit: string | null, paths?: readonly string[]): TreeLeaf[] {
   if (commit === null) return [];
   const args = ["ls-tree", "-r", "-z", "--full-tree", commit];
-  let rows: string[];
-  if (paths === undefined || paths.length === 0) {
-    rows = nulPaths(git(cwd, [...args, ...(paths === undefined ? [] : ["--"])]).stdout);
-  } else {
-    rows = [];
-    const seen = new Set<string>();
-    const pathspecBudget = 8_000;
-    let batch: string[] = [];
-    let batchCost = 0;
-    const readBatch = (): void => {
-      for (const row of nulPaths(git(cwd, [...args, "--", ...batch]).stdout)) {
-        if (seen.has(row)) continue;
-        seen.add(row);
-        rows.push(row);
-      }
-      batch = [];
-      batchCost = 0;
-    };
-    for (const relative of paths) {
-      // Reserve space for quoting, escaping, and the argument separator.
-      const cost = Math.max(Buffer.byteLength(relative, "utf8"), relative.length) * 2 + 3;
-      if (batch.length > 0 && batchCost + cost > pathspecBudget) readBatch();
-      batch.push(relative);
-      batchCost += cost;
-    }
-    if (batch.length > 0) readBatch();
-  }
+  const rows = paths === undefined ? nulPaths(git(cwd, args).stdout) : readPathRecords(cwd, args, paths);
   return rows.map((row) => {
     const entry = /^([0-7]{6}) (blob|commit) ([0-9a-f]{40}|[0-9a-f]{64})\t([\s\S]+)$/u.exec(row);
     if (entry === null) reject("GIT_FAILED", "Git tree listing is malformed");
@@ -411,40 +401,73 @@ function readTree(cwd: string, commit: string | null, paths?: string[]): TreeLea
   });
 }
 
-function treeNode(): TreeNode {
-  return { leaves: new Map(), directories: new Map() };
+function relativeIdentity(relative: string): string {
+  return process.platform === "win32" ? relative.toLowerCase() : relative;
 }
 
-function writeTree(cwd: string, leaves: TreeLeaf[]): string {
-  const root = treeNode();
-  for (const leaf of leaves) {
-    const parts = leaf.path.split("/");
-    if (parts.some((part) => part === "" || part === "." || part === "..")) {
-      reject("SOURCE_INVALID", `Invalid Git tree path: ${leaf.path}`);
+function sameEntry(left: TreeLeaf | undefined, right: TreeLeaf | undefined): boolean {
+  return left?.oid === right?.oid && left?.mode === right?.mode && left?.type === right?.type;
+}
+
+function regularEntry(entry: TreeLeaf): boolean {
+  return entry.type === "blob" && (entry.mode === "100644" || entry.mode === "100755");
+}
+
+function readSelectedIndex(repository: Repository, paths: readonly string[]): Map<string, TreeLeaf> {
+  const selected = new Map(paths.map((relative) => [relativeIdentity(relative), relative]));
+  const entries = new Map<string, TreeLeaf>();
+  for (const row of readPathRecords(repository.cwd, ["ls-files", "--stage", "-z"], paths)) {
+    const match = /^([0-7]{6}) ([0-9a-f]{40}|[0-9a-f]{64}) ([0-3])\t([\s\S]+)$/u.exec(row);
+    if (match === null) reject("GIT_FAILED", "Git index listing is malformed", { file: repository.cwd });
+    const mode = match[1]!;
+    const oid = match[2]!;
+    const stage = match[3]!;
+    const relative = match[4]!;
+    const key = relativeIdentity(relative);
+    const approved = selected.get(key);
+    if (approved === undefined) {
+      reject("REVERT_PRECHECK_FAILED", "Selected path would change a directory in the index", { file: relative });
     }
-    let node = root;
-    for (const part of parts.slice(0, -1)) {
-      if (node.leaves.has(part)) reject("INVALID_PATH", `File/directory conflict: ${leaf.path}`);
-      let child = node.directories.get(part);
-      if (child === undefined) { child = treeNode(); node.directories.set(part, child); }
-      node = child;
+    if (stage !== "0" || entries.has(key)) {
+      reject("REVERT_PRECHECK_FAILED", "Selected path has unresolved or ambiguous index entries", { file: approved });
     }
-    const name = parts.at(-1)!;
-    if (node.directories.has(name) || node.leaves.has(name)) reject("INVALID_PATH", `File/directory conflict: ${leaf.path}`);
-    node.leaves.set(name, leaf);
+    if (mode === "160000") {
+      reject("REVERT_PRECHECK_FAILED", "Selected path identifies a nested repository", { file: approved });
+    }
+    entries.set(key, { path: relative, mode, type: "blob", oid });
   }
-  const writeNode = (node: TreeNode): string => {
-    const entries: { name: string; mode: string; type: string; oid: string }[] = [];
-    for (const [name, child] of node.directories) entries.push({ name, mode: "040000", type: "tree", oid: writeNode(child) });
-    for (const [name, leaf] of node.leaves) entries.push({ name, mode: leaf.mode, type: leaf.type, oid: leaf.oid });
-    entries.sort((left, right) => Buffer.compare(
-      Buffer.from(`${left.name}${left.type === "tree" ? "/" : ""}`, "utf8"),
-      Buffer.from(`${right.name}${right.type === "tree" ? "/" : ""}`, "utf8")));
-    return objectId(gitLine(cwd, ["mktree", "-z", "--missing"], {
-      input: entries.map((entry) => `${entry.mode} ${entry.type} ${entry.oid}\t${entry.name}\0`).join(""),
-    }), "created tree");
-  };
-  return writeNode(root);
+  return entries;
+}
+
+function readStagedChanges(repository: Repository, paths: string[]): Map<string, TreeLeaf | undefined> {
+  const changes = new Map<string, TreeLeaf | undefined>();
+  if (repository.state.staged.length === 0) return changes;
+  const selected = new Map(paths.map((relative) => [relativeIdentity(relative), relative]));
+  // A single staged diff covers removals and both names of renames, including on an unborn branch.
+  const rows = nulPaths(git(repository.cwd, ["diff", "--cached", "--raw", "--no-abbrev", "--no-renames",
+    "--ita-invisible-in-index", "-z"]).stdout);
+  if (rows.length % 2 !== 0) reject("GIT_FAILED", "Git staged diff is malformed", { file: repository.cwd });
+  for (let offset = 0; offset < rows.length; offset += 2) {
+    const relative = rows[offset + 1]!;
+    const key = relativeIdentity(relative);
+    const approved = selected.get(key);
+    if (approved === undefined) continue;
+    const match = /^:[0-7]{6} ([0-7]{6}) (?:[0-9a-f]{40}|[0-9a-f]{64}) ([0-9a-f]{40}|[0-9a-f]{64}) ([ADMTU])$/u.exec(rows[offset]!);
+    if (match === null) reject("GIT_FAILED", "Git staged diff is malformed", { file: approved });
+    const mode = match[1]!;
+    if (match[3] === "U" || changes.has(key)) {
+      reject("REVERT_PRECHECK_FAILED", "Selected path has unresolved or ambiguous index entries", { file: approved });
+    }
+    if (mode === "160000") {
+      reject("REVERT_PRECHECK_FAILED", "Selected path identifies a nested repository", { file: approved });
+    }
+    changes.set(key, mode === "000000" ? undefined : { path: relative, mode, type: "blob", oid: match[2]! });
+  }
+  return changes;
+}
+
+function rejectIndependentStaging(relative: string): never {
+  reject("REVERT_PRECHECK_FAILED", "Selected path has independent staged content: " + relative, { file: relative });
 }
 
 function* pathAncestors(value: string): Iterable<string> {
@@ -496,44 +519,14 @@ function installSelectedIndex(repository: Repository, paths: string[], entries: 
   git(repository.cwd, ["update-index", "-z", "--index-info"], { input: rows.join("") });
 }
 
-async function prepareCommit(repository: Repository, paths: string[], message: string): Promise<CommitCandidate> {
-  if (paths.length === 0) return { commit: repository.state.head, paths, files: [], created: false, entries: [] };
-  checkOutsidePaths(repository, paths);
-  const before = new Map(readTree(repository.cwd, repository.state.head).map((leaf) => [leaf.path, leaf]));
-  const after = new Map(before);
-  const fileMode = git(repository.cwd, ["config", "--bool", "core.filemode"], { accepted: [0, 1] });
-  const honorMode = fileMode.status === 0 && fileMode.stdout.trim() === "true";
-  for (const relative of paths) {
-    const file = await fileBefore(repository.cwd, relative);
-    if (file.state === "absent") { after.delete(relative); continue; }
-    const previous = before.get(relative);
-    if (previous !== undefined && previous.mode !== "100644" && previous.mode !== "100755") {
-      reject("REVERT_PRECHECK_FAILED", `Selected artifact is not a regular tracked file: ${relative}`, { file: relative });
-    }
-    const oid = objectId(gitLine(repository.cwd, ["hash-object", "-w", `--path=${relative}`, "--", relative]), "artifact blob");
-    const mode = honorMode ? (file.mode & 0o111) === 0 ? "100644" : "100755"
-      : previous?.mode ?? "100644";
-    after.set(relative, { path: relative, mode, type: "blob", oid });
-  }
-  const files = paths.filter((relative) => {
-    const left = before.get(relative); const right = after.get(relative);
-    return left?.oid !== right?.oid || left?.mode !== right?.mode || left?.type !== right?.type;
-  });
-  const entries = paths.flatMap((relative) => { const leaf = after.get(relative); return leaf === undefined ? [] : [leaf]; });
-  if (files.length === 0) return { commit: repository.state.head, paths, files, created: false, entries };
-  const tree = writeTree(repository.cwd, [...after.values()]);
-  const commit = commitTree(repository, tree, message);
-  return { commit, paths, files, created: true, entries };
-}
-
 function commitTree(repository: Repository, tree: string, message: string): string {
   return objectId(gitLine(repository.cwd,
     ["commit-tree", tree, ...(repository.state.head === null ? [] : ["-p", repository.state.head]), "-F", "-"],
     { input: message }), "created commit");
 }
 
-async function writeDocumentTree(repository: Repository, paths: string[]): Promise<string> {
-  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "ait-docs-index-"));
+async function writeCandidateTree(repository: Repository, paths: string[]): Promise<string> {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "ait-commit-index-"));
   const indexFile = path.join(directory, "index");
   let preparationError: unknown;
   try {
@@ -560,11 +553,12 @@ async function writeDocumentTree(repository: Repository, paths: string[]): Promi
   }
 }
 
-async function prepareDocumentCommit(repository: Repository, paths: string[], message: string): Promise<CommitCandidate> {
+async function prepareCommit(repository: Repository, paths: string[], message: string): Promise<CommitCandidate> {
   const head = repository.state.head;
-  if (paths.length === 0) return { commit: head, paths, files: [], created: false, entries: [] };
+  const unchanged: CommitCandidate = { commit: head, paths: [], files: [], created: false, entries: [] };
+  if (paths.length === 0) return unchanged;
   checkOutsidePaths(repository, paths);
-  const before = new Map(readTree(repository.cwd, head).map((leaf) => [leaf.path, leaf]));
+  const before = new Map(readTree(repository.cwd, head).map((leaf) => [relativeIdentity(leaf.path), leaf]));
   const trackedDirectories = new Set<string>();
   for (const relative of before.keys()) {
     let parent = path.posix.dirname(relative);
@@ -574,44 +568,70 @@ async function prepareDocumentCommit(repository: Repository, paths: string[], me
     }
   }
 
-  const batch: string[] = [];
+  const parents = new Map<string, boolean>();
+  const batch = new Map<string, { path: string; present: boolean }>();
   for (const relative of paths) {
-    if (trackedDirectories.has(relative)) {
-      reject("REVERT_PRECHECK_FAILED", `Selected document path is a tracked directory: ${relative}`, { file: relative });
+    const key = relativeIdentity(relative);
+    if (trackedDirectories.has(key)) {
+      reject("REVERT_PRECHECK_FAILED", "Selected path is a tracked directory: " + relative, { file: relative });
     }
-    for (let parent = path.posix.dirname(relative); parent !== "."; parent = path.posix.dirname(parent)) {
-      if (before.has(parent)) reject("INVALID_PATH", `File/directory conflict: ${relative}`, { file: relative });
+    for (let parent = path.posix.dirname(key); parent !== "."; parent = path.posix.dirname(parent)) {
+      const ancestor = before.get(parent);
+      if (ancestor?.type === "commit") {
+        reject("REVERT_PRECHECK_FAILED", "Selected path enters a nested repository: " + relative, { file: relative });
+      }
+      if (ancestor !== undefined) reject("INVALID_PATH", "File/directory conflict: " + relative, { file: relative });
     }
-    const previous = before.get(relative);
-    if (previous !== undefined && previous.mode !== "100644" && previous.mode !== "100755") {
-      reject("REVERT_PRECHECK_FAILED", `Selected document is not a regular tracked file: ${relative}`, { file: relative });
+    const previous = before.get(key);
+    if (previous !== undefined && !regularEntry(previous)) {
+      reject("REVERT_PRECHECK_FAILED", "Selected path is not a regular tracked file: " + relative, { file: relative });
     }
+    await inspectParentDirectories(repository.cwd, relative, parents);
     const file = await inspectRepositoryFile(repository.cwd, relative, { checkReadable: true });
-    if (file !== null || previous !== undefined) batch.push(relative);
-  }
-  if (batch.length === 0) return { commit: head, paths, files: [], created: false, entries: [] };
-
-  const tree = await writeDocumentTree(repository, batch);
-  const after = new Map(readTree(repository.cwd, tree).map((leaf) => [leaf.path, leaf]));
-  const changed = new Set<string>();
-  for (const [relative, previous] of before) {
-    const next = after.get(relative);
-    if (previous.oid !== next?.oid || previous.mode !== next.mode || previous.type !== next.type) changed.add(relative);
-  }
-  for (const relative of after.keys()) if (!before.has(relative)) changed.add(relative);
-  const selected = new Set(paths);
-  for (const relative of changed) {
-    if (!selected.has(relative)) {
-      reject("REVERT_PRECHECK_FAILED", `Document candidate would change an unselected path: ${relative}`, { file: relative });
+    if (file !== null || previous !== undefined) {
+      batch.set(key, { path: previous?.path ?? relative, present: file !== null });
     }
   }
-  const files = paths.filter((relative) => changed.has(relative));
-  const entries = paths.flatMap((relative) => {
-    const leaf = after.get(relative);
-    return leaf === undefined ? [] : [leaf];
-  });
-  if (files.length === 0) return { commit: head, paths, files, created: false, entries };
-  return { commit: commitTree(repository, tree, message), paths, files, created: true, entries };
+
+  const staged = readStagedChanges(repository, paths);
+  const after = new Map<string, TreeLeaf>();
+  let tree: string | null = null;
+  if (batch.size > 0) {
+    const batchPaths = [...batch.values()].map((entry) => entry.path);
+    tree = await writeCandidateTree(repository, batchPaths);
+    for (const leaf of readTree(repository.cwd, tree)) {
+      const key = relativeIdentity(leaf.path);
+      const expected = batch.get(key);
+      if (expected === undefined) continue;
+      if (!expected.present || !regularEntry(leaf) || after.has(key)) {
+        reject("REVERT_PRECHECK_FAILED", "Candidate tree contains an unexpected path or mode: " + leaf.path, { file: leaf.path });
+      }
+      after.set(key, leaf);
+    }
+    for (const [key, expected] of batch) {
+      if (expected.present && !after.has(key)) {
+        reject("REVERT_PRECHECK_FAILED", "Candidate tree omitted a selected file: " + expected.path, { file: expected.path });
+      }
+    }
+  }
+
+  const files: string[] = [];
+  const indexPaths: string[] = [];
+  const entries: TreeLeaf[] = [];
+  for (const relative of paths) {
+    const key = relativeIdentity(relative);
+    const previous = before.get(key);
+    const indexed = staged.has(key) ? staged.get(key) : previous;
+    const next = after.get(key);
+    if (staged.has(key) && !sameEntry(indexed, next)) rejectIndependentStaging(relative);
+    if (sameEntry(previous, next)) continue;
+    files.push(relative);
+    if (sameEntry(indexed, next) && indexed?.path === next?.path) continue;
+    indexPaths.push(indexed?.path ?? previous?.path ?? next?.path ?? relative);
+    if (next !== undefined) entries.push(next);
+  }
+  if (tree === null || files.length === 0) return unchanged;
+  return { commit: commitTree(repository, tree, message), paths: indexPaths, files, created: true, entries };
 }
 
 function updateRefs(repository: Repository, commit: string | null, tag?: string): void {
@@ -686,8 +706,10 @@ async function applyCommit(repository: Repository, candidate: CommitCandidate, t
   let refsAttempted = false;
   try {
     // Git replaces only selected entries and preserves all unselected staging.
-    indexAttempted = true;
-    installSelectedIndex(repository, candidate.paths, candidate.entries);
+    if (candidate.paths.length > 0) {
+      indexAttempted = true;
+      installSelectedIndex(repository, candidate.paths, candidate.entries);
+    }
     refsAttempted = true;
     updateRefs(repository, candidate.commit, tag);
   } catch (error) {
@@ -948,7 +970,7 @@ export async function commitSpecificationCheckpoint(input: CommitSpecificationCh
     const tag = git(docsCwd, ["show-ref", "--verify", "--quiet", `refs/tags/${input.version}`], { accepted: [0, 1] });
     if (tag.status === 0) reject("REVERT_PRECHECK_FAILED", `Document tag already exists: ${input.version}`);
     await workingMetadata(docsCwd, metadataPath, input.version, input.binding.hostCommit);
-    const candidate = await prepareDocumentCommit(docs, docsPaths, message);
+    const candidate = await prepareCommit(docs, docsPaths, message);
     if (candidate.commit === null) reject("SOURCE_INVALID", "Document merge did not produce a commit");
     const metadata = committedMetadata(docsCwd, candidate.commit, metadataPath, input.version, input.binding.hostCommit);
     const docsAnchor = metadata.revert_anchor!.docs_ref;
@@ -961,31 +983,77 @@ export async function commitSpecificationCheckpoint(input: CommitSpecificationCh
 function targetFiles(cwd: string, commit: string, paths: string[]): TreeLeaf[] {
   if (paths.length === 0) return [];
   const entries = readTree(cwd, commit, paths);
+  const selected = new Set(paths);
   for (const entry of entries) {
-    if (entry.type !== "blob" || entry.mode !== "100644" && entry.mode !== "100755") {
-      reject("REVERT_PRECHECK_FAILED", "Repository restore requires regular file targets");
-    }
     const relative = entry.path;
-    if (!paths.includes(relative)) reject("REVERT_PRECHECK_FAILED", `Selected directory would change an unselected path: ${relative}`, { file: relative });
+    if (!regularEntry(entry)) reject("REVERT_PRECHECK_FAILED", "Repository restore requires regular file targets", { file: relative });
+    if (!selected.has(relative)) reject("REVERT_PRECHECK_FAILED", `Selected directory would change an unselected path: ${relative}`, { file: relative });
   }
   return entries;
 }
 
-async function missingParents(cwd: string, relative: string): Promise<string[]> {
-  const directories: string[] = [];
-  let directory = path.dirname(path.resolve(cwd, relative));
-  while (!samePath(directory, cwd)) {
-    try {
-      const stat = await fs.promises.lstat(directory);
-      if (!stat.isDirectory() || stat.isSymbolicLink()) reject("REVERT_PRECHECK_FAILED", "Restore path has a non-directory ancestor", { file: relative });
-      break;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      directories.push(directory);
-      directory = path.dirname(directory);
-    }
+async function pathInfo(absolute: string): Promise<fs.Stats | null> {
+  try { return await fs.promises.lstat(absolute); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
   }
-  return directories;
+}
+
+async function inspectParentDirectories(cwd: string, relative: string,
+  inspected: Map<string, boolean>): Promise<string[]> {
+  const missing: string[] = [];
+  let directory = cwd;
+  for (const part of relative.split("/").slice(0, -1)) {
+    directory = path.join(directory, part);
+    const key = relativeIdentity(directory);
+    let present = inspected.get(key);
+    if (present === undefined) {
+      try {
+        const stat = await pathInfo(directory);
+        present = stat !== null;
+        if (stat !== null) {
+          if (!stat.isDirectory() || stat.isSymbolicLink()) {
+            reject("REVERT_PRECHECK_FAILED", "Repository path has a non-directory or link ancestor: " + relative, { file: relative });
+          }
+          if (await pathInfo(path.join(directory, ".git")) !== null) {
+            reject("REVERT_PRECHECK_FAILED", "Selected path enters a nested repository: " + relative, { file: relative });
+          }
+        }
+        inspected.set(key, present);
+      } catch (error) {
+        if (error instanceof RepositoryError) throw error;
+        reject("READ_FAILED", "Unable to inspect repository path: " + messageOf(error), { file: relative });
+      }
+    }
+    if (!present) missing.push(directory);
+  }
+  return missing;
+}
+
+function checkRestoreStaging(repository: Repository, paths: string[], entries: TreeLeaf[],
+  originals: Map<string, FileBefore>): void {
+  const index = readSelectedIndex(repository, paths);
+  const target = new Map(entries.map((entry) => [relativeIdentity(entry.path), entry]));
+  const staged = new Set(repository.state.staged.map(relativeIdentity));
+  const modified = new Set(repository.state.modified.map(relativeIdentity));
+  const separate = paths.filter((relative) => {
+    const key = relativeIdentity(relative);
+    const indexed = index.get(key);
+    if (sameEntry(indexed, target.get(key))) return false;
+    const present = originals.get(relative)?.state === "loaded";
+    // A staged deletion can also have a local replacement, even when that file is ignored.
+    if (indexed === undefined) return present;
+    // Git status compares the worktree with the index using the path's attributes and mode rules.
+    return staged.has(key) && (!present || modified.has(key));
+  });
+  if (separate.length === 0) return;
+  const head = new Map(readTree(repository.cwd, repository.state.head, separate)
+    .map((entry) => [relativeIdentity(entry.path), entry]));
+  for (const relative of separate) {
+    const key = relativeIdentity(relative);
+    if (!sameEntry(index.get(key), head.get(key))) rejectIndependentStaging(relative);
+  }
 }
 
 async function prepareRestore(repository: Repository, commit: string, paths: string[], commitVerified = false): Promise<RestoreSide> {
@@ -1004,10 +1072,12 @@ async function prepareRestore(repository: Repository, commit: string, paths: str
   const entries = targetFiles(repository.cwd, commit, paths);
   const originals = new Map<string, FileBefore>();
   const directories = new Set<string>();
+  const parents = new Map<string, boolean>();
   for (const relative of paths) {
+    for (const directory of await inspectParentDirectories(repository.cwd, relative, parents)) directories.add(directory);
     originals.set(relative, await fileBefore(repository.cwd, relative));
-    for (const directory of await missingParents(repository.cwd, relative)) directories.add(directory);
   }
+  checkRestoreStaging(repository, paths, entries, originals);
   return { repository, commit, paths, targetFiles: entries.map((entry) => entry.path).sort(), originals,
     missingDirectories: [...directories].sort((left, right) => right.length - left.length),
     entries, refAttempted: false };

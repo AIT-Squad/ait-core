@@ -839,32 +839,30 @@ async function resolveMergedBinding(project: Protocol.ProjectContext, version: s
   }
   return success({ binding: { version, docsCommit: selected.commit, hostCommit, docsAnchor: selected.anchor }, retainedVersions: selected.versions });
 }
-function gitPaths(cwd: string, args: readonly string[]): Protocol.Result<string[]> {
+function gitPaths(cwd: string, args: readonly string[], allowDirectories = false): Protocol.Result<string[]> {
   const output = gitOutput(cwd, args); if (!output.ok) return output;
   if (output.data === "") return success([]);
   const entries = output.data.split("\0");
-  if (entries.pop() !== "" || entries.some((entry) => !canonicalRelative(entry)))
+  if (entries.pop() !== "" || entries.some((entry) =>
+    !canonicalRelative(allowDirectories && entry.endsWith("/") ? entry.slice(0, -1) : entry)))
     return failure("SOURCE_INVALID", "Repository returned a noncanonical file list", { file: cwd });
   return success(uniqueSorted(entries));
 }
 interface RepositoryChanges {
   transition: Set<string>;
-  dirty: string[];
-  trackedCandidates: string[];
+  dirty: Map<string, string>;
   stagedRemovals: string[];
 }
 
 function changedRepositoryPaths(cwd: string, current: string | null, target: string): Protocol.Result<RepositoryChanges> {
   const transition = gitPaths(cwd, current === null ? ["ls-tree", "-r", "--name-only", "-z", target]
     : ["diff", "--name-only", "--no-renames", "-z", current, target]); if (!transition.ok) return transition;
-  const transitioning = new Set(transition.data);
-  const transitionIdentities = new Set(transition.data.map(relativeIdentity));
-  // Porcelain reports the index and working tree separately and identifies staged
-  // additions that were never in either commit. It also reports unmerged entries.
+  // Porcelain reports the index and working tree separately, including staged
+  // additions whose ownership must be resolved against the version's sources.
   const local = gitOutput(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=no", "--no-renames"]); if (!local.ok) return local;
   const records = local.data.split("\0");
   if (records.pop() !== "") return failure("SOURCE_INVALID", "Repository returned incomplete porcelain status", { file: cwd });
-  const dirty: string[] = [], trackedCandidates: string[] = [], stagedRemovals: string[] = [];
+  const dirty = new Map<string, string>(), stagedRemovals: string[] = [];
   for (const record of records) {
     const status = record.slice(0, 2), file = record.slice(3);
     if (record[2] !== " " || !canonicalRelative(file))
@@ -873,11 +871,10 @@ function changedRepositoryPaths(cwd: string, current: string | null, target: str
       return failure("REVERT_PRECHECK_FAILED", "Repository has unresolved merge entries", { file });
     if (!/^[ MADT]{2}$/.test(status) || status === "  ")
       return failure("SOURCE_INVALID", "Repository returned an unsupported porcelain status", { file });
-    dirty.push(file);
-    if (status[0] !== "A" || transitionIdentities.has(relativeIdentity(file))) trackedCandidates.push(file);
+    dirty.set(file, status);
     if (status[0] === "D") stagedRemovals.push(file);
   }
-  return success({ transition: transitioning, dirty, trackedCandidates, stagedRemovals });
+  return success({ transition: new Set(transition.data), dirty, stagedRemovals });
 }
 
 function isDocumentPath(file: string): boolean {
@@ -1007,22 +1004,34 @@ function overlaps(left: string, right: string): boolean {
   return a === b || a.startsWith(b + path.sep) || b.startsWith(a + path.sep);
 }
 function checkRepositorySelection(input: {
-  cwd: string; target: string; paths: string[]; managed: Set<string>; ownedUntracked: Set<string>; dirty: string[];
+  cwd: string; target: string; paths: string[]; managed: Set<string>; ownedUntracked: Set<string>; dirty: Map<string, string>;
 }): Protocol.Result<string> {
   if (input.paths.some((file) => !canonicalRelative(file)))
     return failure("REVERT_PRECHECK_FAILED", "Repository restore requires canonical selected file paths", { file: input.cwd });
   const selectedPaths = input.paths.map((file) => path.resolve(input.cwd, file));
   const selectedIdentities = new Set(selectedPaths.map(pathIdentity));
-  const rootIdentity = pathIdentity(input.cwd);
-  for (const selected of selectedPaths) {
-    for (let ancestor = path.dirname(selected); pathIdentity(ancestor) !== rootIdentity && ancestor !== path.dirname(ancestor);
-      ancestor = path.dirname(ancestor)) {
-      if (selectedIdentities.has(pathIdentity(ancestor)))
-        return failure("REVERT_PRECHECK_FAILED", "Selected restore paths have an overlapping file and directory",
-          { file: path.relative(input.cwd, selected) });
+  const checkedParents = new Set<string>();
+  for (const file of input.paths) {
+    let directory = input.cwd;
+    for (const part of file.split("/").slice(0, -1)) {
+      directory = path.join(directory, part);
+      const identity = pathIdentity(directory);
+      if (selectedIdentities.has(identity))
+        return failure("REVERT_PRECHECK_FAILED", "Selected restore paths have an overlapping file and directory", { file });
+      if (checkedParents.has(identity)) continue;
+      try {
+        const stat = fs.lstatSync(directory, { throwIfNoEntry: false });
+        if (stat !== undefined) {
+          if (!stat.isDirectory() || stat.isSymbolicLink())
+            return failure("REVERT_PRECHECK_FAILED", "Repository path has a non-directory or link ancestor: " + file, { file });
+          if (fs.lstatSync(path.join(directory, ".git"), { throwIfNoEntry: false }) !== undefined)
+            return failure("REVERT_PRECHECK_FAILED", "Selected path enters a nested repository: " + file, { file });
+        }
+        checkedParents.add(identity);
+      } catch (error) { return failure("READ_FAILED", `Unable to inspect repository path: ${String(error)}`, { file }); }
     }
   }
-  for (const file of input.dirty) {
+  for (const file of input.dirty.keys()) {
     const absolute = path.resolve(input.cwd, file), identity = pathIdentity(absolute);
     if (selectedIdentities.has(identity) && input.managed.has(identity)) continue;
     if (selectedPaths.some((selected) => overlaps(absolute, selected)))
@@ -1042,7 +1051,7 @@ function checkRepositorySelection(input: {
         if (batch.length > 0 && size + cost > 8000) break;
         batch.push(file); size += cost; offset += 1;
       }
-      const result = pathsOnly ? gitPaths(input.cwd, [...args, ...batch]) : gitOutput(input.cwd, [...args, ...batch]);
+      const result = pathsOnly ? gitPaths(input.cwd, [...args, ...batch], true) : gitOutput(input.cwd, [...args, ...batch]);
       if (!result.ok) return result;
       const entries = typeof result.data === "string" ? result.data.split("\0") : result.data;
       if (typeof result.data === "string" && entries.pop() !== "")
@@ -1051,26 +1060,52 @@ function checkRepositorySelection(input: {
     }
     return success([...records]);
   };
-  const untracked = gitPaths(input.cwd, ["ls-files", "--others", "--exclude-standard", "-z"]); if (!untracked.ok) return untracked;
+  const untracked = gitPaths(input.cwd, ["ls-files", "--others", "--exclude-standard", "-z"], true); if (!untracked.ok) return untracked;
   const ignored = input.paths.length === 0 ? success<string[]>([]) : selectedRecords(
     ["ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--"], true); if (!ignored.ok) return ignored;
   for (const file of [...untracked.data, ...ignored.data]) {
     const absolute = path.resolve(input.cwd, file);
     const identity = pathIdentity(absolute);
-    if (selectedIdentities.has(identity) && input.ownedUntracked.has(identity)) continue;
+    if (!file.endsWith("/") && selectedIdentities.has(identity) && input.ownedUntracked.has(identity)) continue;
     if (selectedPaths.some((selected) => overlaps(absolute, selected)))
       return failure("REVERT_PRECHECK_FAILED", "Selected restore overlaps an unowned untracked file", { file });
   }
   const tree = input.paths.length === 0 ? success<string[]>([])
     : selectedRecords(["ls-tree", "-r", "-z", input.target, "--"]); if (!tree.ok) return tree;
+  const targetEntries = new Map<string, string>();
   for (const member of tree.data) {
-    const match = /^(100644|100755) blob (?:[0-9a-f]{40}|[0-9a-f]{64})\t([^\0]+)$/.exec(member);
-    if (match === null || !selectedIdentities.has(pathIdentity(path.resolve(input.cwd, match[2]!))))
-      return failure("REVERT_PRECHECK_FAILED", "Selected repository target is not one explicit regular file", { file: input.cwd });
+    const [, mode, oid, file] = /^(100644|100755) blob ([0-9a-f]{40}|[0-9a-f]{64})\t([^\0]+)$/.exec(member) ?? [];
+    if (!canonicalRelative(file) || !selectedIdentities.has(pathIdentity(path.resolve(input.cwd, file))))
+      return failure("REVERT_PRECHECK_FAILED", "Selected repository target is not one explicit regular file", { file: file ?? input.cwd });
+    targetEntries.set(pathIdentity(path.resolve(input.cwd, file)), `${mode} ${oid}`);
   }
-  const stage = input.paths.length === 0 ? success<string[]>([])
-    : selectedRecords(["ls-files", "--stage", "-z", "--"]);
-  return stage.ok ? success(stage.data.length === 0 ? "" : `${stage.data.join("\0")}\0`) : stage;
+  const stage = selectedRecords(["ls-files", "--stage", "-z", "--"]); if (!stage.ok) return stage;
+  const stagedEntries = new Map<string, string>();
+  for (const member of stage.data) {
+    const [, mode, oid, stageNumber, file] = /^([0-7]{6}) ([0-9a-f]{40}|[0-9a-f]{64}) ([0-3])\t([^\0]+)$/.exec(member) ?? [];
+    if (!canonicalRelative(file)) return failure("GIT_FAILED", "Git index listing is malformed", { file: input.cwd });
+    const identity = pathIdentity(path.resolve(input.cwd, file));
+    if (!selectedIdentities.has(identity))
+      return failure("REVERT_PRECHECK_FAILED", "Selected path would change a directory in the index", { file });
+    if (stageNumber !== "0" || stagedEntries.has(identity))
+      return failure("REVERT_PRECHECK_FAILED", "Selected path has unresolved or ambiguous index entries", { file });
+    if (mode === "160000") return failure("REVERT_PRECHECK_FAILED", "Selected path identifies a nested repository", { file });
+    stagedEntries.set(identity, `${mode} ${oid}`);
+  }
+  for (const [file, status] of input.dirty) {
+    if (status[0] === " ") continue;
+    const absolute = path.resolve(input.cwd, file), identity = pathIdentity(absolute);
+    if (!selectedIdentities.has(identity) || stagedEntries.get(identity) === targetEntries.get(identity)) continue;
+    // A staged deletion can leave a replacement, which porcelain omits from the worktree column.
+    let worktreeDiffers = status[1] !== " ";
+    if (status[0] === "D") {
+      try { worktreeDiffers = fs.lstatSync(absolute, { throwIfNoEntry: false }) !== undefined; }
+      catch (error) { return failure("READ_FAILED", `Unable to inspect repository path: ${String(error)}`, { file }); }
+    }
+    if (worktreeDiffers)
+      return failure("REVERT_PRECHECK_FAILED", "Selected path has independent staged content: " + file, { file });
+  }
+  return success(stage.data.length === 0 ? "" : `${stage.data.join("\0")}\0`);
 }
 async function selectMergedRevert(input: {
   project: Protocol.ProjectContext; target: Extract<RevertTarget, { kind: "merged" }>;
@@ -1120,7 +1155,9 @@ async function selectMergedRevert(input: {
   }
   const invalidatedVersions = [...versionPaths.keys()].filter((version) => !retainedVersions.has(version) ||
     active.ok && version === active.data.version).sort(compareVersions);
-  const docsCandidates = docsPaths.data.trackedCandidates.filter((file) => {
+  const dirtyDocs = [...docsPaths.data.dirty.keys()];
+  const dirtyHost = hostSide === null ? [] : [...hostSide.paths.dirty.keys()];
+  const docsCandidates = dirtyDocs.filter((file) => {
     if (activeDocIdentities.has(relativeIdentity(file))) return false;
     if (file.startsWith("docs/")) return isDocumentPath(file.slice("docs/".length));
     const archive = /^versions\/([^/]+)\/(.+)$/u.exec(file);
@@ -1128,7 +1165,7 @@ async function selectMergedRevert(input: {
   });
   const ownership = committedOwnership({ cwd: docsCwd, versionStates: currentVersionStates, docsCandidates,
     revisions: uniqueInOrder([binding.docsCommit, ...(docs.data.head === null ? [] : [docs.data.head])]),
-    hostCandidates: hostSide?.paths.trackedCandidates.filter((file) => !activeArtifactIdentities.has(relativeIdentity(file))) ?? [] });
+    hostCandidates: dirtyHost.filter((file) => !activeArtifactIdentities.has(relativeIdentity(file))) });
   if (!ownership.ok) return ownership;
   const managedDocs = ownership.data.docs;
   managedDocs.add(layout.data.docsPath);
@@ -1141,10 +1178,9 @@ async function selectMergedRevert(input: {
     managedDocs.add(`.meta/specgraph-${version}.yaml`);
     managedDocs.add(`.meta/spec-history/${version}.json`);
   }
-  const docsCandidatesByIdentity = new Set(docsPaths.data.trackedCandidates.map(relativeIdentity));
-  const docsIdentities = new Set([...managedDocs].map(relativeIdentity).filter((identity) => docsCandidatesByIdentity.has(identity)));
+  const docsIdentities = new Set([...managedDocs].map(relativeIdentity));
   const selectedDocs = new Set([...docsPaths.data.transition, layout.data.docsPath, ...activeDocPaths,
-    ...docsPaths.data.trackedCandidates.filter((file) => docsIdentities.has(relativeIdentity(file)))]);
+    ...dirtyDocs.filter((file) => docsIdentities.has(relativeIdentity(file)))]);
   for (const version of invalidatedVersions) selectedDocs.add(versionPaths.get(version)!);
   const docsFiles = uniqueSorted([...selectedDocs]);
   const scopedDocs = new Set([...docsIdentities, ...activeDocIdentities]);
@@ -1159,13 +1195,10 @@ async function selectMergedRevert(input: {
   if (hostSide !== null) {
     const artifactIdentities = new Set([...ownership.data.artifacts].map(relativeIdentity));
     const hostFiles = uniqueSorted([...hostSide.paths.transition, ...activeArtifacts,
-      ...hostSide.paths.trackedCandidates.filter((file) => artifactIdentities.has(relativeIdentity(file)))]);
-    const docsIdentity = pathIdentity(docsCwd);
-    if (hostFiles.some((file) => {
-      const identity = pathIdentity(path.resolve(input.project.cwd, file));
-      return identity === docsIdentity || identity.startsWith(docsIdentity + path.sep);
-    }))
-      return failure("REVERT_PRECHECK_FAILED", "Host tracked restore overlaps the independent document repository");
+      ...dirtyHost.filter((file) => artifactIdentities.has(relativeIdentity(file)))]);
+    const overlappingDocs = hostFiles.find((file) => overlaps(path.resolve(input.project.cwd, file), docsCwd));
+    if (overlappingDocs !== undefined)
+      return failure("REVERT_PRECHECK_FAILED", "Host tracked restore overlaps the independent document repository", { file: overlappingDocs });
     const managed = new Set([...ownership.data.artifacts, ...activeArtifacts].map((file) => pathIdentity(path.resolve(input.project.cwd, file))));
     const untrackedReplacements = hostSide.paths.stagedRemovals.filter((file) => artifactIdentities.has(relativeIdentity(file)));
     const index = checkRepositorySelection({ cwd: input.project.cwd, target: hostSide.target, paths: hostFiles,

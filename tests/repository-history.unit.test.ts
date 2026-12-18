@@ -320,11 +320,31 @@ function preserveUserChanges(directory: string, label: string): () => void {
 }
 
 
-async function observeDocumentCommit(input: Project.CommitSpecificationCheckpointInput) {
+function readRepositoryState(cwd: string, paths: readonly string[]) {
+  return {
+    head: fs.readFileSync(path.join(cwd, ".git", "HEAD")),
+    refs: gitBuffer(cwd, ["show-ref", "--head"]),
+    index: fs.readFileSync(path.join(cwd, ".git", "index")),
+    worktree: paths.map((relative) => fs.readFileSync(path.join(cwd, relative))),
+  };
+}
+
+function expectIndependentStaging(result: Protocol.Result<unknown>, relative: string): void {
+  const code = "REVERT_PRECHECK_FAILED";
+  const error = `Selected path has independent staged content: ${relative}`;
+  expect(result).toEqual({
+    ok: false, code, error, details: {
+      effect: "none", retryable: false,
+      issues: [{ code, message: error, severity: "block", file: relative }],
+    },
+  });
+}
+
+async function observeGit<T>(operation: () => Promise<T>) {
   const trace = path.join(temporaryRoot("ait-repository-history-trace-"), "git-events.jsonl");
   const previous = process.env.GIT_TRACE2_EVENT;
   setEnvironment("GIT_TRACE2_EVENT", trace.replaceAll("\\", "/"));
-  const result = await Project.commitSpecificationCheckpoint(input).finally(() => {
+  const result = await operation().finally(() => {
     if (previous === undefined) clearEnvironment("GIT_TRACE2_EVENT");
     else setEnvironment("GIT_TRACE2_EVENT", previous);
   });
@@ -338,16 +358,71 @@ async function observeDocumentCommit(input: Project.CommitSpecificationCheckpoin
   return { result, events, commands };
 }
 
-async function commitObservedDocumentTree(input: Project.CommitSpecificationCheckpointInput): Promise<Project.Binding> {
-  const { result, events, commands } = await observeDocumentCommit(input);
-  const binding = data(result, "commit the approved document batch");
+async function commitObservedTree<T>(operation: () => Protocol.AsyncResult<T>, label: string): Promise<T> {
+  const { result, events, commands } = await observeGit(operation);
+  const committed = data(result, label);
   const adds = commands.filter(({ name }) => name === "add");
   expect(adds).toHaveLength(1);
   expect(events.find(({ event, sid }) => event === "start" && sid === adds[0]!.sid)?.argv)
     .toEqual(expect.arrayContaining(["add", "-A", "--force", "--pathspec-from-file=-", "--pathspec-file-nul"]));
   expect(commands.filter(({ name }) => name === "write-tree")).toHaveLength(1);
   expect(commands.filter(({ name }) => name === "hash-object" || name === "mktree")).toEqual([]);
-  return binding;
+  return committed;
+}
+
+function prepareApprovedBatch(cwd: string, prefix: string, directoryCount: number, label: string) {
+  const modified = `${prefix}/edited note.eol`;
+  const deleted = `${prefix}/retired.txt`;
+  const ignored = `${prefix}/approved.ignore`;
+  const absent = `${prefix}/never-created.txt`;
+  const added = Array.from({ length: directoryCount }, (_, index) => `${prefix}/folder ${index}/雪 [new note].txt`);
+  writeFile(cwd, ".gitattributes", "*.eol text eol=lf\n");
+  writeFile(cwd, ".gitignore", `/${ignored}\n`);
+  writeFile(cwd, modified, "original\n");
+  writeFile(cwd, deleted, "retired\n");
+  const honorsFileMode = git(cwd, ["config", "--bool", "core.filemode"]) === "true";
+  if (honorsFileMode) fs.chmodSync(path.join(cwd, modified), 0o644);
+  const parent = commitAll(cwd, `${label} baseline`);
+
+  const modifiedWorktree = Buffer.from("filtered change\r\n");
+  writeFile(cwd, modified, modifiedWorktree);
+  if (honorsFileMode) fs.chmodSync(path.join(cwd, modified), 0o755);
+  fs.unlinkSync(path.join(cwd, deleted));
+  writeFile(cwd, ignored, "approved ignored content\n");
+  expect(git(cwd, ["check-ignore", "--", ignored])).toBe(ignored);
+  for (const relative of added) writeFile(cwd, relative, `${relative}\n`);
+  const checkUserChanges = preserveUserChanges(cwd, label);
+  const outsideIndex = gitBuffer(cwd, ["ls-files", "--stage", "-z", "--", STAGED_PATH]);
+  const outsideHead = gitBuffer(cwd, ["show", `${parent}:${STAGED_PATH}`]);
+  const changes = new Map<string, string>([
+    [modified, "M"], [deleted, "D"], [ignored, "A"], ...added.map((relative): [string, string] => [relative, "A"]),
+  ]);
+  const verify = (commit: string): void => {
+    expect(git(cwd, ["rev-parse", `${commit}^1`])).toBe(parent);
+    expect(gitBuffer(cwd, ["show", `${commit}:${modified}`])).toEqual(Buffer.from("filtered change\n"));
+    expect(gitBuffer(cwd, ["show", `:${modified}`])).toEqual(Buffer.from("filtered change\n"));
+    expect(fs.readFileSync(path.join(cwd, modified))).toEqual(modifiedWorktree);
+    expect(git(cwd, ["ls-tree", commit, "--", modified])).toMatch(honorsFileMode ? /^100755 blob /u : /^100644 blob /u);
+    expect(gitBuffer(cwd, ["show", `:${ignored}`])).toEqual(Buffer.from("approved ignored content\n"));
+    expect(gitBuffer(cwd, ["show", `${commit}:${ignored}`])).toEqual(Buffer.from("approved ignored content\n"));
+    for (const relative of [added[0]!, added.at(-1)!]) {
+      expect(gitBuffer(cwd, ["show", `${commit}:${relative}`])).toEqual(Buffer.from(`${relative}\n`));
+    }
+    expect(git(cwd, ["ls-files", "--", deleted, absent])).toBe("");
+    expect(gitBuffer(cwd, ["ls-files", "--stage", "-z", "--", STAGED_PATH])).toEqual(outsideIndex);
+    expect(gitBuffer(cwd, ["show", `${commit}:${STAGED_PATH}`])).toEqual(outsideHead);
+    checkUserChanges();
+  };
+  return { paths: [modified, deleted, ignored, absent, ...added], changes, verify };
+}
+
+function expectCommittedPaths(cwd: string, commit: string, expectedChanges: ReadonlyMap<string, string>): void {
+  const changed = git(cwd, ["diff-tree", "--no-commit-id", "--name-status", "--no-renames", "-r", "-z", commit])
+    .split("\0").slice(0, -1);
+  expect(changed).toHaveLength(expectedChanges.size * 2);
+  const changes = new Map<string, string>();
+  for (let index = 0; index < changed.length; index += 2) changes.set(changed[index + 1]!, changed[index]!);
+  expect(changes).toEqual(expectedChanges);
 }
 
 describe("unit_repository_history", () => {
@@ -466,9 +541,22 @@ describe("unit_repository_history", () => {
     });
     expect(rejected).toMatchObject({ ok: false, code: "INVALID_PATH", details: { effect: "none" } });
     expect(git(fixture.root, ["rev-parse", "HEAD"])).toBe(headBefore);
-    const committed = data(await Project.bindArtifactCommit({
-      project: fixture.project, paths: [HOST_PATH], message: "bind finite artifact",
-    }), "bind artifact commit");
+    const input = { project: fixture.project, paths: [HOST_PATH], message: "bind finite artifact" };
+    const independent = Buffer.from("independent staged artifact\n");
+    writeFile(fixture.root, HOST_PATH, independent);
+    git(fixture.root, ["add", "--", HOST_PATH]);
+    writeFile(fixture.root, HOST_PATH, managed);
+    const readHost = () => readRepositoryState(fixture.root, [HOST_PATH, STAGED_PATH, WORKTREE_PATH]);
+    const before = readHost();
+    expect(gitBuffer(fixture.root, ["show", `HEAD:${HOST_PATH}`])).toEqual(Buffer.from("host-a\n"));
+    expect(gitBuffer(fixture.root, ["show", `:${HOST_PATH}`])).toEqual(independent);
+    expectIndependentStaging(await Project.bindArtifactCommit(input), HOST_PATH);
+    expect(readHost()).toEqual(before);
+
+    git(fixture.root, ["add", "--", HOST_PATH]);
+    const matchingIndex = fs.readFileSync(path.join(fixture.root, ".git", "index"));
+    const committed = data(await Project.bindArtifactCommit(input), "bind artifact commit");
+    expect(fs.readFileSync(path.join(fixture.root, ".git", "index"))).toEqual(matchingIndex);
     expect(committed).toMatchObject({ created: true, files: [HOST_PATH] });
     expect(committed.commit).toBe(git(fixture.root, ["rev-parse", "HEAD"]));
     expect(git(fixture.root, ["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"])).toBe(HOST_PATH);
@@ -478,6 +566,7 @@ describe("unit_repository_history", () => {
       project: fixture.project, paths: [HOST_PATH], message: "clean finite artifact",
     }), "bind unchanged artifact");
     expect(clean).toEqual({ commit: committed.commit, files: [], created: false });
+    expect(await Project.bindArtifactCommit({ ...input, paths: [] })).toEqual({ ok: true, data: clean });
     expect(git(fixture.root, ["rev-parse", "HEAD"])).toBe(committed.commit);
     checkUserChanges();
   });
@@ -511,7 +600,25 @@ describe("unit_repository_history", () => {
     checkUserChanges();
     git(fixture.docsRepository, ["tag", "-d", HISTORICAL_VERSION]);
 
+    const docs = fixture.docsRepository;
+    const independent = Buffer.from("independent staged specification\n");
+    const approved = Buffer.from("docs-v0.21\n");
+    writeFile(docs, DOCS_SPEC_PATH, independent);
+    git(docs, ["add", "--", DOCS_SPEC_PATH]);
+    writeFile(docs, DOCS_SPEC_PATH, approved);
+    const readBoth = () => [readRepositoryState(fixture.root, [HOST_PATH, STAGED_PATH, WORKTREE_PATH]),
+      readRepositoryState(docs, [DOCS_SPEC_PATH, METADATA_PATH, STAGED_PATH, WORKTREE_PATH])];
+    const before = readBoth();
+    expect(gitBuffer(docs, ["show", `HEAD:${DOCS_SPEC_PATH}`])).toEqual(Buffer.from("docs-a\n"));
+    expect(gitBuffer(docs, ["show", `:${DOCS_SPEC_PATH}`])).toEqual(independent);
+    expectIndependentStaging(await Project.commitSpecificationCheckpoint(input), DOCS_SPEC_PATH);
+    expect(readBoth()).toEqual(before);
+
+    git(docs, ["add", "--", DOCS_SPEC_PATH]);
     const binding = data(await Project.commitSpecificationCheckpoint(input), "commit finite specification scope");
+    expect(gitBuffer(docs, ["show", `${binding.docsCommit}:${DOCS_SPEC_PATH}`])).toEqual(approved);
+    expect(gitBuffer(docs, ["show", `:${DOCS_SPEC_PATH}`])).toEqual(approved);
+    expect(fs.readFileSync(path.join(docs, DOCS_SPEC_PATH))).toEqual(approved);
     expect(binding).toEqual({ version: "v0.21", docsCommit: git(fixture.docsRepository, ["rev-parse", "HEAD"]),
       hostCommit: fixture.hostA, docsAnchor: "v0.21" });
     expect(git(fixture.docsRepository, ["rev-parse", "refs/tags/v0.21^{commit}"])).toBe(binding.docsCommit);
@@ -522,69 +629,34 @@ describe("unit_repository_history", () => {
     checkUserChanges();
   });
 
-  it.each([2, 48])("builds one document tree for approved changes across %i directories", { timeout: 180_000 }, async (directoryCount) => {
-    const fixture = createFixture();
-    const { docsRepository: docs, hostA, project, root } = fixture;
-    const modified = "docs/batch/edited note.eol";
-    const deleted = "docs/batch/retired.txt";
-    const ignored = "docs/batch/approved.ignore";
-    const absent = "docs/batch/never-created.txt";
-    const added = Array.from({ length: directoryCount }, (_, index) => `docs/batch/folder ${index}/雪 [new note].txt`);
-    writeFile(docs, ".gitattributes", "*.eol text eol=lf\n");
-    writeFile(docs, ".gitignore", `/${ignored}\n`);
-    writeFile(docs, modified, "original\n");
-    writeFile(docs, deleted, "retired\n");
-    const honorsFileMode = git(docs, ["config", "--bool", "core.filemode"]) === "true";
-    if (honorsFileMode) fs.chmodSync(path.join(docs, modified), 0o644);
-    const parent = commitAll(docs, "document batch fixture baseline");
-
+  it.each([2, 48])("builds one tree per repository for approved changes across %i directories", { timeout: 180_000 }, async (directoryCount) => {
+    const { docsRepository: docs, hostA, project, root } = createFixture();
+    const documents = prepareApprovedBatch(docs, "docs/batch", directoryCount, "docs batch");
     const metadata = Buffer.from(versionMetadata(HISTORICAL_VERSION, hostA));
-    const modifiedWorktree = Buffer.from("filtered change\r\n");
     writeFile(docs, METADATA_PATH, metadata);
-    writeFile(docs, modified, modifiedWorktree);
-    if (honorsFileMode) fs.chmodSync(path.join(docs, modified), 0o755);
-    fs.unlinkSync(path.join(docs, deleted));
-    writeFile(docs, ignored, "approved ignored content\n");
-    expect(git(docs, ["check-ignore", "--", ignored])).toBe(ignored);
-    for (const relative of added) writeFile(docs, relative, `${relative}\n`);
-    const checkUserChanges = preserveUserChanges(docs, "docs batch");
-    const outsideIndex = gitBuffer(docs, ["ls-files", "--stage", "-z", "--", STAGED_PATH]);
-
-    const binding = await commitObservedDocumentTree({
-      project, docsPaths: [METADATA_PATH, modified, deleted, ignored, absent, ...added],
-      binding: { hostCommit: hostA }, message: "commit approved document batch", version: HISTORICAL_VERSION,
-      metadataPath: METADATA_PATH,
-    });
+    const binding = await commitObservedTree(() => Project.commitSpecificationCheckpoint({
+      project, docsPaths: [METADATA_PATH, ...documents.paths], binding: { hostCommit: hostA },
+      message: "commit approved document batch", version: HISTORICAL_VERSION, metadataPath: METADATA_PATH,
+    }), "commit the approved document batch");
     const { docsCommit } = binding;
     expect(binding).toEqual({ version: HISTORICAL_VERSION, docsCommit: git(docs, ["rev-parse", "HEAD"]),
       hostCommit: hostA, docsAnchor: HISTORICAL_VERSION });
-    expect(git(docs, ["rev-parse", `${docsCommit}^1`])).toBe(parent);
     expect(git(docs, ["rev-parse", `refs/tags/${HISTORICAL_VERSION}^{commit}`])).toBe(docsCommit);
     expect(git(root, ["rev-parse", "HEAD"])).toBe(hostA);
-
-    const changed = git(docs, ["diff-tree", "--no-commit-id", "--name-status", "--no-renames", "-r", "-z", docsCommit])
-      .split("\0").slice(0, -1);
-    const expectedChanges = new Map<string, string>([
-      [METADATA_PATH, "A"], [modified, "M"], [deleted, "D"], [ignored, "A"],
-      ...added.map((relative): [string, string] => [relative, "A"]),
-    ]);
-    expect(changed).toHaveLength(expectedChanges.size * 2);
-    const changes = new Map<string, string>();
-    for (let index = 0; index < changed.length; index += 2) changes.set(changed[index + 1]!, changed[index]!);
-    expect(changes).toEqual(expectedChanges);
+    expectCommittedPaths(docs, docsCommit, new Map<string, string>([[METADATA_PATH, "A"], ...documents.changes]));
     expect(gitBuffer(docs, ["show", `${docsCommit}:${METADATA_PATH}`])).toEqual(metadata);
-    expect(gitBuffer(docs, ["show", `${docsCommit}:${modified}`])).toEqual(Buffer.from("filtered change\n"));
-    expect(gitBuffer(docs, ["show", `:${modified}`])).toEqual(Buffer.from("filtered change\n"));
-    expect(fs.readFileSync(path.join(docs, modified))).toEqual(modifiedWorktree);
-    expect(git(docs, ["ls-tree", docsCommit, "--", modified])).toMatch(honorsFileMode ? /^100755 blob /u : /^100644 blob /u);
-    expect(gitBuffer(docs, ["show", `:${ignored}`])).toEqual(Buffer.from("approved ignored content\n"));
-    for (const relative of [added[0]!, added.at(-1)!]) {
-      expect(gitBuffer(docs, ["show", `${docsCommit}:${relative}`])).toEqual(Buffer.from(`${relative}\n`));
-    }
-    expect(git(docs, ["ls-files", "--", deleted, absent])).toBe("");
-    expect(gitBuffer(docs, ["ls-files", "--stage", "-z", "--", STAGED_PATH])).toEqual(outsideIndex);
-    expect(gitBuffer(docs, ["show", `${docsCommit}:${STAGED_PATH}`])).toEqual(Buffer.from("docs-staged-a\n"));
-    checkUserChanges();
+    documents.verify(docsCommit);
+
+    const host = prepareApprovedBatch(root, "src/batch", directoryCount, "host batch");
+    const committed = await commitObservedTree(() => Project.bindArtifactCommit({
+      project, paths: host.paths, message: "commit approved host batch",
+    }), "commit the approved host batch");
+    const hostCommit = git(root, ["rev-parse", "HEAD"]);
+    expect(committed).toEqual({ commit: hostCommit, files: [...host.changes.keys()].sort(), created: true });
+    expectCommittedPaths(root, hostCommit, host.changes);
+    host.verify(hostCommit);
+    expect(git(docs, ["rev-parse", "HEAD"])).toBe(docsCommit);
+    expect(git(docs, ["rev-parse", `refs/tags/${HISTORICAL_VERSION}^{commit}`])).toBe(docsCommit);
   });
 
   it("rejects a local document path conflict before writing to either repository", { timeout: 180_000 }, async () => {
@@ -618,10 +690,10 @@ describe("unit_repository_history", () => {
     const indexesBefore = readIndexes();
     const worktreeBefore = readWorktree();
 
-    const { result, commands } = await observeDocumentCommit({
+    const { result, commands } = await observeGit(() => Project.commitSpecificationCheckpoint({
       project, docsPaths: [METADATA_PATH, approved], binding: { hostCommit: hostA },
       message: "reject overlapping approved path", version: HISTORICAL_VERSION, metadataPath: METADATA_PATH,
-    });
+    }));
     const error = `Selected path conflicts with an unselected user path: ${approved}`;
     expect(result).toEqual({
       ok: false, code: "REVERT_PRECHECK_FAILED", error, details: {
@@ -737,6 +809,29 @@ describe("unit_repository_history", () => {
     const checkHost = preserveUserChanges(fixture.root, "host restore");
     const checkDocs = preserveUserChanges(fixture.docsRepository, "docs restore");
     const input = restoreInput(fixture);
+    const { root, docsRepository: docs } = fixture;
+    const readBoth = () => [readRepositoryState(root, [HOST_PATH, STAGED_PATH, WORKTREE_PATH]),
+      readRepositoryState(docs, [DOCS_SPEC_PATH, METADATA_PATH, STAGED_PATH, WORKTREE_PATH])];
+    const participants = [
+      { cwd: root, relative: HOST_PATH, target: fixture.hostA },
+      { cwd: docs, relative: DOCS_SPEC_PATH, target: fixture.docsA },
+    ];
+    for (const { cwd, relative } of participants) {
+      writeFile(cwd, relative, "independent staged restore input\n");
+      git(cwd, ["add", "--", relative]);
+      writeFile(cwd, relative, "independent worktree restore input\n");
+      const before = readBoth();
+      const { result, commands } = await observeGit(() => Project.restoreRepositories(input));
+      expectIndependentStaging(result, relative);
+      expect(commands.filter(({ name }) => name === "update-index" || name === "checkout-index" || name === "update-ref"))
+        .toEqual([]);
+      expect(readBoth()).toEqual(before);
+      git(cwd, ["restore", "--staged", "--", relative]);
+    }
+    for (const { cwd, relative, target } of participants) {
+      git(cwd, ["restore", `--source=${target}`, "--staged", "--", relative]);
+      expect(gitBuffer(cwd, ["show", `:${relative}`])).toEqual(gitBuffer(cwd, ["show", `${target}:${relative}`]));
+    }
     const result = data(await Project.restoreRepositories(input), "restore both repositories");
     expect(result).toEqual({ restored: ["docs", "host"], binding: input.target, files: [...input.paths].sort() });
     expect(git(fixture.docsRepository, ["rev-parse", "HEAD"])).toBe(fixture.docsA);
@@ -821,6 +916,55 @@ describe("unit_repository_history", () => {
       expect(git(root, ["rev-parse", "HEAD"])).toBe(hostA);
       expect(fs.readFileSync(index)).toEqual(originalIndex);
       expect(fs.readFileSync(path.join(root, outside), "utf8")).toBe(outside);
+    }
+  });
+
+  it("rejects directory selections and paths inside real nested repositories", { timeout: 180_000 }, async () => {
+    const fixture = createFixture({ restoreAnchor: true });
+    const { root, docsRepository: docs, project } = fixture;
+    advanceToC(fixture);
+    const nestedDirectory = "vendor/embedded";
+    const nestedPath = `${nestedDirectory}/owned.txt`;
+    const nested = [root, docs].map((cwd) => {
+      fs.appendFileSync(path.join(cwd, ".git", "info", "exclude"), `/${nestedDirectory}/\n`, "utf8");
+      const directory = path.join(cwd, nestedDirectory);
+      initializeRepository(directory);
+      writeFile(directory, "owned.txt", "owned by the nested repository\n");
+      commitAll(directory, "nested repository baseline");
+      writeFile(directory, "owned.txt", "nested staged content\n");
+      git(directory, ["add", "--", "owned.txt"]);
+      writeFile(directory, "owned.txt", "nested worktree content\n");
+      return directory;
+    });
+    const version = "v9.9";
+    const metadataPath = `.meta/versions/${version}.yaml`;
+    const hostCommit = git(root, ["rev-parse", "HEAD"]);
+    writeFile(docs, metadataPath, versionMetadata(version, hostCommit));
+    const readAll = () => [readRepositoryState(root, [HOST_PATH]),
+      readRepositoryState(docs, [DOCS_SPEC_PATH, METADATA_PATH, metadataPath]),
+      ...nested.map((directory) => readRepositoryState(directory, ["owned.txt"]))];
+    const before = readAll();
+    const expectBoundaryFailure = (result: Protocol.Result<unknown>, relative: string, error: string) => {
+      expect(result).toMatchObject({ ok: false, code: "REVERT_PRECHECK_FAILED", error,
+        details: { effect: "none", issues: [expect.objectContaining({ file: relative })] } });
+      expect(readAll()).toEqual(before);
+    };
+
+    for (const { hostPath, docsPath, reason } of [
+      { hostPath: "src", docsPath: "docs", reason: "Selected path is a tracked directory: " },
+      { hostPath: nestedPath, docsPath: nestedPath, reason: "Selected path enters a nested repository: " },
+    ]) {
+      expectBoundaryFailure(await Project.bindArtifactCommit({ project, paths: [hostPath], message: "host boundary" }),
+        hostPath, reason + hostPath);
+      expectBoundaryFailure(await Project.commitSpecificationCheckpoint({
+        project, docsPaths: [metadataPath, docsPath], binding: { hostCommit },
+        message: "document boundary", version, metadataPath,
+      }), docsPath, reason + docsPath);
+    }
+    const input = restoreInput(fixture);
+    for (const relative of [nestedPath, `project-docs/${nestedPath}`]) {
+      expectBoundaryFailure(await Project.restoreRepositories({ ...input, paths: [...input.paths, relative] }),
+        nestedPath, `Selected path enters a nested repository: ${nestedPath}`);
     }
   });
 
@@ -951,6 +1095,7 @@ describe("unit_repository_history", () => {
 
   it("reports the real second-repository failure and rolls the local two-repository switch back", { timeout: 180_000 }, async () => {
     const fixture = createFixture({ restoreAnchor: true });
+    const { root, docsRepository: docs } = fixture;
     const current = advanceToC(fixture);
     const checkHost = preserveUserChanges(fixture.root, "host failed restore");
     const checkDocs = preserveUserChanges(fixture.docsRepository, "docs failed restore");
@@ -958,7 +1103,13 @@ describe("unit_repository_history", () => {
     const lock = path.join(gitDirectory, "refs", "heads", "main.lock");
     fs.mkdirSync(path.dirname(lock), { recursive: true });
     fs.writeFileSync(lock, "foreign ref lock", "utf8");
-    const result = await Project.restoreRepositories(restoreInput(fixture));
+    const readHost = () => readRepositoryState(root, [HOST_PATH, STAGED_PATH, WORKTREE_PATH, "unrelated/untracked.bin"]);
+    const readDocs = () => readRepositoryState(docs,
+      [DOCS_SPEC_PATH, METADATA_PATH, STAGED_PATH, WORKTREE_PATH, "unrelated/untracked.bin"]);
+    const hostBefore = readHost();
+    const docsBefore = readDocs();
+    const input = restoreInput(fixture);
+    const result = await Project.restoreRepositories(input);
     expect(result).toMatchObject({ ok: false, code: "GIT_FAILED", details: { effect: "rolled-back" } });
     if (result.ok) throw new Error("Locked host ref unexpectedly restored");
     expect(result.error).toMatch(/lock|update-ref/i);
@@ -967,8 +1118,45 @@ describe("unit_repository_history", () => {
     expect(fs.readFileSync(path.join(fixture.docsRepository, DOCS_SPEC_PATH), "utf8")).toBe("docs-c\n");
     expect(fs.readFileSync(path.join(fixture.root, HOST_PATH), "utf8")).toBe("host-c\n");
     expect(fs.readFileSync(lock, "utf8")).toBe("foreign ref lock");
+    expect(readHost()).toEqual(hostBefore);
+    expect(readDocs()).toEqual(docsBefore);
     checkHost();
     checkDocs();
+
+    // Lock the document ref only after its forward switch, so compensation hits a real Git lock.
+    const compensationLock = path.join(docs, ".git", "refs", "heads", "main.lock");
+    let documentHeadWhenHostAttempted: string | undefined;
+    const runGitSync = GitRunner.runGitSync;
+    const gitCalls = vi.spyOn(GitRunner, "runGitSync").mockImplementation((cwd, args, options) => {
+      if (cwd === root && args[1] === "update-ref" && documentHeadWhenHostAttempted === undefined) {
+        documentHeadWhenHostAttempted = git(docs, ["rev-parse", "HEAD"]);
+        fs.writeFileSync(compensationLock, "foreign compensation lock", "utf8");
+      }
+      return runGitSync(cwd, args, options);
+    });
+    const partial = await Project.restoreRepositories(input).finally(() => gitCalls.mockRestore());
+    expect(documentHeadWhenHostAttempted).toBe(fixture.docsA);
+    expect(partial).toMatchObject({ ok: false, code: "GIT_FAILED", details: {
+      effect: "partial", retryable: false, issues: [
+        expect.objectContaining({ code: "GIT_FAILED", file: root, message: expect.stringMatching(/main\.lock/i) }),
+        expect.objectContaining({ code: "GIT_FAILED", file: docs, message: expect.stringMatching(/main\.lock/i) }),
+      ],
+    } });
+    if (partial.ok) throw new Error("Locked compensation unexpectedly succeeded");
+    expect(partial.error).toMatch(/main\.lock/i);
+    expect(git(docs, ["rev-parse", "refs/heads/main"])).toBe(fixture.docsA);
+    expect(git(docs, ["rev-parse", `refs/tags/${HISTORICAL_VERSION}^{commit}`])).toBe(fixture.docsA);
+    expect(readHost()).toEqual(hostBefore);
+    const { head, index, worktree } = readDocs();
+    expect(head).toEqual(docsBefore.head);
+    expect(git(docs, ["rev-parse", "HEAD"])).toBe(fixture.docsA);
+    expect(index).toEqual(docsBefore.index);
+    expect(worktree).toEqual(docsBefore.worktree);
+    expect(gitBuffer(docs, ["show", `:${DOCS_SPEC_PATH}`])).toEqual(Buffer.from("docs-c\n"));
+    expect(fs.readFileSync(lock, "utf8")).toBe("foreign ref lock");
+    expect(fs.readFileSync(compensationLock, "utf8")).toBe("foreign compensation lock");
+    expect(git(docs, ["diff", "--cached", "--name-only"]).split("\n").sort()).toEqual([DOCS_SPEC_PATH, STAGED_PATH]);
+    checkHost();
   });
 
   it("reports an unbound host and explicitly restores older docs-only history", { timeout: 180_000 }, async () => {

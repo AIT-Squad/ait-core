@@ -30,6 +30,7 @@ import {
   hashStorage,
   encodeIndexedGraph,
   materializeSpecStorage,
+  ChangeRecordSchema,
   SpecsChangeHistorySchema,
   VersionMetaSchema,
   type ArtifactOriginals,
@@ -68,6 +69,7 @@ import {
   saveFinalConfirmation,
   readLayerOrigin as readLayerLifecycleState,
   readLayerConfirmations,
+  readLayerChangeIdentity,
   readLayerLifecycleState as readHistoricalLayerLifecycleState,
   readLayerWorkingState,
   readLayerRound,
@@ -1202,6 +1204,26 @@ function e4GraphRunner(behavior: "normal" | "controlled") {
 function e4Data<T>(result: Protocol.Result<T>, label: string): T {
   if (!result.ok) throw new Error("E4 " + label + ": " + result.code + ": " + result.error + "\n" + JSON.stringify(result.details));
   return result.data;
+}
+
+interface E4LayerChangeSide {
+  rows: { documents?: Record<Protocol.SpecFile, unknown> };
+}
+
+function e4ReadLayerChange(project: Protocol.ProjectContext, batchId: string) {
+  const file = "project-docs/.meta/changes/" + batchId + ".yaml";
+  const absolute = path.join(project.cwd, file);
+  const bytes = fs.readFileSync(absolute);
+  const record = ChangeRecordSchema.parse(e4Data(decodeRecord({ format: "yaml", bytes }), "read change " + batchId).value);
+  if (record.base_content === null || record.new_content === null) {
+    throw new Error("Expected both sides of the accepted change " + batchId);
+  }
+  return { file, absolute, bytes, record, before: JSON.parse(record.base_content) as E4LayerChangeSide,
+    after: JSON.parse(record.new_content) as E4LayerChangeSide };
+}
+
+function e4PreviousDocument(file: Protocol.SpecFile, content: string, source: ReturnType<typeof e4ReadLayerChange>) {
+  return { file, previous: { batchId: source.record.id, recordSha256: e3Sha256(source.bytes), documentSha256: e3Sha256(content) } };
 }
 
 function e4Failure<T>(result: Protocol.Result<T>, code?: Protocol.ErrorCode): Protocol.Failure {
@@ -2361,6 +2383,13 @@ describe("unit_version_manager | current lifecycle and ordinary state", () => {
       expect(reattached.semantic.documents).toEqual(beforeReattachment.semantic.documents);
       const reattachmentBatch = reattached.history?.batches.at(-1);
       expect(reattachmentBatch?.changes).toMatchObject({ decisions: [], graph: { dependencyUses: reattachment.dependencyUses } });
+      if (reattachmentBatch === undefined) throw new Error("Missing the accepted graph reattachment");
+      const graphChange = e4ReadLayerChange(project, reattachmentBatch.id);
+      expect(graphChange.before.rows.documents).toBeUndefined();
+      expect(graphChange.after.rows.documents).toBeUndefined();
+      const providerBatch = beforeReattachment.history?.batches.at(-1);
+      if (providerBatch === undefined) throw new Error("Missing the provider's accepted document change");
+      let previousModuleChange = e4ReadLayerChange(project, providerBatch.id);
       // Finish accepting the ready parent sources against the updated graph before discussing either child.
       await accept("fsd", fsdScope);
       expect((await snapshot()).history).toEqual(reattached.history);
@@ -2447,6 +2476,15 @@ describe("unit_version_manager | current lifecycle and ordinary state", () => {
         const batch = after.history?.batches.at(-1);
         if (batch === undefined) throw new Error("The accepted edit has no real history batch");
         expect(batch.changes.decisions.map(({ id }) => id), name).toEqual([owner]);
+        if (scope === fsdScope) {
+          const original = before.semantic.documents.find(({ file }) => file === module.file)!;
+          const changed = e4ReadLayerChange(project, batch.id);
+          expect(previousModuleChange.after.rows.documents?.[module.file], name)
+            .toEqual({ file: module.file, content: original.content });
+          expect(changed.before.rows.documents?.[module.file], name)
+            .toEqual(e4PreviousDocument(module.file, original.content, previousModuleChange));
+          previousModuleChange = changed;
+        }
         const pending = e4Data(await readLayerLifecycleView(selection), "inspect exact FSD impact for " + name);
         const contractField = "contractImpact:" + batch.id + ":" + owner;
         expect(pending.pending.some(({ chunk, field }) => chunk === consumer && field === contractField), name)
@@ -3733,7 +3771,7 @@ describe("unit_version_manager | actual TEST and final binding", () => {
       const testFile = "tests/e4_correction_input.unit.test.cjs";
       const realUnitFile = "tests/e4_engine.unit.test.cjs";
       const removedRun = "unit_fixture_input";
-      const inputBytes = Buffer.from(e4Implementation.replaceAll("\n", "\r\n") + "// retained fixture input Ω  \r\n");
+      const inputBytes = Buffer.from(e4Implementation.replaceAll("\n", "\r\n") + "// retained fixture input Ω  \n");
       const inputSha256 = e3Sha256(inputBytes);
       const testSha256 = e3Sha256(e4TestProgram);
       const indexed = async (version: Protocol.VersionRef) => e4Data(await readMutationSnapshot({ project,
@@ -3878,6 +3916,32 @@ describe("unit_version_manager | actual TEST and final binding", () => {
       const historical = e4Data(await readSpecSnapshot({ project, version: original }), "read the original merged version after correction");
       expect(historical.artifacts.filter(({ target }) => target === inputFile || target === testFile))
         .toEqual(oldSource.artifacts.filter(({ target }) => target === inputFile || target === testFile));
+      expect(git(base, ["rev-parse", "HEAD"])).toBe(binding.hostCommit);
+      expect(git(root.root, ["rev-parse", "HEAD"])).toBe(binding.docsCommit);
+
+      const independentInput = Buffer.concat([inputBytes, Buffer.from("// independent fixture edit\n")]);
+      const independentTest = "// An independent test at the formerly retired path.\n";
+      let host = binding.hostCommit;
+      for (const [file, content] of [[inputFile, independentInput], [testFile, independentTest]] as const) {
+        writeFile(base, file, content);
+        git(base, ["add", "--", file]);
+        git(base, ["commit", "-m", "Independently update " + file, "--", file]);
+        const head = git(base, ["rev-parse", "HEAD"]);
+        expect(git(base, ["rev-parse", head + "^"])).toBe(host);
+        expect(git(base, ["diff-tree", "--no-commit-id", "--name-only", "-r", head])).toBe(file);
+        host = head;
+      }
+      const next = { project, version: "v1.2" };
+      expect(e4Data(await openVersion(next), "open after independent edits to the detached paths")).toMatchObject({
+        basedOn: corrected.id, phase: "empty", binding: { codeBase: binding.hostCommit },
+      });
+      const successor = await indexed({ kind: "version", id: next.version });
+      expect(successor.history).toBeNull();
+      expect(successor.graph.artifacts).toEqual(promoted.graph.artifacts);
+      expect(git(root.root, ["rev-parse", "HEAD"])).toBe(binding.docsCommit);
+      expect(git(base, ["rev-parse", "HEAD"])).toBe(host);
+      expect(fs.readFileSync(retainedPath)).toEqual(independentInput);
+      expect(fs.readFileSync(retiredPath, "utf8")).toBe(independentTest);
     });
   });
 
@@ -4124,6 +4188,14 @@ describe("unit_version_manager | actual TEST and final binding", () => {
       const historyPath = path.join(project.metaRoot, "spec-history", e3VERSION + ".json");
       const layerBytes = fs.readFileSync(layerPath);
       const changeBytes = fs.readFileSync(changePath);
+      const originalTestBatch = initial.history!.batches.find(({ changes }) =>
+        changes.decisions.some(({ id, action }) => id === e3TEST_ROOT && action === "add"));
+      if (originalTestBatch === undefined) throw new Error("Missing the TEST document's first accepted batch");
+      const originalTestChange = e4ReadLayerChange(project, originalTestBatch.id);
+      const recordedTest = e4ReadLayerChange(project, added.id);
+      const originalTestDocument = initial.semantic.documents.find(({ file }) => file === e3TEST_FILE)!;
+      expect(recordedTest.before.rows.documents?.[e3TEST_FILE])
+        .toEqual(e4PreviousDocument(e3TEST_FILE, originalTestDocument.content, originalTestChange));
       const metadataBytes = fs.readFileSync(metadataPath);
       const historyBytes = fs.readFileSync(historyPath);
       const beforeReads = managedSnapshot(fixture.root);
@@ -4196,6 +4268,7 @@ describe("unit_version_manager | actual TEST and final binding", () => {
         });
         expectRead(layerPath, layerBytes, 1);
         expectRead(changePath, changeBytes, 1);
+        expectRead(originalTestChange.absolute, originalTestChange.bytes, 1);
         expectVersionFactReads(1);
 
         const [independentImplementation, independentTest] = await Promise.all([
@@ -4205,6 +4278,7 @@ describe("unit_version_manager | actual TEST and final binding", () => {
         expect(e4Data(independentTest, "the independent historical scope rereads the originals")).toEqual(scopedTest);
         expectRead(layerPath, layerBytes, 3);
         expectRead(changePath, changeBytes, 3);
+        expectRead(originalTestChange.absolute, originalTestChange.bytes, 3);
         expect(await readFactsAfterSuccess()).toEqual(expectedVersionFacts);
         expectRead(layerPath, layerBytes, 4);
         expectRead(changePath, changeBytes, 3);
@@ -4265,6 +4339,28 @@ describe("unit_version_manager | actual TEST and final binding", () => {
         reads.mockRestore();
         fs.writeFileSync(layerPath, layerBytes);
         fs.writeFileSync(changePath, changeBytes);
+      }
+      expectManagedUnchanged(fixture.root, beforeReads);
+
+      const rootChanges = current.history!.batches.filter(({ validation, changes }) => validation.stage === "tdd" &&
+        changes.decisions.some(({ id, action }) => id === e3IMPL_ROOT && (action === "add" || action === "modify")));
+      expect(rootChanges).toHaveLength(3);
+      const [birth, firstEdit, secondEdit] = rootChanges.map(({ id }) => e4ReadLayerChange(project, id));
+      if (birth === undefined || firstEdit === undefined || secondEdit === undefined) {
+        throw new Error("Expected the birth and two actual edits of the implementation");
+      }
+      const rootAfterBirth = initial.semantic.documents.find(({ file }) => file === e3IMPL_FILE)!;
+      expect(firstEdit.before.rows.documents?.[e3IMPL_FILE])
+        .toEqual(e4PreviousDocument(e3IMPL_FILE, rootAfterBirth.content, birth));
+      const readSecondEdit = () => readLayerChangeIdentity({ ...readInputs, batchId: secondEdit.record.id });
+      const secondIdentity = e4Data(await readSecondEdit(), "read the bound second edit");
+      fs.rmSync(birth.absolute);
+      try {
+        expect(await readLayerChangeIdentity({ ...readInputs, batchId: firstEdit.record.id }))
+          .toMatchObject({ ok: false, code: "SOURCE_MISSING", details: { effect: "none", issues: [expect.objectContaining({ file: birth.file })] } });
+        expect(e4Data(await readSecondEdit(), "resolve only the immediate predecessor's after bytes")).toEqual(secondIdentity);
+      } finally {
+        fs.writeFileSync(birth.absolute, birth.bytes);
       }
       expectManagedUnchanged(fixture.root, beforeReads);
       const implementation = readOwner(current, e3IMPL_ROOT);
@@ -4383,7 +4479,8 @@ describe("unit_version_manager | actual TEST and final binding", () => {
 
       e4Data(await reopenLayer({ project, layer: "prd" }), "open a second real upstream change");
       await advanceUpstream("Clarify the second governed version of the implementation contract.");
-      const latest = await accept(implScope, [edit(await snapshot(), e3IMPL_ROOT, finalDetail, chunk(original, e3IMPL_ROOT).content)]);
+      const middle = await snapshot();
+      const latest = await accept(implScope, [edit(middle, e3IMPL_ROOT, finalDetail, chunk(original, e3IMPL_ROOT).content)]);
       await retain(implScope);
       const other = await accept(testScope, [edit(await snapshot(), e3TEST_ROOT, "Keep the independently reviewed module test design.")]);
       await retain(testScope);
@@ -4447,6 +4544,85 @@ describe("unit_version_manager | actual TEST and final binding", () => {
       expect(confirmed).toMatchObject({ phase: "tdd-confirm", confirmedBatchIds: [shared.id, latest.id, other.id] });
       expect(effective.filter(({ validation }) => validation.stage === "tdd")).toEqual([shared, latest, other]);
       expect(current.history).toEqual(reopened.history);
+
+      const document = (snapshot: Specs.MutationSnapshot) => snapshot.semantic.documents.find(({ file }) => file === e3IMPL_FILE)!;
+      const firstDocument = document(original), middleDocument = document(middle), lastDocument = document(current);
+      expect(firstDocument.content).toBe(document(baseline).content);
+      expect(new Set([firstDocument.sha256, middleDocument.sha256, lastDocument.sha256]).size).toBe(3);
+      const firstChange = e4ReadLayerChange(project, shared.id);
+      const lastChange = e4ReadLayerChange(project, latest.id);
+      expect(firstChange.before.rows.documents?.[e3IMPL_FILE]).toEqual({ file: e3IMPL_FILE, content: firstDocument.content });
+      expect(firstChange.after.rows.documents?.[e3IMPL_FILE]).toEqual({ file: e3IMPL_FILE, content: middleDocument.content });
+      expect(lastChange.after.rows.documents?.[e3IMPL_FILE]).toEqual({ file: e3IMPL_FILE, content: lastDocument.content });
+      const prior = e4PreviousDocument(e3IMPL_FILE, middleDocument.content, firstChange);
+      expect(lastChange.before.rows.documents?.[e3IMPL_FILE]).toEqual(prior);
+      expect(lastChange.record.base_content).not.toContain(oldDetail);
+      const intervening = middle.history!.batches.slice(middle.history!.batches.findIndex(({ id }) => id === shared.id) + 1);
+      expect(intervening.map(({ validation }) => validation.stage)).toEqual(expect.arrayContaining(["prd", "fsd"]));
+
+      const readAt = (state: Specs.MutationSnapshot) => readVersionChangeSource({ ...selection, revision: state.semantic.revision,
+        current: current.semantic, history: current.history, files: [e3IMPL_FILE] });
+      for (const state of [original, middle, current]) {
+        const restored = e4Data(await readAt(state), "reconstruct the exact accepted document");
+        expect(restored.documents).toEqual([document(state)]);
+        expect(restored.chunks.filter(({ file }) => file === e3IMPL_FILE))
+          .toEqual(state.semantic.chunks.filter(({ file }) => file === e3IMPL_FILE));
+      }
+
+      const readLatest = () => readLayerChangeIdentity({ ...selection, batchId: latest.id });
+      const savedIdentity = e4Data(await readLatest(), "read the compact record and its original storage identity");
+      expect(savedIdentity.sha256).toBe(e3Sha256(lastChange.bytes));
+      const parentSnapshot = await snapshot({ kind: "version", id: parent.version });
+      const parentBatch = parentSnapshot.history?.batches.find(({ changes }) =>
+        changes.decisions.some(({ id, action }) => id === e3IMPL_ROOT && action === "add"));
+      if (parentBatch === undefined) throw new Error("Missing the real parent document change");
+      const foreign = e4ReadLayerChange(project, parentBatch.id);
+      const unrelated = e4ReadLayerChange(project, intervening.find(({ validation }) => validation.stage === "fsd")!.id);
+      const replacePrevious = (row: unknown) => saveModel(lastChange.absolute, { ...lastChange.record,
+        base_content: JSON.stringify({ ...lastChange.before, rows: { ...lastChange.before.rows,
+          documents: { ...lastChange.before.rows.documents, [e3IMPL_FILE]: row },
+        } }) });
+      const assertInvalid = (result: Protocol.Result<unknown>, label: string, file = lastChange.file) => {
+        expect(result, label).toMatchObject({ ok: false, code: "SOURCE_INVALID",
+          details: { effect: "none", issues: [expect.objectContaining({ file })] } });
+      };
+      const beforeHistoryReads = managedSnapshot(root);
+      try {
+        for (const [label, row] of [
+          ["wrong file", { ...prior, file: e3TEST_FILE }],
+          ["different file's actual change", e4PreviousDocument(e3IMPL_FILE, middleDocument.content, unrelated)],
+          ["a genuine parent-version change", e4PreviousDocument(e3IMPL_FILE, firstDocument.content, foreign)],
+          ["self reference", e4PreviousDocument(e3IMPL_FILE, lastDocument.content, lastChange)],
+          ["wrong previous document digest", { ...prior, previous: { ...prior.previous, documentSha256: lastDocument.sha256 } }],
+        ] as const) {
+          replacePrevious(row);
+          const invalidBytes = fs.readFileSync(lastChange.absolute);
+          assertInvalid(await readLatest(), label);
+          expect(fs.readFileSync(lastChange.absolute)).toEqual(invalidBytes);
+        }
+
+        replacePrevious({ file: e3IMPL_FILE, content: middleDocument.content });
+        const historicalInline = fs.readFileSync(lastChange.absolute);
+        expect(e4Data(await readAt(middle), "restore an older inline before row").documents).toEqual([middleDocument]);
+        expect(fs.readFileSync(lastChange.absolute)).toEqual(historicalInline);
+        fs.writeFileSync(lastChange.absolute, lastChange.bytes);
+
+        fs.rmSync(firstChange.absolute);
+        expect(await readLatest()).toMatchObject({ ok: false, code: "SOURCE_MISSING",
+          details: { effect: "none", issues: [expect.objectContaining({ file: firstChange.file })] } });
+        expect(fs.existsSync(firstChange.absolute)).toBe(false);
+        saveModel(firstChange.absolute, { ...firstChange.record, version: parent.version });
+        assertInvalid(await readLatest(), "a record with the wrong version at the right path", firstChange.file);
+        const damaged = Buffer.concat([firstChange.bytes, Buffer.from("\n")]);
+        fs.writeFileSync(firstChange.absolute, damaged);
+        assertInvalid(await readLatest(), "changed predecessor envelope bytes");
+        expect(fs.readFileSync(firstChange.absolute)).toEqual(damaged);
+      } finally {
+        fs.writeFileSync(firstChange.absolute, firstChange.bytes);
+        fs.writeFileSync(lastChange.absolute, lastChange.bytes);
+      }
+      expect(e4Data(await readLatest(), "restored original records remain effective")).toEqual(savedIdentity);
+      expectManagedUnchanged(root, beforeHistoryReads);
       const changed = [e3IMPL_ROOT, e3IMPL_TEST, e3TEST_ROOT];
       const { executeOperation } = await import("../src/api/operations.js");
       expect(await executeOperation(project.cwd, "version.status", { version: version.id })).toMatchObject({
