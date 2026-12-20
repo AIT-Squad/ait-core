@@ -1131,9 +1131,9 @@ describe("unit_cli_docs", () => {
     expect(scope).toMatch(/多条路径[^。]*去重[^。]*。[^。]*不同确认[^。]*保留/u);
     expect(scope).toMatch(/历史兼容[^。]*迁移原来源[^。]*允许省略/u);
     const schedule = documentedMethodRow(file, "version confirm", "最终确认调度");
-    expect(schedule).toMatch(/物理 CPU 核心总数[^。]*限制同时运行/u);
-    expect(schedule).toMatch(/前置[^。]*after[^。]*有效通过/u);
-    expect(schedule).toMatch(/失败或超时[^。]*阻断[^。]*not_run[^。]*其他就绪分支继续/u);
+    expect(schedule).toMatch(/同时运行的 TEST[^。]*不超过[^。]*物理 CPU 核心总数/u);
+    expect(schedule).toMatch(/自动前置[^。]*after[^。]*实际通过[^。]*结果已可靠保存[^。]*后继才可启动/u);
+    expect(schedule).toMatch(/前置失败、超时或所需准备未通过[^。]*受阻项[^。]*not_run[^。]*原因[^。]*独立分支继续/u);
     expect(documentedMethodRow(file, "version confirm", "逐项结果")).toMatch(/run_id[^。]*layered\.evidence[^。]*计划顺序/u);
   });
   it("documents top-level FSD correction and the root TEST public contract", () => {
@@ -1323,8 +1323,15 @@ describe("unit_cli_docs", () => {
     const modify = fences(text).find((fence) => fence.language === "powershell" && fence.text.includes("$prior[0].id"));
     expect(modify?.text).toMatch(/id=\$prior\[0\]\.id; action='modify'/u);
     expect(modify?.text).not.toContain("before_hash");
-    expect(text).toMatch(/同轮补验[^\n]*evidence_id[^\n]*started_at[^\n]*finished_at/u);
-    expect(text).toMatch(/首次确认[^\n]*全量开始[^\n]*再次确认[^\n]*全量开始/u);
+    const confirmation = documentedMethodSection(CLI_DOC, "version confirm").replaceAll("`", "");
+    expect(confirmation).toMatch(/version confirm 与 acceptance run 各自计轮/u);
+    expect(confirmation).toMatch(/首次最终确认[^。]*独立验收[^。]*从全量开始/u);
+    expect(confirmation).toMatch(/已成功后主动再次确认[^。]*产品或测试代码发生变化[^。]*新版本首次确认[^。]*从全量开始/u);
+    expect(confirmation).toMatch(/当前轮因失败或中断未结束[^。]*从同一项目根再次执行 ait version confirm <version>/u);
+    expect(confirmation).toMatch(/产品与测试代码未变[^。]*沿用本轮已保存且仍有效的通过结果[^。]*只补失败、超时、未启动、未完成、未成功保存的项/u);
+    expect(confirmation).toMatch(/沿用的通过项保留原 evidence_id、started_at 和 finished_at/u);
+    expect(confirmation).toMatch(/最后一项结果已保存而正式确认尚未完成[^。]*再次执行同一命令[^。]*核实整轮依据并完成确认[^。]*acceptance\.ran=false[^。]*acceptance\.exitCode=null/u);
+    expect(confirmation).toMatch(/整轮证据仍有效[^。]*passed[^。]*acceptance\.passed[^。]*acceptance\.layered\.complete[^。]*都为 true/u);
     expect(text).toMatch(/无正文或图差异[^\n]*written\.chunks[^\n]*为空/u);
     expect(text).toMatch(/仅边变更时[^\n]*decisions:\[\][^\n]*specgraph query/u);
     const examples = fences(text);

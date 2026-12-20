@@ -6,7 +6,6 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 
-import { commitWriteSet } from "../foundation/io.js";
 import type * as Protocol from "../protocol/types.js";
 import { readMutationSnapshot } from "../specgraph/snapshot.js";
 import { readVersionHeader } from "../versioning/version-manager.js";
@@ -373,7 +372,11 @@ async function scheduleAcceptance(plan: Plan, evidenceByRun: Map<string, Evidenc
     byRun: ReadonlyMap<string, ScheduledPreparation[]>;
     retained: ReadonlyMap<string, AcceptancePreparationReference>;
     roundBinding: AcceptanceRecordReference;
-  }, onStarted: () => void): Promise<{ results: ProcessResult[]; preparationRecords: Registry.Record[] }> {
+    remember: (reference: AcceptancePreparationReference) => void;
+  }, publish: {
+    append: (record: Registry.Record) => Protocol.AsyncResult<void>;
+    run: (run: TestRun, result: ProcessResult) => Protocol.AsyncResult<void>;
+  }, onStarted: () => void): Protocol.AsyncResult<ProcessResult[]> {
   const runs = plan.runs.filter((run) => !evidenceByRun.has(run.id));
   const ids = resultIds(existing, runs.length);
   const scheduled = runs.map((run, index) => ({ run, evidenceId: ids[index]! }));
@@ -383,51 +386,80 @@ async function scheduleAcceptance(plan: Plan, evidenceByRun: Map<string, Evidenc
   const fingerprints = new Map(plan.runFingerprints.map((entry) => [entry.runId, entry.fingerprint]));
   const results = new Map<string, ProcessResult>();
   const active = new Set<Promise<void>>();
+  const publications: (() => Protocol.AsyncResult<void>)[] = [];
+  const stop: { failure?: Protocol.Failure; unexpected?: { error: unknown } } = {};
+  let running = 0;
+  let publishing = false;
   const startedPreparations = new Set<string>();
   const preparationResults = new Map<string, PreparationExecution>();
-  const preparationRecords: Registry.Record[] = [];
   for (const [name, reference] of preparationInputs.retained)
     preparationResults.set(name, { reference, reason: null });
-  const start = <T>(execution: Promise<T>, finish: (result: T) => void): void => {
-    const task: Promise<void> = execution.then((result) => {
-      finish(result);
+
+  const track = (work: Promise<void>, settled: () => void): void => {
+    const task = work.catch((error: unknown) => { stop.unexpected ??= { error }; }).finally(() => {
+      settled();
       active.delete(task);
     });
     active.add(task);
   };
-  const finish = (result: ProcessResult): void => {
-    const { runId } = result.evidence;
-    results.set(runId, result);
-    evidenceByRun.set(runId, result.evidence);
+  const start = <T>(execution: Promise<T>, finish: (result: T) => void): void => {
+    running += 1;
+    track(execution.then(finish), () => { running -= 1; });
+  };
+  const queueRun = (run: TestRun, result: ProcessResult): void => {
+    publications.push(async () => {
+      const written = await publish.run(run, result);
+      if (written.ok) {
+        results.set(run.id, result);
+        evidenceByRun.set(run.id, result.evidence);
+      }
+      return written;
+    });
   };
   try {
-    while (pending.size > 0 || active.size > 0) {
+    while (stop.failure === undefined && stop.unexpected === undefined &&
+        (pending.size > 0 || active.size > 0 || publications.length > 0)) {
+      if (!publishing && publications.length > 0) {
+        const next = publications.shift()!;
+        publishing = true;
+        track(next().then((written) => {
+          if (!written.ok) stop.failure = written;
+        }), () => { publishing = false; });
+      }
       for (const [runId, { run, evidenceId }] of pending) {
-        if (active.size >= coreCount) break;
+        if (coreCount === 1 && (running > 0 || publishing || publications.length > 0)) break;
         const required = prerequisites.get(runId)!;
-        if (required.some((id) => evidenceByRun.has(id) && evidenceByRun.get(id)!.status !== "passed")) {
+        // A blocked result also needs all its actual direct prerequisite records.
+        if (!required.every(id => evidenceByRun.has(id))) continue;
+        if (required.some(id => evidenceByRun.get(id)!.status !== "passed")) {
           pending.delete(runId);
-          finish(prerequisiteBlocked(run, evidenceId, plan, fingerprints.get(runId)!));
+          queueRun(run, prerequisiteBlocked(run, evidenceId, plan, fingerprints.get(runId)!));
           continue;
         }
-        if (!required.every((id) => evidenceByRun.get(id)?.status === "passed")) continue;
         const preparations = preparationInputs.byRun.get(runId) ?? [];
         const available = preparations.map(({ name }) => preparationResults.get(name));
         const failed = available.find(result => result !== undefined && result.reason !== null);
         if (failed !== undefined) {
           pending.delete(runId);
-          finish(prerequisiteBlocked(run, evidenceId, plan, fingerprints.get(runId)!, failed));
+          queueRun(run, prerequisiteBlocked(run, evidenceId, plan, fingerprints.get(runId)!, failed));
           continue;
         }
+        if (running >= coreCount) continue;
         if (available.some(result => result === undefined)) {
           for (const preparation of preparations) {
-            if (active.size >= coreCount) break;
+            if (running >= coreCount) break;
             const { name } = preparation;
             if (preparationResults.has(name) || startedPreparations.has(name)) continue;
             startedPreparations.add(name);
             start(runPreparation(preparation, plan.version, preparationInputs.roundBinding, onStarted), ({ record, result }) => {
-              preparationRecords.push(record);
-              preparationResults.set(name, result);
+              publications.push(async () => {
+                const written = await publish.append(record);
+                if (written.ok) {
+                  preparationResults.set(name, result);
+                  if (result.reason === null) preparationInputs.remember(result.reference);
+                }
+                return written;
+              });
             });
           }
           continue;
@@ -435,18 +467,20 @@ async function scheduleAcceptance(plan: Plan, evidenceByRun: Map<string, Evidenc
         pending.delete(runId);
         start(runProcess(run, evidenceId, plan, onStarted), (result) => {
           const references = available.map(preparation => preparation!.reference);
-          finish(references.length === 0 ? result : { ...result, preparations: references });
+          queueRun(run, references.length === 0 ? result : { ...result, preparations: references });
         });
       }
+      if (!publishing && publications.length > 0) continue;
       if (active.size > 0) await Promise.race(active);
       else if (pending.size > 0) throw new Error("No remaining TEST can satisfy its prerequisites");
     }
-  } catch (error) {
-    // Keep awaiting processes that already started if the scheduler itself fails.
+    if (stop.failure !== undefined) return stop.failure;
+    if (stop.unexpected !== undefined) throw stop.unexpected.error;
+    return success(runs.map((run) => results.get(run.id)!));
+  } finally {
+    // A failed write stops publication and dispatch. Collect already-started processes.
     await Promise.allSettled(active);
-    throw error;
   }
-  return { results: runs.map((run) => results.get(run.id)!), preparationRecords };
 }
 
 function makeOutcome(plan: Plan, evidence: Evidence[], executed: Evidence[], issues: Protocol.Issue[]): Outcome {
@@ -464,6 +498,13 @@ function makeOutcome(plan: Plan, evidence: Evidence[], executed: Evidence[], iss
     evidence: ordered, changedFiles: [], issues: allIssues };
 }
 type AcceptanceExecutionFacts = CurrentAcceptanceFacts | IndexedAcceptanceFacts;
+
+// Preparation commands declare no output paths. Only this process's own successful
+// execution provides availability evidence, and only while its saved fact still applies.
+const localPreparations = new Map<string, {
+  roundId: string;
+  references: Map<string, AcceptancePreparationReference>;
+}>();
 
 export interface AcceptanceRecordReference {
   recordId: string;
@@ -591,12 +632,25 @@ async function readExecutionFacts(project: Protocol.ProjectContext, version: Pro
 }
 
 export async function executeAcceptance(input: { project: Protocol.ProjectContext; plan: Plan; purpose: AcceptancePurpose;
-  onProgress?: Protocol.ProgressHandler; facts?: AcceptanceExecutionFacts }): Protocol.AsyncResult<Outcome> {
+  onProgress?: Protocol.ProgressHandler; facts?: AcceptanceExecutionFacts },
+  confirmedEvidenceIds?: readonly string[]): Protocol.AsyncResult<Outcome> {
   let started = false;
+  let published = false;
   let progressId: string | undefined;
+  const executionIssues: Protocol.Issue[] = [];
+  const publicationFailed = (failure: Protocol.Failure): Protocol.Failure => {
+    if (progressId !== undefined) progress(input.onProgress, progressId, input.purpose, "failed");
+    if (!started && !published) return failure;
+    return { ...failure, details: {
+      issues: [...executionIssues, ...(failure.details?.issues ?? [issue(failure.code, failure.error)])],
+      retryable: failure.details?.retryable ?? false,
+      effect: "partial",
+    } };
+  };
   try {
     if (!inputObject(input, ["project", "plan", "purpose", "onProgress", "facts"], ["project", "plan", "purpose"]) ||
-      !["acceptance.run", "version.confirm"].includes(input.purpose) || input.onProgress !== undefined && typeof input.onProgress !== "function")
+      !["acceptance.run", "version.confirm"].includes(input.purpose) || input.onProgress !== undefined && typeof input.onProgress !== "function" ||
+      confirmedEvidenceIds !== undefined && (!Array.isArray(confirmedEvidenceIds) || [...confirmedEvidenceIds].some(id => typeof id !== "string" || id === "")))
       return fail("USAGE_ERROR", "executeAcceptance input is invalid");
     const project = projectCheck(input.project); if (!project.ok) return project;
     const supplied = parsedPlan(input.plan); if (!supplied.ok) return supplied;
@@ -638,7 +692,8 @@ export async function executeAcceptance(input: { project: Protocol.ProjectContex
       return fail("SOURCE_INVALID", "Acceptance run sources do not cover the current plan");
     const manifestByRun = new Map(runSources.map(({ runId, manifest }) => [runId, manifest]));
     const prerequisitesByRun = new Map(plan.after.map(entry => [entry.run, entry.prerequisites]));
-    const round = selectRound(plan, input.purpose, observed.records, manifestByRun, preparations); if (!round.ok) return round;
+    const round = selectRound(plan, input.purpose, observed.records, manifestByRun, preparations, confirmedEvidenceIds);
+    if (!round.ok) return round;
     const preparationSources = bindPreparations(plan, preparations, round.data.identity, manifestByRun, project.data);
     if (!preparationSources.ok) return preparationSources;
     const ledger = observed.records.ledger;
@@ -651,24 +706,53 @@ export async function executeAcceptance(input: { project: Protocol.ProjectContex
       if (!bound.ok) return bound;
       runManifests.set(runId, bound.data);
     }
-    const cores = input.purpose === "version.confirm" ? await physicalCoreCount() : success(1);
+    const projectKey = JSON.stringify([project.data.cwd, project.data.docsRoot, project.data.metaRoot, input.purpose]);
+    const hasPendingRuns = evidenceByRun.size < plan.runs.length;
+    const cores = hasPendingRuns && input.purpose === "version.confirm" ? await physicalCoreCount() : success(1);
     if (!cores.ok) return cores;
     progressId = "acceptance-" + randomUUID();
     progress(input.onProgress, progressId, input.purpose, "started");
-    const onStarted = (): void => { started = true; };
-    const { results, preparationRecords } = await scheduleAcceptance(plan, evidenceByRun, observed.records.evidence, cores.data, {
-      byRun: preparationSources.data, retained: round.data.retainedPreparations, roundBinding: binding.data.reference,
-    }, onStarted);
-    const executed = results.map((result) => result.evidence);
-    const issues = results.flatMap((result) => result.issues);
-    const outcome = makeOutcome(plan, [...evidenceByRun.values()], executed, issues);
-    const runsById = new Map(plan.runs.map(run => [run.id, run]));
+    if (!hasPendingRuns) {
+      const outcome = makeOutcome(plan, [...evidenceByRun.values()], [], []);
+      if (outcome.passed) localPreparations.delete(projectKey);
+      progress(input.onProgress, progressId, input.purpose, outcome.passed ? "completed" : "failed");
+      return success(outcome);
+    }
+
+    const opened = await Registry.openAcceptanceAppender({ project: project.data, existing: ledger });
+    if (!opened.ok) return publicationFailed(opened);
+    const append = async (record: Registry.Record): Protocol.AsyncResult<void> => {
+      try {
+        const written = await opened.data.append(record);
+        if (written.ok) published = true;
+        return written;
+      } catch (error) {
+        return fail("WRITE_FAILED", "Could not append acceptance evidence: " +
+          redactProcessMessage(error instanceof Error ? error.message : String(error)));
+      }
+    };
+    if (binding.data.append !== null) {
+      const written = await append(binding.data.append);
+      if (!written.ok) return publicationFailed(written);
+    }
+
+    const { roundId } = round.data.identity;
+    const previousPreparations = localPreparations.get(projectKey);
+    const availablePreparations = previousPreparations?.roundId === roundId
+      ? previousPreparations.references : new Map<string, AcceptancePreparationReference>();
+    if (previousPreparations?.roundId !== roundId) localPreparations.delete(projectKey);
+    const retainedPreparations = new Map([...round.data.retainedPreparations].filter(([name, reference]) => {
+      const local = availablePreparations.get(name);
+      return local?.recordId === reference.recordId && local.payloadHash === reference.payloadHash;
+    }));
+    const remember = (reference: AcceptancePreparationReference): void => {
+      availablePreparations.set(reference.name, reference);
+      localPreparations.set(projectKey, { roundId, references: availablePreparations });
+    };
+
     const payloadHashes = new Map(ledger.records.map(record => [record.id, record.payloadHash]));
-    const records = [...preparationRecords];
-    if ((executed.length > 0 || records.length > 0) && binding.data.append !== null) records.push(binding.data.append);
-    for (const { evidence: item, preparations: usedPreparations } of results) {
-      const run = runsById.get(item.runId)!;
-      const source = sourcesByRun.get(run.id)!;
+    const publishRun = async (run: TestRun, result: ProcessResult): Protocol.AsyncResult<void> => {
+      const { evidence, issues, preparations: usedPreparations } = result;
       const prerequisites: AcceptancePrerequisiteReference[] = [];
       for (const runId of prerequisitesByRun.get(run.id)!) {
         const prerequisite = evidenceByRun.get(runId);
@@ -677,33 +761,34 @@ export async function executeAcceptance(input: { project: Protocol.ProjectContex
           throw new Error(`Acceptance result ${run.id} could not resolve prerequisite ${runId}`);
         prerequisites.push({ runId, recordId: prerequisite.id, payloadHash });
       }
-      const payload: LedgerPayload & { roundBinding: AcceptanceRecordReference; prerequisites: AcceptancePrerequisiteReference[] } = {
-        schema: "ait-acceptance-result/1", evidence: item, command: run.command, materialFingerprint: source.materialFingerprint,
+      const payload: LedgerPayload = {
+        schema: "ait-acceptance-result/1", evidence, command: run.command,
+        materialFingerprint: sourcesByRun.get(run.id)!.materialFingerprint,
         roundBinding: binding.data.reference, prerequisites,
         ...(usedPreparations === undefined ? {} : { preparations: usedPreparations }) };
       const payloadBytes = bytes(payload);
       const payloadHash = sha(payloadBytes);
-      records.push({ id: item.id, kind: "acceptance", schema: "acceptance/1", version: plan.version,
-        recordedAt: item.finishedAt ?? new Date().toISOString(), payload: payloadBytes, payloadHash, manifest: runManifests.get(run.id)! });
-      payloadHashes.set(item.id, payloadHash);
-    }
-    records.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
-    const writes = Registry.proposeAcceptanceRound({ project: project.data, existing: ledger, append: records });
-    if (!writes.ok) {
-      progress(input.onProgress, progressId, input.purpose, "failed");
-      return fail(writes.code, writes.error, [...outcome.issues, ...(writes.details?.issues ?? [])], started ? "partial" : "none");
-    }
-    const committed = await commitWriteSet({ writeSet: writes.data });
-    if (!committed.ok) {
-      progress(input.onProgress, progressId, input.purpose, "failed");
-      return fail(committed.code, committed.error, [...outcome.issues, ...(committed.details?.issues ?? [])], started ? "partial" : committed.details?.effect ?? "none");
-    }
+      for (const entry of issues) executionIssues.push(entry);
+      const written = await append({ id: evidence.id, kind: "acceptance", schema: "acceptance/1", version: plan.version,
+        recordedAt: evidence.finishedAt ?? new Date().toISOString(), payload: payloadBytes, payloadHash, manifest: runManifests.get(run.id)! });
+      if (written.ok) payloadHashes.set(evidence.id, payloadHash);
+      return written;
+    };
+    const onStarted = (): void => { started = true; };
+    const results = await scheduleAcceptance(plan, evidenceByRun, observed.records.evidence, cores.data, {
+      byRun: preparationSources.data, retained: retainedPreparations, roundBinding: binding.data.reference, remember,
+    }, { append, run: publishRun }, onStarted);
+    if (!results.ok) return publicationFailed(results);
+    const outcome = makeOutcome(plan, [...evidenceByRun.values()], results.data.map(result => result.evidence),
+      results.data.flatMap(result => result.issues));
+    if (outcome.passed) localPreparations.delete(projectKey);
     progress(input.onProgress, progressId, input.purpose, outcome.passed ? "completed" : "failed");
     return success(outcome);
   } catch (error) {
     if (progressId !== undefined) progress(input.onProgress, progressId, input.purpose, "failed");
     return fail(started ? "ACCEPTANCE_FAILED" : "INTERNAL_ERROR",
-      `Acceptance execution failed: ${redactProcessMessage(error instanceof Error ? error.message : String(error))}`, undefined, started ? "partial" : "none");
+      `Acceptance execution failed: ${redactProcessMessage(error instanceof Error ? error.message : String(error))}`, undefined,
+      started || published ? "partial" : "none");
   }
 }
 export async function runAcceptance(input: { project: Protocol.ProjectContext; plan: Plan; onProgress?: Protocol.ProgressHandler }): Protocol.AsyncResult<Outcome> {

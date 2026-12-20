@@ -679,7 +679,7 @@ async function writeIndexedArtifact(fixture: Fixture, owner: string, target: str
   });
 }
 
-async function makeIndexedFixture(sandbox: Sandbox, graphHistory = false): Promise<Fixture> {
+async function makeIndexedFixture(sandbox: Sandbox, graphHistory = false, prepareUnit = false): Promise<Fixture> {
   const fixture = await openFixtureDesign(sandbox, graphHistory ? 1 : 3,
     graphHistory ? ["root_dogfood"] : ["root_dogfood", "root_system_contract"], "ait-specgraph/2", graphHistory);
   const leaf = fixture.modules.at(-1)!;
@@ -691,7 +691,8 @@ async function makeIndexedFixture(sandbox: Sandbox, graphHistory = false): Promi
   const moduleCoverage = directModuleCoverage(leaf, [], [IMPL_TEST]);
   design.testCoverage.set = [graphHistory ? graphHistoryCoverage(moduleCoverage) : moduleCoverage, {
     test: IMPL_TEST, kind: "unit", subjects: [IMPL_ROOT], testTdds: [], childTests: [], unitTargets: [],
-    requiredRuns: [{ id: "unit_engine", scenario: null, ...(graphHistory ? { execution: { select: "file" as const } } : {}) }],
+    requiredRuns: [{ id: "unit_engine", scenario: null, ...(graphHistory ? { execution: { select: "file" as const,
+      ...(prepareUnit ? { prepare: [HISTORY_PREPARATION] } : {}) } } : {}) }],
   }];
   await apply(fixture, "tdd", scope, { graph: design, decisions: [
     add(IMPL_ROOT, IMPL_FILE, tddChunk(IMPL_ROOT, IMPL_ARTIFACT, "实际运算接口设计"), null),
@@ -1299,6 +1300,133 @@ describe("unit_acceptance_results | unit_acceptance_engine", () => {
     });
   });
 
+  it("retains durable graph results from a new binding until formal confirmation succeeds", { timeout: 180_000 }, async () => {
+    await withSandbox(async (sandbox) => {
+      const fixture = await makeIndexedFixture(sandbox, true, true);
+      const { project } = fixture;
+      const version = { kind: "version", id: VERSION } as const;
+      const confirm = () => confirmVersion({ project, version: VERSION, accepted: true });
+      const readFacts = async () => {
+        const snapshot = data(await readMutationSnapshot({ project, version, selection: { files: [], chunks: [] } }),
+          "read the confirmed TEST graph");
+        const facts = data(await readIndexedAcceptanceFacts(snapshot.view, "version.confirm"), "read the current confirmation round");
+        if (facts.currentPlan === null) throw new Error("The confirmation round has no graph plan");
+        return { ...facts, currentPlan: facts.currentPlan };
+      };
+      const select = (facts: Awaited<ReturnType<typeof readFacts>>, confirmedIds?: readonly string[]) => data(selectRound(
+        facts.currentPlan, "version.confirm", facts.records,
+        new Map(facts.runSources.map(({ runId, manifest }) => [runId, manifest])), facts.preparations, confirmedIds,
+      ), "select the eligible confirmation round");
+      const openAppender = Registry.openAcceptanceAppender;
+      const interrupted: Protocol.Failure = { ok: false, code: "WRITE_FAILED", error: "Interrupted at the fixture ledger boundary",
+        details: { issues: [{ code: "WRITE_FAILED", message: "Fixture ledger interruption", severity: "block" }],
+          retryable: true, effect: "none" } };
+      const interruptConfirmation = async (matches: (record: Registry.Record) => boolean, afterAppend: boolean) => {
+        const appender = vi.spyOn(Registry, "openAcceptanceAppender").mockImplementation(async input => {
+          const opened = await openAppender(input);
+          if (!opened.ok) return opened;
+          const append: typeof opened.data.append = async record => {
+            if (!matches(record)) return opened.data.append(record);
+            if (!afterAppend) return interrupted;
+            const saved = await opened.data.append(record);
+            return saved.ok ? interrupted : saved;
+          };
+          return { ok: true, data: { append } };
+        });
+        try {
+          const stopped = failure(await confirm(), "WRITE_FAILED");
+          expect(stopped.error).toBe(interrupted.error);
+          expect(stopped.details?.effect).toBe("partial");
+        } finally { appender.mockRestore(); }
+      };
+      const preparationRecord = (record: Registry.Record) => decodePayload<{ schema: string }>(record).schema === "ait-acceptance-preparation/1";
+      const executionOf = (runId: string) => (record: Registry.Record) =>
+        decodePayload<Partial<LedgerPayload>>(record).evidence?.runId === runId;
+      processorTopology.cores = 1;
+      try {
+        const previous = data(await confirm(), "formally confirm the previous full round");
+        const previousFacts = await readFacts();
+        const previousRound = indexedRound(previousFacts, previous.acceptance.evidence[0]!);
+        const confirmedIds = previous.acceptance.evidence.map(({ id }) => id);
+        expect(select(previousFacts, confirmedIds)).toMatchObject({ retained: new Map(), retainedPreparations: new Map() });
+        const originalEvents = events(fixture);
+        const originalConfirmation = fs.readFileSync(archivedConfirmation(project, VERSION));
+        const runIds = previousFacts.currentPlan.runs.map(({ id }) => id);
+        expect(runIds).toEqual(["unit_engine", "module_leaf_contract", "root_dogfood"]);
+
+        await interruptConfirmation(preparationRecord, false);
+        const bound = await readFacts();
+        const boundRound = select(bound, confirmedIds);
+        expect(boundRound.identity.roundId).not.toBe(previousRound.roundId);
+        expect(boundRound).toMatchObject({ retained: new Map(), retainedPreparations: new Map() });
+        expect(bound.records.evidence).toEqual([]);
+        expect(bound.records.ledger.records.map(({ id }) => id)).toEqual([boundRound.identity.roundId]);
+        expect(bound.records.check).toMatchObject({ passed: false,
+          issues: runIds.map(runId => ({ code: "ACCEPTANCE_NOT_RUN", field: "runs." + runId })) });
+        expect(events(fixture)).toEqual(originalEvents);
+
+        await interruptConfirmation(preparationRecord, true);
+        const prepared = await readFacts();
+        const preparedRound = select(prepared, confirmedIds);
+        const preparation = prepared.records.ledger.records.find(preparationRecord)!;
+        const reference = { name: HISTORY_PREPARATION, recordId: preparation.id, payloadHash: preparation.payloadHash };
+        expect(preparedRound).toEqual({ identity: boundRound.identity, retained: new Map(),
+          retainedPreparations: new Map([[HISTORY_PREPARATION, reference]]) });
+        expect(prepared.records.evidence).toEqual([]);
+        expect(prepared.records.check).toEqual(bound.records.check);
+        expect(events(fixture)).toEqual(originalEvents);
+
+        await interruptConfirmation(executionOf("unit_engine"), true);
+        const partial = await readFacts();
+        const [unit] = partial.records.evidence;
+        expect(partial.records.evidence).toHaveLength(1);
+        expect(unit).toMatchObject({ runId: "unit_engine", status: "passed" });
+        expect(confirmedIds).not.toContain(unit!.id);
+        expect(partial.records.check).toMatchObject({ passed: false,
+          issues: runIds.slice(1).map(runId => ({ code: "ACCEPTANCE_NOT_RUN", field: "runs." + runId })) });
+        const partialRound = select(partial, confirmedIds);
+        expect(partialRound.identity).toEqual(boundRound.identity);
+        expect(partialRound.retained).toEqual(new Map([["unit_engine", unit]]));
+        const unitRecord = partial.records.ledger.records.find(({ id }) => id === unit!.id)!;
+        const unitPreparation = partialRound.retainedPreparations.get(HISTORY_PREPARATION)!;
+        expect(decodePayload<LedgerPayload>(unitRecord).preparations).toEqual([unitPreparation]);
+        expect(partial.records.ledger.records.find(({ id }) => id === preparation.id)).toEqual(preparation);
+        expect(events(fixture).slice(originalEvents.length).map(({ runId }) => runId)).toEqual(["unit_engine"]);
+
+        await interruptConfirmation(executionOf("root_dogfood"), true);
+        const complete = await readFacts();
+        expect(complete.records.check).toMatchObject({ passed: true, issues: [] });
+        const completeEvidence = runIds.map(runId => complete.records.evidence.find(item => item.runId === runId)!);
+        expect(completeEvidence[0]).toEqual(unit);
+        const completeRound = select(complete, confirmedIds);
+        expect(completeRound).toEqual({ ...partialRound, retained: new Map(completeEvidence.map(item => [item.runId, item])) });
+        expect([...select(complete, []).retained.values()]).toEqual(completeEvidence);
+        expect(select(complete).identity.roundId).not.toBe(boundRound.identity.roundId);
+        const finishedEvents = events(fixture);
+        expect(finishedEvents.slice(originalEvents.length).map(({ runId }) => runId)).toEqual(runIds);
+        expect(fs.readFileSync(archivedConfirmation(project, VERSION))).toEqual(originalConfirmation);
+
+        const confirmed = data(await confirm(), "finish formal confirmation from the complete saved round");
+        expect(confirmed.acceptance).toMatchObject({ ran: false, passed: true, evidence: completeEvidence });
+        expect(events(fixture)).toEqual(finishedEvents);
+        const confirmedFacts = await readFacts();
+        expect(confirmedFacts.records.ledger).toEqual(complete.records.ledger);
+        const newRound = select(confirmedFacts, confirmed.acceptance.evidence.map(({ id }) => id));
+        expect(newRound.identity.roundId).not.toBe(boundRound.identity.roundId);
+        expect(newRound).toMatchObject({ retained: new Map(), retainedPreparations: new Map() });
+
+        const rechecked = data(await confirm(), "explicitly recheck the formally successful round");
+        const recheckedFacts = await readFacts();
+        assertRealEvidence(rechecked.acceptance, recheckedFacts.currentPlan);
+        expect(events(fixture).slice(finishedEvents.length).map(({ runId }) => runId)).toEqual(runIds);
+        for (const item of rechecked.acceptance.evidence) {
+          expect(completeEvidence.map(({ id }) => id)).not.toContain(item.id);
+          expect(indexedRound(recheckedFacts, item).roundId).not.toBe(boundRound.identity.roundId);
+        }
+      } finally { processorTopology.cores = undefined; }
+    });
+  });
+
   it("selects the confirmed graph round from real run bindings without a local plan", { timeout: 180_000 }, async () => {
     await withSandbox(async (sandbox) => {
       const fixture = await makeIndexedFixture(sandbox, true);
@@ -1413,6 +1541,7 @@ describe("unit_acceptance_results | unit_acceptance_engine", () => {
         [".0000001Z", "Z", true],
         ["Z", ".0000001Z", false],
         [".0000000Z", "Z", true],
+        ["Z", ".0000000Z", true],
       ] as const) {
         const shiftedPass = { ...final, finishedAt: currentSecond + passedFraction };
         const shiftedFailure = { ...failed, finishedAt: currentSecond + failedFraction };
@@ -1428,15 +1557,26 @@ describe("unit_acceptance_results | unit_acceptance_engine", () => {
             const view = data(await Acceptance.readAcceptanceView(currentInput), "read the current executions with their original IDs");
             expect(view.publicPlan).toEqual(current.publicPlan);
             expect(view.evidence).toEqual(expect.arrayContaining([shiftedPass, shiftedFailure]));
-            // The current check follows execution ID order. Retry selection follows ledger time.
-            expect(view.check).toEqual(current.check);
+            expect(view.check).toEqual(observed.records.check);
+            expect(view.check.passed).toBe(latestByTimePassed);
+            expect(view.check.issues).toEqual(latestByTimePassed ? [] : [expect.objectContaining({
+              code: "ACCEPTANCE_FAILED", field: `runs.${runId}`, severity: "block",
+            })]);
             if (latestByTimePassed) {
               expect(selected.identity.roundId).not.toBe(chosen.identity.roundId);
               expect(selected.retained.size).toBe(0);
             } else {
               expect(selected.identity).toEqual(chosen.identity);
               expect([...selected.retained.values()]).toEqual(retained);
+              expect(observed.currentPlan.reusableEvidenceIds).toEqual(retained.map(({ id }) => id));
               expect(selected.retained.has(runId)).toBe(false);
+              const { ledger } = observed.records;
+              const invalidated = { ...observed.records, ledger: { ...ledger, activeIds: ledger.activeIds.filter(id => id !== failed.id) } };
+              const afterInvalidation = data(selectRound(observed.currentPlan, "version.confirm", invalidated, manifests, observed.preparations),
+                "select the round after the latest failed execution is invalidated");
+              expect(afterInvalidation.identity).toEqual(chosen.identity);
+              expect([...afterInvalidation.retained.values()]).toEqual(retained);
+              expect(afterInvalidation.retained.has(runId)).toBe(false);
             }
             expect(tree(project.metaRoot)).toEqual(beforeRead);
           } finally { failing.restore(); }
@@ -1892,6 +2032,20 @@ describe("unit_acceptance_results | unit_acceptance_engine", () => {
       expect(records.evidence.find((entry) => entry.id === old.id)?.status).toBe("passed");
       const planned = data(Acceptance.planAcceptance(await planInput(fixture, { root_dogfood: { mode: "controlled" } })), "replan same actual sources");
       expect(planned.fingerprint).toBe(plan.fingerprint); expect(planned.reusableEvidenceIds).not.toContain(old.id);
+
+      const latestFailure = second.evidence.find((entry) => entry.runId === old.runId)!;
+      expect(latestFailure.id > old.id).toBe(true);
+      const secondAfterExecutions = nextExecutionSecond(records.ledger);
+      const laterPass = { ...old, finishedAt: secondAfterExecutions + ".1Z" };
+      const earlierFailure = { ...latestFailure, finishedAt: secondAfterExecutions + "Z" };
+      const otherRuns = first.evidence.filter(({ runId }) => runId !== old.runId);
+      const verify = (evidence: Acceptance.Evidence[]) => data(Acceptance.verifyAcceptance({
+        plan, evidence: [...otherRuns, ...evidence], currentFingerprint: plan.fingerprint,
+      }), "verify standalone historical execution order");
+      expect(verify([earlierFailure, laterPass]).passed).toBe(false);
+      const earlierAttempt = { ...latestFailure, finishedAt: laterPass.finishedAt, attempt: 1 };
+      const laterAttempt = { ...old, finishedAt: earlierFailure.finishedAt, attempt: 2 };
+      expect(verify([laterAttempt, earlierAttempt]).passed).toBe(true);
     });
   });
 

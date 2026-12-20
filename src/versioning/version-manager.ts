@@ -9440,7 +9440,8 @@ Protocol.AsyncResult<IndexedFinalFacts> {
 
 /** Read the gate and, on an explicit recheck, clear the old confirmed phase before TEST can run. */
 export async function prepareFinalConfirmation(input: ConfirmVersionInput & { includeObservation?: true }):
-Protocol.AsyncResult<{ project: Protocol.ProjectContext; version: Protocol.VersionId; facts: PreparedFinalFacts; revoked: boolean }> {
+Protocol.AsyncResult<{ project: Protocol.ProjectContext; version: Protocol.VersionId; facts: PreparedFinalFacts;
+  revoked: boolean; confirmedEvidenceIds: readonly string[] }> {
   try {
     const fields = input?.includeObservation === true ? ["project", "version", "accepted", "includeObservation"] : ["project", "version", "accepted"];
     if (!plainBusinessData(input) || !exactJson(input, fields) || input.accepted !== true) {
@@ -9453,13 +9454,16 @@ Protocol.AsyncResult<{ project: Protocol.ProjectContext; version: Protocol.Versi
     const initial = await readPreparedFinalFacts(project.data, version.data, metadata);
     if (!initial.ok) return initial;
     const previous = await readFinalRecord(project.data, version.data); if (!previous.ok) return previous;
+    const record = previous.data.record;
+    const confirmedEvidenceIds = record?.schema === FINAL_SCHEMA && record.request.instanceId === initial.data.instanceId
+      ? record.result.acceptance.evidence.map(({ id }) => id) : [];
     const revoked = metadata.data.meta.phase === "version-confirmed";
     if (revoked) {
       const reopened = phaseCompatibility({ ...metadata.data.meta, confirmed_plan: null, code_result: null, revert_anchor: null }, "tdd-confirm");
       const reset = await applyFileSets({ fileSets: [metaWrite(project.data, metadata.data, reopened)] });
       if (!reset.ok) return reset;
     }
-    return success({ project: project.data, version: version.data, facts: initial.data, revoked });
+    return success({ project: project.data, version: version.data, facts: initial.data, revoked, confirmedEvidenceIds });
   } catch (error) { return finalSourceError(error, "prepareFinalConfirmation failed"); }
 }
 

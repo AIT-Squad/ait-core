@@ -654,11 +654,13 @@ describe("unit_api_docs", () => {
     }
     const schedule = documentedMethodRow(file, "core.version.confirm", "TEST 调度");
     expect(schedule).toMatch(/物理 CPU 核心总数[^。]*同时运行[^。]*上限/u);
-    expect(schedule).toMatch(/after[^。]*前置[^。]*通过/u);
-    expect(schedule).toMatch(/失败或超时[^。]*阻断依赖分支[^。]*not_run[^。]*reason[^。]*其他就绪分支继续/u);
+    expect(schedule).toMatch(/after[^。]*直接前置实际成功[^。]*结果[^。]*可靠保存/u);
+    expect(schedule).toMatch(/直接后继[^。]*通过结果成功保存后才可启动/u);
+    expect(schedule).toMatch(/失败或超时[^。]*阻断依赖分支[^。]*not_run[^。]*reason[^。]*started_at[^。]*finished_at[^。]*exit_code 为 null/u);
+    expect(schedule).toMatch(/其他就绪分支继续执行/u);
     const result = documentedMethodRow(file, "core.version.confirm", "acceptance");
     expect(result).toMatch(/layered\.evidence[^。]*计划顺序[^。]*run_id/u);
-    expect(result).toMatch(/同轮补验[^。]*evidence_id[^。]*started_at[^。]*finished_at[^。]*新证据/u);
+    expect(result).toMatch(/同轮保留的通过项[^。]*原 run_id[^。]*evidence_id[^。]*started_at[^。]*finished_at[^。]*原执行结果[^。]*本次重跑[^。]*新证据/u);
   });
   it("documents project-public interface registration and correction of an inherited top-level responsibility", () => {
     const file = NODE_REFERENCE;
@@ -965,9 +967,16 @@ describe("unit_api_docs", () => {
       expect(documentedMethodRow(NODE_REFERENCE, "core.governance.getPolicy", "data.capabilities." + capability)).toMatch(/1.*可省略/u);
     }
     expect(text).toMatch(/data\.by_action[^\n]*当前普通写入仅计 `add`、`modify`[^\n]*历史 `add`、`modify`、`delete`、`keep`/u);
-    const final = text.split("### `core.version.confirm`")[1]!.split("### `core.version.merge`")[0]!;
-    expect(final).toMatch(/同轮补验[^\n]*evidence_id[^\n]*started_at[^\n]*finished_at/u);
-    expect(final).toMatch(/再次调用[^\n]*开启新轮[^\n]*全部必需 run/u);
+    const confirmation = "core.version.confirm";
+    const prerequisites = documentedMethodRow(NODE_REFERENCE, confirmation, "前置与副作用");
+    expect(prerequisites).toMatch(/终审单独计轮[^。]*新版本[^。]*产品或测试代码变化[^。]*成功后主动再确认[^。]*全量运行/u);
+    expect(prerequisites).toMatch(/同一未完成轮[^。]*保留已保存且仍有效的通过项[^。]*只补失败、超时、未启动、未完成、未成功保存的项/u);
+    expect(prerequisites).toMatch(/末项已保存[^。]*正式确认未完成[^。]*再次确认核验整轮[^。]*code_result[^。]*所有通过仍有效[^。]*不启动新的 TEST 进程/u);
+    const acceptance = documentedMethodRow(NODE_REFERENCE, confirmation, "acceptance");
+    expect(acceptance).toMatch(/ran 表示本次调用实际启动过 TEST/u);
+    expect(acceptance).toMatch(/未启动 TEST[^。]*ran:false[^。]*exitCode:null/u);
+    expect(acceptance).toMatch(/acceptance\.passed:true[^。]*layered\.complete:true[^。]*每个必需项[^。]*已保存且经核验的真实通过/u);
+    expect(acceptance).toMatch(/全部结果已保存后继续完成正式确认[^。]*仍可通过[^。]*本次未启动 TEST/u);
     expect(text).toMatch(/log_ref[^\n]*null/u);
     expect(nodeExamples().join("\n")).not.toMatch(/as any|skipContext|\.meta\//);
     const inspect = text.split("### `core.version.inspect`")[1]?.split("### ")[0];

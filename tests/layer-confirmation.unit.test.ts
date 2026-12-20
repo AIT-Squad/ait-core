@@ -1791,7 +1791,9 @@ describe("unit_layer_confirmation", () => {
       expect(e2Git(fixture.root.root, ["rev-parse", "HEAD"])).toBe(docsStart);
 
       const acceptedEvidence = retriedRound.evidence[0]!;
-      const paths = e2Data(await EvidenceRegistry.listRecordPaths({ ...input, kind: "acceptance" }), "read real evidence paths");
+      const listEvidencePaths = async () => e2Data(await EvidenceRegistry.listRecordPaths({ ...input, kind: "acceptance" }),
+        "list the stored acceptance paths");
+      const paths = await listEvidencePaths();
       const evidenceFile = paths.find((file) => path.basename(file) === e2Sha256(acceptedEvidence.id) + ".json");
       if (evidenceFile === undefined) throw new Error("The retained TEST result has no stored record");
       const absoluteEvidencePath = path.join(input.project.cwd, evidenceFile);
@@ -1815,34 +1817,55 @@ describe("unit_layer_confirmation", () => {
       const plain = e2Data(await confirmVersion(accepted), "confirm with ordinary result");
       expect(plain).not.toHaveProperty("observed");
       expect(plain).toMatchObject({ confirmed: true, version: input.version, binding: { hostCommit: boundHead, docsCommit: null },
-        acceptance: { ran: true, passed: true, exitCode: 0 } });
+        acceptance: { ran: false, passed: true, exitCode: null } });
       expect(plain.acceptance).toEqual(await readOutcome(2));
+      expect(plain.acceptance.evidence).toEqual(retriedRound.evidence);
+      expect(evaluate.mock.calls[1]![0].ledger).toEqual(evaluate.mock.calls[0]![0].ledger);
+      expect(await listEvidencePaths()).toEqual(paths);
       expect(await readRecord()).toMatchObject({ schema: "ait-final-confirmation/2", state: "confirmed",
         request: { artifactPaths, version: input.version }, result: plain });
       expect(await readPhase()).toMatchObject({ phase: "version-confirmed", confirmationToken: plain.confirmationToken, binding: plain.binding });
+      expect(readConfirmationRuns(fixture)).toEqual(retriedTrace);
+      expect(e2Git(input.project.cwd, ["rev-parse", "HEAD"])).toBe(boundHead);
+
+      const rechecked = e2Data(await confirmVersion(accepted), "recheck after the completed round was confirmed");
+      const recheckedEvidence = rechecked.acceptance.evidence;
+      expect(rechecked.acceptance).toMatchObject({ ran: true, passed: true, exitCode: 0, issues: [] });
+      expect(recheckedEvidence.map(({ runId }) => runId)).toEqual(requiredRuns);
+      expect(recheckedEvidence.every(({ id, status, exitCode }) => status === "passed" && exitCode === 0 &&
+        plain.acceptance.evidence.every((previous) => previous.id !== id))).toBe(true);
+      expect((await readRecord())?.result).toEqual(rechecked);
       expect(readConfirmationRuns(fixture)).toEqual([...retriedTrace, ...requiredRuns]);
 
       const historicalRecords = paths.filter((file) => path.posix.basename(path.posix.dirname(file)) === "records")
         .map((file) => fs.realpathSync(path.join(input.project.cwd, file)));
+      const latestPaths = await listEvidencePaths();
+      const currentRecords = recheckedEvidence.map(({ id }) => {
+        const file = latestPaths.find((candidate) => path.basename(candidate) === e2Sha256(id) + ".json");
+        if (file === undefined) throw new Error("The current TEST result has no stored record");
+        expect(paths).not.toContain(file);
+        return fs.realpathSync(path.join(input.project.cwd, file));
+      });
       expect(historicalRecords.length).toBeGreaterThan(0);
       const observed = await (async () => {
         const readFile = vi.spyOn(fs.promises, "readFile");
         try {
           const result = await confirmVersion({ ...accepted, includeObservation: true });
-          const historicalReads = readFile.mock.calls.filter(([file]) => typeof file === "string" &&
-            historicalRecords.some((old) => path.relative(old, file) === ""));
-          expect(historicalReads).toEqual([]);
+          const reads = readFile.mock.calls.flatMap(([file]) => typeof file === "string" ? [file] : []);
+          expect(reads.filter((file) => historicalRecords.some((old) => path.relative(old, file) === ""))).toEqual([]);
+          expect(currentRecords.every((current) => reads.some((file) => path.relative(current, file) === ""))).toBe(true);
           return e2Data(result, "confirm with invocation observation");
         } finally {
           readFile.mockRestore();
         }
       })();
-      const actual = await readOutcome(3);
-      const preparation: Awaited<ReturnType<typeof VersionRecords.prepareFinalConfirmation>> = await prepared.mock.results[5]!.value;
+      const actual = await readOutcome(4);
+      const preparation: Awaited<ReturnType<typeof VersionRecords.prepareFinalConfirmation>> = await prepared.mock.results[6]!.value;
       const gate = e2Data(preparation, "read design facts used by the same invocation");
       expect(gate.revoked).toBe(true);
       expect(gate.facts).toMatchObject({ view: { graph: { graphSchema: "ait-specgraph/2" }, documents: [] } });
-      const evaluation: Awaited<ReturnType<typeof VersionRecords.evaluateFinalInvocation>> = await evaluate.mock.results[2]!.value;
+      expect(gate.confirmedEvidenceIds).toEqual(recheckedEvidence.map(({ id }) => id));
+      const evaluation: Awaited<ReturnType<typeof VersionRecords.evaluateFinalInvocation>> = await evaluate.mock.results[3]!.value;
       const evaluated = e2Data(evaluation, "read evaluated facts for the successful invocation");
       expect(evaluated.generationEnforcement).toBe("block");
       expect(evaluated.snapshot).toMatchObject({ graphSchema: "ait-specgraph/2", version: { kind: "version", id: input.version } });
@@ -1851,6 +1874,7 @@ describe("unit_layer_confirmation", () => {
         ...E2_CONFIRMATION_RUNS.map(({ owner, file }) => ({ owner, target: file })),
       ]));
       expect(observed.acceptance).toEqual(actual);
+      expect(actual).toMatchObject({ ran: true, passed: true, exitCode: 0, issues: [] });
       expect(observed.observed).toEqual({ artifactCount: artifactPaths.length, snapshot: evaluated.snapshot,
         generationEnforcement: evaluated.generationEnforcement,
         acceptance: { version: input.version, mode: "current", command: "node --test",
@@ -1858,7 +1882,7 @@ describe("unit_layer_confirmation", () => {
           check: { passed: true, issues: actual.issues, fingerprint: gate.facts.plan.fingerprint } } });
       expect(actual.evidence.map(({ runId }) => runId).sort()).toEqual([...requiredRuns].sort());
       expect(actual.evidence.every(({ id, status, exitCode }) => status === "passed" && exitCode === 0 &&
-        plain.acceptance.evidence.every((previous) => previous.id !== id))).toBe(true);
+        recheckedEvidence.every((previous) => previous.id !== id))).toBe(true);
       const { observed: _observation, ...official } = observed;
       const recorded = await readRecord();
       expect(recorded?.request).toMatchObject({ artifactPaths, source: { acceptancePlanFingerprint: gate.facts.plan.fingerprint } });
@@ -1870,12 +1894,12 @@ describe("unit_layer_confirmation", () => {
       const fullTrace = [...retriedTrace, ...requiredRuns, ...requiredRuns];
       expect(readConfirmationRuns(fixture)).toEqual(fullTrace);
 
-      expect(prepared).toHaveBeenCalledTimes(6);
-      expect(execute).toHaveBeenCalledTimes(4);
-      expect(evaluate).toHaveBeenCalledTimes(3);
-      expect(bind).toHaveBeenCalledTimes(3);
-      expect(save).toHaveBeenCalledTimes(3);
-      for (const [index, preparationIndex] of [2, 4, 5].entries()) {
+      expect(prepared).toHaveBeenCalledTimes(7);
+      expect(execute).toHaveBeenCalledTimes(5);
+      expect(evaluate).toHaveBeenCalledTimes(4);
+      expect(bind).toHaveBeenCalledTimes(4);
+      expect(save).toHaveBeenCalledTimes(4);
+      for (const [index, preparationIndex] of [2, 4, 5, 6].entries()) {
         const preparationOrder = prepared.mock.invocationCallOrder[preparationIndex]!;
         const executeOrder = execute.mock.invocationCallOrder[index + 1]!;
         const evaluateOrder = evaluate.mock.invocationCallOrder[index]!;
@@ -1888,15 +1912,16 @@ describe("unit_layer_confirmation", () => {
         const ledgerResult: Awaited<ReturnType<typeof EvidenceRegistry.readAcceptanceRound>> = await readRound.mock.results[readIndex]!.value;
         const ledger = e2Data(ledgerResult, "read the committed TEST round supplied to final evaluation");
         const gateResult: Awaited<ReturnType<typeof VersionRecords.prepareFinalConfirmation>> = await prepared.mock.results[preparationIndex]!.value;
-        const executionFacts = e2Data(gateResult, "read the original preparation facts").facts;
+        const executionGate = e2Data(gateResult, "read the original preparation facts");
+        expect(execute.mock.calls[index + 1]![1]).toBe(executionGate.confirmedEvidenceIds);
         const evaluationInput = evaluate.mock.calls[index]![0];
-        expect(evaluationInput.facts).toBe(executionFacts);
+        expect(evaluationInput.facts).toBe(executionGate.facts);
         expect(evaluationInput.outcome).toBe(await readOutcome(index + 1));
         expect(evaluationInput.ledger).toBe(ledger);
         expect(ledger).toMatchObject({ version: input.version, kind: "acceptance",
           roundWindow: { purpose: "version.confirm" } });
         const physicalRecords = new Map(ledger.records.map((record) => [record.id, record]));
-        if (index > 0) {
+        if (index >= 2) {
           for (const earlier of (await readOutcome(index)).evidence) {
             expect(physicalRecords.has(earlier.id)).toBe(false);
           }
@@ -1916,7 +1941,7 @@ describe("unit_layer_confirmation", () => {
           readLedger.mock.invocationCallOrder[callIndex]! < bindOrder)).toEqual([]);
       }
       expect(execute).toHaveBeenLastCalledWith({ project: input.project, plan: gate.facts.plan, purpose: "version.confirm",
-        facts: gate.facts.acceptanceFacts });
+        facts: gate.facts.acceptanceFacts }, gate.confirmedEvidenceIds);
       expect(e2Git(input.project.cwd, ["rev-parse", "HEAD"])).toBe(boundHead);
       expect(e2Git(fixture.root.root, ["rev-parse", "HEAD"])).toBe(docsStart);
 
@@ -1924,7 +1949,7 @@ describe("unit_layer_confirmation", () => {
       expect(merged.binding).toMatchObject({ hostCommit: boundHead, docsAnchor: input.version,
         docsCommit: e2Git(fixture.root.root, ["rev-parse", "HEAD"]) });
       expect(await readPhase()).toMatchObject({ phase: "merged" });
-      expect(execute).toHaveBeenCalledTimes(4);
+      expect(execute).toHaveBeenCalledTimes(5);
       expect(readConfirmationRuns(fixture)).toEqual(fullTrace);
     } finally {
       prepared.mockRestore();

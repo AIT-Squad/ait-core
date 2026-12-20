@@ -121,7 +121,7 @@ type R<T extends object> = Promise<ApiResult<T>>;
 | 调用 | 仍须检查的业务字段 |
 | --- | --- |
 | `project.init({ check: true })` | 用 `data.ok` 判断项目是否就绪，读取 `data.missing` 和可选的 `data.wrapper_issue` 了解原因。 |
-| `acceptance.run()` | `data.ran`、`data.passed`、`data.exitCode` |
+| `acceptance.run()` | 新格式用 `data.passed`、`data.layered.complete` 和逐项证据判断独立验收整轮结果。`data.ran`、`data.exitCode` 描述本次调用的实际进程。 |
 | `graph.validateNewModel()` | 现行规格项目无阻断项时 `data.passed` 为 `true`，旧项目无结构违规时为 `true`。查看 `data.violations`、`data.policy_violations`、`data.warnings`、`data.target_file_missing` 和 `data.derives_residue`。 |
 | `generation.verifyReceipts(...)` | `data.passed`、`data.enforcement`、`data.findings`；`report` 策略可带发现通过 |
 | `publish.push(...)` | 分别检查 `data.host.status` 与 `data.docs.status`。有 `data.publication` 时，用 `publication.complete` 及逐仓、逐引用结果判断实际发布是否完成。 |
@@ -172,7 +172,7 @@ API 不提供 `signal`、`AbortSignal`、`cancel`、取消状态或取消错误�
 | apply | 沿用同一讨论意图、原 `contextToken` 及 PRD 的完整原始 `userRequest`。`decisions` 只提交实际 `add`/`modify`。修改使用模型从完整 PRD 选出的原 ID，可省略 `before_hash`，其余块继承最新工作态。`graph` 提交实际差异，正文无变化时用 `decisions:[]`。顶层 `content`、`action`、`overrides`、`skipContext` 不能与 `evolution` 混用。 |
 | 模块分解 | 新图只有 PRD 根到顶层 FSD 根的一条 derives。每份 FSD 表示一个模块，每个普通具体功能 chunk 可分解到子 FSD 根或直接细化到普通 TDD 根。同一具体功能 chunk 的两种去向互斥，兄弟职责可以各自选择，因此同一模块可同时有直属 TDD 与直接子模块。depends_on 连接同父的使用方与提供方。 |
 | 接口与测试 | FSD 的 chunk 均保留对外接口区段，各参数、默认值、返回与失败含义列在具体 API 内。新图的 FSD TEST 直接拥有模块验收文件，TDD TEST 直接拥有普通文件的单测文件。每个 TEST 的业务入边及出向规格边为零。旧图的测试 TDD 按该版原绑定解释。 |
-| 确认与返工 | PRD→FSD→TDD 逐层确认；FSD confirm 可先只读索取 reviewContext，审阅者提交匹配上下文指纹的完整 review。分层 revert 保留当前正文并重开对应层，失效受影响下游；最终 confirm 要求完整图、有效制品证据及本轮全部 `required_runs` 的真实通过。新轮覆盖全部项目，未通过的同轮可按依赖补验。 |
+| 确认与返工 | PRD→FSD→TDD 逐层确认；FSD confirm 可先只读索取 reviewContext，审阅者提交匹配上下文指纹的完整 review。分层 revert 保留当前正文并重开对应层，失效受影响下游。最终 confirm 核验完整图、有效制品证据及终审轮次的全部 `required_runs`。新轮全量执行，同一未完成轮按已保存且仍有效的结果补验。独立 `acceptance.run()` 单独计轮。 |
 | 制品上下文 | 先开唯一活动版本并有效确认本版 TDD，再准备制品或登记回执。普通生成取得目标 TDD 全文、直接上游本层实现职责和逐层父具体功能 chunk。借 FSD 根 ID 导航时只取该 ID。遵循本版 PRD 增量与依赖接口规则。模块 TEST 按本模块的公开契约黑盒验收，TDD TEST 取得被测 TDD、普通制品和必要接口。 |
 | 双仓锚点 | .meta 保存目标版本绑定的 code_result 与预写 docs_ref=vx.x。文档提交从该提交内 docs_ref 创建对应 tag。version.revert a 恢复文档与代码到 a 自身状态；缺 tag/代码绑定先拒绝，不猜父提交，不改远端。 |
 
@@ -558,9 +558,10 @@ export async function migrateLegacy(host:Host,version:string,userRequest:string)
 | --- | --- |
 | 调用签名 | `core.version.confirm(input: VersionMutationInput): R<VersionConfirmResult>`；`VersionMutationInput=VersionInput`。 |
 | 参数与默认 | `version:string` 必填，格式 `vMAJOR.MINOR`；无默认，不接受其他字段。 |
-| 返回分支 | 成功为 `VersionConfirmResult`；`passed:true` 表示本次最终门禁通过，验收结果仍保留实际 ran/passed/exitCode 与 layered。 |
-| 前置与副作用 | 当前版本已到 `tdd-confirm`，规格、图、来源、接口审阅和逐文件生成、复用或既有退役义务均须核验。共享运行器模式从本版有效图和项目定义取得执行清单。旧显式模式使用本版已有计划。首次进入最终验收及每个新轮次按依赖执行全部必需 run，覆盖单元、叶模块、父模块和根模块。同版本最终确认失败后，产品与测试代码未变且证据仍适用时在本轮补验；产品或测试代码改变，或成功后主动再确认，从全计划开启新轮。本轮完整通过后保存有效确认并按原规则绑定 `code_result`。 |
-| TEST 调度 | 启动 TEST 前读取执行机器的物理 CPU 核心总数，以该值为同时运行的 TEST 数量上限。每项须等显式 `after` 和图推导的全部前置在本轮真实通过。命名准备在实际需要时每轮执行一次，只有相应消费者等待。准备失败会记录所阻断运行的 `reason`，后继保持未运行，独立分支继续。每个模块等待其所有直属普通 TDD 的必需单测及所有直接子模块的必需验收，再启动本模块自己的脚本，逐层到根模块。任一项结束，空闲位置立即启动已就绪项。失败或超时只阻断依赖分支，受阻项记录 `status:"not_run"`、`reason`，`started_at`、`finished_at` 和 `exit_code` 为 `null`；其他就绪分支继续执行。无法取得有效物理核心数时返回 `READ_FAILED`。 |
+| 返回分支 | 成功为 `VersionConfirmResult`。顶层 `passed:true` 表示最终门禁已完成，`acceptance` 同时报告本次调用实际启动的 TEST 和整个终审轮次的核验结果。 |
+| 前置与副作用 | 当前版本已到 `tdd-confirm`，须核验规格、图、来源、接口审阅和逐文件生成、复用或既有退役义务。共享运行器模式从本版有效图和项目定义取得执行清单，旧显式模式使用本版已有计划。终审单独计轮，新版本、产品或测试代码变化、成功后主动再确认均全量运行。产品和测试代码未变时，同一未完成轮保留已保存且仍有效的通过项，只补失败、超时、未启动、未完成、未成功保存的项及由此解锁的后继。即使此前没有失败项，也按此规则补齐。末项已保存而正式确认未完成时，再次确认核验整轮，完成尚未成功的确认及 `code_result` 绑定，所有通过仍有效时可以不启动新的 TEST 进程。 |
+| TEST 调度 | 启动 TEST 前读取执行机器的物理 CPU 核心总数，以该值为同时运行的 TEST 数量上限。每项等待所需准备、显式 `after` 和图推导的直接前置实际成功且结果已可靠保存。每个模块等待全部直属普通 TDD 的必需单测及全部直接子模块的必需验收，再运行自己的脚本。每项结束后立即保存实际结果，直接后继等通过结果成功保存后才可启动。空闲位置立即启动已就绪项。可并发时优先选择后继依赖链更长的项，同长及单核运行按原计划顺序。失败或超时只阻断依赖分支，受阻项记录 `status:"not_run"`、`reason`，`started_at`、`finished_at` 和 `exit_code` 为 `null`。其他就绪分支继续执行。无法取得有效物理核心数时返回 `READ_FAILED`。 |
+| 命名准备 | 每轮按实际需求共享同名准备，完成时保存结果，只有消费者等待。补验时核实已保存的准备及实际产物，两者仍有效时继续使用。缺失或无法核实时，仅在仍需执行的消费项需要时重新准备。准备失败时记录所阻断运行的 `reason`，相关后继保持未运行，独立分支继续。 |
 | 错误 | `CONFIRMATION_REQUIRED`、`IMPACT_UNRESOLVED`、`INVARIANT_VIOLATION`、`SPEC_CONTENT_MISMATCH`、`GENERATION_RECEIPTS_FAILED`、`ACCEPTANCE_PLAN_REQUIRED`、`ACCEPTANCE_FAILED`、`MIGRATION_INCOMPLETE`、实际来源/配置/Git/存储错误；进入最终验收后，本次失败、缺项、跳过、未启动或过期结果阻止有效确认，先前的成功确认也不能继续授权合入。 |
 | Node 用法 | `const confirmed = await core.version.confirm({version:"v0.2"});`，先检查 ok 再读 data。 |
 | CLI 调用 | `ait version confirm <version>`。 |
@@ -570,13 +571,13 @@ export async function migrateLegacy(host:Host,version:string,userRequest:string)
 | version / passed | `string / true` | 实际确认版本与核验结论。 |
 | plan_fingerprint / planned_operations | `string / number` | 普通确认内容指纹及限定制品数量；由 core 记录，宿主不构造通用执行计划。 |
 | conflict_policy | `string` | 该确认实际采用的策略，不是自由输入。 |
-| acceptance | `AcceptanceResult` | `layered.evidence` 按计划顺序列出本轮证据，以 `run_id` 对应计划中的 run。各项保留实际的退出码、信号、状态和时间。`ran` 表示本次调用实际启动过 TEST，`exitCode` 取计划顺序中的首个非零进程码；没有非零进程码时取最后一个实际启动项的退出码，未启动则为 `null`。成功须 `ran:true`、`passed:true`、`exitCode:0`、`layered.complete:true`，每个必需 run 均有本轮真实有效的通过证据。同轮补验保留已通过项的 `run_id`、`evidence_id`、`started_at`、`finished_at`，新执行项取得新证据。仍有效的准备结果可在同一未完成轮次继续使用，准备失败的消费者待准备成功后才运行。独立 `acceptance.run()` 的结果属于其自己的轮次。 |
+| acceptance | `AcceptanceResult` | `layered.evidence` 按计划顺序返回本轮证据，以 `run_id` 对应实际运行项。同轮保留的通过项使用原 `run_id`、`evidence_id`、`started_at`、`finished_at` 及原执行结果，本次重跑的项取得自己的新证据。`ran` 表示本次调用实际启动过 TEST。`exitCode` 取本次实际启动项中按计划顺序的首个非零进程码，无非零进程码时取按计划顺序的最后一个实际启动项的退出码。若本次未启动 TEST，则为 `ran:false`、`exitCode:null`。`acceptance.passed:true`、`layered.complete:true` 表示终审轮次每个必需项都有已保存且经核验的真实通过。全部结果已保存后继续完成正式确认时，该轮仍可通过，即使本次未启动 TEST。 |
 | generation_receipts | `GenerationVerification` | 同一确认核验的逐制品发现及策略。 |
 | generation_receipts.findings | `GenerationVerification["findings"]` | 各项使用所选工作图的真实属主。新图两类 TEST 通过 `owner_chunk_id`、`owner_file`、`owner_kind` 定位。普通根另有 `tdd_root`，历史旧图仍返回该版原 `tdd_root`。 |
 | warnings | `GovernanceFinding[]` | 未阻断发现，不等于测试通过。 |
 | code_result | `string \| null` | 实际宿主提交；无适用宿主仓才可为 null。 |
 
-收到已知失败后，通过 `version.inspect({version})` 的 `acceptance` 状态和 `generation.status({version})` 定位原因。配置缺项时同时读 `details.issues` 与 `acceptance.show()`。修正原因后可用同一 client 或在重启进程、从同一项目根创建新 client 后再次调用 `version.confirm({version})`。补验由该版的实际结果决定。例如在已有图前置的基础上，两个就绪的模块 run `module-a`、`module-b` 在物理核容量足够时可同时启动，根 run 的 `after` 等待两者。若 `module-a` 超时，`module-b` 仍可通过，`root` 登记为 `not_run`。若只调整 `module-a` 的超时且其它通过证据仍有效，同轮重试保留 `module-b` 的原执行身份和起止时间，补验 `module-a`，随后在所有前置通过时运行 `root`。本轮成功后调用 `version.merge({version})` 可使用这次确认。若在合入前主动再次调用 `version.confirm({version})`，则开启新轮，重新执行全部必需 run。
+收到已知失败后，通过 `version.inspect({version})` 的 `acceptance` 状态和 `generation.status({version})` 定位原因。配置缺项时同时读 `details.issues` 与 `acceptance.show()`。修正原因后可在同一 client 或重启进程、从同一项目根创建新 client 后再次调用 `version.confirm({version})`。例如在已有图前置的基础上，两个就绪的模块 run `module-a`、`module-b` 在物理核容量足够时可同时启动，根 run 的 `after` 等待两者。若 `module-a` 超时，`module-b` 仍可通过，`root` 登记为 `not_run`。若只调整 `module-a` 的超时且其它通过证据仍有效，同轮重试保留 `module-b` 的原执行身份和起止时间，补验 `module-a`，在两项通过都已保存后运行 `root`。若 `root` 的通过已经保存而正式确认尚未成功，仍从 `version.inspect({version})` 核对 `acceptance` 和 `confirmation.state`，再调用 `version.confirm({version})` 核验整轮并完成确认。成功后调用 `version.merge({version})` 使用这次确认。在合入前主动再次确认一个已经成功的轮次会全量新开一轮。
 
 遇到 `TRANSPORT_RESULT_UNKNOWN`，先等待已启动工作结束并核对公开状态。legacy-v019 确定非零退出的 `ACCEPTANCE_FAILED` 见“失败与副作用”。迁移版本的 `baseline_fingerprint` 始终标识原基线。
 
@@ -2152,16 +2153,17 @@ export async function confirmConfiguredVersion(version: string) {
   }
   const { acceptance } = confirmed.data;
   const layered = acceptance.layered;
-  if (!acceptance.ran || !acceptance.passed || acceptance.exitCode !== 0 || !layered?.complete ||
+  if (!acceptance.passed || !layered?.complete ||
       layered.uncovered_runs.length !== 0 || !layered.required_runs.every(run => layered.evidence.some(entry =>
         entry.run_id === run.id && entry.test_chunk === run.test_chunk && entry.status === "passed" &&
-        entry.started_at !== null && entry.finished_at !== null))) throw new Error("缺少实际 TEST 通过证据");
+        entry.exit_code === 0 && entry.signal === null && entry.started_at !== null &&
+        entry.finished_at !== null))) throw new Error("缺少实际 TEST 通过证据");
   const merged = readResult(await core.version.merge({ version }));
   return { stage: "merged" as const, confirmed: confirmed.data, merged };
 }
 ~~~
 
-此示例复用前文的 `readResult`。失败后调用方可用相同版本再次执行 `confirmConfiguredVersion(version)`，核对 `current.acceptance` 中已通过项原有的 `evidence_id`、`started_at`、`finished_at`。若代码未变且仍在未完成的最终确认轮次，AIT 保留有效通过，重新执行失败、超时及随后可运行的项。
+此示例复用前文的 `readResult`。失败后先查 `current.acceptance` 和 `current.confirmation.state`。确认轮尚未结束时，可在同一项目根重启进程，再用相同版本执行 `confirmConfiguredVersion(version)`。核对保留的通过项及其原 `evidence_id`、`started_at` 和 `finished_at`。如果所有必需项都已有有效通过，但正式确认尚未成功，示例仍检查整轮证据并要求确认成功后才合入。此时 `confirmed.acceptance` 可以报告 `ran:false`、`exitCode:null`。
 
 #### 旧显式计划的跨平台接手
 
@@ -2207,17 +2209,18 @@ export async function confirmConfiguredVersion(version: string) {
 | 调用签名 | `core.acceptance.run():R<AcceptanceResult>`。 |
 | 参数与默认 | 无参数。项目运行器模式从当版有效图与共享配置组成清单，兼容模式使用已登记的显式计划或旧式命令。工作目录固定为 client 绑定的项目根。 |
 | 返回分支 | `ran:boolean;passed:boolean;exitCode:number\|null;layered?:AcceptanceStatus`。legacy 未配置保留 `{ran:false,passed:true,exitCode:null}`，不能当已测试；新格式未配置/缺run/skip/失败不能 complete=true。 |
-| 前置与副作用 | 新格式须有活动版本、有效计划及实际实现与测试制品。独立验收的新轮覆盖整份计划，按依赖顺序逐项执行。每个模块在本轮所有直属普通 TDD 的必需单测及全部直接子模块的必需运行实际通过后执行自己的脚本。有前置失败时，父模块为 `not_run` 并记录原因。失败后若产品和测试代码未变，同轮按依赖补验未通过及随后可运行的项。按名称共享准备。只有消费该准备的运行项等待其成功，失败会阻断相应消费者及依赖后继，独立分支继续。每个运行项保留自身结构化结果。TEST 和准备命令可能改文件。 |
+| 前置与副作用 | 新格式须有活动版本、有效计划及实际实现与测试制品。独立验收的新轮覆盖整份计划，按计划顺序调度已满足依赖的项。模块等待本轮全部直属普通 TDD 必需单测和全部直接子模块必需验收均已通过并保存后，运行自己的脚本。有前置失败时，父模块为 `not_run` 并记录原因。产品和测试代码未变时，从同一入口继续未完成的一轮，保留仍有效且已保存的通过项，补验失败、超时、未启动、未完成和未成功保存的项，再运行由此解锁的后继。TEST 和准备命令可能改文件。 |
+| 准备与保存 | 按实际需要共享同名准备，只有消费者等待准备成功并保存。续验核对原准备记录和实际产物，只为仍需运行的消费者重做无法核实的准备。准备失败会阻断这些消费者和依赖后继，独立分支继续。每个 TEST 取得可靠结论后立即逐项保存，直接后继必须等前置的通过结果成功保存。 |
 | 错误 | 新格式无活动版本报 `NO_ACTIVE_VERSION`，有活动版本但清单不可构成报 `ACCEPTANCE_PLAN_REQUIRED`，通过 `details.issues` 核对缺少的 TEST 运行入口、准备名称或本机命令。另有 `ACCEPTANCE_PLAN_STALE`、`ACCEPTANCE_PLAN_INVALID`、`CONFIG_UNREADABLE` 及启动/存储错误；进程非零/超时通常为成功信封中的 failed 证据。 |
-| Node 用法 | `const tested=await core.acceptance.run();`；成功后还须检查 data.ran/data.passed/data.layered.complete。 |
+| Node 用法 | `const tested=await core.acceptance.run();`。外层成功后用 `data.passed`、`data.layered?.complete` 与本轮逐项证据判断新格式独立验收，用 `data.ran` 和 `data.exitCode` 识别本次调用的实际进程。 |
 | CLI 调用 | `ait acceptance run`。 |
 
 | 结果判定 | 规约 |
 | --- | --- |
-| 逐项证据 | `TestEvidence` 包含 `evidence_id`、`plan_id`、`test_chunk`、`run_id`、状态、指纹、退出码、信号、原因、起止时间及 `log_ref:string\|null`。同轮补验保留仍有效的通过项及其原 `run_id`、`evidence_id`、`started_at`、`finished_at`，新执行项有各自的新证据。新证据的 `log_ref` 为 `null`。标准输出和标准错误仅供当次观察。历史证据保留原日志引用，读取记录无需访问旧机器的日志。 |
-| 不完整 | 前置失败使后继 not_run 并说明原因；来源/制品变化使证据 stale；skipped/not_run/stale 都不通过。 |
-| 总体 | `ran` 表示本次调用实际启动过 TEST。`passed` 只有本轮全部必需 run 有真实有效通过时为 `true`。`exitCode` 按计划稳定顺序取首个非零进程码；无非零进程码则取实际启动的最后一项退出码，未启动则为 `null`。 |
-| 后续 | 本轮全部通过时为 `ran:true`、`passed:true`、`exitCode:0`、`layered.complete:true`。成功后再主动调用 `acceptance.run()` 或产品/测试代码改变，开启覆盖全计划的新轮。最终确认有独立轮次，在 `version.confirm` 中按该入口的规则执行。响应丢失先等待已启动工作并用 `show` 或 `inspect` 查证据。 |
+| 逐项证据 | `TestEvidence` 包含 `evidence_id`、`plan_id`、`test_chunk`、`run_id`、状态、指纹、退出码、信号、原因、起止时间及 `log_ref:string\|null`。`layered.evidence` 按计划顺序返回。同轮补验保留仍有效的通过项及其原 `run_id`、`evidence_id`、`started_at`、`finished_at` 和执行结果，新执行项取得自己的新证据。新证据的 `log_ref` 为 `null`。标准输出和标准错误仅供当次观察。历史证据保留原日志引用，读取记录无需访问旧机器的日志。 |
+| 不完整 | 前置失败使后继 `not_run` 并说明原因。未取得或未保存可靠结论的项仍待补验。来源或制品变化可使证据 `stale`。`failed`、`skipped`、`not_run`、`stale` 及缺失记录均不能计为通过。 |
+| 总体 | `ran` 表示本次调用实际启动过 TEST。`exitCode` 按计划顺序取本次实际启动项中的首个非零进程码。没有非零进程码时，取按计划顺序的最后一个实际启动项的退出码。未启动 TEST 时为 `ran:false`、`exitCode:null`。整轮通过须以 `passed:true`、`layered.complete:true` 和每个必需项已保存且仍有效的实际通过为依据。 |
+| 后续 | 独立验收成功后主动重验、产品或测试代码改变、新开版本均进入全量新轮。重启后用同一入口继续未完成的独立验收轮次。响应丢失时先等待已启动工作结束，再用 `acceptance.show()` 或 `version.inspect({version})` 看实际证据。`version.confirm` 使用独立的终审轮次，`acceptance.run()` 的通过记录不计入终审。 |
 
 ### `core.generation.registerReceipt`
 
@@ -4831,10 +4834,10 @@ export async function evolve(host:Host,version:string,userRequest:string,migrati
   const confirmed=unwrap(await core.version.confirm({version}));
   const tested=confirmed.acceptance;
   const layered=tested.layered;
-  if(!tested.ran||!tested.passed||tested.exitCode!==0||!layered?.complete||
+  if(!tested.passed||!layered?.complete||
     !layered.required_runs.every(run=>layered.evidence.some(evidence=>
       evidence.run_id===run.id&&evidence.test_chunk===run.test_chunk&&evidence.status==='passed'&&
-      evidence.started_at!==null&&evidence.finished_at!==null))){
+      evidence.exit_code===0&&evidence.signal===null&&evidence.started_at!==null&&evidence.finished_at!==null))){
     throw Error('本轮最终确认缺少必需 TEST 的真实通过');
   }
   const merged=unwrap(await core.version.merge({version}));

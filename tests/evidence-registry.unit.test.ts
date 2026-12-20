@@ -9,6 +9,7 @@ import {
   bindSources,
   compareSources,
   listRecordPaths,
+  openAcceptanceAppender,
   proposeAcceptanceRound,
   proposeInvalidation,
   proposeRecord,
@@ -16,6 +17,7 @@ import {
   readAcceptanceRound,
   readRecords,
   type AcceptanceRoundPurpose,
+  type AcceptanceRoundSnapshot,
   type EvidenceVersion,
   type Invalidation,
   type LedgerSnapshot,
@@ -343,6 +345,26 @@ function makeRoundRecord(
     }],
   }));
   return { ...record, manifest };
+}
+
+function preparedAcceptanceAppend(fixture: Fixture, existing: AcceptanceRoundSnapshot, record: EvidenceRecord) {
+  const { project } = fixture;
+  const writes = unwrap(proposeAcceptanceRound({ project, existing, append: [record] }));
+  const recordPath = recordRelative("acceptance", record.id);
+  const index = writes.changes.find(change => change.path === existing.index.path);
+  const body = writes.changes.find(change => change.path === recordPath);
+  if (index?.action !== "write" || body?.action !== "write") throw new Error("Expected one new record and its index");
+  const base = ledgerBaseRelative("acceptance");
+  const before = existing.index.before.state === "loaded" ? existing.index.before.sha256 : "absent";
+  const prefix = `${base}/.ait-acceptance-append-${before}-${sha256(record.id)}`;
+  return {
+    indexPath: existing.index.path,
+    candidatePath: prefix + ".index.tmp",
+    stagedPath: prefix + ".record.tmp",
+    recordPath,
+    indexBytes: Buffer.from(index.bytes),
+    recordBytes: Buffer.from(body.bytes),
+  };
 }
 
 function acceptanceInvalidation(id: string, recordId: string): Invalidation {
@@ -1216,6 +1238,248 @@ describe("unit_evidence_registry", () => {
     expect(history.activeIds).toEqual([current.id]);
   });
 
+  it("publishes each acceptance record and its index in order with bounded body writes", async () => {
+    const fixture = makeFixture();
+    const { project } = fixture;
+    const kind = "acceptance";
+    const scope = { project, version: VERSION, purpose: "acceptance.run" } as const;
+    const run: AcceptanceRound = {
+      id: "durable-run-round", purpose: scope.purpose, recordedAt: "2026-11-06T00:00:02Z",
+    };
+    const confirmation = makeRoundRecord(fixture, "durable-confirm-result", {
+      id: "durable-confirm-round", purpose: "version.confirm", recordedAt: run.recordedAt,
+    });
+    const prerequisite = makeRoundRecord(fixture, "durable-run-prerequisite", run);
+    const retired = makeRoundRecord(fixture, "durable-run-retired", run);
+    const retiredEvent = acceptanceInvalidation("durable-run-invalidation", retired.id);
+    const initial = await readLedger(fixture, kind);
+    await executeLedgerWrite(unwrap(proposeTransition({
+      project, existing: initial, append: [confirmation, prerequisite, retired], invalidations: [retiredEvent],
+    })));
+
+    const fileFor = (record: EvidenceRecord) => recordRelative(kind, record.id);
+    const absolute = (relative: string) => absoluteFromRelative(fixture, relative);
+    const indexFile = absolute(initial.index.path);
+    const existing = unwrap(await readAcceptanceRound(scope));
+    const appender = unwrap(await openAcceptanceAppender({ project, existing }));
+    const readIndex = () => JSON.parse(fs.readFileSync(indexFile, "utf8")) as DiskIndex;
+    const ledgerRoot = absolute(ledgerBaseRelative(kind));
+    const records = [prerequisite, retired];
+    const appends = ["durable-step-one", "durable-step-two"].map(id => makeRoundRecord(fixture, id, run, prerequisite));
+    const byteCounts = { staged: 0, published: 0 };
+    const rename = fs.promises.rename;
+    const publications: { file: string; bytes: number; indexed: Buffer }[] = [];
+    const renames = vi.spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
+      publications.push({ file: String(to), bytes: fs.statSync(from).size, indexed: fs.readFileSync(indexFile) });
+      await rename(from, to);
+    });
+    const writes = vi.spyOn(fs.promises, "open");
+    const reads = observeLedgerReads(fixture);
+    try {
+      for (const record of appends) {
+        const recordFile = absolute(fileFor(record));
+        const indexBefore = fs.readFileSync(indexFile);
+        const previousReferences = readIndex().records;
+        const previousBodies = snapshotFiles(ledgerRoot).filter(file => file.path !== "index.json");
+        unwrap(await appender.append(record));
+        // The physical writes are one new body and one candidate index. Both
+        // renames observe the old publication, even after the body is placed.
+        expect(writes.mock.calls.map(([filename, flag]) => [String(filename), flag])).toEqual([
+          [expect.stringMatching(/\.index\.tmp$/u), "wx"], [expect.stringMatching(/\.record\.tmp$/u), "wx"],
+        ]);
+        const recordBytes = fs.readFileSync(recordFile);
+        const indexBytes = fs.readFileSync(indexFile);
+        const stagedFiles = publications.splice(0);
+        expect(stagedFiles).toEqual([
+          { file: recordFile, bytes: recordBytes.length, indexed: indexBefore },
+          { file: indexFile, bytes: indexBytes.length, indexed: indexBefore },
+        ]);
+        byteCounts.staged += stagedFiles.reduce((total, file) => total + file.bytes, 0);
+        byteCounts.published += recordBytes.length + indexBytes.length;
+        expect(reads.opened()).toEqual([initial.index.path]);
+        expect(indexBytes).not.toEqual(indexBefore);
+        const next = readIndex();
+        expect(next.schema).toBe("ait-evidence-index/2");
+        expect(next.records).toHaveLength(previousReferences.length + 1);
+        expect(next.records).toEqual(expect.arrayContaining(previousReferences));
+        expect(next.records.find(({ id }) => id === record.id)).toMatchObject({ id: record.id, sha256: sha256(recordBytes) });
+        const after = snapshotFiles(ledgerRoot);
+        expect(after).toEqual(expect.arrayContaining(previousBodies));
+        expect(after).toHaveLength(previousBodies.length + 2);
+
+        records.push(record);
+        const round = unwrap(await readAcceptanceRound(scope));
+        expect(round.records).toEqual(records);
+        expect(round.activeIds).toEqual(records.filter(({ id }) => id !== retired.id).map(({ id }) => id));
+        expect(round.invalidations).toEqual([retiredEvent]);
+        expect(round.index.before).toEqual({ state: "loaded", sha256: sha256(indexBytes) });
+        expect(Buffer.from(round.roundWindow!.indexBytes)).toEqual(indexBytes);
+        reads.clear();
+        writes.mockClear();
+      }
+      const final = snapshotFiles(ledgerRoot);
+      const last = appends[1]!;
+      unwrap(await appender.append(copyRecord(last)));
+      expect(writes).not.toHaveBeenCalled();
+      expect(publications).toEqual([]);
+      const different = Buffer.from("different durable result");
+      expectDiagnostic(await appender.append(copyRecord(last, { payload: different, payloadHash: sha256(different) })),
+        "MUTATION_CONFLICT", { field: "record.id" }, "already has different immutable content");
+      expect(snapshotFiles(ledgerRoot)).toEqual(final);
+    } finally {
+      renames.mockRestore();
+      writes.mockRestore();
+      reads.restore();
+    }
+    expect(byteCounts.staged).toBe(byteCounts.published);
+    expectDiagnostic(await openAcceptanceAppender({ project, existing }),
+      "STALE_INPUT", { file: initial.index.path }, "differs from the acceptance snapshot");
+    expect(unwrap(await readAcceptanceRound({ ...scope, purpose: "version.confirm" })).records).toEqual([confirmation]);
+    expect((await readLedger(fixture, kind)).records).toEqual([confirmation, ...records]);
+  });
+
+  it.each([false, true])("preserves committed acceptance records when index publication fails (cleanup failure: %s)", async failCleanup => {
+    const fixture = makeFixture();
+    const { project } = fixture;
+    const scope = { project, version: VERSION, purpose: "acceptance.run" } as const;
+    const round = { id: "publish-failure-round", purpose: scope.purpose, recordedAt: "2026-11-06T00:00:01Z" };
+    const first = makeRoundRecord(fixture, "publish-first-record", round);
+    const second = makeRoundRecord(fixture, "publish-second-record", round, first);
+    const third = makeRoundRecord(fixture, "publish-third-record", round, second);
+    const appender = unwrap(await openAcceptanceAppender({ project, existing: unwrap(await readAcceptanceRound(scope)) }));
+    unwrap(await appender.append(first));
+    const existing = unwrap(await readAcceptanceRound(scope));
+    const pending = preparedAcceptanceAppend(fixture, existing, second);
+    const absolute = (relative: string) => absoluteFromRelative(fixture, relative);
+    const before = snapshotFiles(project.cwd);
+    const indexBefore = fs.readFileSync(absolute(pending.indexPath));
+    const body = absolute(pending.recordPath);
+    const index = absolute(pending.indexPath);
+    const rename = fs.promises.rename;
+    const unlink = fs.promises.unlink;
+    let observed: { record: Buffer; index: Buffer } | undefined;
+    const renamed = vi.spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
+      if (String(to) !== index) return rename(from, to);
+      observed = { record: fs.readFileSync(body), index: fs.readFileSync(index) };
+      throw Object.assign(new Error("injected index publication failure"), { code: "EIO" });
+    });
+    const unlinked = vi.spyOn(fs.promises, "unlink").mockImplementation(async file => {
+      if (failCleanup && String(file) === body) throw new Error("injected body cleanup failure");
+      await unlink(file);
+    });
+    try {
+      const failure = await appender.append(second);
+      expect(failure).toMatchObject({
+        ok: false, code: "WRITE_FAILED", error: expect.stringContaining("injected index publication failure"),
+        details: {
+          effect: failCleanup ? "partial" : "rolled-back",
+          issues: [
+            { code: "WRITE_FAILED", file: pending.indexPath },
+            ...(failCleanup ? [{ code: "ACCEPTANCE_APPEND_CLEANUP_FAILED", file: pending.recordPath }] : []),
+          ],
+        },
+      });
+      expect(observed).toEqual({ record: pending.recordBytes, index: indexBefore });
+      expect(await appender.append(third)).toEqual(failure);
+      expect(renamed).toHaveBeenCalledTimes(2);
+    } finally {
+      renamed.mockRestore();
+      unlinked.mockRestore();
+    }
+    const retained = snapshotFiles(project.cwd);
+    expect(retained).toEqual(expect.arrayContaining(before));
+    expect(retained).toHaveLength(before.length + (failCleanup ? 2 : 0));
+    expect(unwrap(await readAcceptanceRound(scope))).toEqual(existing);
+    expect((await readLedger(fixture, "acceptance")).records).toEqual([first]);
+    expect(snapshotFiles(project.cwd)).toEqual(retained);
+    const reopened = unwrap(await openAcceptanceAppender({ project, existing }));
+    expect(snapshotFiles(project.cwd)).toEqual(before);
+    unwrap(await reopened.append(second));
+    expect(unwrap(await readAcceptanceRound(scope)).records).toEqual([first, second]);
+  });
+
+  it.each([
+    "an incomplete index candidate",
+    "a complete index candidate",
+    "a staged record",
+    "a placed record with a legacy index",
+  ] as const)("ignores %s until a fresh acceptance append publishes a new index", async interruption => {
+    const fixture = makeFixture();
+    const { project } = fixture;
+    const scope = { project, version: VERSION, purpose: "acceptance.run" } as const;
+    const kind = "acceptance";
+    const round = { id: "interrupted-append-round", purpose: scope.purpose, recordedAt: "2026-11-06T00:00:01Z" };
+    const useLegacy = interruption === "a placed record with a legacy index";
+    const first = useLegacy ? makeRecord(fixture, kind, "interrupted-first-record") :
+      makeRoundRecord(fixture, "interrupted-first-record", round);
+    const lost = makeRoundRecord(fixture, "interrupted-lost-record", round);
+    const fresh = makeRoundRecord(fixture, "interrupted-new-record", round);
+    const original = await appendRecord(fixture, first);
+    const existing = unwrap(await readAcceptanceRound(scope));
+    const pending = preparedAcceptanceAppend(fixture, existing, lost);
+    const absolute = (relative: string) => absoluteFromRelative(fixture, relative);
+    const before = snapshotFiles(project.cwd);
+    const index = absolute(original.index.path);
+    expect(JSON.parse(fs.readFileSync(index, "utf8"))).toHaveProperty("schema", `ait-evidence-index/${useLegacy ? "1" : "2"}`);
+    fs.writeFileSync(absolute(pending.candidatePath), interruption === "an incomplete index candidate" ?
+      pending.indexBytes.subarray(0, 21) : pending.indexBytes);
+    if (interruption === "a staged record") fs.writeFileSync(absolute(pending.stagedPath), pending.recordBytes);
+    if (useLegacy) fs.writeFileSync(absolute(pending.recordPath), pending.recordBytes);
+
+    const withInterruption = snapshotFiles(project.cwd);
+    expect(unwrap(await listRecordPaths({ project, version: VERSION, kind }))).toEqual([
+      original.index.path, recordRelative(kind, first.id),
+    ]);
+    expect(unwrap(await readAcceptanceRound(scope))).toEqual(existing);
+    expect(await readLedger(fixture, kind)).toEqual(original);
+    expect(snapshotFiles(project.cwd)).toEqual(withInterruption);
+
+    const appender = unwrap(await openAcceptanceAppender({ project, existing }));
+    expect(snapshotFiles(project.cwd)).toEqual(before);
+    unwrap(await appender.append(fresh));
+    expect(JSON.parse(fs.readFileSync(index, "utf8"))).toHaveProperty("schema", "ait-evidence-index/2");
+    expect(unwrap(await readAcceptanceRound(scope)).records).toEqual(useLegacy ? [fresh] : [first, fresh]);
+    expect((await readLedger(fixture, kind)).records).toEqual([first, fresh]);
+    expect(snapshotFiles(project.cwd)).toEqual(expect.arrayContaining(before.filter(file => file.path !== original.index.path)));
+  });
+
+  it.each([
+    ["wrong pre-state", "SOURCE_INVALID", "candidate", "does not match a single unpublished append"],
+    ["wrong index delta", "SOURCE_INVALID", "candidate", "does not match a single unpublished append"],
+    ["unrelated orphan", "READ_FAILED", "ledger", "history files without index entries"],
+    ["bad unpublished digest", "SOURCE_INVALID", "unpublished", "Indexed record has an invalid hash"],
+    ["bad committed digest", "SOURCE_INVALID", "committed", "Indexed record has an invalid hash"],
+    ["missing committed body", "SOURCE_INVALID", "committed", "Indexed record is missing"],
+  ] as const)("rejects %s around an interrupted acceptance append without cleaning the ledger", async (problem, code, location, cause) => {
+    const fixture = makeFixture();
+    const { project } = fixture;
+    const kind = "acceptance";
+    const scope = { project, version: VERSION, purpose: "acceptance.run" } as const;
+    const round = { id: "interrupted-corrupt-round", purpose: scope.purpose, recordedAt: "2026-11-06T00:00:01Z" };
+    const record = makeRoundRecord(fixture, "interrupted-committed", round);
+    const next = makeRoundRecord(fixture, "interrupted-unpublished", round);
+    await appendRecord(fixture, record);
+    const existing = unwrap(await readAcceptanceRound(scope));
+    const pending = preparedAcceptanceAppend(fixture, existing, next);
+    const absolute = (relative: string) => absoluteFromRelative(fixture, relative);
+    const committed = recordRelative(kind, record.id);
+    const candidate = problem === "wrong pre-state" ? pending.candidatePath.replace(/append-[0-9a-f]{64}-/u, `append-${"0".repeat(64)}-`) :
+      pending.candidatePath;
+    const candidateIndex = JSON.parse(pending.indexBytes.toString("utf8")) as DiskIndex;
+    if (problem === "wrong index delta") candidateIndex.records[0]!.sha256 = sha256("changed prior reference");
+    fs.writeFileSync(absolute(candidate), canonicalLine(candidateIndex));
+    if (problem === "unrelated orphan") fs.writeFileSync(absolute(recordRelative(kind, "unrelated-orphan")), pending.recordBytes);
+    if (problem === "bad unpublished digest") fs.writeFileSync(absolute(pending.recordPath), Buffer.concat([pending.recordBytes, Buffer.from(" ")]));
+    if (problem === "bad committed digest") fs.appendFileSync(absolute(committed), " ");
+    if (problem === "missing committed body") fs.unlinkSync(absolute(committed));
+    const locations = { candidate, ledger: ledgerBaseRelative(kind), unpublished: pending.recordPath, committed };
+    const before = snapshotFiles(project.cwd);
+
+    expectDiagnostic(await readAcceptanceRound(scope), code, { file: locations[location] }, cause);
+    expectDiagnostic(await openAcceptanceAppender({ project, existing }), code, { file: locations[location] }, cause);
+    expect(snapshotFiles(project.cwd)).toEqual(before);
+  });
+
   it("reads the original complete ledger and selected rounds from Git in batches without materializing evidence", async () => {
     const fixture = makeFixture();
     const { project } = fixture;
@@ -1305,6 +1569,10 @@ describe("unit_evidence_registry", () => {
       );
       expectDiagnostic(
         proposeAcceptanceRound({ project, existing: historicalRun, append: [appended] }),
+        "SOURCE_INVALID", { file: HISTORY_REFERENCE }, "Historical evidence is read-only",
+      );
+      expectDiagnostic(
+        await openAcceptanceAppender({ project, existing: historicalRun }),
         "SOURCE_INVALID", { file: HISTORY_REFERENCE }, "Historical evidence is read-only",
       );
       expect(reads).not.toHaveBeenCalled();

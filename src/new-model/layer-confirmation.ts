@@ -396,7 +396,7 @@ export async function confirmVersion(
     revoked = prepared.data.revoked;
 
     const actual = await Acceptance.executeAcceptance({ project, plan: facts.plan, purpose: "version.confirm",
-      facts: facts.acceptanceFacts });
+      facts: facts.acceptanceFacts }, prepared.data.confirmedEvidenceIds);
     if (!actual.ok) return failed(actual);
     const outcome = actual.data;
     executed = outcome.ran;

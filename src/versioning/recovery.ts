@@ -460,6 +460,7 @@ async function deletePaths(project: Protocol.ProjectContext, paths: readonly str
 }
 
 async function ledgerCleanupPaths(project: Protocol.ProjectContext, version: string): Protocol.AsyncResult<string[]> {
+  const { evidenceCheck } = await import("../evidence/acceptance-planning.js");
   const paths: string[] = [];
   for (const kind of ["review", "generation", "acceptance"] as const) {
     const ledger = await readRecords({ project, version, kind }); if (!ledger.ok) return ledger;
@@ -467,18 +468,21 @@ async function ledgerCleanupPaths(project: Protocol.ProjectContext, version: str
     if (ledger.data.index.path !== `${base}/index.json`) return failure("SOURCE_INVALID", "Evidence index is outside the selected version", { file: ledger.data.index.path });
     paths.push(ledger.data.index.path);
     for (const record of ledger.data.records) {
-      paths.push(`${base}/records/${sha256(record.id)}.json`);
+      const recordPath = `${base}/records/${sha256(record.id)}.json`;
+      paths.push(recordPath);
       if (kind !== "acceptance") continue;
       const decoded = decodeRecord({ format: "json", bytes: record.payload }); if (!decoded.ok) return decoded;
       const payload = plainRecord(decoded.data.value);
-      // Inherited evidence references earlier results and owns no log in this round.
-      if (payload?.schema === "acceptance-reference/1") continue;
-      const evidence = plainRecord(payload?.evidence);
-      if (payload?.schema !== "ait-acceptance-result/1" || evidence === null ||
-          !(evidence.logRef === null || typeof evidence.logRef === "string"))
-        return failure("SOURCE_INVALID", "Acceptance record has no readable owned log reference", { file: `${base}/records/${sha256(record.id)}.json` });
-      if (evidence.logRef === null) continue;
-      const logRef = evidence.logRef;
+      // Round bindings, preparations, and inherited references own no log in this version.
+      if (payload?.schema === "ait-acceptance-round/1" || payload?.schema === "ait-acceptance-preparation/1" ||
+          payload?.schema === "acceptance-reference/1") continue;
+      if (payload?.schema !== "ait-acceptance-result/1")
+        return failure("SOURCE_INVALID", "Acceptance record has an unknown payload format", { file: recordPath });
+      const evidence = evidenceCheck(payload.evidence);
+      if (!evidence.ok || evidence.data.id !== record.id)
+        return failure("SOURCE_INVALID", "Acceptance result has invalid evidence or an inconsistent identity", { file: recordPath });
+      const { logRef } = evidence.data;
+      if (logRef === null) continue;
       const windowsLog = /^(?:[a-z]:[\\/]|[\\/]{2})/i.test(logRef);
       const recordedPaths = windowsLog ? path.win32 : path.posix;
       if (!recordedPaths.isAbsolute(logRef) || logRef.includes("\0"))
@@ -675,9 +679,10 @@ async function selectArtifactRevert(input: {
   }, targets, records.data);
   const evidence = proposeAcceptanceInvalidation({ records: records.data, affected, reason: "artifact-restore" });
   if (!evidence.ok) return evidence;
-  const final = await deletePaths(input.project, [`project-docs/.meta/spec-confirmations/${input.target.version}.json`]); if (!final.ok) return final;
+  // Keep the last successful confirmation so re-verification starts a fresh round.
+  // The phase reset above invalidates its merge authorization.
   return selectFileWrites({ project: input.project, target: input.target,
-    sets: [owner.data.writes, owner.data.invalidations.writes, evidence.data.writes, migration.data.writes, phase.data, final.data],
+    sets: [owner.data.writes, owner.data.invalidations.writes, evidence.data.writes, migration.data.writes, phase.data],
     source: { revision: snapshot.data.revision, meta: meta.data.sha256,
       originals: { ...originals.data, entries: selected.data },
       invalidatedDeliveries: owner.data.invalidateDeliveryIds, invalidatedEvidence: evidence.data.evidenceIds },

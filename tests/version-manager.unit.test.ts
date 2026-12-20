@@ -65,6 +65,7 @@ import {
   readVersionSnapshot,
   confirmVersion,
   readFinalConfirmation,
+  finalConfirmationToken,
   readMergedGenerationEvidence,
   saveFinalConfirmation,
   readLayerOrigin as readLayerLifecycleState,
@@ -3527,6 +3528,10 @@ describe("unit_version_manager | actual TEST and final binding", () => {
         .filter(file => file.includes("/records/") && !independentPaths.includes(file));
       expect(firstRoundPaths).toHaveLength(plan.runs.length + 2);
       expect(e4Data(await readFinalConfirmation(selection), "failed round leaves no confirmation")).toBeNull();
+      const unconfirmed = e4Data(await observe(() => prepareFinalConfirmation(request)),
+        "read the preflight after a failed round with no formal confirmation");
+      expect(unconfirmed).toMatchObject({ revoked: false, confirmedEvidenceIds: [] });
+      expect(e4ReadEvents(fixture)).toEqual(firstEvents);
       expect(e2ReadMeta(project)).toMatchObject({ phase: "tdd-confirm", code_result: null });
       const hostBeforeRetry = git(base, ["rev-parse", "HEAD"]);
       fs.rmSync(failureFlag);
@@ -4853,6 +4858,7 @@ describe("unit_version_manager_continuity", () => {
       const first = await e4Confirm(fixture);
       e4ExpectFullPass(firstPlan, first.acceptance);
       e4ExpectProcesses(fixture, firstEvents, firstPlan);
+      const firstInstance = e4Data(await readLayerRound({ project, version: first.version }), "read the parent version instance").instanceId;
       const firstBinding = (await merge(first)).binding;
       const firstBaseline = await snapshot({ kind: "baseline" });
       const firstTddConfirmations = e4Data(await readLayerConfirmations({
@@ -4901,7 +4907,9 @@ describe("unit_version_manager_continuity", () => {
       const confirmed = await e4Confirm(fixture, "second actual complete confirmation", second);
       e4ExpectFullPass(plan, confirmed.acceptance, [...first.acceptance.evidence, ...independent.evidence]);
       e4ExpectProcesses(fixture, beforeConfirm, plan);
-      expect(e4Data(await readFinalConfirmation({ project, version: second }), "latest successful confirmation")?.result).toEqual(confirmed);
+      const successfulRecord = e4Data(await readFinalConfirmation({ project, version: second }), "latest successful confirmation");
+      if (successfulRecord === null) throw new Error("Expected the successful confirmation from this version instance");
+      expect(successfulRecord.result).toEqual(confirmed);
 
       const failureFile = path.join(fixture.base, "fail-unit_generation_impl");
       fs.writeFileSync(failureFile, "fail a later confirmation\n");
@@ -4923,6 +4931,27 @@ describe("unit_version_manager_continuity", () => {
       expect(e4Data(await readFinalConfirmation({ project, version: second }), "failed round has no effective confirmation")).toBeNull();
       expect(e4Data(await readVersionSnapshot({ project, version: second }), "failed round visible status"))
         .toMatchObject({ phase: "tdd-confirm", confirmationToken: null });
+      const request = { project, version: second, accepted: true as const };
+      const beforePreflight = e4ReadEvents(fixture);
+      const prior = e4Data(await prepareFinalConfirmation(request), "preflight with the prior successful record still on disk");
+      expect(prior).toMatchObject({ revoked: false, confirmedEvidenceIds: confirmed.acceptance.evidence.map(({ id }) => id) });
+
+      // Give the same version a saved record with a different instance and its matching token.
+      const confirmationPath = path.join(project.metaRoot, "spec-confirmations", second + ".json");
+      const confirmationBytes = fs.readFileSync(confirmationPath);
+      const foreignRequest = { ...successfulRecord.request, instanceId: firstInstance };
+      expect(foreignRequest.instanceId).not.toBe(successfulRecord.request.instanceId);
+      const foreignRecord: FinalConfirmationRecord = { ...successfulRecord, request: foreignRequest, result: {
+        ...successfulRecord.result, confirmationToken: finalConfirmationToken(foreignRequest, successfulRecord.result.fingerprint),
+      } };
+      fs.writeFileSync(confirmationPath, JSON.stringify(foreignRecord));
+      try {
+        const foreign = e4Data(await prepareFinalConfirmation(request), "preflight with a record from another instance");
+        expect(foreign).toMatchObject({ revoked: false, confirmedEvidenceIds: [] });
+        expect(e4ReadEvents(fixture)).toEqual(beforePreflight);
+      } finally {
+        fs.writeFileSync(confirmationPath, confirmationBytes);
+      }
       const failureState = e4RepositoryState(root);
       const failedProcesses = e4ReadEvents(fixture);
       e4Failure(await mergeVersion({ project, version: second, accepted: true,

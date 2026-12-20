@@ -5105,7 +5105,25 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
     const ownerFields = bindingOwnerFields(snapshot, binding), specFile = recordSpecFile(ownerFields);
     const active=currentRecords.data.entries.filter(entry=>entry.active && entry.payload.type==="reuse" && entry.payload.reuse.target===binding.target);
     if(active.length>1)return resultFailure("SOURCE_INVALID","Multiple current reuse records",{file:binding.target});
-    const retained = active[0] ?? (observed === undefined ? priorOrdinaryReuse(currentRecords.data, binding, snapshot, round) : undefined);
+    const prior = observed === undefined && active.length === 0
+      ? priorOrdinaryReuse(currentRecords.data, binding, snapshot, round) : undefined;
+    let reopenedParent: IndexedGenerationEntry | undefined;
+    if (snapshot.projection === "indexed/1" && ordinaryDirectTddDesign(snapshot, specFile) &&
+        prior?.payload.type === "reuse" && prior.payload.reuse.source?.version === basedOn &&
+        prior.payload.reuse.createdAt === prior.record.recordedAt && hasArtifactMode(prior.record.manifest)) {
+      acceptedReads.working ??= await readLayerWorkingState({ project: snapshot.project, version: snapshot.version.id });
+      if (!acceptedReads.working.ok) return acceptedReads.working;
+      const state = acceptedReads.working.data?.state;
+      if (state?.instanceId === round.instanceId && state.epochs.tdd === round.tddEpoch) {
+        const selections = state.acceptedFiles.filter(entry => entry.layer === "tdd" && entry.file === specFile);
+        const [selected] = selections;
+        // Recheck the merged parent's result using the accepted analysis for this confirmation.
+        if (selections.length === 1 && selected?.batchId === null && selected.retainedEpoch !== undefined &&
+            (selected.retainedEpoch === round.tddEpoch || selected.retainedEpoch < round.tddEpoch &&
+              ordinary.confirmedRetentions?.has(specFile) === true)) reopenedParent = prior;
+      }
+    }
+    const retained = active[0] ?? (reopenedParent === undefined ? prior : undefined);
     const currentManifest = retained === undefined ? undefined : observed?.manifests.get(retained.record.id);
     const legacy = retained !== undefined && !usesEffectiveGenerationManifest(retained.record.manifest);
     const activeReceipt = retained === undefined ? currentRecords.data.entries.find(entry => entry.active &&
@@ -5421,6 +5439,7 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
       if(accepted.length!==1)continue;
       const selected=accepted[0]!;
       if((confirmed.data.sources.length > 0 && confirmed.data.selected !== selected) ||
+        reopenedParent !== undefined && selected.confirmationIds?.some(id => state.confirmations?.some(record => record.id === id && record.invalidated)) ||
         !independentTestDesign && selected.designFingerprint!==layerFileDesignFingerprint(snapshot,specFile))continue;
       const analysis = await readAcceptedReuseSource({ snapshot, selected, tddEpoch: round.tddEpoch, reads: acceptedReads, binding });
       if (!analysis.ok) return analysis;
@@ -5519,6 +5538,20 @@ async function normalBaselineReuseCandidates(snapshot:Specs.Snapshot, observed?:
     const fact = await artifactFor(binding.target);
     if (!fact.ok) return fact;
     if (fact.data.state !== "loaded") continue;
+    if (reopenedParent?.payload.type === "reuse") {
+      const priorReuse = reopenedParent.payload.reuse;
+      const origin = priorReuse.source;
+      const priorPolicy = generationPolicySource(reopenedParent.record.manifest);
+      if (origin === undefined || priorReuse.baselineFingerprint !== base.revision ||
+          origin.designFingerprint !== original.record.manifest.fingerprint || origin.artifactFingerprint !== artifactHash ||
+          !sameGenerationOwner(origin, generationResult(payload)) || priorReuse.artifactSha256 !== fact.data.sha256 ||
+          priorPolicy === undefined || canonical(priorPolicy) !== canonical(generationPolicySource(manifest.data)) ||
+          !matchesArtifactMode(reopenedParent.record.manifest, snapshot.version, fact.data.mode) ||
+          !matchesArtifactNormalization(reopenedParent.record.manifest, snapshot.version, fact.data.bytes)) continue;
+      const parent = await reads.parentIdentity(basedOn);
+      if (!parent.ok) return parent;
+      if (!parent.data.merged) continue;
+    }
     if (fact.data.sha256 === artifactHash &&
         !matchesArtifactNormalization(original.record.manifest, source.version, fact.data.bytes)) continue;
     let checkout: BaselineArtifactCheckout | null = null;

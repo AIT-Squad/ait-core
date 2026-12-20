@@ -281,16 +281,16 @@ ait version confirm <version>
 | --- | --- |
 | Node映射 | `core.version.confirm` |
 | 成功data | {version,passed:true,plan_fingerprint,planned_operations,conflict_policy,acceptance,generation_receipts,warnings,code_result}。 |
-| 最终确认调度 | 运行前读取执行机器的物理 CPU 核心总数，并以该数限制同时运行的 TEST。各 run 的图自动前置及声明的 `after` 全部有效通过后才就绪。使用项目运行器时，每轮按需执行同名准备一次，只有消费该准备的运行项等待它。准备失败的消费者和依赖其通过的后继均未运行，独立分支继续。本模块的直属 TDD 单测和直接子模块 TEST 均须先实际通过，再执行本模块自己的 TEST。同一个模块可以同时拥有这两类前置。每项结束即将空位分配给就绪项。失败或超时只阻断其依赖分支，受阻项在 `acceptance.layered.evidence` 中记 `not_run` 及原因，其他就绪分支继续。 |
-| 逐项结果 | 以 `run_id` 对应本轮清单，`acceptance.layered.evidence` 按计划顺序返回。`ran` 表示本次调用有启动项，`passed` 与 `layered.complete` 判断整轮覆盖。失败用 `version status <version> --inspect` 的 `data.acceptance.evidence` 读取该轮的失败和受阻状态。 |
+| 最终确认调度 | 同时运行的 TEST 不超过执行机器的物理 CPU 核心总数。图上的自动前置（直属 TDD 单测、直接子模块 TEST）及声明的 `after` 均须实际通过且各自的结果已可靠保存，后继才可启动。使用项目运行器时，仍需运行的项还要等待自己声明的准备。空位释放后立即调度就绪项。允许并发时优先启动后继依赖链较长的项，链长相同或单核运行时按计划顺序。前置失败、超时或所需准备未通过时，受阻项在 `acceptance.layered.evidence` 中记 `not_run` 并给出原因，独立分支继续。 |
+| 逐项结果 | 以 `run_id` 对应本轮清单，`acceptance.layered.evidence` 按计划顺序返回。`acceptance.ran` 和 `acceptance.exitCode` 描述本次调用实际启动的 TEST，`acceptance.passed` 和 `acceptance.layered.complete` 描述整轮。失败用 `version status <version> --inspect` 的 `data.acceptance.evidence` 读取该轮的失败和受阻状态。 |
 | 旧版确定验收失败 | legacy-v019 的验收进程正常正整数退出、无启动错误且无信号时，返回 `{ok:false,code:"ACCEPTANCE_FAILED",error}`，CLI退出1且省略details，不生成有效新确认。实际命令可能已改文件；不能据此自动重试或推断无效果。其它不确定终态和执行后的失败仍按权威原结果／TRANSPORT_RESULT_UNKNOWN处理，spec-evolution/1不变。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
-| 副作用/错误/重试 | 校验完整图、来源、审阅、实际制品与生成回执。首次确认执行本版完整 TEST 清单。启用共享运行器时从本版有效图和共享配置派生，旧显式模式使用该版已登记计划。同一未完成确认轮中，产品与测试代码未变时补跑尚未通过的项和前置解除后可运行的项。整轮必需项全部实际通过后保存有效确认及代码绑定，必要时提交宿主仓。缺完整运行清单报 `ACCEPTANCE_PLAN_REQUIRED`，读取 `details.issues` 定位入口、工具或准备缺项。实际验收失败返回 `ACCEPTANCE_FAILED`，其他失败保留真实来源、回执、配置、Git 或存储诊断。 |
+| 副作用/错误/重试 | 校验完整图、来源、审阅、实际制品与生成回执。新轮执行本版完整 TEST 清单。启用共享运行器时从本版有效图和共享配置派生，旧显式模式使用该版已登记计划。每项取得可靠终态就保存结果，后继继续等待必需的通过记录。整轮必需项全部实际通过后保存有效确认及代码绑定，必要时提交宿主仓。缺完整运行清单报 `ACCEPTANCE_PLAN_REQUIRED`，读取 `details.issues` 定位入口、工具或准备缺项。实际验收失败返回 `ACCEPTANCE_FAILED`，其他失败保留真实来源、回执、配置、Git 或存储诊断。 |
 
-`version confirm` 与 `acceptance run` 各自计轮。某版本首次确认即使刚完成独立验收，也从全量开始。已成功后主动再次确认、产品或测试代码发生变化、新版本首次确认，也从全量开始。轮次由入口和实际业务状态确定。处理失败原因后，可从同一项目根在新进程执行相同的 `ait version confirm <version>`。
+`version confirm` 与 `acceptance run` 各自计轮。首次最终确认即使刚完成独立验收，也从全量开始。已成功后主动再次确认、产品或测试代码发生变化、新版本首次确认，都从全量开始。当前轮因失败或中断未结束时，从同一项目根再次执行 `ait version confirm <version>`。此前只有部分结果通过且没有失败也可继续。产品与测试代码未变时，沿用本轮已保存且仍有效的通过结果，只补失败、超时、未启动、未完成、未成功保存的项，以及前置就绪后解锁的项。
 
-同轮补验保留先前实际通过且当前适用的 run 的 `evidence_id`、`started_at` 和 `finished_at`。失败、超时及前置就绪后实际启动的项有各自的新执行证据。新格式成功时，`acceptance.ran=true` 表示本次实际启动过 TEST，`acceptance.passed=true`、`acceptance.exitCode=0`、`acceptance.layered.complete=true` 表示整轮全部必需 run 均有真实有效的通过证据。
+沿用的通过项保留原 `evidence_id`、`started_at` 和 `finished_at`。最后一项结果已保存而正式确认尚未完成时，再次执行同一命令会核实整轮依据并完成确认，可返回 `acceptance.ran=false`、`acceptance.exitCode=null`。只要整轮证据仍有效，成功确认的 `passed`、`acceptance.passed` 和 `acceptance.layered.complete` 都为 `true`。本次有实际启动 TEST 且整轮通过时，`acceptance.exitCode=0`。
 
 进入最终验收后失败或覆盖未齐，先前成功的确认会失去合入资格。用 `ait version status <version> --inspect` 查看 `confirmation` 和 `acceptance`，用 `ait acceptance show` 查看当前配置、逐项证据和未覆盖项。处理实际失败原因后，再按同轮或新轮条件确认。无法取得可信结果时，先等待已启动的工作结束并核对公开状态。
 
@@ -1565,7 +1565,7 @@ Linux 和 macOS：
 }
 ~~~
 
-示例 FSD 首次提交尚无下游 TDD，因而 `unit_targets` 为空。TDD 细化后，单测按实际 `details` 关系纳入所属模块的前置。若更新已有模块，取同版有效图的真实直属单测与直接子模块 TEST。`execution.after` 和 `execution.prepare` 都可省略，缺省为空。显式前置由真实 TEST 与运行 ID 组成，错误归属、自指、重复及成环会拒绝本次写入。AIT 合并自动推导与显式前置。多个运行项等待同名准备时，展开到的命令须一致，准备通过后，各消费者仍按自己的前置和选择实际执行。
+示例 FSD 首次提交尚无下游 TDD，因而 `unit_targets` 为空。TDD 细化后，单测按实际 `details` 关系纳入所属模块的前置。若更新已有模块，取同版有效图的真实直属单测与直接子模块 TEST。`execution.after` 和 `execution.prepare` 都可省略，缺省为空。显式前置由真实 TEST 与运行 ID 组成，错误归属、自指、重复及成环会拒绝本次写入。AIT 合并自动推导与显式前置。多个运行项等待同名准备时，展开到的命令须一致，所需准备实际通过并保存结果后，各消费者仍按自己的前置和选择执行。同一轮按需共享准备。同轮续验时，AIT 核实已保存的准备结果及准备产物是否仍可用。无法核实时，仅为仍需运行的消费者重做该准备。已保存且仍有效的通过项继续沿用。
 
 本例的 Vitest 文件用两个稳定的 `describe` 名 `orders-read`、`orders-write` 分组，每组须含真实用例。签收时 `list` 可返回 Vitest 的 `[{name,file}, ...]` JSON 列表，或者由项目工具输出 `{"groups":[{"id":"orders-read","cases":["returns existing orders"]}]}` 这种形状的 JSON 对象，包含所有已声明组及其实际非空用例集合。签收验证文件和实际选择，轮次执行前不会为每次确认重新枚举用例。这一步只核对入口。
 
@@ -1587,11 +1587,11 @@ ait acceptance run
 | 成功data | `{ran:boolean,passed:boolean,exitCode:number\|null,layered?:AcceptanceStatus}`。完整字段见 [验收结果字段](#验收结果字段)。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
-| 副作用/错误/重试 | 新轮按合法依赖顺序执行完整计划。相同工作版本的同一未完成独立验收轮，产品与测试代码未变时只补跑未通过项及前置解除后可运行的项，保留本轮已经实际通过且仍适用的证据。保存逐 run 结构化结果，新执行的 `log_ref` 为 `null`。命令可能修改文件。有共享运行器时，从当版图与项目配置派生清单，按名称准备运行环境。准备失败时，仅其消费者及受其前置影响的运行项受阻。无活动版本报 `NO_ACTIVE_VERSION`，清单缺项报 `ACCEPTANCE_PLAN_REQUIRED`，从 `details.issues` 查看对应运行项或配置。跳过或失败均无法完成新格式验收。 |
+| 副作用/错误/重试 | 新轮按计划顺序和依赖执行全部必需项。每项取得可靠终态即保存结构化结果，直接前置实际通过且结果已保存后才放行后继。新执行的 `log_ref` 为 `null`。命令可能修改文件。有共享运行器时，从当版图与项目配置派生清单，按名称准备运行环境。准备失败时，其消费者和依赖其通过的后继受阻，独立分支继续。无活动版本报 `NO_ACTIVE_VERSION`，清单缺项报 `ACCEPTANCE_PLAN_REQUIRED`，从 `details.issues` 查看对应运行项或配置。跳过或失败均无法完成新格式验收。 |
 
-首次独立验收、上一轮成功后的主动重验、代码或测试代码变动、新版本，均从完整计划开始。已知失败先查看 `layered.evidence`、`layered.uncovered_runs` 及 `ait acceptance show`。在同一未完成轮内，可在处理失败原因后再次调用 `ait acceptance run`。仅增加失败项的 `timeoutMs` 时，仍适用的其他通过结果可以承接。结果未知时先等待已启动工作结束并查看公开状态。
+首次独立验收、上一轮成功后的主动重验、产品或测试代码变化、新版本，均从完整计划开始。中断或失败后，先等已启动的工作结束，再查看 `ait acceptance show` 的 `layered.evidence` 和 `layered.uncovered_runs`。从同一项目根再次运行 `ait acceptance run` 可继续未结束的独立验收轮，即使此前只有部分通过且没有失败。产品及测试代码未变时，保留本轮已保存且仍适用的通过结果，只补失败、超时、未启动、未完成或未保存的项，以及前置就绪后解锁的项。仅增加失败项的 `timeoutMs` 时，仍适用的其他通过结果可以承接。共享准备无法核实时，只为仍需运行的消费者重做。
 
-`ran` 表示本次调用实际启动了至少一个进程。`layered.evidence` 和 `layered.complete` 覆盖整轮，可能包含本轮上次尝试已通过的真实结果。即使业务返回 `passed:false`，可信的 `ok:true` 信封仍退出 0。完整的逐项字段见[验收结果字段](#验收结果字段)。
+`ran` 表示本次调用实际启动了至少一个 TEST 进程，`exitCode` 也只取本次调用的进程结果。`layered.evidence` 和 `layered.complete` 覆盖整轮，包含仍有效的已保存通过项。即使业务返回 `passed:false`，可信的 `ok:true` 信封仍退出 0。完整的逐项字段见[验收结果字段](#验收结果字段)。
 
 ### `acceptance show`
 
@@ -1996,13 +1996,13 @@ type AcceptanceStatus = {
 
 #### 验收结果字段
 
-旧显式计划的 `AcceptanceRun.id` 使用 1–128 个字母、数字、下划线或连字符。`id` 和 `testChunkId` 精确匹配 `required_runs`。`command` 与 `argv` 均省略时使用 `acceptance set` 的命令，`after` 缺省 `[]`，`timeoutMs` 缺省 600000 毫秒且为 1..2147483647 的整数。core 根据覆盖绑定自动加入由单元到模块再到父模块的前置关系，消费这些子项的实际通过结果后才启动本模块的独立 run。每个进程对应一个声明的 run，逐项记录实际运行、退出状态及失败或未运行原因。混合模块的 `unit_targets` 与 `child_tests` 共同提供前置，模块自身的 run 在两组实际前置全部通过后才启动。
+旧显式计划的 `AcceptanceRun.id` 使用 1–128 个字母、数字、下划线或连字符。`id` 和 `testChunkId` 精确匹配 `required_runs`。`command` 与 `argv` 均省略时使用 `acceptance set` 的命令，`after` 缺省 `[]`，`timeoutMs` 缺省 600000 毫秒且为 1..2147483647 的整数。core 根据覆盖绑定自动加入由单元到模块再到父模块的前置关系，这些子项实际通过并成功保存结果后，才启动本模块的独立 run。每个进程对应一个声明的 run，逐项记录实际运行、退出状态及失败或未运行原因。混合模块的 `unit_targets` 与 `child_tests` 共同提供前置，模块自身的 run 需要两组前置均满足该条件。
 
 | 字段 | 含义 |
 | --- | --- |
 | `ran` | 本次调用是否实际启动至少一个 TEST 进程。legacy 在没有配置命令时可返回 `ran:false, passed:true, exitCode:null`。 |
-| `passed`、`layered.complete` | 新格式下表示当前轮所有 `required_runs` 都有有效的实际通过。相同未完成轮次的补验可承接本轮此前已有的通过。 |
-| `exitCode` | 完整通过为 0。失败时按计划的稳定顺序取首个失败进程的退出码。没有非零进程码时取本次调用按计划顺序的最后一个实际启动项的退出码，未启动为 `null`。 |
+| `passed`、`layered.complete` | 新格式下表示当前轮所有 `required_runs` 都有已保存且仍有效的实际通过。使用这两个字段判断整轮，使用 `ran` 观察本次调用是否启动了 TEST。 |
+| `exitCode` | 在本次实际启动的 TEST 中，按计划顺序取第一个非零退出码，否则取最后一个实际启动项的退出码。本次没有启动 TEST 时为 `null`，即使整轮已通过。 |
 | `layered.required_runs`、`layered.uncovered_runs`、`layered.evidence` | 分别是完整必需项、尚未覆盖的项，以及整轮的逐项证据。最终确认的逐项证据以 `run_id` 按计划顺序返回。前置 TEST 失败、超时或所需准备未通过时，受阻项为 `not_run`，`reason` 记录原因，起止时间和退出码为 `null`。其他就绪分支继续。`not_run`、`skipped` 和 `stale` 无法计入通过。 |
 | `evidence_id`、`started_at`、`finished_at` | 同轮沿用的通过项保留原执行身份及起止时间。新实际启动的项带本次执行证据。按 `run_id` 比较前后身份和启动时间可以识别实际补跑项。 |
 
@@ -2430,8 +2430,9 @@ function Review-CurrentPending([string]$Layer) {
 function Confirm-Current([string]$Version) {
     $result=Invoke-Ait @('version','confirm',$Version)
     $acceptance=$result.acceptance
-    if (-not $result.passed -or -not $acceptance.ran -or -not $acceptance.passed -or
-        $acceptance.exitCode -ne 0 -or $acceptance.layered.complete -ne $true) {
+    $expectedExitCode = if ($acceptance.ran) { 0 } else { $null }
+    if (-not $result.passed -or -not $acceptance.passed -or
+        $acceptance.exitCode -ne $expectedExitCode -or $acceptance.layered.complete -ne $true) {
         throw '最终确认未完整通过'
     }
     return $result
@@ -2784,7 +2785,7 @@ Invoke-Ait @('codegen','receipt','--generation-token',$moduleDelivery.generation
 
 ## 同轮补验、再次确认与历史结果
 
-下面用独立验收观察真实的同轮补验。可用它替换模板旧显式模式的单次 `acceptance run`，或在已有有效当前图清单时单独运行。示例从实际业务失败继续，适用于同一工作版本且产品和测试代码字节未变的情况，例如某个进程超时且只需要增加该项的 `timeoutMs`。如果修复了代码，下一次调用会执行全套。完成补验后再执行首次 `Confirm-Current $Version`，该确认另起全量轮。
+下面用独立验收观察从实际业务失败继续同轮补验。可用它替换模板旧显式模式的单次 `acceptance run`，或在已有有效当前图清单时单独运行。示例适用于同一工作版本且产品和测试代码未变的情况，例如某个进程超时且只需要增加该项的 `timeoutMs`。如果修复了代码，下一次调用会执行全套。完成补验后再执行首次 `Confirm-Current $Version`，该确认另起全量轮。
 
 ```powershell
 $firstRun=Invoke-Ait @('acceptance','run')
@@ -2805,11 +2806,12 @@ if (-not $firstRun.passed) {
 } else {
     $tested=$firstRun
 }
-if (-not $tested.ran -or -not $tested.passed -or $tested.exitCode -ne 0 -or
+$expectedExitCode = if ($tested.ran) { 0 } else { $null }
+if (-not $tested.passed -or $tested.exitCode -ne $expectedExitCode -or
     $tested.layered.complete -ne $true) { throw '本轮验收未完整通过' }
 ```
 
-`started_in_retry` 是脚本根据结构化证据计算的显示列。首次尝试的通过项沿用原证据 ID 和时间。失败项和前置完成后实际运行的后继有新证据。整轮通过时，`layered.evidence` 仍覆盖所有必需项。最终确认的同轮补验使用相同的判断。若 `version confirm` 返回已知的 `ACCEPTANCE_FAILED`，查阅 `version status <version> --inspect` 的 `acceptance.evidence` 保存本轮失败状态，处理真实原因，再调用 `version confirm <version>`，对照成功结果的 `acceptance.layered.evidence`。
+`started_in_retry` 是脚本根据结构化证据计算的显示列。首次尝试中已保存且仍有效的通过项沿用原证据 ID 和时间，本次实际启动的项取得新证据。若进程中断且拿不到 `$firstRun`，等已启动的工作结束后，用 `ait acceptance show` 查看已保存的结果，并从同一项目根重新运行 `ait acceptance run`。若 `version confirm` 返回已知的 `ACCEPTANCE_FAILED`，通过 `ait version status <version> --inspect` 的 `data.acceptance.evidence` 查看本轮失败状态，处理实际原因后再运行 `ait version confirm <version>`。
 
 对于最终确认，可在真实计划中观察两个独立 run 汇合到一个后继。图模式下，后继的 `execution.after` 分别提交两个真实的 `{test,run}` 对象。读回的 `plan.runs[].after` 是合并后的前置 run ID，旧显式模式直接在 `plan` 中填该数组。物理核上限允许时，两个就绪项可同时开始。一个前置失败或超时时，另一个及其他独立分支可继续，汇合项报告 `not_run` 及原因。以下片段替换模板中的单次 `Confirm-Current`，读取实际失败和补验结果。重试可以从另一进程在同一项目根进行，使用原实际版本号。
 
@@ -2830,7 +2832,9 @@ if ($firstConfirm.ok) {
 }
 ```
 
-比较计划 `runs[].id` 与结果 `evidence[].run_id` 可核对返回顺序。缺环境、准备未通过或被阻断的运行项读取 `reason`；未启动项的 `started_at`、`finished_at` 与 `exit_code` 为 `null`。代码未变且证据仍适用的同轮重验保留通过项的原身份与起止时间，补齐失败项和前置通过后实际启动的汇合项。代码发生变化时，这次确认开始全量新轮。
+比较计划 `runs[].id` 与结果 `evidence[].run_id` 可核对返回顺序。缺环境、准备未通过或被阻断的运行项读取 `reason`。未启动项的 `started_at`、`finished_at` 与 `exit_code` 为 `null`。代码未变时，已保存的有效通过项保留原身份和时间，汇合项等待直接前置实际通过并保存后才可启动。
+
+如果最终确认进程中断，等已启动的工作结束后，用 `ait version status <version> --inspect` 核对 `data.acceptance.evidence` 和 `data.confirmation.state`。若最后一项结果已保存而本轮正式确认仍未完成，从同一项目根以同一版本执行 `ait version confirm <version>`。本次可不启动新的 TEST，仍须核实本轮全部结果并完成有效确认，才可执行 `version merge`。
 
 若要观察相同版本的两次执行，在上方模板合入前用以下两次明确调用替换单次确认。两次成功的确认分别有各自整轮所有必需 run 的证据，`run_id` 对应同一个计划声明，`evidence_id` 及起止时间来自各次实际执行。首次最终确认已经通过时，新的确认仍从全套 TEST 开始。若新的验收失败，须处理该次失败并取得有效确认后再合入。
 
@@ -2980,7 +2984,7 @@ $reverted=Invoke-Ait @('version','revert',$preview.version,'--confirm',
 | 旧版确认的确定验收拒绝 | 仅legacy-v019 version confirm实际取得无启动错误、无终止信号的正常正整数退出码时，保留ACCEPTANCE_FAILED与原exit诊断并省略details；不说明命令没有副作用，不自动重跑，不造恢复ID。退出0照常确认；其它终态或后续失败不能按同码冒用此例外。 |
 | 源损坏 | SOURCE_MISSING/SOURCE_INVALID/READ_FAILED/CONFIG_UNREADABLE等保留定位，不当空状态，不sync/reindex洗掉。 |
 | 图与接口 | IMPACT_UNRESOLVED/INTERFACE_REVIEW_REQUIRED/INVALID/STALE/BLOCKED按实际完整关联与审阅处理。 |
-| 回执与验收 | GENERATION_ARTIFACT_MISSING/UNREADABLE/CHANGED与ACCEPTANCE_FAILED不伪造hash/通过；ran:false不是新执行成功。 |
+| 回执与验收 | GENERATION_ARTIFACT_MISSING/UNREADABLE/CHANGED 与 ACCEPTANCE_FAILED 保留实际错误。`ran:false` 表示本次未启动 TEST。新格式的整轮结果看 `passed` 和 `layered.complete`，能否合入看有效最终确认。 |
 | Git认证 | 合法网络地址原样送 Git，项目相对地址从宿主根定位。显示脱敏不替换网络地址 argv。缺凭据、拒绝、权限不足与传输失败区分，不改 TLS 或全局网络设置。 |
 
 .meta的docs_ref用简单vx.x短名，在文档提交之前写定，标签直接读取该commit内值创建；code_result绑定实际源码commit。文档Git提交记录不是版本身份的唯一来源。整版本revert a让文档和代码同时到a自身状态；缺tag、目标代码commit或受保护原关系时先拒绝，不能回a父提交或只回文档。发布先推宿主代码分支，再将文档分支和已登记短标签原子推送。跨仓分别报告结果，并保留已发布的代码。只选择登记允许的标签和引用，不扫描任意 `v*`，不强推。

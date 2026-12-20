@@ -33,7 +33,6 @@ describe("unit_package_readme", () => {
     expect(quickstart).toMatch(/'specgraph', 'export'[\s\S]*'--version', \$opened\.version/u);
     expect(quickstart).toContain("userRequest");
     expect(readme).toMatch(/before_hash[^\n]*可省略[^\n]*真实旧摘要/u);
-    expect(readme).toMatch(/同一入口[^\n]*代码未变[^\n]*补验[^\n]*证据 ID 与起止时间沿用[^\n]*全量新轮次/u);
     const delivery = readme.split(/\r?\n### 交付、生成与回执\r?\n/u)[1]?.split(/\r?\n### /u)[0] ?? "";
     expect(delivery).toMatch(/artifact_binding\.owner[^\n]*chunk_id[^\n]*artifact_binding\.target[^\n]*containingChunk/u);
     expect(delivery).toMatch(/tdd-test[^\n]*TDD 全文[^\n]*现有代码[^\n]*现有单测文件内容/u);
@@ -105,9 +104,16 @@ describe("unit_package_readme", () => {
       "ait acceptance set --runner-file", "graph.tests.set", "ait acceptance show",
       "ait version confirm", "ait version merge",
     ]);
-    expect(workflow).toMatch(/ran:true[^\n]*passed:true[^\n]*exitCode:0[^\n]*layered\.complete:true/u);
+    expect(workflow).toMatch(/独立验收与 `version confirm` 的最终确认各自计轮[^\n]*每个新轮次[^\n]*运行该版完整清单/u);
+    expect(workflow).toMatch(/实际结果后立即保存[^\n]*所需准备及直接前置通过并成功保存后才启动后继/u);
+    expect(workflow).toMatch(/用原入口继续未结束的一轮[^\n]*代码未变时[^\n]*保留已保存且仍适用的通过项[^\n]*只补失败、超时、未启动、未完成、未成功保存及随后解锁的项/u);
+    expect(workflow).toMatch(/无法核实的准备只为仍需运行的项重做[^\n]*证据 ID 与起止时间沿用/u);
+    expect(workflow).toMatch(/产品或测试代码变化、新版本、成功后主动重验[^\n]*全量新轮次/u);
+    expect(workflow).toMatch(/整轮通过须有 `passed:true`、`layered\.complete:true`[^\n]*每个必需 run 都有本轮真实有效的通过证据/u);
+    expect(workflow).toMatch(/`ran` 与 `exitCode`[^\n]*本次是否启动 TEST 及实际退出状态[^\n]*`not_run`、`skipped`、`stale`、缺配置和非零退出都不能记为通过/u);
     expect(workflow).toMatch(/只调整失败项的超时[^\n]*承接其他通过项/u);
-    expect(workflow).toMatch(/独立验收的通过结果不抵扣最终确认[^\n]*同一入口补验/u);
+    expect(workflow).toMatch(/独立验收的通过结果不抵扣最终确认[^\n]*确认未完成时[^\n]*再次执行同一版本的 `version confirm`/u);
+    expect(workflow).toMatch(/末项结果已保存且整轮证据仍有效[^\n]*核验整轮并完成正式确认[^\n]*无须启动新的 TEST 进程/u);
     expect(compatibility).toContain("ait acceptance set <command> --plan-file <UTF-8 JSON>");
     expect(compatibility).toContain("core.acceptance.set({command,plan})");
 

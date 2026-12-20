@@ -3,6 +3,7 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createHash, randomUUID } from "node:crypto";
+import * as childProcess from "node:child_process";
 
 import fs from "node:fs";
 
@@ -12,7 +13,8 @@ import path from "node:path";
 
 import { createRequire, syncBuiltinESMExports } from "node:module";
 
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 
 import { executeOperation } from "../src/api/operations.js";
 
@@ -864,10 +866,115 @@ async function assertRecordedRuns(fixture: Fixture, plan: Acceptance.Plan, outco
   return { ledger, binding, round };
 }
 
-function assertAcceptanceWrites(writtenPaths: string[], indexPath: string, recordIds: string[]): void {
+interface AcceptanceWrite {
+  path: string;
+  bytes: number;
+  elapsedMs: number;
+  published: boolean;
+  dispatchedRuns: string[];
+  recordId: string | null;
+  subject: string | null;
+  indexIds: string[] | null;
+}
+
+async function observeAcceptanceWrites<T>(fixture: Fixture, label: string,
+  invoke: (writes: readonly AcceptanceWrite[]) => Promise<T>, failPublicationOf?: string) {
+  const { cwd, metaRoot } = fixture.project;
+  const base = path.join(metaRoot, "evidence", VERSION, "acceptance");
+  const indexPath = path.join(base, "index.json");
+  const indexIds = (bytes: Buffer) => (JSON.parse(bytes.toString("utf8")) as { records: { id: string }[] }).records.map(({ id }) => id);
+  const initialIds = fs.existsSync(indexPath) ? indexIds(fs.readFileSync(indexPath)) : [];
+  const spawn = vi.spyOn(childProcess, "spawn");
+  const writes: AcceptanceWrite[] = [];
+  const appends: string[] = [];
+  let appendElapsedMs = 0;
+  const openAppender = Registry.openAcceptanceAppender;
+  const appender = vi.spyOn(Registry, "openAcceptanceAppender").mockImplementation(async (input) => {
+    const opened = await openAppender(input);
+    if (!opened.ok) return opened;
+    return { ok: true, data: { async append(record: Registry.Record): Protocol.AsyncResult<void> {
+      appends.push(record.id);
+      const started = performance.now();
+      try { return await opened.data.append(record); }
+      finally { appendElapsedMs += performance.now() - started; }
+    } } };
+  });
+  const otherPaths: string[] = [];
+  const rename = fs.promises.rename;
+  const spy = vi.spyOn(fs.promises, "rename").mockImplementation(async (source, target) => {
+    const filename = path.resolve(String(target));
+    const relative = path.relative(cwd, filename).split(path.sep).join("/");
+    const isIndex = filename === indexPath;
+    if (!isIndex && path.dirname(filename) !== path.join(base, "records")) {
+      otherPaths.push(relative);
+      return rename(source, target);
+    }
+    const staged = fs.readFileSync(source);
+    const record = isIndex ? null : (JSON.parse(staged.toString("utf8")) as {
+      record: { id: string; payloadBase64: string };
+    }).record;
+    const payload = record === null ? null : JSON.parse(Buffer.from(record.payloadBase64, "base64").toString("utf8")) as {
+      name?: string; evidence?: { runId: string };
+    };
+    const write: AcceptanceWrite = {
+      path: relative, bytes: staged.length, elapsedMs: 0, published: false,
+      dispatchedRuns: spawn.mock.calls.flatMap(([, args, options]) =>
+        options?.cwd === cwd && Array.isArray(args) && typeof args[1] === "string" ? [args[1]] : []),
+      recordId: record?.id ?? null, subject: payload?.evidence?.runId ?? payload?.name ?? null,
+      indexIds: isIndex ? indexIds(staged) : null,
+    };
+    const previous = writes.at(-1);
+    writes.push(write);
+    const started = performance.now();
+    try {
+      if (isIndex && failPublicationOf !== undefined && previous?.subject === failPublicationOf)
+        throw new Error("fixture interrupted acceptance index publication");
+      await rename(source, target);
+      write.published = true;
+    } finally {
+      write.elapsedMs = performance.now() - started;
+    }
+  });
+  const started = performance.now();
+  try {
+    const result = await invoke(writes);
+    expect(otherPaths).toEqual([]);
+    return { result, writes, initialIds, appends, opened: appender.mock.calls.length };
+  } finally {
+    spy.mockRestore();
+    appender.mockRestore();
+    spawn.mockRestore();
+    console.info(JSON.stringify({ acceptanceWrites: label,
+      recordWrites: writes.filter(({ indexIds }) => indexIds === null).length,
+      indexWrites: writes.filter(({ indexIds }) => indexIds !== null).length,
+      publishedIndexes: writes.filter(({ indexIds, published }) => indexIds !== null && published).length,
+      bytes: writes.reduce((total, write) => total + write.bytes, 0),
+      appendElapsedMs,
+      renameElapsedMs: writes.reduce((total, write) => total + write.elapsedMs, 0),
+      elapsedMs: performance.now() - started,
+    }));
+  }
+}
+
+function assertAcceptanceWrites(observed: { writes: readonly AcceptanceWrite[]; initialIds: string[]; appends: string[]; opened: number },
+  indexPath: string, recordIds: string[], failedRecordId?: string): AcceptanceWrite[] {
+  const { writes, initialIds, appends, opened } = observed;
   const recordsDirectory = path.posix.join(path.posix.dirname(indexPath), "records");
-  const expected = [indexPath, ...recordIds.map((id) => recordsDirectory + "/" + digest(id) + ".json")];
-  expect([...writtenPaths].sort()).toEqual(expected.sort());
+  const attemptedIds = failedRecordId === undefined ? recordIds : [...recordIds, failedRecordId];
+  expect(opened).toBe(attemptedIds.length === 0 ? 0 : 1);
+  expect(appends).toEqual(attemptedIds);
+  expect(writes).toHaveLength(attemptedIds.length * 2);
+  const indexed = [...initialIds];
+  return attemptedIds.map((id, offset) => {
+    const [body, index] = writes.slice(offset * 2, offset * 2 + 2);
+    expect(body).toMatchObject({ path: recordsDirectory + "/" + digest(id) + ".json", recordId: id, published: true, indexIds: null });
+    expect(index).toMatchObject({ path: indexPath, recordId: null, published: id !== failedRecordId });
+    indexed.push(id);
+    expect([...index!.indexIds!].sort()).toEqual([...indexed].sort());
+    expect(body!.bytes).toBeGreaterThan(0);
+    expect(index!.bytes).toBeGreaterThan(0);
+    return index!;
+  });
 }
 
 function tree(root: string): [string, string][] {
@@ -966,7 +1073,7 @@ describe("unit_acceptance_engine", () => {
     const failingRun = "root_b_fail";
     const dependentRun = "root_c_dependent";
     const moduleRuns = [passingRun, failingRun, dependentRun];
-    const settings = { [failingRun]: { timeoutMs: 15_000 }, [dependentRun]: { after: [failingRun] } };
+    const settings = { [failingRun]: { timeoutMs: 15_000 }, [dependentRun]: { after: [passingRun, failingRun] } };
     await withSandbox(async (sandbox) => {
       const fixture = await makeDirectFixture(sandbox, moduleRuns);
       const { project } = fixture;
@@ -978,26 +1085,21 @@ describe("unit_acceptance_engine", () => {
         { run: "unit_engine", prerequisites: [] },
         { run: passingRun, prerequisites: ["unit_engine"] },
         { run: failingRun, prerequisites: ["unit_engine"] },
-        { run: dependentRun, prerequisites: [failingRun, "unit_engine"] },
+        { run: dependentRun, prerequisites: [passingRun, failingRun, "unit_engine"] },
       ]);
 
-      const runRound = async (currentPlan: Acceptance.Plan, drive: (control: ScheduleControl) => Promise<void>) => {
+      const runRound = async (currentPlan: Acceptance.Plan, label: string,
+        drive: (control: ScheduleControl, writes: readonly AcceptanceWrite[]) => Promise<void>) => {
         const { facts } = data(await VersionOwner.prepareFinalConfirmation({ project, version: VERSION, accepted: true }), "prepare confirmed TEST inputs");
         expect(facts.plan.id).toBe(currentPlan.id);
         expect(facts.plan.runFingerprints).toEqual(currentPlan.runFingerprints);
         const observed = facts.acceptanceFacts;
         expect(observed).toHaveProperty("view.graph.graphSchema", "ait-specgraph/2");
         expect(observed).toHaveProperty("runSources", expect.arrayContaining(currentPlan.runs.map(({ id }) => expect.objectContaining({ runId: id }))));
-        const rename = vi.spyOn(fs.promises, "rename");
-        try {
-          const result = await withSchedule(fixture, () => withoutSpecBodyReads(project, () => Acceptance.executeAcceptance({ project,
-            plan: facts.plan, purpose: "version.confirm", facts: observed })), drive);
-          const outcome = data(result, "execute the observed direct TEST plan");
-          const writtenPaths = rename.mock.calls.map(([, target]) => path.relative(project.cwd, String(target)).split(path.sep).join("/"));
-          return { outcome, writtenPaths };
-        } finally {
-          rename.mockRestore();
-        }
+        const publication = await observeAcceptanceWrites(fixture, label, (writes) => withSchedule(fixture,
+          () => withoutSpecBodyReads(project, () => Acceptance.executeAcceptance({ project,
+            plan: facts.plan, purpose: "version.confirm", facts: observed })), (control) => drive(control, writes)));
+        return { outcome: data(publication.result, "execute the observed direct TEST plan"), publication };
       };
       const byRun = (outcome: Acceptance.Outcome, runId: string) => outcome.evidence.find((entry) => entry.runId === runId)!;
       processorTopology.cores = 2;
@@ -1015,7 +1117,7 @@ describe("unit_acceptance_engine", () => {
         const standaloneSaved = await assertRecordedRuns(fixture, plan, standalone, "acceptance.run");
 
         const beforeFirst = events(fixture);
-        const { outcome: first, writtenPaths: firstWrites } = await runRound(plan, async ({ ready, complete }) => {
+        const { outcome: first, publication: firstWrites } = await runRound(plan, "confirmation timeout", async ({ ready, complete }) => {
           await complete("unit_engine");
           await Promise.all([ready(passingRun), ready(failingRun)]);
           await complete(passingRun);
@@ -1044,10 +1146,13 @@ describe("unit_acceptance_engine", () => {
         expect(firstSaved.round.roundId).not.toBe(standaloneSaved.round.roundId);
         expect(firstSaved.round.codeFingerprint).toBe(standaloneSaved.round.codeFingerprint);
         for (const previouslySaved of standaloneSaved.ledger.records) expect(firstSaved.ledger.records).toContainEqual(previouslySaved);
-        assertAcceptanceWrites(firstWrites, firstSaved.ledger.index.path, [firstSaved.binding.id, ...first.evidence.map(({ id }) => id)]);
+        const firstIndexes = assertAcceptanceWrites(firstWrites, firstSaved.ledger.index.path,
+          [firstSaved.binding.id, ...first.evidence.map(({ id }) => id)]);
+        expect(firstIndexes[0]!.dispatchedRuns).toEqual([]);
+        expect(firstIndexes[1]!.dispatchedRuns).toEqual(["unit_engine"]);
 
         const beforeRetry = events(fixture);
-        const { outcome: second, writtenPaths: secondWrites } = await runRound(plan, async ({ complete }) => {
+        const { outcome: second, publication: secondWrites } = await runRound(plan, "confirmation retry after timeout", async ({ complete }) => {
           await complete(failingRun);
           await complete(dependentRun, "fail");
         });
@@ -1068,7 +1173,7 @@ describe("unit_acceptance_engine", () => {
         assertAcceptanceWrites(secondWrites, secondSaved.ledger.index.path, [byRun(second, failingRun).id, byRun(second, dependentRun).id]);
 
         const beforeLastRetry = events(fixture);
-        const { outcome: final, writtenPaths: finalWrites } = await runRound(plan, async ({ complete }) => {
+        const { outcome: final, publication: finalWrites } = await runRound(plan, "confirmation final pending run", async ({ complete }) => {
           await complete(dependentRun);
         });
         assertRunEvents(fixture, plan, beforeLastRetry, [dependentRun]);
@@ -1080,13 +1185,92 @@ describe("unit_acceptance_engine", () => {
         assertAcceptanceWrites(finalWrites, finalSaved.ledger.index.path, [byRun(final, dependentRun).id]);
         for (const previouslySaved of secondSaved.ledger.records) expect(finalSaved.ledger.records).toContainEqual(previouslySaved);
 
-        const beforeIncomplete = events(fixture);
-        const { outcome: incomplete, writtenPaths: incompleteWrites } = await runRound(plan, async ({ ready, complete }) => {
-          await complete("unit_engine");
-          await Promise.all([ready(passingRun), ready(failingRun)]);
-          await complete(failingRun, "fail");
-          await complete(passingRun);
+        const beforeInterrupted = events(fixture);
+        const progress: Protocol.Progress[] = [];
+        let settled = false;
+        const interrupted = await observeAcceptanceWrites(fixture, "confirmation interrupted index publication", (writes) =>
+          withSchedule(fixture, () => Acceptance.executeAcceptance({ project, plan, purpose: "version.confirm",
+            onProgress: (event) => progress.push(event) }).finally(() => { settled = true; }), async ({ ready, complete }) => {
+            await complete("unit_engine");
+            await Promise.all([ready(passingRun), ready(failingRun)]);
+            await complete(failingRun);
+            await expect.poll(() => writes.filter(({ indexIds }) => indexIds !== null).length,
+              { timeout: 25_000 }).toBe(3);
+            expect(settled).toBe(false);
+            expect(events(fixture).slice(beforeInterrupted.length).map(({ runId }) => runId)).not.toContain(dependentRun);
+            await complete(passingRun);
+          }), failingRun);
+        expect(interrupted.result).toMatchObject({ ok: false, code: "WRITE_FAILED",
+          error: expect.stringContaining("fixture interrupted acceptance index publication"), details: { effect: "partial" } });
+        expect(progress.map(({ status }) => status)).toEqual(["started", "failed"]);
+        assertRunEvents(fixture, plan, beforeInterrupted, ["unit_engine", passingRun, failingRun], "parallel");
+        assertChildCompletions(fixture, events(fixture).slice(beforeInterrupted.length));
+        const partial = data(await Registry.readRecords({ project, version: VERSION, kind: "acceptance" }), "read durable prefix after interrupted write");
+        const attemptedBody = interrupted.writes.find(({ subject }) => subject === failingRun)!;
+        const newRecords = partial.records.filter(({ id }) => !finalSaved.ledger.records.some((record) => record.id === id));
+        const retainedBinding = newRecords.find(({ id }) => id.startsWith("round-"))!;
+        const retainedUnit = newRecords.find(({ id }) => id !== retainedBinding.id)!;
+        expect(newRecords).toHaveLength(2);
+        expect(resultPayload(retainedUnit).evidence).toMatchObject({ runId: "unit_engine", status: "passed",
+          startedAt: expect.any(String), finishedAt: expect.any(String) });
+        assertAcceptanceWrites(interrupted, partial.index.path, [retainedBinding.id, retainedUnit.id], attemptedBody.recordId!);
+        expect(fs.existsSync(path.join(project.cwd, attemptedBody.path))).toBe(false);
+        for (const record of finalSaved.ledger.records) expect(partial.records).toContainEqual(record);
+
+        // Start a new Node process to force acceptance to recover from the published on-disk prefix.
+        const entry = pathToFileURL(path.join(ORIGINAL_ROOT, "dist", "src", "evidence", "acceptance.js")).href;
+        const resumeScript = [
+          "const [entry, projectJson] = process.argv.slice(1);",
+          "const { executeAcceptance, readAcceptanceConfiguration } = await import(entry);",
+          "const project = JSON.parse(projectJson);",
+          "const configuration = await readAcceptanceConfiguration({ project });",
+          "if (!configuration.ok || configuration.data.plan === null) throw new Error(JSON.stringify(configuration));",
+          "const result = await executeAcceptance({ project, plan: configuration.data.plan, purpose: 'version.confirm' });",
+          "process.stdout.write(JSON.stringify(result));",
+        ].join("\n");
+        const beforeRestart = events(fixture);
+        const resumed = await withSchedule(fixture, async () => {
+          const { stdout } = await promisify(childProcess.execFile)(process.execPath,
+            ["--input-type=module", "--eval", resumeScript, entry, JSON.stringify(project)],
+            { cwd: project.cwd, timeout: 90_000, encoding: "utf8", windowsHide: true });
+          return data(JSON.parse(stdout.toString()) as Protocol.Result<Acceptance.Outcome>, "resume the persisted round in a new process");
+        }, async ({ complete }) => {
+          // Release either way on a single-core host, then verify only the missing nodes ran.
+          await Promise.all([complete(passingRun), complete(failingRun)]);
+          await complete(dependentRun);
         });
+        assertRunEvents(fixture, plan, beforeRestart, moduleRuns, "parallel");
+        assertChildCompletions(fixture, events(fixture).slice(beforeRestart.length));
+        assertRealEvidence(resumed, plan, [resultPayload(retainedUnit).evidence]);
+        expect(byRun(resumed, failingRun).id).not.toBe(attemptedBody.recordId);
+        const resumedSaved = await assertRecordedRuns(fixture, plan, resumed, "version.confirm");
+        expect(resumedSaved.binding).toEqual(retainedBinding);
+        expect(resumedSaved.ledger.records.filter(({ id }) => !partial.records.some((record) => record.id === id)).map(({ id }) => id).sort())
+          .toEqual(moduleRuns.map((runId) => byRun(resumed, runId).id).sort());
+        for (const record of partial.records) expect(resumedSaved.ledger.records).toContainEqual(record);
+
+        const { facts, confirmedEvidenceIds } = data(await VersionOwner.prepareFinalConfirmation({ project, version: VERSION, accepted: true }),
+          "prepare formal confirmation of the completed but unconfirmed round");
+        expect(confirmedEvidenceIds).toEqual([]);
+        const beforeFormal = events(fixture);
+        const formal = await observeAcceptanceWrites(fixture, "formal confirmation of completed evidence", () =>
+          Acceptance.executeAcceptance({ project, plan: facts.plan, facts: facts.acceptanceFacts, purpose: "version.confirm" }, confirmedEvidenceIds));
+        expect(data(formal.result, "reuse completed unconfirmed evidence")).toMatchObject({ ran: false, passed: true, exitCode: null, evidence: resumed.evidence });
+        assertAcceptanceWrites(formal, resumedSaved.ledger.index.path, []);
+        expect(events(fixture)).toEqual(beforeFormal);
+
+        const beforeIncomplete = events(fixture);
+        const { outcome: incomplete, publication: incompleteWrites } = await runRound(plan,
+          "confirmation failure ahead of another prerequisite", async ({ ready, complete }, writes) => {
+            await complete("unit_engine");
+            await Promise.all([ready(passingRun), ready(failingRun)]);
+            await complete(failingRun, "fail");
+            await expect.poll(() => writes.filter(({ published, indexIds }) => published && indexIds !== null).length,
+              { timeout: 25_000 }).toBe(3);
+            // The other direct prerequisite is still held. A blocked result cannot publish early either.
+            expect(writes.filter(({ subject }) => subject === dependentRun)).toEqual([]);
+            await complete(passingRun);
+          });
         assertRunEvents(fixture, plan, beforeIncomplete, ["unit_engine", passingRun, failingRun], "parallel");
         expect(incomplete).toMatchObject({ ran: true, passed: false, exitCode: 7 });
         expect(byRun(incomplete, passingRun).status).toBe("passed");
@@ -1094,7 +1278,9 @@ describe("unit_acceptance_engine", () => {
         const incompleteSaved = await assertRecordedRuns(fixture, plan, incomplete, "version.confirm");
         expect(incompleteSaved.round.roundId).not.toBe(finalSaved.round.roundId);
         expect(incompleteSaved.round.codeFingerprint).toBe(finalSaved.round.codeFingerprint);
-        assertAcceptanceWrites(incompleteWrites, incompleteSaved.ledger.index.path, [incompleteSaved.binding.id, ...incomplete.evidence.map(({ id }) => id)]);
+        assertAcceptanceWrites(incompleteWrites, incompleteSaved.ledger.index.path,
+          [incompleteSaved.binding.id, ...["unit_engine", failingRun, passingRun, dependentRun].map((runId) => byRun(incomplete, runId).id)]);
+        expect(incomplete.evidence.map(({ runId }) => runId)).toEqual(runIds);
 
         const unitArtifact = plan.runs.find(({ id }) => id === "unit_engine")?.targetFile;
         if (unitArtifact === undefined) throw new Error("The unit run has no bound test file");
@@ -1123,20 +1309,25 @@ describe("unit_acceptance_engine", () => {
         })));
 
         const beforeRevised = events(fixture);
-        const { outcome: revised, writtenPaths: revisedWrites } = await runRound(revisedPlan, async ({ ready, complete }) => {
-          await complete("unit_engine");
-          await Promise.all([ready(passingRun), ready(failingRun)]);
-          await complete(passingRun);
-          await complete(failingRun);
-          await complete(dependentRun);
-        });
+        const { outcome: revised, publication: revisedWrites } = await runRound(revisedPlan, "confirmation changed-code round",
+          async ({ ready, complete }, writes) => {
+            await complete("unit_engine");
+            await Promise.all([ready(passingRun), ready(failingRun)]);
+            await complete(passingRun);
+            await expect.poll(() => writes.filter(({ published, indexIds }) => published && indexIds !== null).length,
+              { timeout: 25_000 }).toBe(3);
+            await complete(failingRun);
+            await complete(dependentRun);
+          });
         assertRunEvents(fixture, revisedPlan, beforeRevised, runIds, "parallel");
         assertRealEvidence(revised, revisedPlan);
         const revisedSaved = await assertRecordedRuns(fixture, revisedPlan, revised, "version.confirm");
         expect(revisedSaved.round.roundId).not.toBe(incompleteSaved.round.roundId);
         expect(revisedSaved.round.codeFingerprint).not.toBe(incompleteSaved.round.codeFingerprint);
         expect(revised.evidence.map(({ id }) => id).filter((id) => incompleteSaved.ledger.records.some((record) => record.id === id))).toEqual([]);
-        assertAcceptanceWrites(revisedWrites, revisedSaved.ledger.index.path, [revisedSaved.binding.id, ...revised.evidence.map(({ id }) => id)]);
+        const revisedIndexes = assertAcceptanceWrites(revisedWrites, revisedSaved.ledger.index.path,
+          [revisedSaved.binding.id, ...revised.evidence.map(({ id }) => id)]);
+        expect(revisedIndexes[3]!.dispatchedRuns).not.toContain(dependentRun);
       } finally {
         processorTopology.cores = undefined;
       }
@@ -1173,24 +1364,29 @@ describe("unit_acceptance_engine", () => {
       const resultFor = (outcome: Acceptance.Outcome, runId: string) => outcome.evidence.find((entry) => entry.runId === runId)!;
       const storedResult = (saved: Registry.LedgerSnapshot, outcome: Acceptance.Outcome, runId: string) =>
         resultPayload(saved.records.find(({ id }) => id === resultFor(outcome, runId).id)!);
-      const runRound = async (expected: string[], drive: (control: ScheduleControl) => Promise<void>) => {
+      const runRound = async (label: string, expected: string[],
+        drive: (control: ScheduleControl, writes: readonly AcceptanceWrite[]) => Promise<void>) => {
         const before = events(fixture);
-        const result = await withSchedule(fixture, () => Acceptance.executeAcceptance({ project, plan, purpose: "version.confirm" }), drive);
+        const publication = await observeAcceptanceWrites(fixture, label, (writes) => withSchedule(fixture,
+          () => Acceptance.executeAcceptance({ project, plan, purpose: "version.confirm" }), (control) => drive(control, writes)));
         assertRunEvents(fixture, plan, before, expected, "parallel");
         assertChildCompletions(fixture, events(fixture).slice(before.length));
-        return data(result, "execute graph TEST round");
+        return { outcome: data(publication.result, "execute graph TEST round"), publication };
       };
       const reference = (record: Registry.Record) => ({ name: preparation, recordId: record.id, payloadHash: digest(record.payload) });
 
       processorTopology.cores = 2;
       try {
-        const first = await runRound(["unit_engine", preparation, ...independents], async ({ ready, complete }) => {
-          await complete("unit_engine");
-          await Promise.all([ready(preparation), ready(firstIndependent)]);
-          await complete(firstIndependent);
-          await complete(secondIndependent);
-          await complete(preparation, "fail");
-        });
+        const { outcome: first, publication: firstWrites } = await runRound("shared preparation fails",
+          ["unit_engine", preparation, ...independents], async ({ ready, complete }, writes) => {
+            await complete("unit_engine");
+            await Promise.all([ready(preparation), ready(firstIndependent)]);
+            await complete(firstIndependent);
+            await complete(secondIndependent);
+            await expect.poll(() => writes.filter(({ published, indexIds }) => published && indexIds !== null).length,
+              { timeout: 25_000 }).toBe(4);
+            await complete(preparation, "fail");
+          });
         expect(first).toMatchObject({ ran: true, passed: false });
         const firstLedger = await ledger();
         const firstPreparations = preparations(firstLedger);
@@ -1217,16 +1413,24 @@ describe("unit_acceptance_engine", () => {
           expect(Date.parse(evidence.finishedAt!)).toBeLessThanOrEqual(Date.parse(failedPreparation.payload.finishedAt!));
           expect(storedResult(firstLedger, first, runId)).not.toHaveProperty("preparations");
         }
+        const firstIndexes = assertAcceptanceWrites(firstWrites, firstLedger.index.path, [round.id,
+          resultFor(first, "unit_engine").id, ...independents.map((runId) => resultFor(first, runId).id),
+          failedPreparation.record.id, ...consumers.map((runId) => resultFor(first, runId).id)]);
+        expect(firstIndexes[0]!.dispatchedRuns).toEqual([]);
+        expect(firstIndexes[1]!.dispatchedRuns).toEqual(["unit_engine"]);
         const realIntervals = [failedPreparation.payload, ...first.evidence.filter(({ startedAt }) => startedAt !== null)]
           .map(({ startedAt, finishedAt }) => ({ start: Date.parse(startedAt!), finish: Date.parse(finishedAt!) }));
         expect(peakRunning(realIntervals)).toBe(2);
 
-        const second = await runRound([preparation, ...consumers], async ({ ready, complete }) => {
-          await complete(preparation);
-          await Promise.all(consumers.map((runId) => ready(runId)));
-          await complete(failsThenPasses, "fail");
-          await complete(secondConsumer);
-        });
+        const { outcome: second, publication: secondWrites } = await runRound("shared preparation unlocks two consumers",
+          [preparation, ...consumers], async ({ ready, complete }, writes) => {
+            await complete(preparation);
+            await Promise.all(consumers.map((runId) => ready(runId)));
+            await complete(failsThenPasses, "fail");
+            await expect.poll(() => writes.filter(({ published, indexIds }) => published && indexIds !== null).length,
+              { timeout: 25_000 }).toBe(2);
+            await complete(secondConsumer);
+          });
         expect(second).toMatchObject({ ran: true, passed: false, exitCode: 7 });
         expect(resultFor(second, failsThenPasses)).toMatchObject({ status: "failed", exitCode: 7, reason: "Process exited with 7" });
         expect(resultFor(second, secondConsumer)).toMatchObject({ status: "passed", exitCode: 0 });
@@ -1238,6 +1442,10 @@ describe("unit_acceptance_engine", () => {
           sourceFingerprint: failedPreparation.payload.sourceFingerprint });
         expect(passedPreparation.record.id).not.toBe(failedPreparation.record.id);
         expect(secondLedger.records).toContainEqual(failedPreparation.record);
+        for (const record of firstLedger.records) expect(secondLedger.records).toContainEqual(record);
+        const secondIndexes = assertAcceptanceWrites(secondWrites, secondLedger.index.path,
+          [passedPreparation.record.id, ...consumers.map((runId) => resultFor(second, runId).id)]);
+        expect(secondIndexes[0]!.dispatchedRuns).toEqual([preparation]);
         for (const runId of consumers) {
           const evidence = resultFor(second, runId);
           expect(evidence.id).not.toBe(resultFor(first, runId).id);
@@ -1246,7 +1454,8 @@ describe("unit_acceptance_engine", () => {
         }
         for (const evidence of first.evidence.filter(({ status }) => status === "passed")) expect(resultFor(second, evidence.runId)).toEqual(evidence);
 
-        const final = await runRound([failsThenPasses], async ({ complete }) => { await complete(failsThenPasses); });
+        const { outcome: final, publication: finalWrites } = await runRound("shared preparation retained for final consumer",
+          [failsThenPasses], async ({ complete }) => { await complete(failsThenPasses); });
         assertRealEvidence(final, plan, second.evidence.filter(({ status }) => status === "passed"));
         const retried = resultFor(final, failsThenPasses);
         expect(retried.id).not.toBe(resultFor(second, failsThenPasses).id);
@@ -1254,6 +1463,7 @@ describe("unit_acceptance_engine", () => {
         expect(finalLedger.records.filter(({ id }) => !secondLedger.records.some((record) => record.id === id)).map(({ id }) => id)).toEqual([retried.id]);
         for (const record of secondLedger.records) expect(finalLedger.records).toContainEqual(record);
         expect(storedResult(finalLedger, final, failsThenPasses)).toMatchObject({ roundBinding, preparations: [reference(passedPreparation.record)] });
+        assertAcceptanceWrites(finalWrites, finalLedger.index.path, [retried.id]);
       } finally {
         processorTopology.cores = undefined;
       }

@@ -1,6 +1,6 @@
 // [TDD]-acceptance_tests: real lifecycle, independent TEST runs, and ordinary evidence.
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -49,6 +49,9 @@ const DIRECT_GROUPS: Readonly<Record<string, string>> = {
 const PREPARATION_NAME = "fixture-data";
 const PREPARATION_SCRIPT = "scripts/prepare 测试 & data.cjs";
 const PREPARATION_ARGUMENT = "示例 数据 & fixtures.json";
+const INTERRUPTED_RUN = "module_parent";
+const INTERRUPTION_HOLD = "hold-module_parent";
+const INTERRUPTION_READY = "ready-module_parent";
 const RUNNER_TIMEOUT_MS = 30_000;
 type SharedRunner = Extract<AcceptanceSetInput, { runner: unknown }>["runner"];
 const SHARED_RUNNER: SharedRunner = {
@@ -274,7 +277,7 @@ function directExecution(runId: string): Specs.TestRunExecution {
   const group = DIRECT_GROUPS[runId];
   return {
     select: group === undefined ? "file" : { group },
-    ...(["module_leaf", "unit_parent_label"].includes(runId) ? { prepare: [PREPARATION_NAME] } : {}),
+    ...(["module_leaf", "unit_parent_label", "root_dogfood"].includes(runId) ? { prepare: [PREPARATION_NAME] } : {}),
   };
 }
 
@@ -305,6 +308,7 @@ function writeFixturePreparation(fixture: Fixture): void {
     "const argument = process.argv[2];",
     "assert.deepEqual(process.argv.slice(2), [" + JSON.stringify(PREPARATION_ARGUMENT) + "]);",
     "const exitCode = fs.existsSync('fail-preparation') ? 19 : 0;",
+    "if (exitCode === 0) fs.writeFileSync(argument, JSON.stringify({ prepared: true }));",
     "fs.appendFileSync('preparation-events.jsonl', JSON.stringify({ argument, exitCode, finishedAt: Date.now() }) + '\\n');",
     "process.exitCode = exitCode;",
     "",
@@ -567,10 +571,26 @@ async function makeDirectFixture(sandbox: Sandbox): Promise<Fixture> {
       module_leaf_contract: "const { layer2 } = require('../src/engine.cjs'); assert.equal(await layer2('input'), 'ok'); await assert.rejects(layer2(42), { code: 'USAGE_ERROR' });",
     }) },
     { owner: parent.test, file: parent.file, target: parent.artifact, content: directTestProgram({
-      module_parent: "const { sum, layer1 } = require('../src/engine.cjs'); const label = require('../src/parent-label.cjs'); assert.equal(await layer1('input'), 'ok'); assert.equal(label('  total ' + sum(sum(1, 2), 4) + ' '), '[total 7]'); await assert.rejects(layer1(42), { code: 'USAGE_ERROR' });",
+      [INTERRUPTED_RUN]: [
+        "const { sum, layer1 } = require('../src/engine.cjs'); const label = require('../src/parent-label.cjs');",
+        "assert.equal(await layer1('input'), 'ok'); assert.equal(label('  total ' + sum(sum(1, 2), 4) + ' '), '[total 7]');",
+        "await assert.rejects(layer1(42), { code: 'USAGE_ERROR' });",
+        "const hold = " + JSON.stringify(INTERRUPTION_HOLD) + ";",
+        "if (fs.existsSync(hold)) {",
+        "  const ready = " + JSON.stringify(INTERRUPTION_READY) + ";",
+        "  fs.writeFileSync(ready + '.tmp', event.nonce);",
+        "  fs.renameSync(ready + '.tmp', ready);",
+        "  const deadline = Date.now() + 120_000;",
+        "  while (fs.existsSync(hold)) {",
+        "    assert.ok(Date.now() < deadline, 'fixture hold was not released');",
+        "    await new Promise((resolve) => setTimeout(resolve, 20));",
+        "  }",
+        "}",
+      ].join("\n"),
     }) },
     { owner: root.test, file: root.file, target: root.artifact, content: groupedDirectTestProgram({
-      root_dogfood: "const { sum, layer0 } = require('../src/engine.cjs'); assert.deepEqual([await layer0('input'), sum(3, 4)], ['ok', 7]);",
+      root_dogfood: "const { sum, layer0 } = require('../src/engine.cjs'); assert.deepEqual([await layer0('input'), sum(3, 4)], ['ok', 7]); " +
+        "assert.deepEqual(JSON.parse(fs.readFileSync(" + JSON.stringify(PREPARATION_ARGUMENT) + ", 'utf8')), { prepared: true });",
       root_system_contract: "const { layer0 } = require('../src/engine.cjs'); await assert.rejects(layer0('io-failure'), { code: 'READ_FAILED' });",
     }) },
   ];
@@ -791,6 +811,31 @@ async function withoutSpecBodyReads<T>(fixture: Fixture, operation: string, invo
 
 function publicConfirm(fixture: Fixture): Promise<VersionConfirmResult> {
   return executeOperation(fixture.project.cwd, "version.confirm", { version: VERSION }) as Promise<VersionConfirmResult>;
+}
+
+function launchFixtureConfirmation(fixture: Fixture) {
+  const child = spawn(process.execPath, [path.join(ORIGINAL_ROOT, "dist", "src", "bin.js"), "version", "confirm", VERSION], {
+    cwd: fixture.project.cwd, env: { ...process.env }, windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe"], timeout: 120_000, killSignal: "SIGKILL",
+  });
+  let stdout = "", stderr = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+  child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+  const finished = new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+    child.once("error", (error) => { stderr += error.message; });
+    child.once("close", (code) => resolve({ code, stdout, stderr }));
+  });
+  return { child, finished };
+}
+
+function isFixtureProcessRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+    throw error;
+  }
 }
 
 function childIntervals(fixture: Fixture, started: Event[]) {
@@ -1282,7 +1327,7 @@ describe("module_acceptance_acceptance_tests", () => {
       }
       const preparations = readTrace<{ argument: string; exitCode: number; finishedAt: number }>(preparationFile);
       expect(preparations).toEqual([{ argument: PREPARATION_ARGUMENT, exitCode: 0, finishedAt: expect.any(Number) }]);
-      for (const id of ["module_leaf", "unit_parent_label"]) {
+      for (const id of ["module_leaf", "unit_parent_label", "root_dogfood"]) {
         expect(intervals.get(id)!.start, id).toBeGreaterThanOrEqual(preparations[0]!.finishedAt);
       }
       const queried = data(await Acceptance.readAcceptanceView({ project: fixture.project, version: VERSION }), "verified graph results");
@@ -1385,6 +1430,90 @@ describe("module_acceptance_acceptance_tests", () => {
         expect(repaired.evidence.find(({ id }) => id === result.id)).toEqual(result);
         expect(evidenceRound(repaired, result)).toEqual(originalRound);
       }
+    });
+  });
+
+  it("resumes the same partial confirmation after terminating the CLI process", { timeout: 300_000 }, async () => {
+    await directFixture(async (fixture) => {
+      const configured = data(await Acceptance.readAcceptanceConfiguration({ project: fixture.project }), "interruption fixture plan");
+      if (configured.plan === null) throw new Error("The interruption fixture has no derived plan");
+      const { plan } = configured;
+      const pendingRuns = [INTERRUPTED_RUN, ...fixture.modules[0]!.runs];
+      const cwd = fixture.project.cwd;
+      const hold = path.join(cwd, INTERRUPTION_HOLD);
+      const ready = path.join(cwd, INTERRUPTION_READY);
+      const finishFile = path.join(cwd, "run-finishes.jsonl");
+      const readPreparations = () => readTrace<{ argument: string; exitCode: number; finishedAt: number }>(path.join(cwd, "preparation-events.jsonl"));
+      fs.writeFileSync(hold, "");
+      const first = launchFixtureConfirmation(fixture);
+      let interrupted: Event | undefined;
+      let stoppedAt: number | undefined;
+      try {
+        await expect.poll(() => fs.existsSync(ready) || first.child.exitCode !== null || first.child.signalCode !== null,
+          { timeout: 60_000 }).toBe(true);
+        if (!fs.existsSync(ready)) throw new Error("Confirmation exited before the held TEST started: " + (await first.finished).stderr);
+        const nonce = fs.readFileSync(ready, "utf8");
+        interrupted = events(fixture).find((event) => event.runId === INTERRUPTED_RUN && event.nonce === nonce);
+        expect(interrupted).toBeDefined();
+        expect(readTrace<ChildFinish>(finishFile).some((event) => event.nonce === nonce)).toBe(false);
+        expect(first.child.kill("SIGKILL")).toBe(true);
+        expect((await first.finished).code).not.toBe(0);
+      } finally {
+        if (first.child.exitCode === null && first.child.signalCode === null) first.child.kill("SIGKILL");
+        await first.finished;
+        // Release the waiting fixture TEST only after its confirmation process has exited.
+        fs.rmSync(hold, { force: true });
+        const waiting = interrupted ?? events(fixture).find(({ runId }) => runId === INTERRUPTED_RUN);
+        if (waiting !== undefined) {
+          // A force-terminated TEST can disappear without running its exit callback.
+          await expect.poll(() => !isFixtureProcessRunning(waiting.pid) ||
+            readTrace<ChildFinish>(finishFile).some(({ nonce }) => nonce === waiting.nonce), { timeout: 10_000 }).toBe(true);
+          stoppedAt = Date.now();
+        }
+      }
+
+      if (interrupted === undefined || stoppedAt === undefined) throw new Error("The interrupted TEST process was not observed to stop");
+      const started = events(fixture);
+      const partial = data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION }), "interrupted confirmation results");
+      const retained = partial.evidence;
+      const retainedRunIds = plan.runs.map(({ id }) => id).filter((id) => !pendingRuns.includes(id));
+      assertRunEvents(fixture, plan, [], [...retainedRunIds, INTERRUPTED_RUN], "parallel");
+      assertRunResults(retained, retainedRunIds.map((runId) => ({ runId, status: "passed", exitCode: 0 })), plan);
+      const originalRound = evidenceRound(partial, retained[0]!);
+      expect(originalRound.purpose).toBe("version.confirm");
+      expect(partial.check.passed).toBe(false);
+      const status = await executeOperation(cwd, "acceptance.show", {}) as AcceptanceConfigResult;
+      expect(status.layered).toMatchObject({ version: VERSION, complete: false });
+      expect([...status.layered!.uncovered_runs].sort()).toEqual([...pendingRuns].sort());
+      expect(data(await VersionOwner.readFinalConfirmation({ project: fixture.project, version: VERSION }), "interrupted final confirmation")).toBeNull();
+      expect(events(fixture)).toEqual(started);
+      expect(readPreparations()).toEqual([{ argument: PREPARATION_ARGUMENT, exitCode: 0, finishedAt: expect.any(Number) }]);
+      // This prepared output is transient. Its pending consumer needs it in the restarted process.
+      fs.unlinkSync(path.join(cwd, PREPARATION_ARGUMENT));
+
+      const restarted = await launchFixtureConfirmation(fixture).finished;
+      expect(restarted.code, restarted.stderr).toBe(0);
+      const confirmed = data(JSON.parse(restarted.stdout) as Protocol.Result<VersionConfirmResult>, "restarted confirmation");
+      const outcome = await assertPublicConfirmation(fixture, plan, confirmed, retained);
+      assertRunEvents(fixture, plan, started, pendingRuns, "parallel");
+      const completed = data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION }), "recovered confirmation results");
+      expect(completed.check.passed).toBe(true);
+      expect(evidenceByRun(completed.evidence)).toEqual(evidenceByRun(outcome.evidence));
+      expect(await assertRecordedRuns(fixture, plan, outcome, "version.confirm", completed.ledger)).toEqual(originalRound);
+      for (const result of retained) {
+        expect(completed.ledger.records.find(({ id }) => id === result.id)).toEqual(partial.ledger.records.find(({ id }) => id === result.id));
+      }
+      const rerun = outcome.evidence.find(({ runId }) => runId === INTERRUPTED_RUN)!;
+      const normalRuns = events(fixture).filter(({ nonce }) => nonce !== interrupted.nonce);
+      const intervals = childIntervals(fixture, normalRuns);
+      expect(intervals.get(INTERRUPTED_RUN)!.start).toBeGreaterThanOrEqual(stoppedAt);
+      expect(Date.parse(rerun.startedAt!)).toBeGreaterThanOrEqual(stoppedAt);
+      for (const runId of fixture.modules[0]!.runs) {
+        expect(Date.parse(outcome.evidence.find((entry) => entry.runId === runId)!.startedAt!)).toBeGreaterThanOrEqual(Date.parse(rerun.finishedAt!));
+      }
+      const preparations = readPreparations();
+      expect(preparations).toEqual([0, 0].map((exitCode) => ({ argument: PREPARATION_ARGUMENT, exitCode, finishedAt: expect.any(Number) })));
+      expect(events(fixture).find(({ runId }) => runId === "root_dogfood")!.startedAt).toBeGreaterThanOrEqual(preparations[1]!.finishedAt);
     });
   });
 
@@ -1706,27 +1835,47 @@ describe("module_acceptance_acceptance_tests", () => {
     });
   });
 
-  it("reports a structured-result write failure after the real commands finish", { timeout: 120_000 }, async () => {
+  it("reports a run-result write failure and preserves earlier durable results", { timeout: 120_000 }, async () => {
     await withFixture(async (fixture) => {
       const plan = await configure(fixture);
+      const failedRun = "root_dogfood";
+      const failedIndex = plan.runs.findIndex(({ id }) => id === failedRun);
+      expect(failedIndex).toBeGreaterThan(0);
       const empty = data(await Registry.readRecords({ project: fixture.project, version: VERSION, kind: "acceptance" }), "read empty acceptance ledger");
       const recordsDirectory = path.join(fixture.project.cwd, path.dirname(empty.index.path), "records");
-      const originalRename = fs.promises.rename; let injected = 0;
+      const originalRename = fs.promises.rename;
+      let unpublished: Acceptance.Evidence | undefined;
       const renameSpy = vi.spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
-        if (path.dirname(String(to)) === recordsDirectory && injected === 0) {
-          injected += 1; throw Object.assign(new Error("controlled structured result persistence EIO"), { code: "EIO" });
+        if (path.dirname(String(to)) === recordsDirectory) {
+          const staged = JSON.parse(await fs.promises.readFile(from, "utf8")) as { record: { payloadBase64: string } };
+          const payload = JSON.parse(Buffer.from(staged.record.payloadBase64, "base64").toString("utf8")) as { schema: string; evidence?: Acceptance.Evidence };
+          if (payload.schema === "ait-acceptance-result/1" && payload.evidence?.runId === failedRun) {
+            unpublished = payload.evidence;
+            throw Object.assign(new Error("controlled structured result persistence EIO"), { code: "EIO" });
+          }
         }
         return originalRename(from, to);
       });
       let result: Protocol.Result<Acceptance.Outcome>;
       try { result = await Acceptance.runAcceptance({ project: fixture.project, plan }); }
       finally { renameSpy.mockRestore(); }
-      const rejected = failure(result!, "WRITE_FAILED");
-      expect(injected).toBe(1); expect(rejected.error).toContain("controlled structured result persistence EIO");
+      const rejected = failure(result, "WRITE_FAILED");
+      expect(unpublished).toMatchObject({ runId: failedRun, status: "passed", exitCode: 0, finishedAt: expect.any(String) });
+      expect(rejected.error).toContain("controlled structured result persistence EIO");
       expect(rejected.details?.effect).toBe("partial");
-      expect(events(fixture).map((entry) => entry.runId)).toEqual(plan.runs.map((entry) => entry.id));
-      const records = data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION }), "failed persistence cannot fabricate evidence");
-      expect(records.evidence).toEqual([]); expect(records.check.passed).toBe(false);
+      const started = events(fixture);
+      assertRunEvents(fixture, plan, [], plan.runs.slice(0, failedIndex + 1).map(({ id }) => id));
+      const partial = data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION }), "results after failed publication");
+      assertRunResults(partial.evidence, plan.runs.slice(0, failedIndex).map(({ id }) => ({ runId: id, status: "passed", exitCode: 0 })), plan);
+      expect(partial.ledger.records.some(({ id }) => id === unpublished!.id)).toBe(false);
+      expect(partial.check.passed).toBe(false);
+      const originalRound = evidenceRound(partial, partial.evidence[0]!);
+
+      const repaired = await run(fixture, plan);
+      assertRealEvidence(repaired, plan, partial.evidence);
+      assertRunEvents(fixture, plan, started, plan.runs.slice(failedIndex).map(({ id }) => id));
+      expect(repaired.evidence.find(({ runId }) => runId === failedRun)?.id).not.toBe(unpublished!.id);
+      expect(await assertRecordedRuns(fixture, plan, repaired, "acceptance.run")).toEqual(originalRound);
     });
   });
 

@@ -98,6 +98,10 @@ import { versionMerge, mergeVersion } from "../src/versioning/merge-engine.js";
 
 import * as E4Acceptance from "../src/evidence/acceptance.js";
 
+import type { LedgerPayload } from "../src/evidence/acceptance-results.js";
+
+import * as E4Registry from "../src/evidence/registry.js";
+
 import { readMutationSnapshot } from "../src/specgraph/snapshot.js";
 
 import { initializeProject } from "../src/init/init-manager.js";
@@ -1345,6 +1349,166 @@ describe("unit_version_recovery | explicit artifacts discard and layer reopen", 
       expect(await resolveGenerationToken({ project, generationToken: delivery.token })).toMatchObject({ ok: false, code: "STALE_INPUT" });
       await e3ConfirmDesign(fixture);
       expect((await e3Prepare(project)).token).not.toBe(delivery.token);
+    });
+  });
+
+  it.each([
+    { stage: "only its binding", hasPreparation: false, hasResult: false },
+    { stage: "a completed preparation", hasPreparation: true, hasResult: false },
+    { stage: "a partial execution and a legacy external log reference", hasPreparation: true, hasResult: true },
+  ])("discards an unfinished acceptance round with $stage", { timeout: 180_000 }, async ({ hasPreparation, hasResult }) => {
+    await withVersionWorkspace(async (base) => {
+      const { context: project } = e4Data(await initializeProject({ cwd: base, name: "discard_acceptance",
+        entrypoint: versioningEntrypoint() }), "initialize the direct TEST fixture");
+      const version = e3VERSION;
+      const preparation = "fixture_ready";
+      const runner = { protocol: "ait-test-runner/1", file: ["node", "{file}", e4IMPL_ARTIFACT, "{runId}"],
+        prepare: { [preparation]: ["node", "-e", "process.stdout.write('fixture ready')"] }, timeoutMs: 10_000 };
+      fs.appendFileSync(path.join(project.metaRoot, "config.yaml"), "\nacceptance_runner: " + JSON.stringify(runner) + "\n");
+      const original = Buffer.from("module.exports = { value: 'before this round' };\r\n");
+      writeFile(base, e4IMPL_ARTIFACT, original);
+      writeFile(base, ".gitignore", "project-docs/\n");
+      initRepo(base);
+      gitCommitAll(base, "host before the incomplete acceptance round");
+      const baselineRef = { kind: "baseline" } as const;
+      const baseline = e2LoadedStorage(e4Data(await readMutationSnapshot({ project, version: baselineRef }), "read the pre-round baseline"));
+      e4Data(await openVersion({ project, version }), "open a working round");
+
+      const withExecution = (changes: Specs.ChangeSet): Specs.ChangeSet => {
+        for (const coverage of changes.graph.testCoverage.set) {
+          coverage.requiredRuns = coverage.requiredRuns.map((run) => ({ ...run,
+            execution: { select: "file", prepare: coverage.kind === "unit" ? [preparation] : [] },
+          }));
+        }
+        return changes;
+      };
+      await e4ReviewApply(project, "prd", e48PrdScope, e3PrdChanges());
+      e4Data(await confirmLayer({ project, layer: "prd" }), "confirm the PRD");
+      await e4ReviewApply(project, "fsd", e48FsdScope, withExecution(e48FsdBirth()));
+      const fsd = await e48Snapshot(project, { kind: "version", id: version });
+      const review = e4Data(buildInterfaceReviewContext({ snapshot: fsd, existing: [] }), "review the direct FSD");
+      e4Data(await confirmLayer({ project, layer: "fsd", review: e3ReviewSubmission(review) }), "confirm the FSD");
+      await e4ReviewApply(project, "tdd", e48TddScope, withExecution(e48TddBirth(5)));
+      await e48CloseFsdCoverage(project, version);
+      await e4ReviewApply(project, "tdd", e48TddScope, { decisions: [], graph: e3EmptyGraph() });
+      e4Data(await confirmLayer({ project, layer: "tdd" }), "confirm the TDD");
+      await e48WriteArtifacts(project, version);
+
+      const config = e4Data(await E4Acceptance.readAcceptanceConfiguration({ project }), "read the routed TEST plan");
+      expect(config.check.passed, JSON.stringify(config.check.issues)).toBe(true);
+      const { plan } = config;
+      if (plan === null) throw new Error("Missing the fixture's actual TEST plan");
+      expect(plan.runs.map(({ id }) => id)).toEqual(["unit_generation_impl", "module_generation", "quality_generation_test"]);
+
+      const otherVersionLog = "project-docs/.meta/acceptance/v0.9/logs/retained.log";
+      const retainedBytes = Buffer.from("retained log from a different version\n");
+      writeFile(base, otherVersionLog, retainedBytes);
+      const formerCheckout = path.join(path.dirname(base), "former checkout");
+      const formerLogPath = "project-docs/.meta/acceptance/" + version + "/logs/unit.log";
+      const externalLog = path.join(formerCheckout, formerLogPath);
+      const externalBytes = Buffer.from("recorded output from the previous checkout\n");
+      if (hasResult) writeFile(formerCheckout, formerLogPath, externalBytes);
+
+      const payloadOf = ({ payload }: E4Registry.Record) => JSON.parse(Buffer.from(payload).toString("utf8")) as
+        E4Acceptance.AcceptanceRoundBinding | E4Acceptance.AcceptancePreparationResult | LedgerPayload;
+      const interruption: Protocol.Failure = { ok: false, code: "WRITE_FAILED", error: "Interrupted at the acceptance ledger boundary" };
+      const openAppender = E4Registry.openAcceptanceAppender;
+      const appender = vi.spyOn(E4Registry, "openAcceptanceAppender").mockImplementation(async (input) => {
+        const opened = await openAppender(input);
+        if (!opened.ok) return opened;
+        return { ok: true, data: { append: async (record) => {
+          const fact = payloadOf(record);
+          if (fact.schema === "ait-acceptance-round/1") return opened.data.append(record);
+          if (fact.schema === "ait-acceptance-preparation/1") {
+            if (!hasPreparation) return interruption;
+            const saved = await opened.data.append(record);
+            return saved.ok && !hasResult ? interruption : saved;
+          }
+          expect(fact.evidence).toMatchObject({ runId: "unit_generation_impl", status: "passed", exitCode: 0, logRef: null });
+          // Represent the actual completed unit run in the historical log-bearing format.
+          const { schema, evidence, command, materialFingerprint } = fact;
+          const payload = Buffer.from(JSON.stringify({ schema, evidence: { ...evidence, logRef: externalLog, attempt: 1 },
+            command, materialFingerprint, logSha256: e2Sha256(externalBytes) }));
+          const saved = await opened.data.append({ ...record, payload, payloadHash: e2Sha256(payload) });
+          return saved.ok ? interruption : saved;
+        } } };
+      });
+      try {
+        expect(await E4Acceptance.executeAcceptance({ project, plan, purpose: "acceptance.run" })).toMatchObject({
+          ...interruption, details: { effect: "partial" },
+        });
+      } finally {
+        appender.mockRestore();
+      }
+
+      const ledgerInput = { project, version, kind: "acceptance" } as const;
+      const ledger = e4Data(await E4Registry.readRecords(ledgerInput), "read the durable interrupted round");
+      const facts = ledger.records.map(payloadOf);
+      const expectedSchemas = ["ait-acceptance-round/1"];
+      if (hasPreparation) expectedSchemas.push("ait-acceptance-preparation/1");
+      if (hasResult) expectedSchemas.push("ait-acceptance-result/1");
+      expect(facts.map(({ schema }) => schema).sort()).toEqual(expectedSchemas.sort());
+      const round = ledger.records.find((record) => payloadOf(record).schema === "ait-acceptance-round/1")!;
+      expect(payloadOf(round)).toMatchObject({ roundId: round.id, purpose: "acceptance.run", planId: plan.id });
+      if (hasPreparation) expect(facts.find(({ schema }) => schema === "ait-acceptance-preparation/1")).toMatchObject({
+        name: preparation, status: "passed", exitCode: 0, roundBinding: { recordId: round.id, payloadHash: round.payloadHash },
+      });
+      if (hasResult) expect(facts.find(({ schema }) => schema === "ait-acceptance-result/1")).toMatchObject({
+        evidence: { runId: "unit_generation_impl", status: "passed", exitCode: 0, logRef: externalLog },
+        logSha256: e2Sha256(externalBytes),
+      });
+      const owned = e4Data(await E4Registry.listRecordPaths(ledgerInput), "list the current version's index and records");
+      expect(owned).toHaveLength(facts.length + 1);
+      for (const file of owned) expect(fs.existsSync(path.join(base, file))).toBe(true);
+      const currentLedgerPrefix = path.posix.dirname(ledger.index.path) + "/";
+      const target = { kind: "discard", version } as const;
+      if (hasResult) {
+        const readRecords = E4Registry.readRecords;
+        const corrupted = vi.spyOn(E4Registry, "readRecords").mockImplementation(async (input) => {
+          const result = await readRecords(input);
+          if (!result.ok || input.kind !== "acceptance") return result;
+          return {
+            ...result,
+            data: {
+              ...result.data,
+              records: result.data.records.map((record) => {
+                const payload = JSON.parse(Buffer.from(record.payload).toString("utf8")) as LedgerPayload;
+                if (payload.schema !== "ait-acceptance-result/1") return record;
+                const corruptedPayload = Buffer.from(JSON.stringify({
+                  ...payload, evidence: { ...payload.evidence, id: payload.evidence.id + "-corrupt" },
+                }));
+                return { ...record, payload: corruptedPayload };
+              }),
+            },
+          };
+        });
+        try {
+          expect(await planRevert({ project, target })).toMatchObject({
+            ok: false, code: "SOURCE_INVALID", details: { effect: "none" },
+          });
+        } finally {
+          corrupted.mockRestore();
+        }
+      }
+      const before = treeDigest(base);
+      const preview = e4Data(await planRevert({ project, target }), "preview discarding the unfinished round");
+      expect(preview).toMatchObject({ target, preserveSpecs: false, invalidatedVersions: [version] });
+      expect(preview.files.filter((file) => file.startsWith(currentLedgerPrefix))).toEqual(owned.slice().sort());
+      expect(preview.files).not.toContain(otherVersionLog);
+      expect(preview.files).not.toContain(formerLogPath);
+      expectSameDigest(before, treeDigest(base));
+
+      const reverted = e4Data(await executeRevert({ project, target, expectedFingerprint: preview.fingerprint, confirm: true }), "discard the unfinished round");
+      expect(reverted).toEqual({ kind: "discard", restoredVersion: null, files: preview.files, phase: null, remoteChanged: false });
+      for (const file of owned) expect(fs.existsSync(path.join(base, file))).toBe(false);
+      expect(fs.readFileSync(path.join(base, otherVersionLog))).toEqual(retainedBytes);
+      if (hasResult) expect(fs.readFileSync(externalLog)).toEqual(externalBytes);
+      expect(fs.readFileSync(path.join(base, e4IMPL_ARTIFACT))).toEqual(original);
+      expect(await readVersionSnapshot({ project })).toMatchObject({ ok: false, code: "NO_ACTIVE_VERSION" });
+      expect(e2LoadedStorage(e4Data(await readMutationSnapshot({ project, version: baselineRef }), "read the preserved baseline"))).toEqual(baseline);
+      expect(e4Data(await openVersion({ project, version }), "open a new round with the same number"))
+        .toMatchObject({ version, phase: "empty", basedOn: null });
+      expect(e4Data(await E4Registry.listRecordPaths(ledgerInput), "check the new round's acceptance ledger")).toEqual([]);
     });
   });
 

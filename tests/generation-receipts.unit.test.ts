@@ -4226,40 +4226,78 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       const reconfirmed = await readRound();
       expect(reconfirmed).toMatchObject({ epochs: reopened.epochs, historyLength: reopened.historyLength, historyHead: reopened.historyHead });
       expect(acceptance(reconfirmed)).toEqual({ ...retained, retainedEpoch: reopened.epochs.tdd });
-      const current = await readCurrent();
-      expect(current).toMatchObject({ check: { passed: true, issues: [] }, deliveries: [], receipts: [] });
-      const active = current.reuses.filter(({ active }) => active);
-      expect(active).toHaveLength(2);
-      const { view } = e3Data(await readMutationSnapshot({ project, version: next, selection: { files: [], chunks: [] } }),
-        "capture the reconfirmed TDD index");
-      const indexed = e3Data(await readIndexedAcceptanceGeneration(view), "verify the retained TDD reuses from the index");
       const pair = artifacts.filter(({ ownerFile }) => ownerFile === tddFile);
-      expect(indexed.check.issues.filter(({ chunk, file }) => file === tddFile ||
-        pair.some(({ target, owner }) => file === target || chunk === owner))).toEqual([]);
-      expect(indexed.reuses.filter(({ active, ownerFile }) => active && ownerFile === tddFile)).toEqual(active);
-      for (const { owner, target, bytes } of pair) {
-        const previous = initial.reuses.find(item => item.owner === owner);
-        const renewed = active.find(item => item.owner === owner);
-        const receipt = mergedRecords.receipts.find(item => item.owner === owner);
-        const origin = mergedRecords.ledger.records.find(({ id }) => id === receipt?.id);
-        if (receipt?.artifactAction !== "write" || origin === undefined || previous === undefined || renewed === undefined) {
-          throw new Error("Expected the original receipt and both ordinary reuses for " + owner);
+      const verifyRenewal = async (earlier: typeof initial) => {
+        const current = await readCurrent();
+        expect(current).toMatchObject({ check: { passed: true, issues: [] }, deliveries: [], receipts: [] });
+        const active = current.reuses.filter(reuse => reuse.active);
+        expect(active).toHaveLength(pair.length);
+        expect(current.reuses).toHaveLength(earlier.reuses.length + pair.length);
+        const { view } = e3Data(await readMutationSnapshot({ project, version: next, selection: { files: [], chunks: [] } }),
+          "capture the reconfirmed TDD index");
+        const indexed = e3Data(await readIndexedAcceptanceGeneration(view), "verify the retained TDD reuses from the index");
+        expect(indexed.check.issues.filter(({ chunk, file }) => file === tddFile ||
+          pair.some(({ target, owner }) => file === target || chunk === owner))).toEqual([]);
+        expect(indexed.reuses.filter(({ active, ownerFile }) => active && ownerFile === tddFile)).toEqual(active);
+        for (const previous of earlier.reuses) {
+          expect(current.reuses).toContainEqual({ ...previous, active: false });
+          expect(current.ledger.activeIds).not.toContain(previous.id);
+          expect(current.ledger.records.find(({ id }) => id === previous.id))
+            .toEqual(earlier.ledger.records.find(({ id }) => id === previous.id));
         }
-        expect(renewed).toMatchObject({ owner, ownerFile: tddFile, target, version: next.id,
-          beforeSha256: receipt.artifactSha256, artifactSha256: receipt.artifactSha256,
-          source: { version: E3_VERSION, owner, ownerFile: tddFile, target, artifactFingerprint: receipt.artifactSha256,
-            designFingerprint: origin.manifest.fingerprint } });
-        expect(renewed.id).not.toBe(previous.id);
-        expect(current.reuses).toContainEqual({ ...previous, active: false });
         const analysisProof = (records: typeof current, reuseId: string) => records.ledger.records.find(({ id }) => id === reuseId)
           ?.manifest.sources.find(({ id }) => id === "generation-accepted-analysis");
-        const oldProof = analysisProof(initial, previous.id), newProof = analysisProof(current, renewed.id);
-        expect(oldProof).toMatchObject({ version: next, sha256: expect.stringMatching(/^[a-f0-9]{64}$/u) });
-        expect(newProof).toMatchObject({ ...oldProof, sha256: expect.stringMatching(/^[a-f0-9]{64}$/u) });
-        expect(newProof?.sha256).not.toBe(oldProof?.sha256);
-        expect(current.ledger.records.find(({ id }) => id === previous.id)).toEqual(initial.ledger.records.find(({ id }) => id === previous.id));
-        expect(fs.readFileSync(path.join(workspace.root, target))).toEqual(Buffer.from(bytes));
-      }
+        for (const { owner, target, bytes } of pair) {
+          const previous = earlier.reuses.find(item => item.owner === owner && item.active);
+          const renewed = active.find(item => item.owner === owner);
+          const receipt = mergedRecords.receipts.find(item => item.owner === owner);
+          const origin = mergedRecords.ledger.records.find(({ id }) => id === receipt?.id);
+          if (receipt?.artifactAction !== "write" || origin === undefined || previous === undefined || renewed === undefined) {
+            throw new Error("Expected the original receipt and both ordinary reuses for " + owner);
+          }
+          expect(renewed).toMatchObject({ owner, ownerFile: tddFile, target, version: next.id,
+            beforeSha256: receipt.artifactSha256, artifactSha256: receipt.artifactSha256,
+            source: { version: E3_VERSION, owner, ownerFile: tddFile, target, artifactFingerprint: receipt.artifactSha256,
+              designFingerprint: origin.manifest.fingerprint } });
+          expect(renewed.id).not.toBe(previous.id);
+          expect(current.ledger.activeIds).toContain(renewed.id);
+          const oldProof = analysisProof(earlier, previous.id), newProof = analysisProof(current, renewed.id);
+          expect(oldProof).toMatchObject({ version: next, sha256: expect.stringMatching(/^[a-f0-9]{64}$/u) });
+          expect(newProof).toMatchObject({ ...oldProof, sha256: expect.stringMatching(/^[a-f0-9]{64}$/u) });
+          expect(newProof?.sha256).not.toBe(oldProof?.sha256);
+          expect(fs.readFileSync(path.join(workspace.root, target))).toEqual(Buffer.from(bytes));
+        }
+        return current;
+      };
+      const carried = await verifyRenewal(initial);
+
+      expect(e3Data(await reopenLayer({ project, layer: "fsd" }), "reopen the successor's FSD to change the accepted source")
+        .phase).toBe("fsd-creating");
+      await applyGenerationDesign(project, "fsd", parentScope, emptyGenerationChanges());
+      await changeChunk(next, "fsd", leafScope, leafDuty, "拼接阶段前缀，空字符串返回 stage:。",
+        "拼接阶段前缀，空字符串返回 stage:。原字符串中的空格保持不变。");
+      await confirmGenerationLayer(project, "fsd");
+      await applyGenerationDesign(project, "tdd", tddScope, emptyGenerationChanges());
+      await applyGenerationDesign(project, "tdd", widthScope, emptyGenerationChanges());
+      const freshRound = await readRound();
+      expect(freshRound.instanceId).toBe(reconfirmed.instanceId);
+      expect(freshRound.epochs.fsd).toBeGreaterThan(reconfirmed.epochs.fsd);
+      expect(freshRound.epochs.tdd).toBeGreaterThan(reconfirmed.epochs.tdd);
+      const fresh = acceptance(freshRound);
+      const fsdConfirmation = [...(freshRound.confirmations ?? [])].reverse()
+        .find(record => record.layer === "fsd" && !record.invalidated);
+      if (fresh === undefined || fsdConfirmation === undefined) throw new Error("Expected a fresh TDD discussion under the new FSD confirmation");
+      expect(fresh).toMatchObject({ layer: "tdd", batchId: null, retainedEpoch: freshRound.epochs.tdd,
+        source: { selection: { file: tddFile, graphSchema: "ait-specgraph/2" } },
+        confirmationSources: expect.arrayContaining([expect.objectContaining({
+          confirmationId: fsdConfirmation.id, source: leafDuty, target: implementation,
+        })]),
+      });
+      expect(fresh.source.path).not.toBe(retained.source.path);
+      expect(fresh.confirmationSources).not.toEqual(retained.confirmationSources);
+      await confirmGenerationLayer(project, "tdd");
+      expect(acceptance(await readRound())).toEqual(fresh);
+      await verifyRenewal(carried);
       expect(e3Data(await readGenerationRecords({ project, version: E3_WORKING, mode: "historical" }), "read the immutable parent receipts"))
         .toEqual(mergedRecords);
       return;

@@ -10935,9 +10935,10 @@ console.log(JSON.stringify({ok:true,reports,observations,returnedToA:true,retain
   numericHistory:[versionA,versionC,versionB],corruptionCases:5,parentAndChildIndependent:true,relocatedHistory:true}));
 `;
 
-async function runReadviewLifecycle(script: string, project: Protocol.ProjectContext): Promise<{ status: number | null; stdout: string; stderr: string }> {
+async function runReadviewLifecycle(script: string, project: Protocol.ProjectContext, ...args: string[]): Promise<{ status: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [script, pathToFileURL(path.join(SOURCE_ROOT, "dist", "src", "index.js")).href, JSON.stringify(project)], {
+    const entrypoint = pathToFileURL(path.join(SOURCE_ROOT, "dist", "src", "index.js")).href;
+    const child = spawn(process.execPath, [script, entrypoint, JSON.stringify(project), ...args], {
       cwd: project.cwd, env: process.env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
     });
     activeChildren.add(child);
@@ -11594,7 +11595,7 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
         const view = data(await readAcceptanceView({ project, version: next.id }), "read the actual successor TEST results");
         const evidence = view.evidence.filter(({ id }) => records.has(id) && !previousIds.has(id));
         expect(evidence.every(({ id }) => !independentIds.has(id))).toBe(true);
-        return { evidence, records };
+        return { evidence, records, indexPath: round.index.path };
       };
       expect(await deniedMerge()).toMatchObject({ ok: false, code: "CONFIRMATION_REQUIRED" });
       await expect(publicMerge()).rejects.toMatchObject({ code: "CONFIRMATION_REQUIRED" });
@@ -11613,14 +11614,30 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
         fs.writeFileSync(implementationFile, verifiedImplementation);
       }
       fs.writeFileSync(failMarker("leaf"), "fail the leaf TEST\n");
-      const firstAttemptScript = path.join(home, "readview-first-confirmation.mjs");
-      fs.writeFileSync(firstAttemptScript, [
+      const confirmationScript = path.join(home, "readview-confirmation.mjs");
+      const interruptedExit = 74;
+      fs.writeFileSync(confirmationScript, [
+        "import fs from 'node:fs';",
+        "import { relative } from 'node:path';",
+        "const input = { version: " + JSON.stringify(next.id) + " };",
+        "const indexPath = process.argv[4];",
+        "if (indexPath !== undefined) {",
+        "  const rename = fs.promises.rename;",
+        "  fs.promises.rename = async (from, to) => {",
+        "    await rename(from, to);",
+        "    if (relative(indexPath, to) === '') process.exit(" + interruptedExit + ");",
+        "  };",
+        // Run the public operation in this process so it sees the post-publication hook.
+        "  const { executeOperation } = await import(new URL('./api/operations.js', process.argv[2]).href);",
+        "  await executeOperation(process.cwd(), 'version.confirm', input);",
+        "  throw new Error('Confirmation returned without interrupting after TEST publication');",
+        "}",
         "const { createCoreApi } = await import(process.argv[2]);",
         "const api = createCoreApi();",
-        "const result = await api.version.confirm({ version: " + JSON.stringify(next.id) + " });",
+        "const result = await api.version.confirm(input);",
         "console.log(JSON.stringify({ pid: process.pid, result }));",
       ].join("\n"));
-      const firstAttempt = await runReadviewLifecycle(firstAttemptScript, project);
+      const firstAttempt = await runReadviewLifecycle(confirmationScript, project);
       expect(firstAttempt.status, firstAttempt.stdout + firstAttempt.stderr).toBe(0);
       const { pid: firstPid, result: failedConfirmation } = JSON.parse(firstAttempt.stdout);
       expect(firstPid).toEqual(expect.any(Number));
@@ -11662,9 +11679,30 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
       const retainedLeaf = parentFailed.evidence.find(({ runId, status }) => runId === "readview_leaf" && status === "passed");
       expect(retainedLeaf).toMatchObject({ target: leafTest, id: expect.any(String), startedAt: expect.any(String),
         finishedAt: expect.any(String), exitCode: 0 });
+      const earlierConfirmationIds = new Set([...firstAttemptIds, ...parentFailed.evidence.map(({ id }) => id)]);
+      // Only the parent TEST remains. Exit the child after its actual result becomes readable from the index.
+      const interrupted = await runReadviewLifecycle(confirmationScript, project, path.join(root, parentFailed.indexPath));
+      expect(interrupted.status, interrupted.stdout + interrupted.stderr).toBe(interruptedExit);
+      const savedBeforeConfirmation = await confirmationAttempt("read the last TEST published before exit", earlierConfirmationIds);
+      expect(savedBeforeConfirmation.evidence).toEqual([expect.objectContaining({
+        runId: "readview_parent", target: parentTest, status: "passed", exitCode: 0,
+        startedAt: expect.any(String), finishedAt: expect.any(String),
+      })]);
+      const resumedRuns = runEvents();
+      expect(resumedRuns).toEqual(["unit", "leaf", "leaf", "parent", "parent"]);
+      expect(data(await readFinalConfirmation({ project, version: next.id }), "interruption precedes formal confirmation")).toBeNull();
+      expect(git(root, ["rev-parse", "HEAD"])).toBe(hostCommit);
+      expect(git(docsRepository, ["rev-parse", "HEAD"])).toBe(docsCommit);
+      await expect(publicMerge()).rejects.toMatchObject({ code: "CONFIRMATION_REQUIRED" });
+
       const { result: successfulRetry, paths: retryReads } = await observeVersionReads(root,
         () => confirmVersion({ project, version: next.id, accepted: true, includeObservation: true }));
-      const final = data(successfulRetry, "confirm after the independent parent TEST passes");
+      const final = data(successfulRetry, "finish confirmation from the complete saved round");
+      expect(runEvents()).toEqual(resumedRuns);
+      const resumedHost = git(root, ["rev-parse", "HEAD"]);
+      expect(resumedHost).not.toBe(hostCommit);
+      expect(final.binding).toEqual({ docsCommit: null, docsAnchor: next.id, hostCommit: resumedHost });
+      expect(e3GitBytes(root, ["show", resumedHost + ":" + leafPath])).toEqual(Buffer.from(updatedLeaf));
       expect(versionSpecBodyReads(retryReads)).toEqual([]);
       expect(retryReads.filter((file) => independentPaths.includes(file))).toEqual([]);
       expect(retryReads).toEqual(expect.arrayContaining(final.acceptance.evidence.map(({ id }) => acceptanceRecordPath(next.id, id))));
@@ -11708,9 +11746,10 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
       }
       expect([...roundBindings]).toHaveLength(1);
       expect([...roundBindings].some((id) => independentBindings.has(id))).toBe(false);
-      const earlierConfirmationIds = new Set([...firstAttemptIds, ...parentFailed.evidence.map(({ id }) => id)]);
-      expect(final.acceptance.evidence.filter(({ id }) => !earlierConfirmationIds.has(id)).map(({ runId }) => runId))
-        .toEqual(["readview_parent"]);
+      expect(final.acceptance.evidence.filter(({ id }) => !earlierConfirmationIds.has(id)))
+        .toEqual(savedBeforeConfirmation.evidence);
+      expect(byId.get(savedBeforeConfirmation.evidence[0]!.id))
+        .toEqual(savedBeforeConfirmation.records.get(savedBeforeConfirmation.evidence[0]!.id));
       expect(byId.get(retainedUnit!.id)).toEqual(leafFailed.records.get(retainedUnit!.id));
       expect(byId.get(retainedLeaf!.id)).toEqual(parentFailed.records.get(retainedLeaf!.id));
       expect(ledger.records.map((row) => JSON.parse(Buffer.from(row.payload).toString("utf8")))
@@ -11718,7 +11757,7 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
       expect(final.acceptance.evidence.find(({ runId }) => runId === "readview_unit")).toEqual(retainedUnit);
       expect(final.acceptance.evidence.find(({ runId }) => runId === "readview_leaf")).toEqual(retainedLeaf);
       const configured = data(await readConfiguration({ project, profile: "spec-evolution/1" }), "read the actual generation policy");
-      expect(final).toMatchObject({ version: next.id, confirmed: true, acceptance: { ran: true, passed: true, exitCode: 0 },
+      expect(final).toMatchObject({ version: next.id, confirmed: true, acceptance: { ran: false, passed: true, exitCode: null },
         observed: { artifactCount: artifacts.length, acceptance: { check: { passed: true } },
           snapshot: { graphSchema: "ait-specgraph/2", version: next, artifacts: nextGraph.artifacts },
           generationEnforcement: configured.configuredPolicy.generationReceipts } });
@@ -11727,7 +11766,6 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
       expect(final.observed.acceptance.evidence).toEqual(final.acceptance.evidence);
       expect(final.acceptance.evidence.map(({ target, status, exitCode }) => [target, status, exitCode]).sort())
         .toEqual([unitTest, leafTest, parentTest].sort().map((target) => [target, "passed", 0]));
-      expect(runEvents().slice(2)).toEqual(["leaf", "parent", "parent"]);
       expect(fs.existsSync(versionPlan(next.id))).toBe(false);
       const record = data(await readFinalConfirmation({ project, version: next.id }), "read successor confirmation and its saved binding");
       if (record === null) throw new Error("Expected the saved successor confirmation");
@@ -11738,7 +11776,6 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
       expect((await versionStatus(next.id)).phase).toBe("tdd-confirm");
       expect(data(await readVersionSnapshot({ project, version: next.id }), "saved internal confirmed phase"))
         .toMatchObject({ phase: "version-confirmed", confirmationToken: record.result.confirmationToken });
-      const finalRuns = runEvents();
       const beforeStaleMerge = tree(root);
       const mergeInput = { project, version: next.id, accepted: true } as const;
       expect(await mergeVersion({ ...mergeInput, confirmationToken: record.result.confirmationToken + "-wrong" }))
@@ -11754,15 +11791,35 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
         expect(await mergeVersion({ project, version: next.id, accepted: true,
           confirmationToken: record.result.confirmationToken })).toMatchObject({ ok: false, code: "CONFIRMATION_STALE" });
         expect(tree(root)).toEqual(beforeRefusal);
-        expect(runEvents()).toEqual(finalRuns);
+        expect(runEvents()).toEqual(resumedRuns);
       } finally {
         fs.writeFileSync(path.join(root, parentPath), validParent);
       }
       expect(tree(root)).toEqual(beforeStaleMerge);
+
+      const fresh = await observeSelection("actively confirm again after the saved round succeeds", () =>
+        executeOperation(root, "version.confirm", { version: next.id }) as Promise<VersionConfirmResult>, "readview_unit");
+      expect(fresh).toMatchObject({ passed: true, code_result: resumedHost,
+        acceptance: { ran: true, passed: true, exitCode: 0, layered: { complete: true } } });
+      const finalRuns = runEvents();
+      expect(finalRuns).toEqual([...resumedRuns, "unit", "leaf", "parent"]);
+      const reconfirmed = data(await readFinalConfirmation({ project, version: next.id }), "read the fresh final confirmation");
+      if (reconfirmed === null) throw new Error("Expected the fresh final confirmation to be saved");
+      expect(reconfirmed.result.binding).toEqual(record.result.binding);
+      expect(reconfirmed.result.confirmationToken).not.toBe(record.result.confirmationToken);
+      const newEvidence = reconfirmed.result.acceptance.evidence;
+      expect(newEvidence.map(({ runId, status, exitCode }) => [runId, status, exitCode]).sort())
+        .toEqual(runs.map(({ id }) => [id, "passed", 0]).sort());
+      expect(newEvidence.every(({ id }) => !byId.has(id))).toBe(true);
+      expect(fresh.acceptance.layered?.evidence.map(({ evidence_id }) => evidence_id))
+        .toEqual(newEvidence.map(({ id }) => id));
+
       const merged = data(await mergeVersion({ project, version: next.id, accepted: true,
-        confirmationToken: record.result.confirmationToken }), "merge using the saved successor confirmation");
-      expect(merged.binding).toMatchObject({ hostCommit: record.result.binding.hostCommit, docsAnchor: next.id });
+        confirmationToken: reconfirmed.result.confirmationToken }), "merge using the saved successor confirmation");
+      expect(merged.binding).toMatchObject({ hostCommit: resumedHost, docsAnchor: next.id });
       expect(merged.binding.docsCommit).toEqual(expect.any(String));
+      expect(git(docsRepository, ["rev-parse", "refs/tags/" + next.id])).toBe(merged.binding.docsCommit);
+      expect(git(root, ["rev-parse", "HEAD"])).toBe(resumedHost);
       expect(runEvents()).toEqual(finalRuns);
       expect((await versionStatus(next.id)).phase).toBe("merged");
       expect(hash(fs.readFileSync(path.join(root, parentPath)))).toBe(parentHash);

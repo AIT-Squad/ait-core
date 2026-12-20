@@ -27,6 +27,7 @@ const HISTORY_BATCH_SIZE = 128;
 const HISTORY_BATCH_BYTES = 16 * 1024 * 1024;
 const INDEX_SCHEMA = "ait-evidence-index/1" as const;
 const ACCEPTANCE_INDEX_SCHEMA = "ait-evidence-index/2" as const;
+const ACCEPTANCE_TEMP_PATTERN = /^\.ait-acceptance-append-(absent|[0-9a-f]{64})-([0-9a-f]{64})\.(index|record)\.tmp$/;
 const ACCEPTANCE_PURPOSES = ["acceptance.run", "version.confirm"] as const;
 const ROUND_SOURCE_PREFIX = "acceptance-round:";
 const ROUND_SOURCE_PATTERN = /^acceptance-round:(acceptance\.run|version\.confirm):([A-Za-z0-9_-]{8,128})$/;
@@ -211,6 +212,7 @@ interface IndexCapture<V extends EvidenceVersion> {
 interface FileCapture {
   bytes: Uint8Array;
   sha256: Protocol.Sha256;
+  mode?: number;
 }
 
 interface HistoricalTreeEntry {
@@ -233,6 +235,8 @@ interface LedgerLayout {
   indexExists: boolean;
   recordNames: string[];
   invalidationNames: string[];
+  interruptedFiles?: Protocol.ProjectPath[];
+  legacyEntries?: { records: Record<EvidenceVersion>[]; invalidations: Invalidation<EvidenceVersion>[] };
 }
 
 function success<T>(data: T): Protocol.Result<T> {
@@ -242,7 +246,7 @@ function success<T>(data: T): Protocol.Result<T> {
 function failure(
   code: Protocol.ErrorCode,
   error: string,
-  options: { field?: string; file?: string; issueCode?: string } = {},
+  options: { field?: string; file?: string; issueCode?: string; effect?: "none" | "rolled-back" | "partial" } = {},
 ): Protocol.Failure {
   return {
     ok: false,
@@ -259,7 +263,7 @@ function failure(
         },
       ],
       retryable: false,
-      effect: "none",
+      effect: options.effect ?? "none",
     },
   };
 }
@@ -896,7 +900,7 @@ function encodeIndex(value: LedgerIndex): Uint8Array {
   return canonicalBytes(indexProjection(value));
 }
 
-function acceptanceReferences<V extends EvidenceVersion>(records: EncodedRecord<V>[]): Protocol.Result<RecordReference[]> {
+function acceptanceReferences<V extends EvidenceVersion>(records: Pick<EncodedRecord<V>, "record" | "sha256">[]): Protocol.Result<RecordReference[]> {
   const references: RecordReference[] = [];
   for (const entry of records) {
     const round = acceptanceRoundReference(entry.record);
@@ -906,8 +910,8 @@ function acceptanceReferences<V extends EvidenceVersion>(records: EncodedRecord<
   return success(references);
 }
 
-function withAcceptanceRounds<V extends EvidenceVersion>(index: LedgerIndex<V>, records: EncodedRecord<V>[],
-  invalidations: EncodedInvalidation<V>[]): Protocol.Result<LedgerIndex<V>> {
+function withAcceptanceRounds<V extends EvidenceVersion>(index: LedgerIndex<V>, records: Pick<EncodedRecord<V>, "record" | "sha256">[],
+  invalidations: Pick<EncodedInvalidation<V>, "event" | "sha256">[]): Protocol.Result<LedgerIndex<V>> {
   const references = acceptanceReferences(records);
   if (!references.ok) return references;
   const result: LedgerIndex<V> = {
@@ -1688,17 +1692,19 @@ async function inspectLedgerLocation(
   return success({ baseExists: false, versionExists: false, historyCandidate: true, reference: reference.data });
 }
 
-async function inspectLedgerLayout(
-  project: Protocol.ProjectContext,
-  rootReal: Protocol.AbsolutePath,
-  version: EvidenceVersion,
-  kind: RecordKind,
-): Protocol.AsyncResult<LedgerLayout> {
+async function inspectLedgerLayout(capture: IndexCapture<EvidenceVersion>): Protocol.AsyncResult<LedgerLayout> {
+  const { scope: { project, version, kind } } = capture;
+  const acceptance = kind === "acceptance" && typeof version === "string";
   const baseRelative = ledgerBase(version, kind);
   const baseAbsolute = path.join(project.cwd, ...baseRelative.split("/"));
   const baseNames = await listDirectoryNames(baseAbsolute, baseRelative);
   if (!baseNames.ok) return baseNames;
+  const temporaryNames: string[] = [];
   for (const name of baseNames.data) {
+    if (acceptance && ACCEPTANCE_TEMP_PATTERN.test(name)) {
+      temporaryNames.push(name);
+      continue;
+    }
     if (name !== "index.json" && name !== "records" && name !== "invalidations") {
       return failure("SOURCE_INVALID", `Unrecognized ledger path: ${baseRelative}/${name}`, {
         file: `${baseRelative}/${name}`,
@@ -1738,7 +1744,16 @@ async function inspectLedgerLayout(
         file: relative,
       });
     }
-    const names = await listDirectoryNames(absolute, relative);
+    let entries: Map<string, fs.Dirent> | undefined;
+    if (acceptance) {
+      try {
+        const children = await fs.promises.readdir(absolute, { withFileTypes: true });
+        entries = new Map(children.map(child => [child.name, child]));
+      } catch (error) {
+        return failure("READ_FAILED", "Unable to list " + relative + ": " + errorMessage(error), { file: relative });
+      }
+    }
+    const names = entries === undefined ? await listDirectoryNames(absolute, relative) : success([...entries.keys()].sort(compareText));
     if (!names.ok) return names;
     for (const child of names.data) {
       const childRelative = `${relative}/${child}`;
@@ -1747,7 +1762,9 @@ async function inspectLedgerLayout(
           file: childRelative,
         });
       }
-      const childState = await lstatOptional(path.join(absolute, child), childRelative);
+      const childState = entries === undefined
+        ? await lstatOptional(path.join(absolute, child), childRelative)
+        : success(entries.get(child) ?? null);
       if (!childState.ok) return childState;
       if (childState.data === null) {
         return failure("STALE_INPUT", `Ledger entry disappeared during read: ${childRelative}`, {
@@ -1767,11 +1784,12 @@ async function inspectLedgerLayout(
   if (!records.ok) return records;
   const invalidations = await inspectChildren("invalidations");
   if (!invalidations.ok) return invalidations;
-  return success({
+  const layout: LedgerLayout = {
     indexExists: indexState.data !== null,
     recordNames: records.data,
     invalidationNames: invalidations.data,
-  });
+  };
+  return temporaryNames.length === 0 ? success(layout) : inspectInterruptedAppend(capture, layout, temporaryNames);
 }
 
 async function readRegularFile(
@@ -1799,6 +1817,7 @@ async function readRegularFile(
     return success({
       bytes,
       sha256: sha256Bytes(bytes),
+      mode: before.data.mode & 0o7777,
     });
   } catch (error) {
     const code = nodeErrorCode(error);
@@ -2226,7 +2245,27 @@ function validateLedgerScope<V extends EvidenceVersion>(input: unknown): Protoco
   return success({ project: project.data, version: copyEvidenceVersion(version.data) as V, kind: object.kind });
 }
 
-async function readLedgerIndex<V extends EvidenceVersion>(scope: LedgerScope<V>): Protocol.AsyncResult<IndexCapture<V>> {
+async function requireWritableAcceptanceVersion(
+  project: Protocol.ProjectContext, rootReal: Protocol.AbsolutePath, version: Protocol.VersionId,
+): Protocol.AsyncResult<null> {
+  const directory = "project-docs/.meta/versions";
+  const state = await optionalLedgerDirectory(path.join(project.cwd, directory), directory, rootReal);
+  if (!state.ok) return state;
+  if (state.data === "absent") return success(null);
+  const file = directory + "/" + version + ".yaml";
+  const captured = await readRegularFile(project, rootReal, file);
+  if (!captured.ok) return captured;
+  if (captured.data === null) return success(null);
+  const decoded = decodeRecord({ format: "yaml", bytes: captured.data.bytes });
+  if (!decoded.ok) return withIssueFile(decoded, file);
+  const parsed = VersionMetaSchema.safeParse(decoded.data.value);
+  if (!parsed.success || parsed.data.version !== version) {
+    return failure("SOURCE_INVALID", "Invalid evidence version metadata: " + file, { file });
+  }
+  return parsed.data.phase === "merged" || parsed.data.merged_at !== null ? rejectHistoricalWrite(version) : success(null);
+}
+
+async function readLedgerIndex<V extends EvidenceVersion>(scope: LedgerScope<V>, acceptanceWrite = false): Protocol.AsyncResult<IndexCapture<V>> {
   const projectReal = await inspectProject(scope.project);
   if (!projectReal.ok) return projectReal;
   const selected = await inspectLedgerLocation(scope.project, projectReal.data, scope.version, scope.kind);
@@ -2235,7 +2274,12 @@ async function readLedgerIndex<V extends EvidenceVersion>(scope: LedgerScope<V>)
   const location = { scope, projectReal: projectReal.data, baseExists: selected.data.baseExists, indexPath };
   let file: FileCapture | null = null;
   let history: HistoricalLedger | null = null;
-  if (selected.data.historyCandidate && typeof scope.version === "string") {
+  if (acceptanceWrite && typeof scope.version === "string") {
+    if (selected.data.reference !== null) return rejectHistoricalWrite(scope.version);
+    const writable = await requireWritableAcceptanceVersion(scope.project, projectReal.data, scope.version);
+    if (!writable.ok) return writable;
+  }
+  if (!acceptanceWrite && selected.data.historyCandidate && typeof scope.version === "string") {
     const historical = await readHistoricalSource(
       { ...scope, version: scope.version }, projectReal.data, selected.data.reference, selected.data.versionExists,
     );
@@ -2392,27 +2436,132 @@ async function readLedgerEntries<V extends EvidenceVersion>(capture: IndexCaptur
   return success({ records: capturedRecords, invalidations: capturedInvalidations });
 }
 
-async function readCompleteLedger<V extends EvidenceVersion>(capture: IndexCapture<V>): Protocol.AsyncResult<LedgerSnapshot<V>> {
-  const { scope: captured, indexPath, loaded, projectReal, baseExists, history } = capture;
-  const layout = history !== undefined
-    ? inspectHistoricalLayout(history, ledgerBase(captured.version, captured.kind))
-    : baseExists
-      ? await inspectLedgerLayout(captured.project, projectReal, captured.version, captured.kind)
-      : success<LedgerLayout>({ indexExists: false, recordNames: [], invalidationNames: [] });
-  if (!layout.ok) return layout;
-  if (layout.data.indexExists !== (loaded !== null)) {
-    return failure("STALE_INPUT", `Evidence index changed during read: ${indexPath}`, { file: indexPath });
+function emptyLedgerIndex<V extends EvidenceVersion>(scope: LedgerScope<V>): LedgerIndex<V> {
+  return { version: scope.version, kind: scope.kind, records: [], invalidations: [], activeIds: [] };
+}
+
+function acceptanceTemporaryPrefix(base: string, before: string, recordKey: string): string {
+  return base + "/.ait-acceptance-append-" + before + "-" + recordKey;
+}
+
+async function inspectInterruptedAppend(
+  capture: IndexCapture<EvidenceVersion>,
+  layout: LedgerLayout,
+  temporaryNames: string[],
+): Protocol.AsyncResult<LedgerLayout> {
+  const { scope, projectReal, loaded } = capture;
+  const base = ledgerBase(scope.version, scope.kind);
+  const candidates = temporaryNames.filter(name => name.endsWith(".index.tmp"));
+  if (candidates.length !== 1) {
+    return failure("SOURCE_INVALID", "Expected one acceptance index candidate", { file: base });
+  }
+  const name = candidates[0]!;
+  const match = ACCEPTANCE_TEMP_PATTERN.exec(name)!;
+  const before = match[1]!;
+  const key = match[2]!;
+  const candidatePath = base + "/" + name;
+  const invalid = () => failure("SOURCE_INVALID", "Acceptance index candidate does not match a single unpublished append", { file: candidatePath });
+  if (before !== (loaded?.file.sha256 ?? "absent")) return invalid();
+  const stagedPath = acceptanceTemporaryPrefix(base, before, key) + ".record.tmp";
+  const stagedName = path.posix.basename(stagedPath);
+  if (temporaryNames.some(entry => entry !== name && entry !== stagedName)) return invalid();
+  const hasStaged = temporaryNames.includes(stagedName);
+  const recordName = key + ".json";
+  const hasRecord = layout.recordNames.includes(recordName);
+  if (hasStaged) {
+    const staged = await lstatOptional(path.join(scope.project.cwd, stagedPath), stagedPath);
+    if (!staged.ok) return staged;
+    if (staged.data === null || !staged.data.isFile() || staged.data.isSymbolicLink() || hasRecord) {
+      return failure("SOURCE_INVALID", "Invalid staged acceptance record", { file: stagedPath });
+    }
+  }
+  const candidate = await readRegularFile(scope.project, projectReal, candidatePath);
+  if (!candidate.ok) return candidate;
+  if (candidate.data === null) {
+    return failure("STALE_INPUT", "Acceptance index candidate disappeared", { file: candidatePath });
+  }
+  const bytes = candidate.data.bytes;
+  // A complete JSON value can be written before the terminating newline.
+  // In that case check the same exact canonical delta as a complete candidate.
+  const withoutNewline = bytes.length > 0 && bytes[bytes.length - 1] === 125 && !bytes.includes(10);
+  const indexBytes = withoutNewline ? Buffer.concat([bytes, Buffer.from("\n")]) : bytes;
+  const next = decodeIndex(indexBytes, candidatePath);
+  if (!next.ok) {
+    // A write can stop at any byte, including before the final newline. An
+    // incomplete candidate cannot be used to account for any record file.
+    const prefix = Buffer.from('{"activeIds":[');
+    if (!hasRecord && !hasStaged && !bytes.includes(10) &&
+        bytesEqual(bytes.subarray(0, prefix.length), prefix.subarray(0, bytes.length)) && !decodeJson(bytes, candidatePath).ok) {
+      return success({ ...layout, interruptedFiles: [candidatePath] });
+    }
+    return withIssueFile(next, candidatePath);
+  }
+  if (next.data.kind !== scope.kind || !sameEvidenceVersion(next.data.version, scope.version)) return invalid();
+  let prior = loaded?.index ?? emptyLedgerIndex(scope);
+  if (next.data.records.length !== prior.records.length + 1) return invalid();
+  const priorIds = new Set(prior.records.map(entry => entry.id));
+  const added = next.data.records.filter(entry => !priorIds.has(entry.id));
+  const reference = added[0];
+  if (added.length !== 1 || reference === undefined || sha256(reference.id) !== key) return invalid();
+
+  let legacyEntries: LedgerLayout["legacyEntries"];
+  if (next.data.acceptanceRounds && !prior.acceptanceRounds) {
+    // Legacy indexes gain derived lookup fields on the first round append.
+    // Confirm those fields against the old immutable entries before excluding
+    // a body from a candidate that also upgrades the index.
+    if (reference.round === undefined) return invalid();
+    const history = await readLedgerEntries(capture, prior.records, prior.invalidations, true);
+    if (!history.ok) return history;
+    legacyEntries = history.data;
+    const upgraded = withAcceptanceRounds(prior,
+      history.data.records.map((record, i) => ({ record, sha256: prior.records[i]!.sha256 })),
+      history.data.invalidations.map((event, i) => ({ event, sha256: prior.invalidations[i]!.sha256 })));
+    if (!upgraded.ok) return upgraded;
+    prior = upgraded.data;
+  }
+  const expected: LedgerIndex = {
+    ...prior,
+    records: [...prior.records, reference].sort((a, b) => compareText(a.id, b.id)),
+    activeIds: [...prior.activeIds, reference.id].sort(compareText),
+  };
+  if (!bytesEqual(indexBytes, encodeIndex(expected)) || withoutNewline && (hasRecord || hasStaged)) return invalid();
+  const interruptedFiles = hasStaged ? [stagedPath, candidatePath] : [candidatePath];
+  const inspected = { ...layout, ...(legacyEntries === undefined ? {} : { legacyEntries }), interruptedFiles };
+  if (!hasRecord) return success(inspected);
+
+  const observed = await readLedgerEntries({ ...capture, loaded: { index: next.data, file: candidate.data } }, [reference], [], true);
+  if (!observed.ok) return observed;
+  const recordPath = recordFilePath(scope.version, scope.kind, reference.id);
+  if (!next.data.acceptanceRounds) {
+    const round = acceptanceRoundReference(observed.data.records[0]!);
+    if (!round.ok) return withIssueFile(round, recordPath);
+    if (round.data !== undefined) return invalid();
+  }
+  return success({
+    ...inspected,
+    recordNames: layout.recordNames.filter(entry => entry !== recordName),
+    interruptedFiles: [recordPath, ...interruptedFiles],
+  });
+}
+
+async function readLedgerLayout(capture: IndexCapture<EvidenceVersion>): Protocol.AsyncResult<LedgerLayout> {
+  const { scope, baseExists, history } = capture;
+  return history !== undefined ? inspectHistoricalLayout(history, ledgerBase(scope.version, scope.kind))
+    : baseExists ? inspectLedgerLayout(capture)
+      : success({ indexExists: false, recordNames: [], invalidationNames: [] });
+}
+
+function validateLedgerLayout(capture: IndexCapture<EvidenceVersion>, layout: LedgerLayout): Protocol.Result<null> {
+  const { scope: captured, indexPath, loaded, history } = capture;
+  if (layout.indexExists !== (loaded !== null)) {
+    return failure("STALE_INPUT", "Evidence index changed during read: " + indexPath, { file: indexPath });
   }
   if (loaded === null) {
-    if (layout.data.recordNames.length !== 0 || layout.data.invalidationNames.length !== 0) {
-      return failure("READ_FAILED", "Evidence history files exist without their canonical index", { file: indexPath });
-    }
-    const empty: Omit<LedgerSnapshot<V>, "fingerprint"> = {
-      ...captured, records: [], invalidations: [], activeIds: [], index: { path: indexPath, before: { state: "absent" } },
-    };
-    return success(markHistoricalSnapshot({ ...empty, fingerprint: snapshotFingerprint(empty) }, history !== undefined));
+    return layout.recordNames.length !== 0 || layout.invalidationNames.length !== 0
+      ? failure("READ_FAILED", "Evidence history files exist without their canonical index", { file: indexPath })
+      : success(null);
   }
-  const { index, file } = loaded;
+  const { index } = loaded;
   const expectedRecordNames = new Set(
     index.records.map((entry) => `${sha256(entry.id)}.json`),
   );
@@ -2420,8 +2569,8 @@ async function readCompleteLedger<V extends EvidenceVersion>(capture: IndexCaptu
     index.invalidations.map((entry) => `${sha256(entry.id)}.json`),
   );
   if (
-    layout.data.recordNames.some((name) => !expectedRecordNames.has(name)) ||
-    layout.data.invalidationNames.some((name) => !expectedInvalidationNames.has(name))
+    layout.recordNames.some((name) => !expectedRecordNames.has(name)) ||
+    layout.invalidationNames.some((name) => !expectedInvalidationNames.has(name))
   ) {
     return failure(
       "READ_FAILED",
@@ -2429,15 +2578,15 @@ async function readCompleteLedger<V extends EvidenceVersion>(capture: IndexCaptu
       { file: ledgerBase(captured.version, captured.kind) },
     );
   }
-  if (layout.data.recordNames.length !== expectedRecordNames.size) {
-    const present = new Set(layout.data.recordNames);
+  if (layout.recordNames.length !== expectedRecordNames.size) {
+    const present = new Set(layout.recordNames);
     for (const name of expectedRecordNames) {
       if (present.has(name)) continue;
       const relative = `${ledgerBase(captured.version, captured.kind)}/records/${name}`;
       return failure(history === undefined ? "SOURCE_INVALID" : "SOURCE_MISSING", `Indexed record is missing: ${relative}`, { file: relative });
     }
   }
-  if (layout.data.invalidationNames.length !== expectedInvalidationNames.size) {
+  if (layout.invalidationNames.length !== expectedInvalidationNames.size) {
     if (history !== undefined) {
       const missing = index.invalidations.map(entry => invalidationFilePath(captured.version, captured.kind, entry.id))
         .find(file => !history.entries.has(file));
@@ -2448,7 +2597,25 @@ async function readCompleteLedger<V extends EvidenceVersion>(capture: IndexCaptu
     });
   }
 
-  const capturedEntries = await readLedgerEntries(capture, index.records, index.invalidations, false);
+  return success(null);
+}
+
+async function readCompleteLedger<V extends EvidenceVersion>(capture: IndexCapture<V>): Protocol.AsyncResult<LedgerSnapshot<V>> {
+  const { scope: captured, indexPath, loaded, history } = capture;
+  const layout = await readLedgerLayout(capture);
+  if (!layout.ok) return layout;
+  const valid = validateLedgerLayout(capture, layout.data);
+  if (!valid.ok) return valid;
+  if (loaded === null) {
+    const empty: Omit<LedgerSnapshot<V>, "fingerprint"> = {
+      ...captured, records: [], invalidations: [], activeIds: [], index: { path: indexPath, before: { state: "absent" } },
+    };
+    return success(markHistoricalSnapshot({ ...empty, fingerprint: snapshotFingerprint(empty) }, history !== undefined));
+  }
+  const { index, file } = loaded;
+  const capturedEntries = layout.data.legacyEntries === undefined
+    ? await readLedgerEntries(capture, index.records, index.invalidations, false)
+    : success(layout.data.legacyEntries as { records: Record<V>[]; invalidations: Invalidation<V>[] });
   if (!capturedEntries.ok) return capturedEntries;
   const { records, invalidations } = capturedEntries.data;
 
@@ -2537,6 +2704,12 @@ export async function readAcceptanceRound(input: {
   const selected = selectedRoundEntries(loaded.index, purpose);
   const history = await readLedgerEntries(captured.data, selected.records, selected.invalidations, true);
   if (!history.ok) return history;
+  if (historical === undefined) {
+    const layout = await readLedgerLayout(captured.data);
+    if (!layout.ok) return layout;
+    const valid = validateLedgerLayout(captured.data, layout.data);
+    if (!valid.ok) return valid;
+  }
   const snapshot: Omit<LedgerSnapshot, "fingerprint"> = {
     ...scope,
     ...history.data,
@@ -2623,8 +2796,8 @@ function proposeAppendedRecords(appendValues: unknown[], existing: LedgerIndex,
   return success(newRecords);
 }
 
-function proposeIndexUpdate(index: LedgerIndex, newRecords: EncodedRecord[], newInvalidations: EncodedInvalidation[],
-  existingRecords: EncodedRecord[] = [], existingInvalidations: EncodedInvalidation[] = []): Protocol.Result<Uint8Array> {
+function nextLedgerIndex(index: LedgerIndex, newRecords: EncodedRecord[], newInvalidations: EncodedInvalidation[],
+  existingRecords: EncodedRecord[] = [], existingInvalidations: EncodedInvalidation[] = []): Protocol.Result<LedgerIndex> {
   const activeIds = new Set(index.activeIds);
   for (const { record } of newRecords) activeIds.add(record.id);
   for (const { event } of newInvalidations) {
@@ -2642,14 +2815,19 @@ function proposeIndexUpdate(index: LedgerIndex, newRecords: EncodedRecord[], new
   if (!index.acceptanceRounds && additions.data.some(entry => entry.round !== undefined)) {
     // The full legacy observation supplies every old reference on the first round write.
     const records = [...existingRecords, ...newRecords].sort((left, right) => compareText(left.record.id, right.record.id));
-    const upgraded = withAcceptanceRounds(next, records, [...existingInvalidations, ...newInvalidations]);
-    return upgraded.ok ? success(encodeIndex(upgraded.data)) : upgraded;
+    return withAcceptanceRounds(next, records, [...existingInvalidations, ...newInvalidations]);
   }
   if (index.acceptanceRounds) {
     const valid = validateIndexedRounds(next, ledgerIndexPath(index.version, index.kind));
     if (!valid.ok) return valid;
   }
-  return success(encodeIndex(next));
+  return success(next);
+}
+
+function proposeIndexUpdate(index: LedgerIndex, newRecords: EncodedRecord[], newInvalidations: EncodedInvalidation[],
+  existingRecords: EncodedRecord[] = [], existingInvalidations: EncodedInvalidation[] = []): Protocol.Result<Uint8Array> {
+  const next = nextLedgerIndex(index, newRecords, newInvalidations, existingRecords, existingInvalidations);
+  return next.ok ? success(encodeIndex(next.data)) : next;
 }
 
 /**
@@ -2826,6 +3004,7 @@ function validateAcceptanceWindow(existing: unknown, project: Protocol.ProjectCo
   before: Foundation.Before;
   path: Protocol.ProjectPath;
   records: EncodedRecord[];
+  selected: ReturnType<typeof selectedRoundEntries>;
 }> {
   const field = "input.existing";
   const object = snapshotObject(existing);
@@ -2902,7 +3081,242 @@ function validateAcceptanceWindow(existing: unknown, project: Protocol.ProjectCo
   if (object.fingerprint !== roundSnapshotFingerprint(snapshot, window.purpose)) {
     return failure("SOURCE_INVALID", "Acceptance window fingerprint does not match its indexed records", { field });
   }
-  return success({ index, before: before.data, path: relative, records: validatedRecords });
+  return success({ index, before: before.data, path: relative, records: validatedRecords, selected });
+}
+
+async function clearInterruptedAppend(
+  project: Protocol.ProjectContext, files: readonly Protocol.ProjectPath[],
+): Protocol.AsyncResult<null> {
+  for (const [i, file] of files.entries()) {
+    try {
+      await fs.promises.unlink(path.join(project.cwd, file));
+    } catch (error) {
+      return failure("WRITE_FAILED", "Unable to remove unpublished acceptance file " + file + ": " + errorMessage(error), {
+        file, effect: i === 0 ? "none" : "partial",
+      });
+    }
+  }
+  return success(null);
+}
+
+async function publishAcceptanceAppend(input: {
+  project: Protocol.ProjectContext;
+  version: Protocol.VersionId;
+  indexPath: Protocol.ProjectPath;
+  indexSha: string;
+  indexMode?: number;
+  indexBytes: Uint8Array;
+  entry: EncodedRecord;
+  directoriesReady: boolean;
+}): Protocol.AsyncResult<void> {
+  const { project, version, indexPath, indexSha, indexMode, indexBytes, entry, directoriesReady } = input;
+  const base = ledgerBase(version, "acceptance");
+  const prefix = acceptanceTemporaryPrefix(base, indexSha, sha256(entry.record.id));
+  const candidatePath = prefix + ".index.tmp";
+  const stagedPath = prefix + ".record.tmp";
+  const createdDirectories: Protocol.ProjectPath[] = [];
+  const ownedFiles: Protocol.ProjectPath[] = [];
+  let file = base;
+  const stage = async (relative: Protocol.ProjectPath, bytes: Uint8Array, mode?: number): Promise<void> => {
+    file = relative;
+    const handle = await fs.promises.open(path.join(project.cwd, relative), "wx", mode ?? 0o666);
+    ownedFiles.push(relative);
+    let writeError: unknown;
+    try {
+      await handle.writeFile(bytes);
+      if (mode !== undefined) await handle.chmod(mode);
+      await handle.sync();
+    } catch (error) {
+      writeError = error;
+    }
+    try {
+      await handle.close();
+    } catch (error) {
+      writeError ??= error;
+    }
+    if (writeError !== undefined) throw writeError;
+  };
+  try {
+    if (!directoriesReady) {
+      for (const directory of [EVIDENCE_ROOT, EVIDENCE_ROOT + "/" + version, base, base + "/records"]) {
+        file = directory;
+        try {
+          await fs.promises.mkdir(path.join(project.cwd, directory));
+          createdDirectories.push(directory);
+        } catch (error) {
+          if (nodeErrorCode(error) !== "EEXIST") throw error;
+        }
+      }
+    }
+    await stage(candidatePath, indexBytes, indexMode);
+    await stage(stagedPath, entry.bytes);
+    file = entry.path;
+    await fs.promises.rename(path.join(project.cwd, stagedPath), path.join(project.cwd, entry.path));
+    ownedFiles[1] = entry.path;
+    file = indexPath;
+    // Readers recognize the new fact only after this same-directory rename.
+    await fs.promises.rename(path.join(project.cwd, candidatePath), path.join(project.cwd, indexPath));
+    return success(undefined);
+  } catch (error) {
+    const cleanupIssues: Protocol.Issue[] = [];
+    const retainFailure = (relative: string, cleanupError: unknown): void => {
+      cleanupIssues.push({ code: "ACCEPTANCE_APPEND_CLEANUP_FAILED", severity: "block", file: relative,
+        message: errorMessage(cleanupError) });
+    };
+    // Keep the candidate whenever removal of the unpublished body fails.
+    const changed = ownedFiles.length > 0 || createdDirectories.length > 0;
+    for (const owned of ownedFiles.reverse()) {
+      try {
+        await fs.promises.unlink(path.join(project.cwd, owned));
+      } catch (cleanupError) {
+        retainFailure(owned, cleanupError);
+        break;
+      }
+    }
+    if (cleanupIssues.length === 0) {
+      for (const directory of createdDirectories.reverse()) {
+        try {
+          await fs.promises.rmdir(path.join(project.cwd, directory));
+        } catch (cleanupError) {
+          retainFailure(directory, cleanupError);
+          break;
+        }
+      }
+    }
+    const result = failure("WRITE_FAILED", "Unable to publish acceptance evidence at " + file + ": " + errorMessage(error), {
+      file, effect: cleanupIssues.length > 0 ? "partial" : changed ? "rolled-back" : "none",
+    });
+    result.details!.issues.push(...cleanupIssues);
+    return result;
+  }
+}
+
+/** Open the writable acceptance ledger once for a sequence of single-record appends. */
+export async function openAcceptanceAppender(input: {
+  project: Protocol.ProjectContext;
+  existing: AcceptanceRoundSnapshot;
+}): Protocol.AsyncResult<{ append(record: Record): Protocol.AsyncResult<void> }> {
+  const object = snapshotObject(input);
+  if (object === null || !hasExactKeys(object, ["project", "existing"])) {
+    return failure("USAGE_ERROR", "openAcceptanceAppender requires project and existing", { field: "input" });
+  }
+  const project = validateProject(object.project, "input.project");
+  if (!project.ok) return project;
+  const existing = snapshotObject(object.existing);
+  if (existing?.kind !== "acceptance" || !isVersionId(existing.version)) {
+    return failure("SOURCE_INVALID", "Acceptance append requires a version acceptance ledger", { field: "input.existing" });
+  }
+  const { version } = existing;
+  if (isHistoricalSnapshot(object.existing)) return rejectHistoricalWrite(version);
+  const owner = project.data;
+  const window = Object.hasOwn(existing, "roundWindow") ? validateAcceptanceWindow(existing, owner) : success(null);
+  if (!window.ok) return window;
+  const scope: LedgerScope<Protocol.VersionId> = { project: owner, version, kind: "acceptance" };
+  const full = window.data === null ? validateLedgerSnapshot(existing, "input.existing", scope) : success(null);
+  if (!full.ok) return full;
+  const before = window.data?.before ?? full.data!.snapshot.index.before;
+  let indexSha = before.state === "loaded" ? before.sha256 : "absent";
+
+  const observed = await readLedgerIndex(scope, true);
+  if (!observed.ok) return observed;
+  const capture = observed.data;
+  if ((capture.loaded?.file.sha256 ?? "absent") !== indexSha) {
+    return failure("STALE_INPUT", "Evidence index differs from the acceptance snapshot", { file: capture.indexPath });
+  }
+  const layout = await readLedgerLayout(capture);
+  if (!layout.ok) return layout;
+  const valid = validateLedgerLayout(capture, layout.data);
+  if (!valid.ok) return valid;
+  let index: LedgerIndex = capture.loaded?.index ?? emptyLedgerIndex(scope);
+  const observedEntries = layout.data.legacyEntries === undefined
+    ? await readLedgerEntries(capture, window.data?.selected.records ?? index.records,
+        window.data?.selected.invalidations ?? index.invalidations, true)
+    : success(layout.data.legacyEntries);
+  if (!observedEntries.ok) return observedEntries;
+  const cleaned = await clearInterruptedAppend(owner, layout.data.interruptedFiles ?? []);
+  if (!cleaned.ok) return cleaned;
+
+  let legacyRecords = index.acceptanceRounds ? [] : full.data?.records ?? [];
+  let legacyInvalidations = index.acceptanceRounds ? [] : full.data?.invalidations ?? [];
+  const digestsById = new Map(index.records.map(entry => [entry.id, entry.sha256]));
+  const verifiedIds = new Set(observedEntries.data.records.map(record => record.id));
+  const paths = new Set(index.records.map(entry => recordFilePath(version, scope.kind, entry.id)));
+  let directoriesReady = false;
+  let stopped: Protocol.Failure | undefined;
+  let appending = false;
+  const appendOne = async (inputRecord: Record): Protocol.AsyncResult<void> => {
+    const record = validateRecord(inputRecord, "record", "USAGE_ERROR");
+    if (!record.ok) return record;
+    if (record.data.version !== version || record.data.kind !== scope.kind) {
+      return failure("USAGE_ERROR", "record belongs to a different evidence ledger", { field: "record" });
+    }
+    const bytes = encodeRecord(record.data);
+    const digest = sha256Bytes(bytes);
+    const prior = digestsById.get(record.data.id);
+    const target = recordFilePath(version, scope.kind, record.data.id);
+    if (prior !== undefined && prior !== digest) {
+      return failure("MUTATION_CONFLICT", "Evidence record ID " + record.data.id + " already has different immutable content", { field: "record.id" });
+    }
+    const current = await readRegularFile(owner, capture.projectReal, capture.indexPath);
+    if (!current.ok) return current;
+    if ((current.data?.sha256 ?? "absent") !== indexSha) {
+      return failure("STALE_INPUT", "Evidence index changed since the last acceptance append", { file: capture.indexPath });
+    }
+    if (prior !== undefined) {
+      if (!verifiedIds.has(record.data.id)) {
+        const stored = await readRegularFile(owner, capture.projectReal, target);
+        if (!stored.ok) return stored;
+        if (stored.data === null) return failure("SOURCE_INVALID", "Indexed record is missing: " + target, { file: target });
+        if (!bytesEqual(stored.data.bytes, bytes)) {
+          return failure("SOURCE_INVALID", "Indexed record has an invalid hash: " + target, { file: target });
+        }
+        verifiedIds.add(record.data.id);
+      }
+      return success(undefined);
+    }
+    if (paths.has(target)) return failure("MUTATION_CONFLICT", "Evidence record path identity collided", { file: target });
+    const entry: EncodedRecord = { record: record.data, bytes, sha256: digest, path: target };
+    const next = nextLedgerIndex(index, [entry], [], legacyRecords, legacyInvalidations);
+    if (!next.ok) return next;
+    const targetState = await lstatOptional(path.join(owner.cwd, target), target);
+    if (!targetState.ok) return targetState;
+    if (targetState.data !== null) {
+      return failure("STALE_INPUT", "Acceptance record path is already occupied", { file: target });
+    }
+    const indexBytes = encodeIndex(next.data);
+    const mode = current.data?.mode;
+    const published = await publishAcceptanceAppend({ project: owner, version, indexPath: capture.indexPath,
+      indexSha, indexBytes, entry, directoriesReady, ...(mode === undefined ? {} : { indexMode: mode }) });
+    if (!published.ok) return published;
+
+    index = next.data;
+    indexSha = sha256Bytes(indexBytes);
+    directoriesReady = true;
+    digestsById.set(record.data.id, digest);
+    verifiedIds.add(record.data.id);
+    paths.add(target);
+    if (index.acceptanceRounds) {
+      legacyRecords = [];
+      legacyInvalidations = [];
+    } else {
+      legacyRecords.push(entry);
+    }
+    return success(undefined);
+  };
+  return success({
+    async append(record: Record): Protocol.AsyncResult<void> {
+      if (stopped !== undefined) return stopped;
+      if (appending) return failure("MUTATION_CONFLICT", "Acceptance appends must be awaited in order");
+      appending = true;
+      try {
+        const result = await appendOne(record);
+        if (!result.ok) stopped = result;
+        return result;
+      } finally {
+        appending = false;
+      }
+    },
+  });
 }
 
 /** Propose new evidence files and one index update while preserving all previous references. */
