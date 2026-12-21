@@ -78,7 +78,7 @@ import {
 } from "../src/new-model/codegen.js";
 import { parseFile, readChunk } from "../src/doc-model/chunk-parser.js";
 import { prepareDelivery } from "../src/orchestration/context-delivery.js";
-import { registerGenerationReceipt, resolveRetiringBeforeSnapshot } from "../src/orchestration/generation-receipts.js";
+import { readGenerationRecords, registerGenerationReceipt, resolveRetiringBeforeSnapshot } from "../src/orchestration/generation-receipts.js";
 import type * as Foundation from "../src/foundation/types.js";
 import type * as Protocol from "../src/protocol/types.js";
 import { readMutationSnapshot } from "../src/specgraph/snapshot.js";
@@ -5999,22 +5999,25 @@ describe("unit_model_manager | module TEST discussion and child correction", () 
     const fixture = await e2OpenFixture({ graph: "ait-specgraph/2" });
     await e2CreatePrdAndConfirm(fixture);
     const provider = E2_FSD_ROOT + ":records", sibling = E2_FSD_ROOT + ":shadow";
-    const method = "export function readRecord(input: string): e2_records.RecordResult;";
-    const result = "export type RecordResult = { payload: e2_records.RecordPayload };";
+    const method = "export function readRecord(input: string): RecordResult;";
+    // The public re-export name also names an unrelated artifact in this graph.
+    const publicEntry = "src/e2-record-api.ts";
+    const result = "export type RecordResult = { payload: e2_record_api.RecordPayload; previous?: RecordPayload };";
     const payload = "export type RecordPayload = { id: string };";
     const siblingPayload = "export type RecordPayload = { shadowOnly: number };";
     const externalSymbol = "readAuditRecord";
     const externalDeclaration = "export function readAuditRecord(input: string): Promise<string>;";
     const sharedRule = "Read operations preserve the original identifier.";
-    const clause = (symbol: string, declaration: string) => [
+    const clause = (symbol: string, declaration: string, entry?: string) => [
       "#### `" + symbol + "`",
       "| 项目 | 规约 |",
       "| --- | --- |",
       "| 完整声明 | `" + declaration + "` |",
+      ...(entry === undefined ? [] : ["| 入口取得与运行环境 | 由 `" + entry + "` 重导出该类型。 |"]),
       "| 行为 | 保留实际记录及其原始标识。 |",
       "",
     ].join("\n");
-    const contract = [clause("readRecord", method), clause("RecordResult", result), clause("RecordPayload", payload)].join("\n");
+    const contract = [clause("readRecord", method), clause("RecordResult", result), clause("RecordPayload", payload, publicEntry)].join("\n");
     const shadow = [clause("readShadow", "export function readShadow(input: string): Promise<string>;"),
       clause("RecordResult", "export type RecordResult = { payload: RecordPayload };"),
       clause("RecordPayload", siblingPayload)].join("\n");
@@ -6057,7 +6060,7 @@ describe("unit_model_manager | module TEST discussion and child correction", () 
 
     const providerFile = await v048MigrationFilePlan(fixture, "[TDD]-e2_records", provider, "src/e2-records.ts", 2);
     await e4ApplyBirth(fixture, providerFile);
-    const siblingFile = await v048MigrationFilePlan(fixture, "[TDD]-e2_shadow_records", sibling, "src/shadow/e2-records.ts", 2);
+    const siblingFile = await v048MigrationFilePlan(fixture, "[TDD]-e2_shadow_records", sibling, publicEntry, 2);
     await e4ApplyBirth(fixture, siblingFile);
     const target = await v048MigrationFilePlan(fixture, E2_TDD_ROOT, E2_FSD_RESPONSIBILITY, E2_ARTIFACT, 2);
     const design = target.changes.decisions.find(({ id }) => id === target.root);
@@ -6066,25 +6069,31 @@ describe("unit_model_manager | module TEST discussion and child correction", () 
     const { applied } = await e4ApplyBirth(fixture, target);
     expect(applied.changed).toContain(target.root);
 
-    const working = await e25Working(fixture);
-    const accepted = working.acceptedFiles.find(({ file }) => file === target.file);
-    if (accepted === undefined) throw new Error("The normal TDD apply did not record an accepted source");
-    const full = e2Data(await readLayerCommandContext({ project: fixture.project }), "open the full current TDD context");
-    expect(accepted.batchId).toBe(full.current.history?.batches.at(-1)?.id);
-    const indexed = e2Data(await readMutationSnapshot({ project: fixture.project, version: { kind: "version", id: fixture.version },
+    const readFull = async () => e2Data(await readLayerCommandContext({ project: fixture.project }), "open the full current TDD context");
+    const full = await readFull();
+    const indexed = e2Data(await readMutationSnapshot({ project: fixture.project, version: full.current.semantic.version,
       scope: { files: [], ids: [] } }), "open the indexed current TDD context");
-    const reference = { project: fixture.project, version: fixture.version, source: accepted.source };
     const providerBinding = { owner: providerFile.root, target: providerFile.target };
     const providerDetails = { src: provider, dst: providerFile.root, rel: "details" };
-    for (const observed of [full.current, indexed]) {
-      const restored = e2Data(await readLayerSource(reference, observed), "restore the actual accepted TDD source");
-      expect(restored.chunks).toContainEqual(expect.objectContaining({ id: providerFile.root, file: providerFile.file, role: "root" }));
-      expect(restored.artifacts).toContainEqual(providerBinding);
-      expect(restored.edges).toEqual(expect.arrayContaining([dependency, providerDetails]));
-      expect(restored.dependencyUses).toEqual(expect.arrayContaining([use, externalUse]));
-      expect(restored.documents.some(({ file }) => file === siblingFile.file)).toBe(false);
-      expect(restored.artifacts.some(({ owner }) => owner === siblingFile.root)).toBe(false);
-    }
+    const expectRestored = async (state: Awaited<ReturnType<typeof readFull>>, batchId: string | null) => {
+      const accepted = state.working?.state.acceptedFiles.find(({ file }) => file === target.file);
+      if (accepted === undefined) throw new Error("The normal TDD apply did not record an accepted source");
+      expect(accepted).toMatchObject({ layer: "tdd", batchId });
+      const reference = { project: fixture.project, version: fixture.version, source: accepted.source };
+      const document = state.current.semantic.documents.find(({ file }) => file === target.file);
+      for (const observed of [state.current, indexed]) {
+        const restored = e2Data(await readLayerSource(reference, observed), "restore the actual accepted TDD source");
+        expect(document).toBeDefined();
+        expect(restored.documents.find(({ file }) => file === target.file)).toEqual(document);
+        expect(restored.chunks).toContainEqual(expect.objectContaining({ id: providerFile.root, file: providerFile.file, role: "root" }));
+        expect(restored.artifacts).toContainEqual(providerBinding);
+        expect(restored.edges).toEqual(expect.arrayContaining([dependency, providerDetails]));
+        expect(restored.dependencyUses).toEqual(expect.arrayContaining([use, externalUse]));
+        expect(restored.documents.some(({ file }) => file === siblingFile.file)).toBe(false);
+        expect(restored.artifacts.some(({ owner }) => owner === siblingFile.root)).toBe(false);
+      }
+    };
+    await expectRestored(full, full.current.history!.batches.at(-1)!.id);
 
     const input = { project: fixture.project, layer: "tdd" as const, request: fixture.request, scope: target.scope };
     const indexedDiscussion = e2Data(await reviewLayer(input), "normal indexed TDD discussion of its accepted source");
@@ -6127,6 +6136,69 @@ describe("unit_model_manager | module TEST discussion and child correction", () 
         })]);
       }
     }
+
+    const foreign = full.current.semantic.chunks.find(({ id }) => id === providerFile.root)!;
+    const apply = { project: fixture.project, layer: "tdd" as const, request: fixture.request,
+      contextToken: indexedDiscussion.contextToken };
+    const beforeRejected = treeSnapshot(fixture.root);
+    const rejected = e2Failure(await applyLayerDecision({ ...apply, changes: { graph: e2EmptyGraphDelta(), decisions: [{
+      id: foreign.id, action: "modify", before: e2SourceRef(full.current.semantic, foreign.id),
+      content: foreign.content + "\nChange a separate implementation design.\n", reason: "A navigation-only owner is outside the current file.",
+    }] } }), "SPEC_INVALID");
+    expect(rejected.details).toMatchObject({ effect: "none", issues: expect.arrayContaining([
+      expect.objectContaining({ file: target.file, chunk: foreign.id }),
+    ]) });
+    expect(treeSnapshot(fixture.root)).toEqual(beforeRejected);
+
+    const rootDesign = full.current.semantic.chunks.find(({ id }) => id === target.root)!;
+    const copiedInterface = rootDesign.content + "\n### 对外接口\n\n" + clause("readRecord", method) + "\n";
+    const copied = e2Failure(await applyLayerDecision({ ...apply, changes: {
+      graph: e2EmptyGraphDelta(), decisions: e2SparseDecisions({ discussion: indexedDiscussion, snapshot: full.current.semantic,
+        modifications: { [target.root]: copiedInterface } }),
+    } }), "MUTATION_CONFLICT");
+    expect(copied.details).toMatchObject({ effect: "none", issues: expect.arrayContaining([
+      expect.objectContaining({ file: target.file, chunk: target.root, field: "changes.decisions.content",
+        message: expect.stringContaining(provider) }),
+    ]) });
+    expect(copied.error).toContain(method);
+    expect(treeSnapshot(fixture.root)).toEqual(beforeRejected);
+
+    expect(e2Data(await applyLayerDecision({ ...apply, changes: { graph: e2EmptyGraphDelta(), decisions: [] } }),
+      "accept the full TDD discussion with an empty difference")).toMatchObject({ changed: [], retained: [] });
+    const retained = await readFull();
+    expect(retained.current.history).toEqual(full.current.history);
+    expect(retained.current.semantic.documents).toEqual(full.current.semantic.documents);
+    await expectRestored(retained, null);
+    const acceptedDiscussion = e2Data(await reviewLayer(input), "discuss the accepted sources again without extra selections");
+    for (const view of ["before", "current"] as const) expect(sections(acceptedDiscussion, view)).toEqual(expected);
+    e25ExpectDiscussionSource(acceptedDiscussion, "before", retained.current.semantic, target.root);
+    e25ExpectDiscussionSource(acceptedDiscussion, "current", retained.current.semantic, target.test);
+    expect((await c21Impacts(fixture)).filter(({ file }) => file === target.file)).toEqual([]);
+    expect(e2Data(await confirmLayer({ project: fixture.project, layer: "tdd" }), "confirm all accepted designs").phase)
+      .toBe("tdd-confirm");
+
+    const delivery = e2Data(await prepareGeneration({ project: fixture.project, tdd: target.file, output: "memory" }),
+      "prepare generation from the retained qualified contracts");
+    if (delivery.mode !== "prepare") throw new Error("Expected a delivery for the new artifact");
+    const artifact = e2ProjectPath(fixture, target.target);
+    fs.mkdirSync(path.dirname(artifact), { recursive: true });
+    const artifactBytes = "export const readRecordId = (id: string) => id;\n";
+    fs.writeFileSync(artifact, artifactBytes, "utf8");
+    const recorded = e2Data(await completeGeneration({ project: fixture.project, generationToken: delivery.delivery.token,
+      changedFiles: [target.target] }), "record the actual generated artifact");
+    if (recorded.mode !== "result") throw new Error("Expected a receipt for the generated bytes");
+    expect(recorded.receipt).toMatchObject({ owner: target.root, target: target.target, artifactSha256: e2Sha256(artifactBytes) });
+    expect(e2Data(await reopenLayer({ project: fixture.project, layer: "tdd" }), "reopen the same TDD design").phase)
+      .toBe("tdd-creating");
+    expect((await c21DecideFile({ fixture, layer: "tdd", scope: target.scope })).applied.changed).toEqual([]);
+    expect(e2Data(await confirmLayer({ project: fixture.project, layer: "tdd" }), "confirm unchanged qualified sources for reuse").phase)
+      .toBe("tdd-confirm");
+    const records = e2Data(await readGenerationRecords({ project: fixture.project, version: retained.current.semantic.version,
+      owner: target.root, mode: "current" }), "read the confirmed reuse of the ordinary artifact");
+    expect(records.reuses.filter(({ active }) => active)).toEqual([expect.objectContaining({
+      owner: target.root, ownerFile: target.file, target: target.target, artifactSha256: e2Sha256(artifactBytes),
+    })]);
+    expect(fs.readFileSync(artifact, "utf8")).toBe(artifactBytes);
   });
 
   it("restores qualified alias owners after empty and modified top-level and recursive FSD module TEST decisions", { timeout: 180_000 }, async () => {
@@ -6134,14 +6206,17 @@ describe("unit_model_manager | module TEST discussion and child correction", () 
     await e2CreatePrdAndConfirm(fixture);
     const provider = `${E2_FSD_ROOT}:records`;
     const sibling = `${E2_FSD_ROOT}:shadow`;
-    const api = "export function orchestrate(input: string, options?: e2_records.RecordResult): Promise<string>;";
-    const result = "export type RecordResult = { payload: e2_records.RecordPayload };";
+    const api = "export function orchestrate(input: string, options?: RecordResult): Promise<string>;";
+    // The named public entry and the defining responsibility have different artifact owners.
+    const publicEntry = "src/e2-record-api.ts";
+    const result = "export type RecordResult = { payload: e2_record_api.RecordPayload; previous?: RecordPayload };";
     const payload = "export type RecordPayload = { id: string };";
-    const clause = (symbol: string, declaration: string) => [
+    const clause = (symbol: string, declaration: string, entry?: string) => [
       "#### `" + symbol + "`",
       "| 项目 | 规约 |",
       "| --- | --- |",
       "| 完整声明 | `" + declaration + "` |",
+      ...(entry === undefined ? [] : ["| 入口取得与运行环境 | 由 `" + entry + "` 重导出该类型。 |"]),
       "| 行为 | 保留回执的原始标识。 |",
       "",
     ].join("\n");
@@ -6160,7 +6235,7 @@ describe("unit_model_manager | module TEST discussion and child correction", () 
     root.decisions.push(
       e2AddDecision(provider, E2_FSD_FILE, e2FsdChunk(provider, "真实记录类型", "提供回执类型。", [
         clause("readRecord", "export function readRecord(input: string): Promise<string>;"),
-        clause("RecordResult", result), clause("RecordPayload", payload),
+        clause("RecordResult", result), clause("RecordPayload", payload, publicEntry),
       ].join("\n")), E2_FSD_TEST, "登记真正供模块验收调用的记录类型"),
       e2AddDecision(sibling, E2_FSD_FILE, e2FsdChunk(sibling, "独立旁支", "提供独立类型。", [
         clause("readShadow", "export function readShadow(input: string): Promise<string>;"),
@@ -6195,7 +6270,7 @@ describe("unit_model_manager | module TEST discussion and child correction", () 
 
     const providerFile = await v048MigrationFilePlan(fixture, "[TDD]-e2_records", provider, "src/e2-records.ts", 2);
     await e4ApplyBirth(fixture, providerFile);
-    const shadowFile = await v048MigrationFilePlan(fixture, "[TDD]-e2_shadow_records", sibling, "src/shadow/e2-records.ts", 2);
+    const shadowFile = await v048MigrationFilePlan(fixture, "[TDD]-e2_shadow_records", sibling, publicEntry, 2);
     await e4ApplyBirth(fixture, shadowFile);
     await executeOperation(fixture.project.cwd, "fsd.revert", {});
 
@@ -6204,7 +6279,7 @@ describe("unit_model_manager | module TEST discussion and child correction", () 
       { scope: C21_CHILD_SCOPE, test: E2_CHILD_TEST, testFile: V048_LEAF_TEST_FILE, parentEdge: child.graph.add[0]! },
     ]) {
       const request = { project: fixture.project, layer: "fsd" as const, request: fixture.request, scope };
-      for (const edit of [undefined, "验收公开批次入口时验证嵌套回执标识。"] as const) {
+      for (const edit of ["验收公开批次入口时验证嵌套回执标识。", undefined] as const) {
         const before = await v028Current(fixture);
         const original = before.semantic.chunks.find(({ id }) => id === test)!.content;
         const content = edit === undefined ? original : original.replace("\n### 对外接口\n", `\n${edit}\n\n### 对外接口\n`);
@@ -6232,6 +6307,8 @@ describe("unit_model_manager | module TEST discussion and child correction", () 
         for (const observed of [full.current, indexed]) {
           const restored = e2Data(await readLayerSource(reference, observed), "restore one actual module TEST acceptance");
           expect(restored.chunks.find(({ id }) => id === test)).toEqual(target);
+          expect(restored.documents.find(({ file }) => file === scope.file))
+            .toEqual(current.documents.find(({ file }) => file === scope.file));
           expect(restored.chunks.find(({ id }) => id === providerFile.root))
             .toMatchObject({ file: providerFile.file, layer: "tdd", role: "root" });
           expect(restored.edges).toEqual(expect.arrayContaining([parentEdge, dependency,
@@ -6271,12 +6348,18 @@ describe("unit_model_manager | module TEST discussion and child correction", () 
         for (const discussion of [completeDiscussion, indexedDiscussion]) {
           expect(sections(discussion, "current")).toEqual(expected);
           expect(sections(discussion, "before")).toEqual(expected);
+          for (const view of ["before", "current"] as const) e25ExpectDiscussionSource(discussion, view, current, test);
           expect(discussion.input.items.some((item) => item.source.file.startsWith("tdd/") ||
             item.coveredChunks.some(({ file }) => file.startsWith("tdd/")) ||
             item.projection === "public-interface" && item.source.chunk === sibling)).toBe(false);
         }
       }
     }
+    const pending = await c21Impacts(fixture);
+    expect(pending.filter(({ file }) => file === E2_FSD_FILE || file === E2_CHILD_FSD_FILE)).toEqual([]);
+    const finalReview = e4BirthReview((await e2ReviewContext(fixture)).context);
+    expect(e2Data(await confirmLayer({ project: fixture.project, layer: "fsd", review: finalReview }),
+      "confirm the full saved module TEST decisions")).toMatchObject({ phase: "fsd-confirm", interfaceReview: { state: "valid" } });
   });
 
   it("corrects an existing child from its confirmed parent while a sibling module has a real pending change", { timeout: 90_000 }, async () => {
@@ -6863,11 +6946,15 @@ function e4BirthReview(context: InterfaceReviewContext): InterfaceReviewSubmissi
     requestFingerprint: context.request_fingerprint,
     reviewer: { kind: "model", identity: "recursive-birth-regression" },
     items: context.targets.map((target) => {
-      const source = context.sources.find((entry) => entry.chunk_id === target.target_chunk);
-      const api = source === undefined ? undefined : /export function\s+([A-Za-z0-9_]+)/.exec(source.content)?.[1];
-      const line = source?.content.split("\n").findIndex((text) => text.includes("export function"));
-      if (source === undefined || api === undefined || line === undefined || line < 0) throw new Error("Missing actual birth interface anchor");
-      const anchor = { sourceId: source.source_id, startLine: line + 1, endLine: line + 1 };
+      const declaration = /\bexport[ \t]+function[ \t]+([A-Za-z_$][\w$]*)[ \t]*(?=[(<])/;
+      const source = context.sources.find(({ chunk_id, content }) => chunk_id === target.target_chunk && declaration.test(content));
+      const match = source === undefined ? null : declaration.exec(source.content);
+      const api = match?.[1];
+      if (source === undefined || match === null || api === undefined) {
+        throw new Error(`Missing actual birth interface anchor for ${target.target_chunk}`);
+      }
+      const line = source.content.slice(0, match.index).split("\n").length;
+      const anchor = { sourceId: source.source_id, startLine: line, endLine: line };
       return {
         targetChunk: target.target_chunk, sourceFingerprint: target.source_fingerprint,
         checks: E2_CRITERIA.map((criterion) => ({ criterion, verdict: "supported" as const,

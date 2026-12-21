@@ -681,6 +681,85 @@ describe("unit_keyword_search | 新快照检索与 legacy 当前版本事实", (
 		]);
 	});
 
+	it("现行与 legacy 检索保留裸 CR 分隔的真实空行和无换行尾行", () => {
+		const mixedFile = "tdd/line-endings.md";
+		const mixedId = "[TDD]-line_endings";
+		const mixedHeader = "# 文件头\r\n\r\n";
+		const mixedChunk =
+			`<!-- @id:${mixedId} -->\r\n` +
+			"<!-- @summary: 换行摘要 -->\n" +
+			"## 混合换行\r\n" +
+			"中文开头  \r中文裸 CR 后一行\r\r中文无换行尾行";
+		const terminatedFile = "tdd/terminated.md";
+		const terminatedId = "[TDD]-terminated";
+		const terminatedChunk = `<!-- @id:${terminatedId} -->\n## 已终止正文\n中文末行\r\n \t\r\n`;
+		const root = makeProject((projDocs) => {
+			writeFile(path.join(projDocs, "docs", mixedFile), mixedHeader + mixedChunk);
+			writeFile(path.join(projDocs, "docs", terminatedFile), terminatedChunk);
+		});
+		const mixed = modelDocument(mixedFile, BASELINE_VERSION, mixedHeader + mixedChunk, [
+			{ id: mixedId, layer: "tdd", containingChunk: null, role: "root" },
+		]);
+		const terminated = modelDocument(terminatedFile, BASELINE_VERSION, terminatedChunk, [
+			{ id: terminatedId, layer: "tdd", containingChunk: null, role: "root" },
+		]);
+		const snapshot = rehashSnapshot({
+			profile: "spec-evolution/1",
+			project: { cwd: root.cwd, docsRoot: root.docs, metaRoot: root.meta },
+			version: BASELINE_VERSION,
+			chunks: [...mixed.chunks, ...terminated.chunks],
+			edges: [],
+			documents: [mixed.document, terminated.document],
+			artifacts: [],
+			testCoverage: [],
+			interfaceExports: [],
+			dependencyUses: [],
+			retiring: [],
+		});
+		const mixedSource = {
+			file: mixedFile, chunk: mixedId, version: BASELINE_VERSION, sha256: sha256(mixedChunk),
+		};
+		const terminatedSource = {
+			file: terminatedFile, chunk: terminatedId, version: BASELINE_VERSION, sha256: sha256(terminatedChunk),
+		};
+		const query = "^(?:\\s*$|中文)";
+
+		expect(searchSpecContent({ snapshot, query, regexp: true })).toEqual({
+			ok: true,
+			data: { hits: [
+				{ source: mixedSource, line: 6, text: "中文开头  " },
+				{ source: mixedSource, line: 7, text: "中文裸 CR 后一行" },
+				{ source: mixedSource, line: 8, text: "" },
+				{ source: mixedSource, line: 9, text: "中文无换行尾行" },
+				{ source: terminatedSource, line: 3, text: "中文末行" },
+				{ source: terminatedSource, line: 4, text: " \t" },
+			] },
+		});
+		expect(searchChunks(root, query, { regexp: true })).toEqual([
+			{
+				chunkId: mixedId,
+				file: `docs/${mixedFile}`,
+				heading: "混合换行",
+				version: null,
+				// legacy 偏移基于剥离摘要元注释后的正文。
+				matches: [
+					{ line: 5, text: "中文开头  " },
+					{ line: 6, text: "中文裸 CR 后一行" },
+					{ line: 7, text: "" },
+					{ line: 8, text: "中文无换行尾行" },
+				],
+			},
+			{
+				chunkId: terminatedId,
+				file: `docs/${terminatedFile}`,
+				heading: "已终止正文",
+				version: null,
+				// legacy 解析正文裁去末尾的空白行。
+				matches: [{ line: 3, text: "中文末行" }],
+			},
+		]);
+	});
+
 	it("layers 省略为全量、空数组为空，选择层去重且不改变稳定排序", async () => {
 		const { snapshot } = await makeStrictSearchFixture();
 		const all = resultData(searchSpecContent({ snapshot, query: "portal" }), "all layers");
@@ -721,7 +800,21 @@ describe("unit_keyword_search | 新快照检索与 legacy 当前版本事实", (
 			snapshot: fixture.snapshot,
 			query: "(",
 			regexp: true,
-		})).toMatchObject({ ok: false, code: "USAGE_ERROR" });
+		})).toStrictEqual({
+			ok: false,
+			code: "USAGE_ERROR",
+			error: expect.any(String),
+			details: {
+				issues: [{
+					code: "USAGE_ERROR",
+					message: expect.any(String),
+					severity: "block",
+					field: "input.query",
+				}],
+				retryable: false,
+				effect: "none",
+			},
+		});
 		const badLayer = Reflect.apply(searchSpecContent, undefined, [{
 			snapshot: fixture.snapshot,
 			query: "portal",
@@ -887,6 +980,55 @@ describe("unit_keyword_search | 新快照检索与 legacy 当前版本事实", (
 		expect(() => searchChunks(root, "portal", { scope: "all" })).toThrowError(
 			expect.objectContaining({ code: "SOURCE_INVALID" }),
 		);
+	});
+
+	it("legacy 元数据识别跨读取段的 CRLF 和无换行的已合入状态", () => {
+		const readSize = 64 * 1024;
+		const prefix = "version: v6.0\r# ";
+		const mergedAt = "\rmerged_at: null";
+		const padding = "x".repeat(readSize - 1 - Buffer.byteLength(prefix + mergedAt));
+		const metadata = `${prefix}${padding}${mergedAt}\r\nphase: merged`;
+		// CR 位于首段的末字节，LF 位于下一段首字节。
+		expect(Buffer.from(metadata).subarray(readSize - 1, readSize + 1))
+			.toEqual(Buffer.from("\r\n"));
+		const root = makeProject((projDocs) => {
+			writeFile(
+				path.join(projDocs, "docs", "prd", "p.md"),
+				"<!-- @id:[PRD]-portal -->\n## Baseline\nportal baseline\n",
+			);
+			writeFile(
+				path.join(projDocs, "versions", "v6.0", "prd", "p.md"),
+				"<!-- @id:[PRD]-portal -->\n## Merged\nportal merged workspace\n",
+			);
+			writeFile(path.join(projDocs, ".meta", "versions", "v6.0.yaml"), metadata);
+		});
+		const expected: SearchHit[] = [{
+			chunkId: "[PRD]-portal",
+			file: "docs/prd/p.md",
+			heading: "Baseline",
+			version: null,
+			matches: [
+				{ line: 1, text: "<!-- @id:[PRD]-portal -->" },
+				{ line: 3, text: "portal baseline" },
+			],
+		}];
+		expect(searchChunks(root, "portal", { scope: "baseline" })).toEqual(expected);
+		expect(searchChunks(root, "portal", { scope: "all" })).toEqual(expected);
+	});
+
+	it("legacy 目录读取失败保留系统错误码和真实路径", () => {
+		for (const { directory, scope } of [
+			{ directory: ["docs", "fsd"], scope: "baseline" },
+			{ directory: [".meta", "versions"], scope: "all" },
+			{ directory: ["versions"], scope: "all" },
+		] as const) {
+			const root = makeProject(() => {});
+			const blockedPath = path.join(root.root, ...directory);
+			writeFile(blockedPath, "文件占用目录路径");
+			expect(() => searchChunks(root, "portal", { scope })).toThrowError(
+				expect.objectContaining({ code: "ENOTDIR", path: blockedPath }),
+			);
+		}
 	});
 
 	it("legacy 活动态字段在前时不加载无关巨量历史分析载荷", () => {

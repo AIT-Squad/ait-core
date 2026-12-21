@@ -3597,6 +3597,7 @@ describe("unit_spec_model | contract ownership in current proposals", () => {
     for (const result of [results.indexedResult, results.fullResult]) {
       const failure = expectFailure<docModelSchemas.IndexedProposal | Specs.Proposal>(result, label);
       expect(failure.error).toContain(message);
+      expect(failure.error).toContain(`for consumption. Declaration: ${row}`);
       expect(failure.details?.issues).toContainEqual(expect.objectContaining({
         line, message: expect.stringContaining(message),
       }));
@@ -4223,6 +4224,148 @@ ${legacyCopy}`, reason: "copy the complete provider contract into a new consumer
       { [consumer]: independent }, "keep unbound and independently qualified declarations separate");
     expect(accepted.interfaceExports).toEqual(working.interfaceExports);
     expect(accepted.dependencyUses).toEqual(working.dependencyUses);
+  });
+
+  const lookup = "lookup";
+  const lookupOptions = "storage_contracts.LoadOptions";
+  const publicDeclarations = (...lines: string[]): string => [
+    "#### 完整数据与函数声明", "```ts", ...lines, "```", "",
+  ].join("\n");
+  const aliasTable = (...rows: string[]): string => [
+    "#### 本区段完整类型定义", "| 类型身份 | 完整声明 |", "| --- | --- |", ...rows, "",
+  ].join("\n");
+  const aliasRow = (type: string): string =>
+    `| \`${lookupOptions}\`（LoadOptions） | \`export type LoadOptions = ${type};\` |`;
+  const firstAlias = aliasRow('{ key: string; mode: "exact" }');
+  const equivalentAlias = aliasRow("{ mode: 'exact'; key: string; }");
+  const stringOverload = "export function lookup(key: string): string;";
+
+  it.each([
+    { label: "an equivalent type alias in the declaration table", identity: lookupOptions, format: aliasTable,
+      first: firstAlias, added: equivalentAlias },
+    { label: "an incompatible type alias in the declaration table", identity: lookupOptions, format: aliasTable,
+      first: firstAlias, added: aliasRow('{ key: number; mode: "exact" }') },
+    { label: "incompatible nested interface fields", identity: "LookupEntry", format: publicDeclarations,
+      first: "export interface LookupEntry { entry: { key: string } }",
+      added: "export interface LookupEntry { entry: { key: number } }" },
+    { label: "different returns for the same parameter types, separated by bare CR", identity: lookup, format: publicDeclarations,
+      first: stringOverload, added: "export function lookup(input: string): number;", separator: "\r// 中文说明\r" },
+    { label: "incompatible details in the same error branch", identity: lookup, format: publicDeclarations,
+      first: 'export function lookup(key: string): Result<string, { code: "MISSING"; details: { retryAfter: number } } | { code: "DENIED" }>;',
+      added: 'export function lookup(key: string): Result<string, { code: "MISSING"; details: { retryAfter: string } } | { code: "DENIED" }>;' },
+    { label: "a duplicate signature with a reordered error union inside a generic", identity: lookup, format: publicDeclarations,
+      first: 'export function lookup(key: string): Result<string, "MISSING" | "DENIED">;',
+      added: 'export function lookup(key: string): Result<string, "DENIED" | "MISSING">;' },
+    { label: "an exact extra copy of a public signature", identity: lookup, format: publicDeclarations,
+      first: stringOverload, added: stringOverload },
+  ])("rejects $label and locates both declarations in the complete candidate", ({ label, identity, format, first, added, separator }) => {
+    const fixture = inheritedFixture(format(first), identity);
+    const { working } = fixture;
+    const root = "[FSD]-product-storage";
+    const oldRoot = chunkContent(working, root);
+    const shiftedRoot = oldRoot.replace("### 对外接口", "中文说明随本批新增。\n另一行也改变文件位置。\n\n### 对外接口");
+    const original = chunkContent(working, providerDefinition);
+    expect(original).toContain(format(first));
+    const revised = original.replace(format(first), format(first + (separator ?? "\n") + added));
+    const changes = modifyChunkChange(working, root, shiftedRoot);
+    changes.decisions.push(...modifyChunkChange(working, providerDefinition, revised).decisions);
+    const document = working.documents.find(({ file }) => file === providerFile)!;
+    const candidate = document.content.replace(oldRoot, shiftedRoot).replace(original, revised);
+    const locations = [
+      [first, candidate.indexOf(first)], [added, candidate.lastIndexOf(added)],
+    ] as const;
+    expect(locations[0][1]).toBeGreaterThanOrEqual(0);
+    expect(locations[1][1]).toBeGreaterThan(locations[0][1]);
+    const { indexedResult, fullResult } = proposeBoth(fixture, changes, "fsd", [providerFile]);
+    for (const result of [indexedResult, fullResult]) {
+      const failure = expectFailure<docModelSchemas.IndexedProposal | Specs.Proposal>(result, label);
+      expect(failure.code).toBe("MUTATION_CONFLICT");
+      expect(failure.details?.effect).toBe("none");
+      expect(failure.details?.issues).toHaveLength(2);
+      expect(failure.error).toContain(`Contract ${identity} at provider ${providerDefinition} (boundary ${providerBoundary})`);
+      for (const [raw, offset] of locations) {
+        const line = candidate.slice(0, offset).split(/\r\n|[\r\n]/u).length;
+        const declaration = `Line ${line}: ${raw}`;
+        expect(failure.error).toContain(declaration);
+        expect(failure.details?.issues).toContainEqual(expect.objectContaining({
+          code: "MUTATION_CONFLICT", severity: "block", file: providerFile, chunk: providerDefinition,
+          field: "changes.decisions.content", line, message: expect.stringContaining(declaration),
+        }));
+      }
+      expect(failure).not.toHaveProperty("data");
+    }
+
+    const repaired = original + "当前仍采用这一处公开声明。\n";
+    const correction = modifyChunkChange(working, root, shiftedRoot);
+    correction.decisions.push(...modifyChunkChange(working, providerDefinition, repaired).decisions);
+    const after = expectAccepted(proposeBoth(fixture, correction, "fsd", [providerFile]),
+      { [root]: shiftedRoot, [providerDefinition]: repaired }, "accept the local correction after rejecting the whole batch");
+    expect(after.interfaceExports).toEqual(working.interfaceExports);
+    expect(after.dependencyUses).toEqual(working.dependencyUses);
+  });
+
+  it("inherits equivalent provider declarations across prose edits and allows removing an old copy", () => {
+    const copies = aliasTable(firstAlias, equivalentAlias);
+    const fixture = inheritedFixture(copies, lookupOptions);
+    const { working } = fixture;
+    const original = chunkContent(working, providerDefinition);
+    for (const [label, content] of [
+      ["keep both old declarations", original.replace(copies, "补充原契约的适用说明。\n\n" + copies)],
+      ["remove one old declaration", original.replace(copies, aliasTable(firstAlias))],
+    ] as const) {
+      const changes = modifyChunkChange(working, providerDefinition, content);
+      const after = expectAccepted(proposeBoth(fixture, changes, "fsd", [providerFile]),
+        { [providerDefinition]: content }, label);
+      expect(after.interfaceExports).toEqual(working.interfaceExports);
+      expect(after.dependencyUses).toEqual(working.dependencyUses);
+    }
+  });
+
+  it("accepts distinct public overloads, their implementation, mergeable declarations and an example", () => {
+    const initial = publicDeclarations(stringOverload);
+    const fixture = inheritedFixture(initial, lookup);
+    const { working } = fixture;
+    const expanded = publicDeclarations(
+      stringOverload,
+      "export function lookup(key: string | number): string | number;",
+      "export function lookup(key: string | number): string | number { return key; }",
+      "export interface LookupEntry { key: string }",
+      "export interface LookupEntry { label: string }",
+    );
+    const example = [
+      "### Example", "```ts", "export function lookup(key: string): number;", "```", "",
+    ].join("\n");
+    const original = chunkContent(working, providerDefinition);
+    const content = original.replace(initial, expanded + "\n" + example);
+    const changes = modifyChunkChange(working, providerDefinition, content);
+    const after = expectAccepted(proposeBoth(fixture, changes, "fsd", [providerFile]),
+      { [providerDefinition]: content }, "accept overloads and the implementation with a widened signature");
+    expect(after.interfaceExports).toEqual(working.interfaceExports);
+    expect(after.dependencyUses).toEqual(working.dependencyUses);
+    expect(chunkContent(after, consumer)).toBe(chunkContent(working, consumer));
+  });
+
+  it("identifies an independently declared foreign signature at its implementation TDD", () => {
+    const fixture = inheritedFixture(callContract, callSymbol);
+    const { working } = fixture;
+    const id = owner.implementation;
+    const file = "tdd/[TDD]-storage.md";
+    const signature = callSignature.replace("Promise<string>", "Promise<number>");
+    const row = `| 调用签名 | \`${signature}\` |`;
+    const content = chunkContent(working, id) + "\n### 实现说明\n中文正文。\n" + callContract.replace(callSignature, signature);
+    const changed = working.chunks.find((chunk) => chunk.id === id)!;
+    const rowOffset = content.indexOf(row);
+    expect(rowOffset).toBeGreaterThanOrEqual(0);
+    const line = changed.startLine + content.slice(0, rowOffset).split("\n").length - 1;
+    const changes = modifyChunkChange(working, id, content);
+    const results = proposeBoth(fixture, changes, "tdd", [file]);
+    expectRejected(results, file, id, "reject a declaration at the implementation", callSymbol);
+    for (const result of [results.indexedResult, results.fullResult]) {
+      const failure = expectFailure<docModelSchemas.IndexedProposal | Specs.Proposal>(result, "locate the implementation declaration");
+      const diagnostic = `at line ${line} cannot independently declare or revise it for implementation. Declaration: ${row}`;
+      expect(failure.error).toContain(diagnostic);
+      expect(failure.details?.issues).toContainEqual(expect.objectContaining({ line, message: expect.stringContaining(diagnostic) }));
+    }
   });
 });
 

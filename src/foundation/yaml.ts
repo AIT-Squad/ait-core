@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import fs from "node:fs";
 import { TextDecoder } from "node:util";
 import { YAMLParseError, parse, parseDocument, stringify, visit, isScalar } from "yaml";
@@ -204,6 +205,82 @@ export function encodeRecord(input: { format: "json" | "yaml"; value: JsonValue 
   } catch { return invalidRecord(); }
 }
 
+function recordLine(text: string, offset: number): number {
+  let line = 1;
+  for (let i = 0; i < offset; i++) {
+    if (text[i] === "\n" || (text[i] === "\r" && text[i + 1] !== "\n")) line++;
+  }
+  return line;
+}
+
+/** A UTF-8 sequence cannot cross an ASCII line break. Only scan after fatal decoding fails. */
+function invalidUtf8Line(bytes: Uint8Array): number {
+  let line = 1;
+  let start = 0;
+  for (let i = 0; i < bytes.length; i++) {
+    const byte = bytes[i];
+    if (byte !== 0x0d && byte !== 0x0a) continue;
+    if (!isUtf8(bytes.subarray(start, i))) return line;
+    if (byte === 0x0d && bytes[i + 1] === 0x0a) i++;
+    start = i + 1;
+    line++;
+  }
+  return line;
+}
+
+/** Locate a rejected JSON token without relying on engine error text or parsing valid records twice. */
+function jsonErrorOffset(text: string): number {
+  const whitespace = /[ \t\r\n]*/y;
+  const quoted = /"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"/y;
+  const primitive = /true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+  const skipWhitespace = (offset: number): number => {
+    whitespace.lastIndex = offset;
+    whitespace.test(text);
+    return whitespace.lastIndex;
+  };
+  const closing: ("}" | "]")[] = [];
+  let expected: "value" | "array-start" | "object-start" | "key" | "separator" = "value";
+  let offset = 0;
+  for (;;) {
+    offset = skipWhitespace(offset);
+    const token = text[offset];
+    const close = closing.at(-1);
+    if (close && token === close && (expected === "separator" || expected === "array-start" || expected === "object-start")) {
+      closing.pop();
+      offset++;
+      expected = "separator";
+      continue;
+    }
+    if (expected === "separator") {
+      if (!close || token !== ",") return offset;
+      offset++;
+      expected = close === "}" ? "key" : "value";
+      continue;
+    }
+    if (expected === "object-start" || expected === "key") {
+      quoted.lastIndex = offset;
+      if (!quoted.test(text)) return offset;
+      offset = skipWhitespace(quoted.lastIndex);
+      if (text[offset] !== ":") return offset;
+      offset++;
+      expected = "value";
+      continue;
+    }
+    if (token === "{" || token === "[") {
+      closing.push(token === "{" ? "}" : "]");
+      offset++;
+      expected = token === "{" ? "object-start" : "array-start";
+      continue;
+    }
+    // A malformed literal or quoted token fails on its starting line, including an unescaped newline.
+    const value = token === '"' ? quoted : primitive;
+    value.lastIndex = offset;
+    if (!value.test(text)) return offset;
+    offset = value.lastIndex;
+    expected = "separator";
+  }
+}
+
 /** Strict record decoding never constructs custom objects or expands YAML aliases. */
 export function decodeRecord(input: { format: "json" | "yaml"; bytes: Uint8Array }): Result<{ value: JsonValue }> {
   const args = recordInput(input, "bytes");
@@ -211,11 +288,37 @@ export function decodeRecord(input: { format: "json" | "yaml"; bytes: Uint8Array
     return { ok: false, code: "USAGE_ERROR", error: "decodeRecord requires format and Uint8Array bytes only." };
   }
   try {
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(args.bytes);
-    if (args.format === "json") return { ok: true, data: { value: recordValue(JSON.parse(text)) } };
-    const document = parseDocument(text, { schema: "core", strict: true, uniqueKeys: true });
-    const problem = document.errors[0] ?? document.warnings[0];
-    if (problem) return invalidRecord(problem.linePos?.[0]?.line);
+    let text: string;
+    try {
+      text = new TextDecoder("utf-8", { fatal: true }).decode(args.bytes);
+    } catch {
+      return invalidRecord(invalidUtf8Line(args.bytes));
+    }
+    if (args.format === "json") {
+      let value: unknown;
+      try {
+        value = JSON.parse(text);
+      } catch {
+        return invalidRecord(recordLine(text, jsonErrorOffset(text)));
+      }
+      return { ok: true, data: { value: recordValue(value) } };
+    }
+    // The YAML lexer needs LF for bare CR line breaks. Each replacement preserves source offsets.
+    const document = parseDocument(text.replace(/\r(?!\n)/g, "\n"), {
+      schema: "core", strict: true, uniqueKeys: true, prettyErrors: false,
+    });
+    let firstProblem: number | undefined;
+    for (const problems of [document.errors, document.warnings]) {
+      for (const problem of problems) {
+        if (firstProblem === undefined || problem.pos[0] < firstProblem) firstProblem = problem.pos[0];
+      }
+    }
+    if (firstProblem !== undefined) return invalidRecord(recordLine(text, firstProblem));
+    const root = document.contents;
+    // An omitted scalar after a document marker is synthesized as an untagged plain empty scalar.
+    if (root === null || (isScalar(root) && root.type === "PLAIN" && root.source === "" && !root.tag)) {
+      return invalidRecord();
+    }
     const tags = new Set(["str", "int", "float", "bool", "null", "map", "seq"].map((name) => "tag:yaml.org,2002:" + name));
     visit(document, {
       Alias() { throw new Error("Aliases are not accepted in strict records."); },

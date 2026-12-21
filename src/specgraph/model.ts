@@ -1344,6 +1344,7 @@ type ExportRequest = Specs.GraphDelta["interfaceExports"]["set"][number];
 
 type ContractOwner = Pick<InterfaceExportEntry, "symbol" | "boundary" | "definition" | "projectPublic"> & {
   aliases?: readonly string[];
+  implementation?: Protocol.ChunkId;
 };
 type ContractOwnershipGraph = Pick<Graph, "nodes" | "edges" | "dependencyUses"> & {
   interfaceExports: readonly ContractOwner[];
@@ -1370,10 +1371,11 @@ type LocatedContract = ContractDeclaration & {
   endByte: number;
   aliases?: readonly string[];
   kind?: string;
+  statement?: ContractStatement;
 };
 
 const CONTRACT_DECLARATION_LABEL = /^(?:完整声明|接口声明|包内声明|调用签名|完整签名|函数签名|声明|签名|调用|Declaration|Signature)$/iu;
-const CONTRACT_EXAMPLE_LABEL = /^(?:(?:(?:Node|CLI) 用法|[^|]*(?:示例|样例|例子))|(?:(?:Node|CLI)[ \t]+)?(?:Examples?|Samples?|Usage))(?=$|[ \t:：])/iu;
+const CONTRACT_EXAMPLE_LABEL = /^(?:(?:(?:Node|CLI) 用法|[^|]*(?:示例|样例|例子|反例))|(?:(?:Node|CLI|API|Calling|Usage|Test|Acceptance|Negative|Failure|Rejection|Worked)[ \t]+)?(?:Examples?|Samples?|Counterexamples?|Usage)|(?:Negative|Failure|Rejection) test cases?)(?=$|[ \t:：、（(与和及-])/iu;
 const CONTRACT_REFERENCE_LABEL = /^(?:引用|(?:提供方|来源|相关)契约|Reference)$/iu;
 const CONTRACT_DECLARATION_HEADING = /^(?:对外接口|(?:完整)?(?:数据与函数|值与函数|函数|数据|共用类型|类型|接口)声明|规格语义与存储值类型)$/u;
 const CONTRACT_IDENTIFIER = String.raw`[$_\p{ID_Start}][$\p{ID_Continue}]*`;
@@ -1507,42 +1509,92 @@ function declarationTable(rows: readonly string[][], named: string | undefined):
     ...(declaredAs === undefined ? {} : { declaredAs }) }];
 }
 
-function explicitContractList(lines: readonly string[], named: string | undefined): ContractDeclaration[] {
-  const declarations: ContractDeclaration[] = [];
-  const namespaces: { name: string; indent: number }[] = [];
-  for (const [i, line] of lines.entries()) {
-    const indent = line.search(/\S/);
-    if (indent < 0) continue;
-    while (namespaces.at(-1) !== undefined && namespaces.at(-1)!.indent >= indent) namespaces.pop();
-    const code = line.trim().replace(/^[-*][ \t]+/, "");
-    const value = contractSignatureValue(code);
-    const type = /^export\s/u.test(value) ? TYPE_DECLARATION.exec(value)?.[1] : undefined;
-    const callable = EXPLICIT_FUNCTION.exec(value)?.[1];
-    const name = type ?? callable ?? EXPLICIT_VARIABLE.exec(value)?.[1];
-    if (name === undefined) continue;
-    // Function implementations inside examples are not declaration signatures.
-    if (callable !== undefined && !/^(?:export[ \t]+)?declare\s/u.test(value) && !value.endsWith(";")) continue;
-    const qualified = [...namespaces.map(({ name }) => name), name].join(".");
-    const symbol = named !== undefined && contractNameMatches(named, qualified) ? named : qualified;
-    const namespace = /^export[ \t]+(?:declare[ \t]+)?namespace\s/u.test(value);
-    if (namespace) namespaces.push({ name, indent });
-    const body = [value];
-    // Multi-line TypeScript declarations keep the lines up to the next
-    // declaration at their own indentation, including args and result types.
-    if (code === value && !/[;}]$/.test(value) && /[({=]$/.test(value)) {
-      for (const next of lines.slice(i + 1)) {
-        if (next.trim() !== "" && next.search(/\S/) <= indent && !/^[)}\]>;]/.test(next.trim())) break;
-        body.push(next.trimEnd());
-        if (next.search(/\S/) <= indent && /[;}]$/.test(next.trim())) break;
+function explicitContractDeclaration(value: string, named: string | undefined, namespaces: readonly string[],
+  startByte: number, endByte: number): LocatedContract | undefined {
+  const type = /^export\s/u.test(value) ? TYPE_DECLARATION.exec(value)?.[1] : undefined;
+  const callable = EXPLICIT_FUNCTION.exec(value)?.[1];
+  const name = type ?? callable ?? EXPLICIT_VARIABLE.exec(value)?.[1];
+  if (name === undefined) return undefined;
+  const qualified = [...namespaces, name].join(".");
+  const symbol = named !== undefined && contractNameMatches(named, qualified) ? named : qualified;
+  const declaration = { symbol, body: value.replace(/\r\n?/gu, "\n"), startByte, endByte };
+  if (callable !== undefined && !/^(?:export\s+)?declare\s/u.test(value) &&
+      (!value.endsWith(";") || explicitContractShape(value, declaration)?.form !== "signature")) return undefined;
+  return declaration;
+}
+
+interface ContractListToken {
+  text: string;
+  start: number;
+  end: number;
+  startByte: number;
+  endByte: number;
+}
+
+/** Locate declarations within an already identified formal TypeScript list. */
+function explicitContractList(content: string, named: string | undefined, startByte: number): LocatedContract[] {
+  const tokens: ContractListToken[] = [];
+  const groups = new Map<number, number>();
+  const opened: { position: number; close: string }[] = [];
+  let previous = 0;
+  let byte = startByte;
+  for (const { 0: text, index: start } of content.matchAll(CONTRACT_TOKEN)) {
+    byte += Buffer.byteLength(content.slice(previous, start), "utf8");
+    const end = start + text.length;
+    const endByte = byte + Buffer.byteLength(text, "utf8");
+    if (!text.startsWith("//") && !text.startsWith("/*") && !/^[\r\n]/u.test(text)) {
+      const close = text === "(" ? ")" : text === "[" ? "]" : text === "{" ? "}" : undefined;
+      if (close !== undefined) opened.push({ position: tokens.length, close });
+      else if (text === opened.at(-1)?.close) groups.set(opened.pop()!.position, tokens.length);
+      tokens.push({ text, start, end, startByte: byte, endByte });
+    }
+    previous = end;
+    byte = endByte;
+  }
+
+  const declarations: LocatedContract[] = [];
+  const declarationStart = (index: number): boolean => tokens[index]?.text === "export" ||
+    (tokens[index]?.text === "declare" && tokens[index - 1]?.text !== "export");
+  function read(from: number, limit: number, namespaces: readonly string[]): void {
+    for (let index = from; index < limit;) {
+      const first = tokens[index]!;
+      if (!declarationStart(index)) {
+        index = (groups.get(index) ?? index) + 1;
+        continue;
+      }
+      const start = index;
+      let namespaceBody: number | undefined;
+      const namespaceHead = tokens.slice(start, Math.min(start + 4, limit)).map(({ text }) => text).join(" ");
+      const namespace = /^export\s+(?:declare\s+)?namespace\s+([^\s]+)$/u.exec(namespaceHead.replace(/\s+\{$/u, ""))?.[1];
+      index += 1;
+      while (index < limit && !declarationStart(index)) {
+        const token = tokens[index]!;
+        if (token.text === ";") { index += 1; break; }
+        const group = groups.get(index);
+        if (namespace !== undefined && token.text === "{" && group !== undefined) namespaceBody = index;
+        index = (group ?? index) + 1;
+        if (namespaceBody !== undefined) break;
+        // A semicolon-free braced declaration or implementation ends before the next line's statement.
+        const next = tokens[index];
+        if (group !== undefined && token.text === "{" && next !== undefined &&
+            /[\r\n]/u.test(content.slice(tokens[group]!.end, next.start)) &&
+            /^(?:const|let|var|function|interface|type|class|enum|namespace|import)$/u.test(next.text)) break;
+      }
+      const last = tokens[index - 1]!;
+      const body = content.slice(first.start, last.end);
+      const declaration = explicitContractDeclaration(body, named, namespaces, first.startByte, last.endByte);
+      if (declaration !== undefined) declarations.push(declaration);
+      if (namespace !== undefined && namespaceBody !== undefined) {
+        read(namespaceBody + 1, groups.get(namespaceBody)!, [...namespaces, namespace]);
       }
     }
-    declarations.push({ symbol, body: body.join("\n").trimEnd() });
   }
+  read(0, tokens.length, []);
   return declarations;
 }
 
 function legacyDeclaredContracts(content: string): Protocol.Result<LocatedContract[]> {
-  const parsed = readNamedContractSections(content);
+  const parsed = readNamedContractSections(content.replace(/\r(?!\n)/gu, "\n"));
   if (!parsed.ok) return parsed;
   const declarations: LocatedContract[] = [];
   const named = new Map(parsed.data.map((section) => [section.startByte, section]));
@@ -1556,6 +1608,7 @@ function legacyDeclaredContracts(content: string): Protocol.Result<LocatedContra
   let tableStart = 0;
   let tableEnd = 0;
   let inComment = false;
+  let exampleCaption = false;
   const flushTable = (): void => {
     if (rowTable.length > 0) declarations.push(...declarationTable(rowTable, rowSymbol).map((contract) => ({
       ...contract, startByte: tableStart, endByte: tableEnd,
@@ -1563,21 +1616,21 @@ function legacyDeclaredContracts(content: string): Protocol.Result<LocatedContra
     rowTable = [];
   };
   let offset = 0;
-  for (const { 0: raw } of content.matchAll(/[^\n]*\n|[^\n]+$/g)) {
+  for (const [raw, terminated, final] of content.matchAll(/([^\r\n]*)(?:\r\n|[\r\n])|([^\r\n]+)$/gu)) {
     const start = offset;
     offset += Buffer.byteLength(raw, "utf8");
-    const line = raw.replace(/\r?\n$/, "");
+    const line = terminated ?? final!;
     if (fence !== undefined) {
       const closing = /^ {0,3}(`+|~+)[ \t]*$/.exec(line)?.[1];
       if (closing?.[0] === fence.marker && closing.length >= fence.width) {
         if (fence.declarations) {
           const { startByte, lines, symbol } = fence;
-          const contracts = explicitContractList(lines, symbol).map((contract) => ({ ...contract, startByte, endByte: start }));
+          const contracts = explicitContractList(lines.join(""), symbol, startByte);
           if (fence.sameVersion) sameVersionDeclarations.push(...contracts);
           else declarations.push(...contracts);
         }
         fence = undefined;
-      } else if (fence.declarations) fence.lines.push(line);
+      } else if (fence.declarations) fence.lines.push(raw);
       continue;
     }
     if (inComment || /^ {0,3}<!--/.test(line)) {
@@ -1602,7 +1655,8 @@ function legacyDeclaredContracts(content: string): Protocol.Result<LocatedContra
       const listing = headings.some(({ title }) => CONTRACT_DECLARATION_HEADING.test(title));
       const sameVersion = headings.some(({ title }) => title === "同版本完整声明");
       fence = { marker: opening[1]![0]!, width: opening[1]!.length,
-        declarations: !example && ts && (listing || sameVersion), sameVersion, symbol, lines: [], startByte: offset };
+        declarations: !example && !exampleCaption && ts && (listing || sameVersion), sameVersion, symbol, lines: [], startByte: offset };
+      exampleCaption = false;
       flushTable();
       continue;
     }
@@ -1619,8 +1673,11 @@ function legacyDeclaredContracts(content: string): Protocol.Result<LocatedContra
     flushTable();
     if (!example && (symbol !== undefined || headings.some(({ title }) => CONTRACT_DECLARATION_HEADING.test(title))) &&
         /^ {0,3}(?:[-*][ \t]+)?\x60?(?:export|declare)\s/u.test(line)) {
-      declarations.push(...explicitContractList([line], symbol).map((contract) => ({ ...contract, startByte: start, endByte: offset })));
+      const code = contractSignatureValue(line.trim().replace(/^[-*][ \t]+/, ""));
+      const declaration = explicitContractDeclaration(code, symbol, [], start, offset);
+      if (declaration !== undefined) declarations.push(declaration);
     }
+    if (line.trim() !== "") exampleCaption = CONTRACT_EXAMPLE_LABEL.test(contractRowLabel(line));
   }
   flushTable();
   if (sameVersionDeclarations.length > 0) {
@@ -1649,7 +1706,7 @@ function contractIdentities(declaration: LocatedContract): string[] {
 }
 
 function parsedContractBody(raw: string, command: boolean): string {
-  return raw.replace(/\r\n/g, "\n").split("\n").flatMap((line) => {
+  return raw.split(/\r\n|[\r\n]/u).flatMap((line) => {
     const row = markdownContractRow(line);
     const label = row?.[0];
     if (label === undefined) return [line.trimEnd()];
@@ -1691,6 +1748,260 @@ interface ContractProviders {
   registered: ContractOwner[];
   publicSections: ReadonlyMap<Protocol.ChunkId, Specs.NodeFact>;
   definitions: ReadonlyMap<Protocol.ChunkId, Specs.NodeFact>;
+}
+
+type ContractShape =
+  | { form: "signature"; parameters: string; result: readonly string[] }
+  | { form: "alias" | "interface" | "enum"; header: string; value: readonly string[] };
+
+type ContractStatement = {
+  shape: ContractShape;
+  startByte: number;
+  endByte: number;
+};
+
+const CONTRACT_STATEMENT_NAME = new RegExp(`^(?:(?:export|declare|async|default)\\s+)*(?:(type|interface|enum|function)\\s+)?(${CONTRACT_PATH})`, "u");
+
+const CONTRACT_TOKEN = /\/\*[\s\S]*?(?:\*\/|$)|\/\/[^\r\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\x60(?:\\.|[^\x60\\])*\x60|[$_\p{ID_Start}][$\p{ID_Continue}]*|\d+(?:\.\d+)?|=>|\.\.\.|\r\n|[\r\n]|[^\s]/gu;
+
+function contractTokens(code: string): string[] {
+  return [...code.matchAll(CONTRACT_TOKEN)]
+    .map(([token]) => token.startsWith("\r") ? "\n" : token).filter((token) => !token.startsWith("/*") && !token.startsWith("//"))
+    .map((token) => /^'[\w .:-]*'$/u.test(token) ? `"${token.slice(1, -1)}"` : token);
+}
+
+function contractSeparators(tokens: readonly string[], separators: readonly string[]): number[] {
+  const close: string[] = [];
+  const positions: number[] = [];
+  for (const [index, token] of tokens.entries()) {
+    if (close.length === 0 && separators.includes(token)) positions.push(index);
+    const end = token === "(" ? ")" : token === "[" ? "]" : token === "{" ? "}" : token === "<" ? ">" : undefined;
+    if (end !== undefined) close.push(end);
+    else if (token === close.at(-1)) close.pop();
+  }
+  return positions;
+}
+
+function splitContractTokens(tokens: readonly string[], indices: readonly number[]): string[][] {
+  let start = 0;
+  return [...indices, tokens.length].map((end) => {
+    const part = trimContractTokens(tokens.slice(start, end));
+    start = end + 1;
+    return part;
+  }).filter((part) => part.length > 0);
+}
+
+interface ContractMember {
+  modifiers: string;
+  value: readonly string[];
+}
+
+function contractMembers(tokens: readonly string[], separator: ":" | "=", entire = false): Map<string, ContractMember> | undefined {
+  const members = new Map<string, ContractMember>();
+  const startsMember = (offset: number): boolean => /^(?:readonly\s+)?(?:[$_\p{ID_Start}][$\p{ID_Continue}]*|"[^"]+")(?:\s*\?)?\s*[:=]/u
+    .test(tokens.slice(offset + 1, offset + 6).join(" "));
+  const delimiters = contractSeparators(tokens, [";", ",", "\n"])
+    .filter((offset) => tokens[offset] !== "\n" || startsMember(offset));
+  for (const part of splitContractTokens(tokens, delimiters)) {
+    const pivot = contractSeparators(part, [separator])[0];
+    const key = (pivot === undefined ? part : part.slice(0, pivot)).filter((token) => token !== "\n").join(" ");
+    const name = /^(?:(readonly) )?([$_\p{ID_Start}][$\p{ID_Continue}]*|"[^"]+")( \?)?$/u.exec(key);
+    if (name === null || pivot === undefined && separator === ":") {
+      if (entire) return undefined;
+      continue;
+    }
+    const member = name[2]!.replace(/^"|"$/gu, "");
+    if (members.has(member)) return undefined;
+    members.set(member, { modifiers: `${name[1] ?? ""}${name[3] ?? ""}`, value: pivot === undefined ? [] : trimContractTokens(part.slice(pivot + 1)) });
+  }
+  return members;
+}
+
+function trimContractTokens(tokens: readonly string[]): string[] {
+  let start = 0, end = tokens.length;
+  while (start < end && tokens[start] === "\n") start += 1;
+  while (end > start && tokens[end - 1] === "\n") end -= 1;
+  return tokens.slice(start, end);
+}
+
+function contractMembersKey(tokens: readonly string[], separator: ":" | "="): string | undefined {
+  const members = contractMembers(tokens, separator, true);
+  if (members === undefined || separator === "=" && [...members.values()].some(({ value }) => value.length === 0)) return undefined;
+  return JSON.stringify([...members].sort(([a], [b]) => compareText(a, b))
+    .map(([name, { modifiers, value }]) => [name, modifiers, contractTypeKey(value)]));
+}
+
+/** A single named type application whose argument list consumes the whole expression. */
+function genericContractType(tokens: readonly string[]): { name: string; arguments: string[][] } | undefined {
+  if (tokens.at(-1) !== ">") return undefined;
+  const [open] = contractSeparators(tokens, ["<"]);
+  if (open === undefined || open === 0) return undefined;
+  const path = tokens.slice(0, open).filter((token) => token !== "\n");
+  const name = path.join("");
+  if (!QUALIFIED_CONTRACT_NAME.test(name) || path.some((token, index) => (token === ".") !== (index % 2 === 1))) return undefined;
+  const tail = tokens.slice(open + 1);
+  const closes = contractSeparators(tail, [">", ")", "]", "}"]);
+  if (closes.length !== 1 || closes[0] !== tail.length - 1) return undefined;
+  const body = trimContractTokens(tail.slice(0, -1));
+  const commas = contractSeparators(body, [","]);
+  const args = splitContractTokens(body, commas);
+  const trailingComma = body.at(-1) === ",";
+  if (args.length === 0 || args.length !== commas.length + (trailingComma ? 0 : 1)) return undefined;
+  return { name, arguments: args };
+}
+
+function contractTypeKey(input: readonly string[]): string {
+  const tokens = trimContractTokens(input);
+  const branchOffsets = contractSeparators(tokens, ["|"]);
+  const branches = splitContractTokens(tokens, branchOffsets);
+  if (branches.length > 1) return JSON.stringify(sortedUnique(branches.map(contractTypeKey)));
+  if (tokens[0] === "{" && tokens.at(-1) === "}" && contractSeparators(tokens, ["{"]).length === 1) {
+    const members = contractMembersKey(tokens.slice(1, -1), ":");
+    if (members !== undefined) return JSON.stringify(["object", members]);
+  }
+  const type = branchOffsets.length > 0 ? branches[0] ?? [] : tokens;
+  const generic = genericContractType(type);
+  if (generic !== undefined) return JSON.stringify(["generic", generic.name, generic.arguments.map(contractTypeKey)]);
+  return JSON.stringify(type.filter((token) => token !== "\n"));
+}
+
+function explicitContractShape(code: string, contract: LocatedContract): ContractShape | undefined {
+  const head = CONTRACT_STATEMENT_NAME.exec(code);
+  if (head === null || ![...contractIdentities(contract), ...(contract.declaredAs === undefined ? [] : [contract.declaredAs])]
+    .some((name) => contractNameMatches(name, head[2]!))) return undefined;
+  const tail = contractTokens(code.slice(head[0].length));
+  while (tail.at(-1) === ";" || tail.at(-1) === "\n") tail.pop();
+  const kind = head[1];
+  if (kind === "type" || kind === "interface" || kind === "enum") {
+    if (contract.kind === "signature") return undefined;
+    const separator = kind === "type" ? "=" : "{";
+    const pivot = contractSeparators(tail, [separator])[0];
+    if (pivot === undefined || kind !== "type" && tail.at(-1) !== "}") return undefined;
+    return { form: kind === "type" ? "alias" : kind, header: contractTypeKey(tail.slice(0, pivot)),
+      value: tail.slice(pivot + 1, kind === "type" ? undefined : -1) };
+  }
+  if (contract.kind === "type") return undefined;
+  const open = contractSeparators(tail, ["("])[0];
+  const colon = contractSeparators(tail, [":"])[0];
+  if (open === undefined || colon === undefined || tail.slice(0, open).some((token) => token !== "\n") &&
+      tail.find((token) => token !== "\n") !== "<") return undefined;
+  let parameterEnd = colon - 1;
+  while (tail[parameterEnd] === "\n") parameterEnd -= 1;
+  if (tail[parameterEnd] !== ")") return undefined;
+  const input = tail.slice(open + 1, parameterEnd);
+  const parameters = splitContractTokens(input, contractSeparators(input, [","])).map((parameter) => {
+    // Parameter labels do not distinguish overloads. Rest, optionality and type do.
+    const label = /^(?:\.\.\. )?[$_\p{ID_Start}][$\p{ID_Continue}]*(?: \?)? :$/u;
+    const pivot = contractSeparators(parameter, [":"])[0];
+    if (pivot === undefined) return contractTypeKey(parameter);
+    const binding = parameter.slice(0, pivot).filter((token) => token !== "\n");
+    if (!label.test([...binding, ":"].join(" "))) return contractTypeKey(parameter);
+    return JSON.stringify([binding[0] === "...", binding.at(-1) === "?", contractTypeKey(parameter.slice(pivot + 1))]);
+  });
+  const result = trimContractTokens(tail.slice(colon + 1));
+  if (result.length === 0 || contractSeparators(result, [";"]).length > 0 ||
+      contractSeparators(result, ["{"]).some((index) => index > 0 && !["|", "&", "=>", "?", ":", "is"].includes(result[index - 1]!))) return undefined;
+  return { form: "signature", parameters: JSON.stringify([contractTypeKey(tail.slice(0, open)), parameters]), result };
+}
+
+/** Normalize the syntax from a parser-recognized occurrence, retaining its source location. */
+function locatedContractStatement(bytes: Buffer, contract: LocatedContract): ContractStatement | undefined {
+  if (contract.kind === "command" || contract.kind === "summary-row") return undefined;
+  const raw = bytes.subarray(contract.startByte, contract.endByte).toString("utf8");
+  const parse = (value: string, startByte: number, endByte: number): ContractStatement | undefined => {
+    const code = contractSignatureValue(value.trim().replace(/^[-*][ \t]+/, "")).replace(/\\\|/gu, "|");
+    const shape = explicitContractShape(code, contract);
+    return shape === undefined ? undefined : { shape, startByte, endByte };
+  };
+  const leadingBlankLines = /^(?:[ \t]*(?:\r\n|[\r\n]))*/u.exec(raw)![0];
+  const firstStatement = raw.slice(leadingBlankLines.length);
+  const asStatement = /^[\s\x60]*(?:export|declare|type|interface|enum|function)\b/u.test(firstStatement) ||
+    /^\s*\x60?(?:[$_\p{ID_Start}][$\p{ID_Continue}.]*)\s*[<(]/u.test(firstStatement);
+  if (asStatement) {
+    return parse(firstStatement, contract.startByte + Buffer.byteLength(leadingBlankLines, "utf8"), contract.endByte);
+  }
+  let startByte = contract.startByte;
+  for (const [line, terminated, final] of raw.matchAll(/([^\r\n]*)(?:\r\n|[\r\n])|([^\r\n]+)$/gu)) {
+    const endByte = startByte + Buffer.byteLength(line, "utf8");
+    const text = terminated ?? final!;
+    const heading = /^ {0,3}#{1,6}[ \t]+(.+)$/u.exec(text);
+    const cells = markdownContractRow(text);
+    // The parser also returns a historical named section around some declarations.
+    // Check its heading or declaration row, then locate the real statement line.
+    const values = heading?.[1] === undefined ? cells?.slice(1) ?? [text] : [heading[1]];
+    for (const value of values) {
+      const found = parse(value, startByte, endByte);
+      if (found !== undefined) return found;
+    }
+    startByte = endByte;
+  }
+  return undefined;
+}
+
+function contractShapeKey(shape: ContractShape): string {
+  if (shape.form === "signature") return JSON.stringify([shape.form, shape.parameters, contractTypeKey(shape.result)]);
+  const members = shape.form === "alias" ? undefined : contractMembersKey(shape.value, shape.form === "enum" ? "=" : ":");
+  return JSON.stringify([shape.form, shape.header, members ?? contractTypeKey(shape.value)]);
+}
+
+const CLOSED_CONTRACT_TYPE = /^(?:string|number|bigint|boolean|symbol|undefined|null|void|never|true|false|"[\s\S]*"|\d+(?:\.\d+)?)$/u;
+
+/** Compare only differences proved by the syntax, leaving unresolved type names alone. */
+function contractDiscriminators(types: readonly string[][]): Map<string, string[]> {
+  const branches = new Map<string, string[]>();
+  const repeated = new Set<string>();
+  for (const type of types) {
+    if (type[0] !== "{" || type.at(-1) !== "}") continue;
+    for (const [name, { value, modifiers }] of contractMembers(type.slice(1, -1), ":") ?? []) {
+      if (modifiers.endsWith("?") || value.length !== 1 || !/^(?:"[\s\S]*"|true|false|\d+)$/u.test(value[0]!)) continue;
+      const tag = JSON.stringify([name, value[0]]);
+      if (branches.has(tag)) repeated.add(tag);
+      else branches.set(tag, type);
+    }
+  }
+  for (const tag of repeated) branches.delete(tag);
+  return branches;
+}
+
+function conflictingContractTypes(leftInput: readonly string[], rightInput: readonly string[]): boolean {
+  const left = trimContractTokens(leftInput), right = trimContractTokens(rightInput);
+  if (contractTypeKey(left) === contractTypeKey(right)) return false;
+  const a = splitContractTokens(left, contractSeparators(left, ["|"]));
+  const b = splitContractTokens(right, contractSeparators(right, ["|"]));
+  const closed = (parts: string[][]): boolean => parts.length > 0 && parts.every((part) => part.length === 1 && CLOSED_CONTRACT_TYPE.test(part[0]!));
+  if (closed(a) && closed(b)) return true;
+  if (a.length > 1 || b.length > 1) {
+    const before = contractDiscriminators(a), after = contractDiscriminators(b);
+    return [...before].some(([tag, type]) => {
+      const other = after.get(tag);
+      return other !== undefined && conflictingContractTypes(type, other);
+    });
+  }
+  if (left[0] === "{" && right[0] === "{" && left.at(-1) === "}" && right.at(-1) === "}") {
+    return conflictingContractMembers(left.slice(1, -1), right.slice(1, -1), ":");
+  }
+  const l = genericContractType(left), r = genericContractType(right);
+  return l !== undefined && r !== undefined && l.name === r.name && l.arguments.length === r.arguments.length &&
+    l.arguments.some((value, index) => conflictingContractTypes(value, r.arguments[index]!));
+}
+
+function conflictingContractMembers(left: readonly string[], right: readonly string[], separator: ":" | "="): boolean {
+  const a = contractMembers(left, separator), b = contractMembers(right, separator);
+  return a !== undefined && b !== undefined && [...a].some(([name, member]) => {
+    const other = b.get(name);
+    return other !== undefined && (member.modifiers !== other.modifiers || conflictingContractTypes(member.value, other.value));
+  });
+}
+
+function contractShapeConflict(left: ContractShape, right: ContractShape): "repeats" | "conflicts with" | undefined {
+  if (contractShapeKey(left) === contractShapeKey(right)) return "repeats";
+  if (left.form === "signature" || right.form === "signature") {
+    return left.form === "signature" && right.form === "signature" && left.parameters === right.parameters &&
+      conflictingContractTypes(left.result, right.result) ? "conflicts with" : undefined;
+  }
+  if (left.form === "alias" || right.form === "alias") return "conflicts with";
+  if (left.form !== right.form || left.header !== right.header) return undefined;
+  return conflictingContractMembers(left.value, right.value, left.form === "enum" ? "=" : ":") ? "conflicts with" : undefined;
 }
 
 function contractStructure(graph: Pick<ContractOwnershipGraph, "nodes" | "edges">) {
@@ -1740,7 +2051,7 @@ function contractLineage(
   return lineage;
 }
 
-function contractOwnership(graph: ContractOwnershipGraph): (id: Protocol.ChunkId) => ContractProviders {
+function contractOwnership(graph: ContractOwnershipGraph, formerUses: Graph["dependencyUses"] = []): (id: Protocol.ChunkId) => ContractProviders {
   const { nodes, parents, structuralSources } = contractStructure(graph);
   const exportsByBoundary = new Map<Protocol.ChunkId, ContractOwner[]>();
   for (const item of graph.interfaceExports) {
@@ -1748,7 +2059,9 @@ function contractOwnership(graph: ContractOwnershipGraph): (id: Protocol.ChunkId
     owners.push(item);
     exportsByBoundary.set(item.boundary, owners);
   }
-  const usedBoundaries = new Set(graph.dependencyUses.map((use) => `${use.boundaryConsumer}\u0000${use.boundaryProvider}`));
+  // A removed explicit use must not turn its surviving graph edge into a wildcard.
+  const usedBoundaries = new Set([...graph.dependencyUses, ...formerUses]
+    .map((use) => `${use.boundaryConsumer}\u0000${use.boundaryProvider}`));
   return (id) => {
     const publicSections = new Map<Protocol.ChunkId, Specs.NodeFact>();
     if (!nodes.has(id)) return { registered: [], publicSections, definitions: new Map() };
@@ -1760,7 +2073,8 @@ function contractOwnership(graph: ContractOwnershipGraph): (id: Protocol.ChunkId
     for (const child of lineage) {
       for (const provider of structuralSources.get(child) ?? []) addPublicSource(provider);
     }
-    const registered = graph.interfaceExports.filter((item) => lineage.has(item.definition) || lineage.has(item.boundary));
+    const registered = graph.interfaceExports.filter((item) => lineage.has(item.definition) || lineage.has(item.boundary) ||
+      item.implementation !== undefined && lineage.has(item.implementation));
     for (const use of graph.dependencyUses) {
       const consumer = lineage.has(use.consumer) || id === use.boundaryConsumer;
       if (!consumer && id !== use.provider && id !== use.boundaryProvider) continue;
@@ -1927,27 +2241,45 @@ function contractOwnershipOccurrences(content: string): Protocol.Result<LocatedC
     .sort((left, right) => left.startByte - right.startByte));
 }
 
-function novelContracts(previous: string, current: string): Protocol.Result<LocatedContract[]> {
-  if (previous === current) return success([]);
-  const before = contractOwnershipOccurrences(previous);
-  if (!before.ok) return before;
-  const after = contractOwnershipOccurrences(current);
-  if (!after.ok) return after;
-  const key = (contract: LocatedContract): string => JSON.stringify([
-    contract.kind, contractIdentities(contract).sort(compareText), contract.body,
-  ]);
+function unmatchedContracts(before: readonly LocatedContract[], after: readonly LocatedContract[],
+  key: (contract: LocatedContract) => string): LocatedContract[] {
   const remaining = new Map<string, number>();
-  for (const occurrence of before.data) {
-    const id = key(occurrence);
-    remaining.set(id, (remaining.get(id) ?? 0) + 1);
+  for (const occurrence of before) {
+    const identity = key(occurrence);
+    remaining.set(identity, (remaining.get(identity) ?? 0) + 1);
   }
-  return success(after.data.filter((occurrence) => {
-    const id = key(occurrence);
-    const count = remaining.get(id) ?? 0;
+  return after.filter((occurrence) => {
+    const identity = key(occurrence);
+    const count = remaining.get(identity) ?? 0;
     if (count === 0) return true;
-    remaining.set(id, count - 1);
+    remaining.set(identity, count - 1);
     return false;
-  }));
+  });
+}
+
+function contractChanges(previous: string, current: string): Protocol.Result<{
+  declarations: LocatedContract[]; novel: LocatedContract[]; newStatements: LocatedContract[];
+}> {
+  if (previous === current) return success({ declarations: [], novel: [], newStatements: [] });
+  const read = (content: string): Protocol.Result<LocatedContract[]> => {
+    const declarations = contractOwnershipOccurrences(content);
+    if (!declarations.ok) return declarations;
+    const bytes = Buffer.from(content, "utf8");
+    return success(declarations.data.map((declaration) => {
+      const statement = locatedContractStatement(bytes, declaration);
+      return statement === undefined ? declaration : { ...declaration, statement };
+    }));
+  };
+  const before = read(previous);
+  if (!before.ok) return before;
+  const after = read(current);
+  if (!after.ok) return after;
+  const identities = (contract: LocatedContract): string[] => sortedUnique(contractIdentities(contract));
+  const sourceKey = (contract: LocatedContract): string => JSON.stringify([contract.kind, identities(contract), contract.body]);
+  const statementKey = (contract: LocatedContract): string => JSON.stringify([identities(contract), contractShapeKey(contract.statement!.shape)]);
+  return success({ declarations: after.data, novel: unmatchedContracts(before.data, after.data, sourceKey),
+    newStatements: unmatchedContracts(before.data.filter(({ statement }) => statement !== undefined),
+      after.data.filter(({ statement }) => statement !== undefined), statementKey) });
 }
 
 function editedContractNodes(graph: ContractOwnershipGraph, changes: Specs.ChangeSet) {
@@ -2001,7 +2333,8 @@ export function contractOwnershipSources(input: {
   for (const row of changes.graph.interfaceExports.set) exports.set(exportKey(row), row);
   const graph = { nodes: [...nodes.values()], edges: edges.data, dependencyUses: uses.data, interfaceExports: [...exports.values()] };
   const previous = contractOwnership(before.graph);
-  const current = contractOwnership(graph);
+  const current = contractOwnership(graph, before.graph.dependencyUses);
+  const migrationTargets = migrationContentTargets(changes);
   for (const { decision, node } of editedContractNodes(graph, changes)) {
     const former = previous(node.id), candidate = current(node.id);
     if (former.publicSections.size === 0 && candidate.publicSections.size === 0 &&
@@ -2013,9 +2346,10 @@ export function contractOwnershipSources(input: {
       });
     }
     const old = decision.action === "modify" ? source?.content : undefined;
-    const declarations = novelContracts(old ?? "", acceptedChunkContent(decision.content, old));
+    const declarations = contractChanges(old ?? "", migrationTargets.has(node.id)
+      ? decision.content : acceptedChunkContent(decision.content, old));
     if (!declarations.ok) return declarations;
-    for (const declaration of declarations.data) {
+    for (const declaration of declarations.data.novel) {
       for (const provider of definitionSources(declaration, former, candidate)) {
         if (facts.nodes.has(provider)) selected.add(provider);
       }
@@ -2109,19 +2443,76 @@ function summaryContractOwner(symbol: string, owners: readonly ContractOwner[]):
   return matches.size === 1 ? matches.values().next().value : undefined;
 }
 
+function contractLocation(source: ContractSource, declaration: LocatedContract) {
+  const { file, chunk } = source.source;
+  const { startByte, endByte } = declaration.statement ?? declaration;
+  const bytes = Buffer.from(source.content, "utf8");
+  let line = source.startLine;
+  for (let offset = 0; offset < startByte; offset += 1) {
+    const byte = bytes[offset];
+    if (byte === 13 || (byte === 10 && bytes[offset - 1] !== 13)) line += 1;
+  }
+  const raw = bytes.subarray(startByte, endByte).toString("utf8").replace(/(?:\r\n|[\r\n])$/u, "");
+  return { file, chunk, line, raw, field: "changes.decisions.content" };
+}
+
 function contractOwnershipConflict(
   candidate: ContractSource,
   declaration: LocatedContract,
   foreign: ContractOwner,
 ): Protocol.Result<never> {
-  const { file, chunk } = candidate.source;
-  const prefix = Buffer.from(candidate.content, "utf8").subarray(0, declaration.startByte).toString("utf8");
-  const line = candidate.startLine + (prefix.match(/\n/g)?.length ?? 0);
+  const { raw, ...location } = contractLocation(candidate, declaration);
+  const { chunk, line } = location;
   const name = foreign.symbol === declaration.symbol ? foreign.symbol : `${foreign.symbol} (declared as ${declaration.symbol})`;
-  const location = declaration.kind === "summary-row" ? `${chunk} at line ${line}` : chunk;
-  return failure("MUTATION_CONFLICT", `Contract ${name} belongs to provider ${foreign.definition} (boundary ${foreign.boundary}); chunk ${location} cannot independently declare or revise it.`, {
-    file, chunk, line, field: "changes.decisions.content",
-  });
+  const purpose = chunk === foreign.implementation ? "implementation" : chunk === foreign.boundary ? "public exposure" : "consumption";
+  return failure("MUTATION_CONFLICT", `Contract ${name} belongs to provider ${foreign.definition} (boundary ${foreign.boundary}); chunk ${chunk} at line ${line} cannot independently declare or revise it for ${purpose}. Declaration: ${raw}`, location);
+}
+
+function localContractIdentity(left: LocatedContract, right: LocatedContract, own: readonly ContractOwner[]): string | undefined {
+  const a = new Set(contractIdentities(left)), b = new Set(contractIdentities(right));
+  const registered = own.filter((owner) => matchingContractOwners(left, [owner]).length > 0 &&
+    matchingContractOwners(right, [owner]).length > 0);
+  const identities = sortedUnique(registered.map(({ symbol }) => contractName(symbol)));
+  if (identities.length === 1) return identities[0];
+  if (identities.length > 1) return undefined;
+  const leftName = contractName(left.symbol), rightName = contractName(right.symbol);
+  if (leftName === rightName) return leftName;
+  // A shared unqualified alias is insufficient to merge independently qualified contracts.
+  return [...a].find((symbol) => b.has(symbol) && (symbol.includes(".") ||
+    (!leftName.includes(".") || !rightName.includes(".")) && (symbol === leftName || symbol === rightName)));
+}
+
+function conflictingContractDeclarations(candidate: ContractSource, declaration: LocatedContract, other: LocatedContract,
+  identity: string, relation: "repeats" | "conflicts with", provider?: ContractOwner): Protocol.Failure {
+  const { raw: changedText, ...changedAt } = contractLocation(candidate, declaration);
+  const { raw: otherText, ...otherAt } = contractLocation(candidate, other);
+  const origin = provider === undefined ? changedAt.chunk : `${provider.definition} (boundary ${provider.boundary})`;
+  const error = `Contract ${identity} at provider ${origin} ${relation} another declaration in ${changedAt.file}, chunk ${changedAt.chunk}. Line ${changedAt.line}: ${changedText}\nLine ${otherAt.line}: ${otherText}`;
+  return { ok: false, code: "MUTATION_CONFLICT", error, details: { effect: "none", retryable: false, issues: [
+    { ...changedAt, code: "MUTATION_CONFLICT", severity: "block", message: error },
+    { ...otherAt, code: "MUTATION_CONFLICT", severity: "block", message: error },
+  ] } };
+}
+
+function providerContractConflict(candidate: ContractSource, declarations: readonly LocatedContract[],
+  changed: readonly LocatedContract[], providers: readonly ContractOwner[]): Protocol.Result<null> {
+  const own = providers.filter(({ definition }) => definition === candidate.source.chunk);
+  for (const declaration of changed) {
+    const next = declaration.statement!;
+    const matches = matchingContractOwners(declaration, providers);
+    if (matches.length > 0 && !matches.some(({ definition }) => definition === candidate.source.chunk)) continue;
+    for (const other of declarations) {
+      const previous = other.statement;
+      if (previous === undefined || next.startByte < previous.endByte && previous.startByte < next.endByte) continue;
+      const identity = localContractIdentity(declaration, other, own);
+      if (identity === undefined) continue;
+      const relation = contractShapeConflict(next.shape, previous.shape);
+      if (relation === undefined) continue;
+      const provider = own.find(({ symbol }) => contractName(symbol) === identity);
+      return conflictingContractDeclarations(candidate, declaration, other, identity, relation, provider);
+    }
+  }
+  return success(null);
 }
 
 /** Validate only newly introduced or revised declarations of graph-owned contracts. */
@@ -2134,30 +2525,34 @@ function checkContractOwnership(input: {
 }): Protocol.Result<null> {
   if (input.changes.decisions.length === 0) return success(null);
   const beforeOwners = contractOwnership(input.before);
-  const afterOwners = contractOwnership(input.after);
+  const afterOwners = contractOwnership(input.after, input.before.dependencyUses);
   const oldCommands = new Map<Protocol.ChunkId, ReadonlySet<string>>();
   const newCommands = new Map<Protocol.ChunkId, ReadonlySet<string>>();
   const oldDefinitions = new Map<Protocol.ChunkId, LocatedContract[]>();
   const newDefinitions = new Map<Protocol.ChunkId, LocatedContract[]>();
   for (const { decision, node } of editedContractNodes(input.after, input.changes)) {
     const former = beforeOwners(node.id), current = afterOwners(node.id);
-    if (former.registered.length === 0 && current.registered.length === 0 &&
-        former.publicSections.size === 0 && current.publicSections.size === 0) continue;
     const location = { file: node.file, chunk: node.id, field: "changes.decisions.content" };
     const previous = decision.action === "add" ? "" : input.previous(node.id)?.content;
     const candidate = input.candidate(node.id);
     if (previous === undefined || candidate === undefined) {
       return failure("SOURCE_MISSING", `The contract change source of ${node.id} was not supplied.`, location);
     }
-    const declarations = novelContracts(previous, candidate.content);
+    const declarations = contractChanges(previous, candidate.content);
     if (!declarations.ok) return declarations;
-    for (const declaration of declarations.data) {
+    const providers = [...former.registered, ...current.registered];
+    for (const declaration of declarations.data.novel) {
       if (declaration.kind === "summary-row") {
         // A simultaneous graph change cannot hide a provider from the previous scope.
-        const foreign = summaryContractOwner(declaration.symbol, [...former.registered, ...current.registered]);
-        if (foreign !== undefined && foreign.definition !== node.id) {
-          return contractOwnershipConflict(candidate, declaration, foreign);
-        }
+        const owner = summaryContractOwner(declaration.symbol, providers);
+        if (owner === undefined) continue;
+        if (owner.definition !== node.id) return contractOwnershipConflict(candidate, declaration, owner);
+        const repeated = declarations.data.declarations.find((other) => {
+          if (other.kind !== "summary-row" || other.startByte === declaration.startByte || other.body !== declaration.body) return false;
+          const related = summaryContractOwner(other.symbol, providers);
+          return related?.symbol === owner.symbol && related.definition === node.id;
+        });
+        if (repeated !== undefined) return conflictingContractDeclarations(candidate, declaration, repeated, owner.symbol, "repeats", owner);
         continue;
       }
       let prior = matchingContractOwners(declaration, former.registered);
@@ -2193,6 +2588,8 @@ function checkContractOwnership(input: {
       if (definitions.has(node.id) || definitions.size === 0 || (shortName && definitions.size !== 1)) continue;
       return contractOwnershipConflict(candidate, declaration, owners[0]!);
     }
+    const providerConflict = providerContractConflict(candidate, declarations.data.declarations, declarations.data.newStatements, providers);
+    if (!providerConflict.ok) return providerConflict;
   }
   return success(null);
 }

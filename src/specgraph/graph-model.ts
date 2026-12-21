@@ -188,22 +188,23 @@ function mergeEdge(edges: GraphEdge[], edge: GraphEdge): void {
   edges.push({ ...edge, metadata: { ...edge.metadata } });
 }
 
-/** 读图：不存在返回空图；YAML 或 schema 失败抛 GRAPH_UNREADABLE（含路径与首个 issue 字段路径）。 */
-function readGraph(file: string): SpecGraph {
-  if (!fs.existsSync(file)) {
-    return emptyGraph();
-  }
+/** 只有读取返回 ENOENT 才表示缺图。 */
+function readGraphIfPresent(file: string): SpecGraph | null {
   let raw: unknown;
   try {
     raw = loadYaml(file);
   } catch (err) {
-    if (isEnoent(err)) return emptyGraph();
+    if (isEnoent(err)) return null;
     if (err instanceof YamlIoError) {
       throw new SpecGraphError("GRAPH_UNREADABLE", `图文件不可读（${file}）：${err.message}`);
     }
     throw err;
   }
   return validateGraph(file, raw ?? {});
+}
+
+function readGraph(file: string): SpecGraph {
+  return readGraphIfPresent(file) ?? emptyGraph();
 }
 
 /** 读写共用 schema 归一与校验，失败时保留文件及字段定位。 */
@@ -231,20 +232,19 @@ function writeGraph(file: string, graph: SpecGraph): SpecGraph {
   const normalized = validateGraph(file, graph);
   const specs = [...normalized.specs].sort((a, b) => compareStr(a.uri, b.uri));
   const edges = normalized.edges;
-  if (fs.existsSync(file)) {
-    let existing: SpecGraph | null = null;
-    try {
-      existing = readGraph(file);
-    } catch {
-      existing = null; // 现有文件损坏：视为不同，覆盖写
-    }
-    if (
-      existing !== null &&
-      canonical(existing.specs) === canonical(specs) &&
-      canonical(existing.edges) === canonical(edges)
-    ) {
-      return { version: existing.version, updated: existing.updated, specs, edges };
-    }
+  let existing: SpecGraph | null = null;
+  try {
+    existing = readGraphIfPresent(file);
+  } catch (error) {
+    // 显式保存仍可替换损坏的旧图。文件系统错误原样上抛。
+    if (!(error instanceof SpecGraphError) || error.code !== "GRAPH_UNREADABLE") throw error;
+  }
+  if (
+    existing !== null &&
+    canonical(existing.specs) === canonical(specs) &&
+    canonical(existing.edges) === canonical(edges)
+  ) {
+    return { version: existing.version, updated: existing.updated, specs, edges };
   }
   const out: SpecGraph = {
     version: normalized.version,
@@ -413,7 +413,7 @@ export class SpecGraphStore {
     return ensureWithin(this.root.root, path.join(this.root.meta, name));
   }
 
-  /** 加载图：文件不存在返回空图；损坏抛 GRAPH_UNREADABLE。 */
+  /** 加载图：确实未存图时返回空图；解析和文件系统错误保留各自通道。 */
   load(version: string = BASELINE): SpecGraph {
     return readGraph(this.graphPath(version));
   }
@@ -662,10 +662,8 @@ export function combinedView(root: ProjectRoot, version?: string): CombinedView 
   let vindex: VersionIndexLike | null = null;
   if (version !== undefined && version !== BASELINE) {
     const vPath = ensureWithin(root.root, path.join(root.meta, `specgraph-${version}.yaml`));
-    if (fs.existsSync(vPath)) {
-      vgraph = store.load(version);
-      vindex = loadVersionIndexOrEmpty(indexes, version);
-    }
+    vgraph = readGraphIfPresent(vPath);
+    if (vgraph !== null) vindex = loadVersionIndexOrEmpty(indexes, version);
   }
 
   // rename 式 modify：overrides(旧 id) → 新 id

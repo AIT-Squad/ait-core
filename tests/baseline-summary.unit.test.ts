@@ -618,16 +618,90 @@ describe("baseline_summary", () => {
 
 describe("baseline_stats", () => {
 	it("空基线返回全零结构（合法，不报错）", () => {
-		const root = makeProject(() => {
-			// docs/ 各层目录与 .meta/versions 均缺失。
-		});
-
-		expect(baselineStats(root)).toEqual({
+		const root = makeProject(() => {});
+		const expected = {
 			docs: { prd: 0, fsd: 0, tdd: 0 },
 			chunks: 0,
 			edges: { derives: 0, decomposes: 0, details: 0, depends_on: 0 },
 			versions: [],
+		};
+		const missingTree = snapshotTree(root.root);
+		expect(baselineStats(root)).toEqual(expected);
+		expect(snapshotTree(root.root)).toEqual(missingTree);
+
+		for (const layer of ["prd", "fsd", "tdd"]) {
+			fs.mkdirSync(path.join(root.docs, layer));
+		}
+		const emptyTree = snapshotTree(root.root);
+		expect(baselineStats(root)).toEqual(expected);
+		expect(snapshotTree(root.root)).toEqual(emptyTree);
+	});
+
+	it("缺失的基线层计为零，继续统计其他层且不读取活动版本正文", () => {
+		const root = makeProject((projDocs) => {
+			writeFile(path.join(projDocs, "docs", "prd", "portal.md"),
+				"<!-- @id:[PRD]-portal -->\n## 基线需求\n");
+			writeFile(path.join(projDocs, "docs", "tdd", "portal.md"),
+				"<!-- @id:[TDD]-portal -->\n## 基线实现\n");
+			writeFile(path.join(projDocs, "versions", "v9.9", "fsd", "portal.md"),
+				"<!-- @id:[FSD]-portal -->\n## 工作版本设计\n");
+			writeFile(path.join(projDocs, ".meta", "versions", "v9.9.yaml"),
+				"version: v9.9\ncreated_at: '2026-10-24T00:00:00Z'\nphase: prd-creating\n");
 		});
+		expect(fs.existsSync(path.join(root.docs, "fsd"))).toBe(false);
+		const before = snapshotTree(root.root);
+		const expected = {
+			docs: { prd: 1, fsd: 0, tdd: 1 },
+			chunks: 2,
+			edges: { derives: 0, decomposes: 0, details: 0, depends_on: 0 },
+			versions: ["v9.9"],
+		};
+
+		expect(baselineStats(root)).toEqual(expected);
+		expect(baselineStats(root)).toEqual(expected);
+		expect(snapshotTree(root.root)).toEqual(before);
+	});
+
+	it("基线层路径为普通文件时保留目录读取错误及真实路径", () => {
+		const root = makeProject((projDocs) => {
+			writeFile(path.join(projDocs, "docs", "fsd"), "层路径上的原始文件\n");
+		});
+		const blockedPath = path.join(root.docs, "fsd");
+		const before = snapshotTree(root.root);
+
+		expect(() => baselineStats(root)).toThrowError(
+			expect.objectContaining({ code: "ENOTDIR", path: blockedPath }),
+		);
+		expect(snapshotTree(root.root)).toEqual(before);
+	});
+
+	it("基线正文损坏时统计保留文件与行号，索引摘要独立可读", () => {
+		const root = makeProject((projDocs) => {
+			writeFile(path.join(projDocs, "docs", "prd", "broken.md"), [
+				"<!-- @id:[PRD]-broken -->",
+				"## 首个需求",
+				"正文。",
+				"<!-- @id:[PRD]-broken -->",
+				"## 重复的需求",
+				"",
+			].join("\n"));
+			writeBaselineIndex(projDocs, [
+				{ id: "[PRD]-broken", file: "prd/broken", heading: "索引标题", summary: "历史摘要" },
+			]);
+		});
+		const before = snapshotTree(root.root);
+
+		expect(() => baselineStats(root)).toThrowError(expect.objectContaining({
+			code: "CHUNK_PARSE_ERROR",
+			file: "prd/broken.md",
+			line: 4,
+			message: expect.stringContaining("prd/broken.md:4: 重复 chunk id: [PRD]-broken"),
+		}));
+		expect(baselineSummary(root)).toEqual({
+			scope: "all",
+			items: [{ id: "[PRD]-broken", heading: "索引标题", summary: "历史摘要" }],
+		});
+		expect(snapshotTree(root.root)).toEqual(before);
 	});
 
 	it("非空基线 docs/chunks/edges/versions 计数正确，版本按数值序", () => {
@@ -717,12 +791,15 @@ describe("baseline_stats", () => {
 			}
 		});
 
+		const before = snapshotTree(root.root);
+
 		expect(baselineStats(root)).toEqual({
 			docs: { prd: 1, fsd: 2, tdd: 1 },
 			chunks: 5,
 			edges: { derives: 1, decomposes: 1, details: 1, depends_on: 1 },
 			versions: ["v9.2", "v9.10"],
 		});
+		expect(snapshotTree(root.root)).toEqual(before);
 	});
 });
 

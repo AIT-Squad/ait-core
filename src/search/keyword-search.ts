@@ -64,6 +64,7 @@ const LAYERS = ["prd", "fsd", "tdd"] as const;
 const VERSION_NAME = /^v\d+(?:\.\d+)+$/;
 const VERSION_META_READ_LIMIT = 1024 * 1024;
 const VERSION_META_READ_CHUNK = 64 * 1024;
+const LINE_SEPARATOR = /\r\n?|\n/;
 
 type LegacySourceErrorCode =
   | "ACTIVE_VERSION_CONFLICT"
@@ -89,14 +90,16 @@ function legacySourceError(
 
 /** 枚举目录下一层 .md 文件（按文件名排序保证稳定）；目录不存在视为空。 */
 function listMarkdownFiles(dir: string): string[] {
-  if (!fs.existsSync(dir)) {
-    return [];
+  try {
+    return fs
+      .readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && entry.name.endsWith(".md"))
+      .map((entry) => path.join(dir, entry.name))
+      .sort();
+  } catch (error) {
+    if (isEnoent(error)) return [];
+    throw error;
   }
-  return fs
-    .readdirSync(dir, { withFileTypes: true })
-    .filter((entry) => entry.isFile() && entry.name.endsWith(".md"))
-    .map((entry) => path.join(dir, entry.name))
-    .sort();
 }
 
 function versionWorkspaces(root: ProjectRoot): string[] {
@@ -149,11 +152,20 @@ function readVersionActivity(file: string): VersionActivity {
   const decoder = new TextDecoder("utf-8", { fatal: true });
   const values = new Map<"version" | "merged_at" | "phase", string>();
   let pending = "";
+  let previousEndedWithCr = false;
   let offset = 0;
   let eof = false;
 
+  const decode = (bytes?: Uint8Array): string => {
+    try {
+      return decoder.decode(bytes, { stream: bytes !== undefined });
+    } catch (error) {
+      throw legacySourceError("SOURCE_INVALID", `版本元数据不是合法 UTF-8：${file}`, error);
+    }
+  };
+
   const inspectLine = (line: string): void => {
-    const match = /^(version|merged_at|phase):(?:[ \t]*(.*))?$/.exec(line.replace(/\r$/, ""));
+    const match = /^(version|merged_at|phase):(?:[ \t]*(.*))?$/.exec(line);
     if (match === null) return;
     const field = match[1] as "version" | "merged_at" | "phase";
     if (values.has(field)) {
@@ -175,20 +187,19 @@ function readVersionActivity(file: string): VersionActivity {
         break;
       }
       offset += read;
-      pending += decoder.decode(buffer.subarray(0, read), { stream: true });
-      const lines = pending.split("\n");
+      const decoded = decode(buffer.subarray(0, read));
+      if (decoded.length === 0) continue;
+      // A CR already ended its line even if its paired LF arrives in this read.
+      const start = previousEndedWithCr && decoded.startsWith("\n") ? 1 : 0;
+      previousEndedWithCr = decoded.endsWith("\r");
+      const lines = (pending + decoded.slice(start)).split(LINE_SEPARATOR);
       pending = lines.pop() ?? "";
       for (const line of lines) inspectLine(line);
     }
     if (eof) {
-      pending += decoder.decode();
+      pending += decode();
       if (pending.length > 0) inspectLine(pending);
     }
-  } catch (error) {
-    if (error instanceof TypeError) {
-      throw legacySourceError("SOURCE_INVALID", `版本元数据不是合法 UTF-8：${file}`, error);
-    }
-    throw error;
   } finally {
     fs.closeSync(handle);
   }
@@ -261,11 +272,12 @@ function activeVersion(root: ProjectRoot): string | null {
   const active: string[] = [];
   for (const fileName of metadataFiles) {
     const version = fileName.slice(0, -".yaml".length);
-    const meta = readVersionActivity(path.join(metadataDir, fileName));
+    const file = path.join(metadataDir, fileName);
+    const meta = readVersionActivity(file);
     if (meta.version !== version) {
       throw legacySourceError(
         "SOURCE_INVALID",
-        `版本元数据名称不一致：${version}（记录为 ${meta.version}）`,
+        `版本元数据名称不一致：${file}（预期为 ${version}，记录为 ${meta.version}）`,
       );
     }
     if (!meta.merged) active.push(version);
@@ -339,7 +351,9 @@ function matchLines(
   regexp: boolean,
 ): { line: number; text: string }[] {
   const matches: { line: number; text: string }[] = [];
-  const lines = content.split(/\r\n|\n|\r/);
+  const lines = content.split(LINE_SEPARATOR);
+  // split adds an empty suffix after a separator, or for an empty chunk.
+  if (lines.at(-1) === "") lines.pop();
   const pattern = regexp ? new RegExp(query, "i") : null;
   for (let i = 0; i < lines.length; i++) {
     const text = lines[i] as string;

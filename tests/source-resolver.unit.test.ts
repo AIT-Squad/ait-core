@@ -3751,9 +3751,14 @@ describe("unit_source_resolver | direct TEST owner sources", () => {
     }
   });
 
-  it("reads the forwarded contract and its signature types in both ordinary TDD discussion views", async () => {
-    const before = signatureTypeClosureFixture(undefined, { forwardedDiscussion: true });
-    const current = signatureTypeClosureFixture(undefined, { forwardedDiscussion: true, localPublication: "registered" });
+  it.each([
+    { label: "registered public names", beforeAlias: undefined, currentAlias: undefined },
+    { label: "different artifact aliases per view", beforeAlias: "archive", currentAlias: "report" },
+  ] as const)("reads the forwarded contract and its signature types in both ordinary TDD discussion views for $label", async ({ beforeAlias, currentAlias }) => {
+    const before = signatureTypeClosureFixture(undefined, { forwardedDiscussion: true,
+      ...(beforeAlias === undefined ? {} : { artifactQualifiedResult: beforeAlias }) });
+    const current = signatureTypeClosureFixture(undefined, { forwardedDiscussion: true, localPublication: "registered",
+      ...(currentAlias === undefined ? {} : { artifactQualifiedResult: currentAlias }) });
     const target = SIGNATURE_TDD_FILE;
     const scope = { kind: "tdd" as const, file: target, parent: SIGNATURE_CONSUMER };
     const request = { profile: "generation" as const, target, owner: SIGNATURE_TDD, prdChanges: [] };
@@ -3780,6 +3785,18 @@ describe("unit_source_resolver | direct TEST owner sources", () => {
       expect(definitionFiles).toEqual(reportFiles);
       expect(pickFiles(definitionFiles)).toEqual(expectedFiles);
       expect(pickFiles(expectedFiles)).toEqual(expectedFiles);
+      const [aliasOwner, sameNameOwner] = fixture.aliasOwners;
+      if (aliasOwner !== undefined && sameNameOwner !== undefined) {
+        const indexed = captureDirectSources(snapshot, { files: expectedFiles, chunks: [] }).view;
+        for (const material of [snapshot, indexed]) {
+          expect(expectOk(discussionSources.selectDiscussionAliasFiles({ snapshot, scope, targetChunks, view, material }),
+            "locate the artifact alias used by this consumer in this view")).toEqual([aliasOwner.file]);
+        }
+        expect(expectedFiles).not.toContain(aliasOwner.file);
+        expect(expectedFiles).not.toContain(sameNameOwner.file);
+        expect(discussion.items.filter((item) => item.view === view &&
+          (item.source.file === aliasOwner.file || item.source.file === sameNameOwner.file))).toEqual([]);
+      }
 
       const { result, reads } = await readSignatureTypeSources(snapshot, target, request.owner);
       const { selected, selection } = expectOk(result, "read the exact indexed contract sections");
@@ -4656,6 +4673,31 @@ describe("unit_source_resolver | direct TEST owner sources", () => {
     expect(entire.items).toContainEqual(reviewed);
     expect(entire.items).toContainEqual(expect.objectContaining({ source: expect.objectContaining({ chunk: UNRELATED }),
       projection: "public-interface", text: expect.stringContaining("SHADOW_ONLY") }));
+
+    const wholeUse = rehashSnapshot({ ...snapshot, dependencyUses: snapshot.dependencyUses.map((use) =>
+      use.consumer === PROVIDER && use.provider === SHARED ? { ...use, symbols: [] } : use),
+    });
+    const wholeReport = expectOk(resolveSources({ ...reader, current: wholeUse }), "resolve the real whole-interface consumer");
+    const completeInterface = wholeReport.items.find((item) => item.source.chunk === SHARED && item.text === resultInterface)!;
+    expect(completeInterface).toMatchObject({ source: definingChunk.source, projection: "public-interface", roles: ["dependency", "type"] });
+    const modelSources = [selectedAncestor(discussion), completeInterface, consumed[0]!].map(({ source, projection, view, roles, text }) => ({
+      id: `${source.chunk} (${source.file}, ${projection})`, view, roles, text,
+    }));
+    const model = discussionSources.buildModelInput(modelSources);
+    const inline = discussionSources.buildModelInput(modelSources.map((source) => ({ ...source, preserveWhole: true })));
+    expectExactModelSources(model, modelSources);
+    expect(model.text.split(sharedConstraint)).toHaveLength(2);
+    expect(model.text.split(resultContract)).toHaveLength(2);
+    const modelBytes = Buffer.from(model.text, "utf8");
+    for (const [index, text] of [[1, resultInterface], [2, resultContract]] as const) {
+      const start = modelBytes.indexOf(text);
+      const end = start + Buffer.byteLength(text, "utf8");
+      expect(start).toBeGreaterThanOrEqual(0);
+      expect(model.sources[index]!.ranges).toEqual([[start, end]]);
+      expect(model.sources[0]!.ranges.some(([from, to]) => from <= start && end <= to)).toBe(true);
+    }
+    expect(modelBytes.length).toBeLessThan(Buffer.byteLength(inline.text, "utf8"));
+    expect(Buffer.byteLength(JSON.stringify(model), "utf8")).toBeLessThan(Buffer.byteLength(JSON.stringify(inline), "utf8"));
   });
 
   it("scopes direct definition dependencies by their ancestor publications and reconstructs the issued owned selection", async () => {
@@ -4762,8 +4804,8 @@ describe("unit_source_resolver | direct TEST owner sources", () => {
     for (const owner of [CONSUMER_TDD, DIRECT_UNIT_TEST]) {
       const request = { ...generation, owner };
       const full = expectOk(resolver.resolve(request), "resolve the direct definition from the full snapshot");
-      const { result, reads } = await readSignatureTypeSources(snapshot, target, owner);
-      const { selected } = expectOk(result, "read the definition and required types progressively");
+      const { result: readResult, reads } = await readSignatureTypeSources(snapshot, target, owner);
+      const { selected } = expectOk(readResult, "read the definition and required types progressively");
       expect(reads.flatMap(({ chunks }) => chunks).filter((id) => id === payload)).toEqual([payload]);
       const indexed = expectOk(expectOk(createSourceResolver({ selected }), "bind the indexed sources").resolve(request),
         "resolve the indexed direct definition");
@@ -4771,6 +4813,18 @@ describe("unit_source_resolver | direct TEST owner sources", () => {
       expect(indexed.edges).toEqual(full.edges);
       expectFullSelectedTdd(indexed, snapshot, target);
       expectScoped(indexed);
+
+      const implementation = { state: "absent", target: fixture.testedPath } as const;
+      const unit = { state: "absent", target: fixture.unitPath } as const;
+      const artifact = owner === CONSUMER_TDD ? implementation : unit;
+      const context = expectOk(buildGenerationContext({ snapshot, owner, prdChanges: [], artifact,
+        ...(owner === DIRECT_UNIT_TEST ? { testedArtifact: implementation } : {}) }), "generate input when neither target nor tested code exists");
+      expect(context.artifact).toEqual(artifact);
+      if (owner === DIRECT_UNIT_TEST) expect(context.testedArtifact).toEqual(implementation);
+      for (const contract of [read, verify, result, resultRow, payloadContract]) expect(context.content).toContain(contract);
+      for (const excluded of [archive, archiveRow, "Leaf FSD tested root body.", "Unselected provider file design."]) {
+        expect(context.content).not.toContain(excluded);
+      }
 
       const historical = expectOk(issued.resolve(request), "recover predecessor scope from the original snapshot");
       expect(providerItems(historical)).toEqual([expect.objectContaining({ ...expected, text: original })]);
@@ -4795,9 +4849,25 @@ describe("unit_source_resolver | direct TEST owner sources", () => {
     for (const excluded of [read, verify, result, resultRow]) expect(archiveText).not.toContain(excluded);
     expect(archiveOnly.items.some(({ source }) => source.chunk === payload)).toBe(false);
 
-    const whole = expectOk(resolveSources({ ...generation, owner: CONSUMER_TDD, current: snapshotFor(read, []) }), "resolve a whole interface use");
-    expect(providerItems(whole)).toEqual([expect.objectContaining({ projection: "public-interface", text: original })]);
-    expect(providerItems(whole)[0]).not.toHaveProperty("ranges");
+    const wholeSnapshot = snapshotFor(read, []);
+    for (const owner of [CONSUMER_TDD, DIRECT_UNIT_TEST]) {
+      const request = { ...generation, owner };
+      const whole = expectOk(resolveSources({ ...request, current: wholeSnapshot }), "resolve a whole interface use");
+      expect(providerItems(whole)).toEqual([expect.objectContaining({ projection: "public-interface", text: original })]);
+      expect(providerItems(whole)[0]).not.toHaveProperty("ranges");
+      const { result, reads } = await readSignatureTypeSources(wholeSnapshot, target, owner);
+      const { selected } = expectOk(result, "read the whole boundary and its required definitions through the index");
+      const indexed = expectOk(expectOk(createSourceResolver({ selected }), "bind the whole interface selection").resolve(request),
+        "resolve the uncut boundary from the indexed selection");
+      expect(indexed.items).toEqual(whole.items);
+      expect(indexed.edges).toEqual(whole.edges);
+      expect(indexed.items).toContainEqual(expect.objectContaining({ source: payloadSource, text: payloadContract,
+        projection: "public-interface", roles: expect.arrayContaining(["type"]) }));
+      expect(reads.flatMap(({ files }) => files)).toEqual([target]);
+      const opened = reads.flatMap(({ chunks }) => chunks);
+      expect(opened.filter((id) => id === payload)).toEqual([payload]);
+      expect(opened.filter((id) => [FSD_ROOT, DIRECT_MIDDLE, DIRECT_LEAF].includes(id))).toEqual([]);
+    }
 
     const editedRead = read.replace("保留所有条目及输入顺序。", "保留完整记录及读取顺序。");
     const request = { ...generation, owner: CONSUMER_TDD };

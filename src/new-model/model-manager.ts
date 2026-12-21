@@ -7339,15 +7339,18 @@ function qualifiedImplementationOwnership(snapshot: LayerApplyFacts, relevant: R
       const declaration = bytes.toString("utf8", startByte, endByte);
       for (const [name] of declaration.matchAll(qualified)) {
         if (name === symbol || aliases.includes(name)) continue;
-        const dot = name.lastIndexOf(".");
-        const module = name.slice(0, dot);
-        if (!module.includes("_") || module.includes(".")) continue;
-        const short = name.slice(dot + 1);
-        const byConsumer = references.get(short) ?? new Map<Protocol.ChunkId, Set<string>>();
-        const modules = byConsumer.get(id) ?? new Set<string>();
-        modules.add(module);
-        byConsumer.set(id, modules);
-        references.set(short, byConsumer);
+        const parts = name.split(".");
+        const module = parts[0]!;
+        const byConsumer = (short: string): void => {
+          const byName = references.get(short) ?? new Map<Protocol.ChunkId, Set<string>>();
+          const modules = byName.get(id) ?? new Set<string>();
+          modules.add(module);
+          byName.set(id, modules);
+          references.set(short, byName);
+        };
+        for (let part = 1; part < parts.length; part += 1) {
+          byConsumer(parts[part]!);
+        }
       }
     }
   }
@@ -7376,8 +7379,16 @@ function qualifiedImplementationOwnership(snapshot: LayerApplyFacts, relevant: R
       ? [...modules] : []));
     if (aliases.size === 0) continue;
     const owners = new Set([boundary, definition, implementation]);
-    const refinements = [...owners].flatMap((id) => details.get(id) ?? []);
-    for (const { dst } of refinements) owners.add(dst);
+    const refinements: Specs.Edge[] = [];
+    const ownerQueue = [...owners];
+    for (let cursor = 0; cursor < ownerQueue.length; cursor += 1) {
+      for (const edge of details.get(ownerQueue[cursor]!) ?? []) {
+        refinements.push(edge);
+        if (owners.has(edge.dst)) continue;
+        owners.add(edge.dst);
+        ownerQueue.push(edge.dst);
+      }
+    }
     const candidates = [...owners].flatMap((id) => {
       const binding = bindings.get(id);
       return binding === undefined ? [] : [binding];
@@ -7392,8 +7403,8 @@ function qualifiedImplementationOwnership(snapshot: LayerApplyFacts, relevant: R
     const modules = new Set(matches.map(({ module }) => module));
     const unmatched = new Set([...aliases].filter((alias) => !modules.has(alias)));
     if (unmatched.size === 0) continue;
-    // Only a named clause that advertises another referenced module could bind
-    // this declaration if its actual implementation ownership were omitted.
+    // A named clause may expose the type through a different module. Match the
+    // declared entry path, then retain the ownership from the actual graph.
     const named = readNamedContractSections(definitionText);
     if (!named.ok) continue;
     const clauses = named.data.filter(({ symbol }) => {

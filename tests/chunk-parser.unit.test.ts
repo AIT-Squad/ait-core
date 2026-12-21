@@ -391,6 +391,157 @@ describe("unit_chunk_parser | spec-evolution/1 原字节与接口投影", () => 
     }]);
   });
 
+  it("限定名标题下无显式别名的独立导出声明保留短名及完整原区间", () => {
+    const prefix = "<!-- @id:[FSD]-catalog:display -->\r\n### 对外接口\r\n";
+    const heading = "#### `Display.width`\r\n";
+    const declaration = "export function width(input: number): number;\r\n";
+    const suffix = "### 后续\r\n正文。";
+    const content = prefix + heading + declaration + suffix;
+    const bytes = Buffer.from(content, "utf8");
+    const startByte = Buffer.byteLength(prefix, "utf8");
+    const endByte = startByte + Buffer.byteLength(heading + declaration, "utf8");
+
+    const occurrences = expectOk(readContractOccurrences(content), "read short name under qualified heading");
+    expect(occurrences).toEqual([{
+      kind: "signature",
+      symbol: "width",
+      aliases: [],
+      startByte,
+      endByte,
+    }]);
+    expect(bytes.subarray(startByte, endByte)).toEqual(Buffer.from(heading + declaration, "utf8"));
+  });
+
+  it.each([
+    { label: "LF", newline: "\n" },
+    { label: "CRLF", newline: "\r\n" },
+  ])("$label 交错注释和列表围栏时保留重复标题与公开声明的原始区间", ({ newline }) => {
+    const title = "`Lookup.read`（显式别名：`Lookup.open`、`目录.读取`）";
+    const heading = `#### ${title} ####` + newline;
+    const hidden = [
+      "<!-- 隐藏说明 Ω",
+      "~~~~markdown",
+      "### 对外接口",
+      "#### `Lookup.commented(input: Input): Output`",
+      "-->",
+      "- ````markdown",
+      "  <!-- 围栏中未闭合的注释",
+      "  ```",
+      "  ### 对外接口",
+      "  #### `Lookup.fenced(input: Input): Output`",
+      "  ````",
+      "",
+    ].join(newline);
+    const readByKey = [
+      "function read(",
+      "  input: { key: string; bounds: { limit: number } },",
+      '): Result<{ found: string }, { code: "SOURCE_MISSING" | "SPEC_INVALID" }>;',
+      "",
+    ].join(newline);
+    const readById = [
+      "function read(input: { id: number }):",
+      '  Result<{ found: number }, { error: { code: "SOURCE_MISSING" | "USAGE_ERROR" } }>;',
+      "",
+    ].join(newline);
+    const implementation = [
+      "function read(input: { key: string } | { id: number }): Result<unknown, Failure> {",
+      "  return executeLookup(input);",
+      "}",
+      "Lookup.read(input)",
+      "",
+    ].join(newline);
+    const failure = [
+      "export type LookupFailure =",
+      '  | { error: { code: "SOURCE_MISSING"; source: { file: string } } }',
+      '  | { error: { code: "SPEC_INVALID" | "USAGE_ERROR" } };',
+      "",
+    ].join(newline);
+    const detail = "##### 错误类型" + newline + failure;
+    const first = heading + hidden + readByKey + readById + implementation + detail;
+    const second = heading + [
+      "function read(input: { all: true }): Result<string[], LookupFailure>;",
+      "读取全部数据。  ",
+      "",
+    ].join(newline);
+    const api = "### 对外接口" + newline + first + second;
+    const last = ["### `Lookup.close(): void`", "关闭目录，末行无换行 🧪  "].join(newline);
+    const content = "<!-- @id:[FSD]-catalog:main -->" + newline + api
+      + "<!-- @id:[FSD]-catalog:next -->" + newline + last;
+    const bytes = Buffer.from(content, "utf8");
+    const range = (raw: string) => {
+      const rawBytes = Buffer.from(raw, "utf8");
+      const startByte = bytes.indexOf(rawBytes);
+      expect(startByte).toBeGreaterThanOrEqual(0);
+      expect(bytes.lastIndexOf(rawBytes)).toBe(startByte);
+      return { startByte, endByte: startByte + rawBytes.length };
+    };
+
+    const aliases = ["Lookup.open", "目录.读取"];
+    const occurrences = expectOk(readContractOccurrences(content), "read real overloads and error type");
+    expect(occurrences).toEqual([
+      { kind: "signature", symbol: "Lookup.read", aliases, ...range(readByKey) },
+      { kind: "signature", symbol: "Lookup.read", aliases, ...range(readById) },
+      { kind: "type", symbol: "LookupFailure", aliases: [], ...range(failure) },
+      { kind: "signature", symbol: "Lookup.read", aliases, ...range(second) },
+      { kind: "signature", symbol: "Lookup.close", aliases: [], ...range(last) },
+    ]);
+    expect(occurrences.map(({ startByte, endByte }) => bytes.subarray(startByte, endByte))).toEqual(
+      [readByKey, readById, failure, second, last].map((raw) => Buffer.from(raw, "utf8")),
+    );
+
+    const selected = expectOk(readContractOccurrences(content, { includeSections: true }), "read real Markdown sections");
+    expect(selected.filter(({ kind }) => kind !== "section")).toEqual(occurrences);
+    const sections = selected.filter(({ kind }) => kind === "section");
+    expect(sections).toEqual([
+      { kind: "section", title: "对外接口", level: 3, ...range(api) },
+      { kind: "section", title, level: 4, ...range(first) },
+      { kind: "section", title: "错误类型", level: 5, ...range(detail) },
+      { kind: "section", title, level: 4, ...range(second) },
+      { kind: "section", title: "`Lookup.close(): void`", level: 3, ...range(last) },
+    ]);
+    expect(sections.map(({ startByte, endByte }) => bytes.subarray(startByte, endByte))).toEqual(
+      [api, first, detail, second, last].map((raw) => Buffer.from(raw, "utf8")),
+    );
+  });
+
+  it("交错注释和列表围栏中的规约表不影响后续真实行", () => {
+    const columns = "| 具体 API | 参数与缺省语义 | 结果、前置及副作用 |";
+    const alignment = "| :--- | ---: | :---: |";
+    const parameters = "接收 `key`，省略时使用默认键 🧪。";
+    const results = "返回对应条目，无写入。";
+    const row = (symbol: string) => `| \`${symbol}\` | ${parameters} | ${results} |`;
+    const prefix = [
+      "### 调用规约",
+      "<!-- 隐藏规约",
+      "~~~~markdown",
+      columns,
+      alignment,
+      row("Lookup.commented"),
+      "-->",
+      "1. ```markdown",
+      "   <!-- 围栏中未闭合的注释",
+      `   ${columns}`,
+      `   ${alignment}`,
+      `   ${row("Lookup.fenced")}`,
+      "   ```",
+      "### 调用规约",
+      columns,
+      alignment,
+      "",
+    ].join("\r\n");
+    const visible = row("目录.读取");
+    const markdown = prefix + visible;
+    const bytes = Buffer.from(markdown, "utf8");
+    const rows = expectOk(readContractSummaryRows(markdown), "read visible contract summary after comment and fence");
+    expect(rows).toEqual([{
+      symbol: "目录.读取",
+      body: `${parameters}\n${results}`,
+      startByte: Buffer.byteLength(prefix, "utf8"),
+      endByte: bytes.length,
+    }]);
+    expect(rows.map(({ startByte, endByte }) => bytes.subarray(startByte, endByte))).toEqual([Buffer.from(visible, "utf8")]);
+  });
+
   it("一参数旧入口保留冻结原文的结果形状及字节区间", () => {
     const content = "<!-- @id:[FSD]-catalog:legacy -->\r\n### 对外接口\r\n"
       + "#### `Specs.readChunk`\r\n接口正文 Ω  \r\n"

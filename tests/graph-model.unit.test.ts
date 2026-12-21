@@ -12,7 +12,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { createRequire } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { parse as parseYaml } from "yaml";
 import { commitWriteSet, toPosixRel } from "../src/foundation/io.js";
 import type * as Foundation from "../src/foundation/types.js";
@@ -32,8 +32,10 @@ import {
 import type * as Protocol from "../src/protocol/types.js";
 import { rebuildBaseline as rebuildStoredBaseline } from "../src/indexing/index-manager.js";
 import {
+  combinedView,
   emptySpecState,
   readStoredGraph,
+  SpecGraphStore,
   syncSpecgraph,
 } from "../src/specgraph/graph-model.js";
 import { readMutationSnapshot, readSpecSnapshot } from "../src/specgraph/snapshot.js";
@@ -797,6 +799,77 @@ describe("unit_graph_model | 空状态、权威边与真实 graph store", () => 
     expect(rejected.ok).toBe(false);
     if (!rejected.ok) expect(rejected.code).toBe("SOURCE_INVALID");
     expect(fs.readFileSync(fixture.graphPath).equals(ghostBytes)).toBe(true);
+  });
+
+  it("distinguishes absent, unreadable and damaged legacy graphs without writing the combined view", async () => {
+    const { base, project } = e1LegacyFixture();
+    e1Data(await rebuildStoredBaseline({ project }), "prepare the legacy index");
+    const { graph: baseline } = e1Data(await syncSpecgraph({ project }), "save the legacy baseline graph");
+    const root = { cwd: base, root: path.dirname(project.docsRoot), docs: project.docsRoot, meta: project.metaRoot };
+    const store = new SpecGraphStore(root);
+    const version = { kind: "version", id: "v0.20" } as const;
+    const { graphPath } = e1Layout(version);
+    const selectedFile = e1ProjectFile(project, graphPath);
+    const exportSelected = () => readStoredGraph({ project, version: version.id });
+    const combined = () => combinedView(root, version.id);
+    const empty = { version: 1, updated: null, specs: [], edges: [] };
+
+    const absent = e1TreeDigests(base);
+    expect(await exportSelected()).toStrictEqual({ ok: true, data: { graph: empty } });
+    expect(store.load(version.id)).toStrictEqual(empty);
+    expect(combined().nodes).toEqual(combinedView(root).nodes);
+    expect(combined().hasNode("[PRD]-legacy")).toBe(true);
+    expect(e1TreeDigests(base)).toEqual(absent);
+    expect(fs.existsSync(selectedFile)).toBe(false);
+
+    // A failed read must surface even when an existence probe would return false.
+    const denied = Object.assign(new Error(`EACCES: cannot read ${selectedFile}`), {
+      code: "EACCES", path: selectedFile,
+    });
+    const originalRead = e1MutableFs.readFileSync;
+    const blockedRead = vi.spyOn(e1MutableFs, "readFileSync").mockImplementation((...args) => {
+      if (args[0] === selectedFile) throw denied;
+      return originalRead(...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      const readError = expect.objectContaining({ code: "EACCES", path: selectedFile });
+      expect(() => store.load(version.id)).toThrowError(readError);
+      expect(combined).toThrowError(readError);
+    } finally {
+      blockedRead.mockRestore();
+      syncBuiltinESMExports();
+    }
+    expect(e1TreeDigests(base)).toEqual(absent);
+    expect(fs.existsSync(selectedFile)).toBe(false);
+
+    const graphIssue = { issues: [expect.objectContaining({ file: graphPath })], effect: "none" };
+    fs.mkdirSync(selectedFile);
+    const unreadable = e1TreeDigests(base);
+    expect(await exportSelected()).toMatchObject({ ok: false, code: "READ_FAILED", details: graphIssue });
+    expect(e1TreeDigests(base)).toEqual(unreadable);
+    expect(fs.statSync(selectedFile).isDirectory()).toBe(true);
+    fs.rmdirSync(selectedFile);
+
+    const prd = baseline.specs.find(({ chunk_id }) => chunk_id === "[PRD]-legacy");
+    if (prd === undefined) throw new Error("legacy baseline omitted the PRD");
+    const versionNode = { ...prd, version: version.id, uri: `spec:prd:${version.id}:${prd.chunk_id}` };
+    const saved = { ...empty, specs: [versionNode] };
+    fs.writeFileSync(selectedFile, dumpModel(saved), "utf8");
+    const savedBytes = e1TreeDigests(base);
+    expect(await exportSelected()).toStrictEqual({ ok: true, data: { graph: saved } });
+    expect(store.load(version.id)).toStrictEqual(saved);
+    expect(combined().nodes.get(prd.chunk_id)).toMatchObject({ version: version.id, uri: versionNode.uri });
+    expect(combined().hasNode("[FSD]-legacy")).toBe(true);
+    expect(e1TreeDigests(base)).toEqual(savedBytes);
+
+    fs.writeFileSync(selectedFile, "specs: [", "utf8");
+    const damaged = e1TreeDigests(base);
+    expect(await exportSelected()).toMatchObject({ ok: false, code: "GRAPH_UNREADABLE", details: graphIssue });
+    const graphError = expect.objectContaining({ code: "GRAPH_UNREADABLE", message: expect.stringContaining(selectedFile) });
+    expect(() => store.load(version.id)).toThrowError(graphError);
+    expect(combined).toThrowError(graphError);
+    expect(e1TreeDigests(base)).toEqual(damaged);
   });
 });
 

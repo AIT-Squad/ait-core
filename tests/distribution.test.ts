@@ -739,12 +739,19 @@ async function initialized(historical = false): Promise<{ cwd: string; core: Cor
   return { cwd, core };
 }
 
-function metadataBytes(cwd: string): Record<string, string> {
+function metadataBytes(cwd: string, acceptanceVersion?: string): Record<string, string> {
   const root = path.join(cwd, "project-docs");
+  const acceptanceLedger = acceptanceVersion === undefined ? undefined
+    : path.join(root, ".meta", "evidence", acceptanceVersion, "acceptance");
+  const appendTemporary = /^\.ait-acceptance-append-(?:absent|[0-9a-f]{64})-[0-9a-f]{64}\.(?:index|record)\.tmp$/;
   const result: Record<string, string> = {};
   const visit = (folder: string): void => {
     for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
       if (entry.name === ".git" || entry.name === ".ait" || entry.name === "snapshots") continue;
+      if (folder === acceptanceLedger) {
+        if (entry.isDirectory() && entry.name === "records") continue;
+        if (entry.isFile() && (entry.name === "index.json" || appendTemporary.test(entry.name))) continue;
+      }
       const file = path.join(folder, entry.name);
       if (entry.isDirectory()) visit(file);
       else if (entry.isFile()) result[path.relative(root, file)] = hash(fs.readFileSync(file));
@@ -1442,10 +1449,13 @@ describe("independently governed public documentation", () => {
 
   it("keeps each UTF-8 reference owned by exactly one effective TDD with an FSD details parent", async () => {
     for (const file of DOCS) expect(document(file)).toMatch(/^# .+参考/m);
-    const before = metadataBytes(ROOT), project = projectContext(resolveProjectRoot(ROOT));
+    const project = projectContext(resolveProjectRoot(ROOT));
     const active = await readActiveVersionIdentity({ project });
     if (!active.ok && active.code !== "NO_ACTIVE_VERSION") throw new Error(`${active.code}: ${active.error}`);
     const version: VersionRef = active.ok ? { kind: "version", id: active.data.version } : { kind: "baseline" };
+    // The outer confirmation can append sibling results while this test reads the effective graph.
+    const acceptanceVersion = version.kind === "version" ? version.id : undefined;
+    const before = metadataBytes(ROOT, acceptanceVersion);
     // An empty source scope still returns the complete effective graph.
     const indexed = await readMutationSnapshot({ project, version, scope: { ids: [], files: [] } });
     let snapshot;
@@ -1487,7 +1497,7 @@ describe("independently governed public documentation", () => {
       expect(parent).toBeDefined();
       expect(parent!.layer).toBe("fsd");
     }
-    expect(metadataBytes(ROOT)).toEqual(before);
+    expect(metadataBytes(ROOT, acceptanceVersion)).toEqual(before);
   }, 120_000);
 
   it("documents every typed and runtime method with its real input and return signature", () => {

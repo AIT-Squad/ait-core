@@ -1702,6 +1702,10 @@ describe("unit_codegen_prepare | continuation discussion and selected generation
     expect(context.bytes).toBe(Buffer.byteLength(context.content, "utf8"));
     expect(context.sha256).toBe(sha256(context.content));
     expect(expectOk(buildGenerationContext(request), "repeat selected carrier")).toEqual(context);
+    const model = expectOk(buildGenerationModelInput(request), "model carrier for the same approved deletion");
+    expect(model.retirementSource).toEqual(sources.retirementSource);
+    expectModelEncoding(model);
+    expectExactModelSources(model, sources, { action: "delete" });
     const current = continuationMutation().semantic;
     const write = expectOk(buildGenerationContext({ snapshot: current, tdd: ISOLATION_A_FILE,
       artifact: { state: "absent", target: "src/isolated-a.ts" } }), "ordinary write context absence");
@@ -2803,6 +2807,7 @@ function modelSourceBytes(content: GenerationModelInput, index: number): Buffer 
   if (source === undefined) throw new Error(`Missing model source ${index + 1}`);
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   return Buffer.concat(source.ranges.map(([start, end]) => {
+    expect(Number.isSafeInteger(start) && Number.isSafeInteger(end), source.id).toBe(true);
     expect(start, source.id).toBeGreaterThanOrEqual(0);
     expect(end, source.id).toBeGreaterThanOrEqual(start);
     expect(end, source.id).toBeLessThanOrEqual(bytes.length);
@@ -2810,6 +2815,60 @@ function modelSourceBytes(content: GenerationModelInput, index: number): Buffer 
     expect(() => decoder.decode(range), source.id).not.toThrow();
     return range;
   }));
+}
+
+type GenerationModelSource = discussionSources.ModelInputSource<GenerationModelInput["sources"][number]["roles"][number]>;
+
+function orderedModelJson(value: unknown): string {
+  return JSON.stringify(value, (_name, field: unknown) =>
+    field !== null && typeof field === "object" && !Array.isArray(field)
+      ? Object.fromEntries(Object.entries(field).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0))
+      : field);
+}
+
+function expectExactModelSources(
+  model: ModelGenerationContext,
+  bundle: discussionSources.Bundle,
+  options: { action?: "write" | "delete"; execution?: string } = {},
+): GenerationModelSource[] {
+  const { version, revision, owner, ownerFile, tdd, target, artifact, testedArtifact, content } = model;
+  const { fingerprint, edges, pendingOrigins, retirementSource } = bundle;
+  const action = options.action ?? "write";
+  const expected: GenerationModelSource[] = [];
+  const items = bundle.items.map(({ text, ...item }, index) => {
+    const { source, projection, continuation, view, roles } = item;
+    const id = source.chunk + " (" + source.file + ", " + projection + ")" +
+      (continuation === undefined ? "" : " [original " + continuation.originId + "]");
+    const ownsDesign = source.file === (ownerFile ?? tdd) && (projection === "document" || roles.includes("ancestor"));
+    const preserveWhole = (view === "current" || action === "delete") && (roles.includes("target") || ownsDesign);
+    expected.push({ id, text, view, roles, preserveWhole });
+    return { ...item, id, sourceNumber: index + 2, textBytes: Buffer.byteLength(text, "utf8"), textSha256: sha256(text) };
+  });
+  if (options.execution !== undefined) {
+    expected.push({ id: "Current TEST execution", text: options.execution, view: "current", roles: ["test"], preserveWhole: true });
+  }
+  const observations = [
+    ...(testedArtifact === undefined ? [] : [{ kind: "tested", observation: testedArtifact } as const]),
+    { kind: "target", observation: artifact } as const,
+  ];
+  const artifacts = observations.map(({ kind, observation }) => {
+    const id = "Current " + kind + " artifact: " + observation.target;
+    const text = observation.state === "loaded" ? observation.content : null;
+    expected.push({ id, text, view: "current", roles: [kind === "tested" ? "test" : "target"], preserveWhole: true });
+    return { id, sourceNumber: expected.length + 1, [kind + "_file"]: observation.target, state: observation.state,
+      sha256: observation.state === "loaded" ? observation.sha256 : null, bytes: Buffer.byteLength(text ?? "", "utf8") };
+  });
+  expected.unshift({ id: "Generation context", view: "current", roles: ["context"], preserveWhole: true,
+    text: orderedModelJson({ artifactAction: action, artifacts, edges, fingerprint, items,
+      owner, ownerFile, pendingOrigins, retirementSource, revision, target, tdd, version }) });
+
+  expect(content.sources.map(({ id, view, roles }) => ({ id, view, roles }))).toEqual(
+    expected.map(({ id, view, roles }) => ({ id, view, roles })),
+  );
+  for (const [index, { id, text }] of expected.entries()) {
+    expect(modelSourceBytes(content, index), id).toEqual(Buffer.from(text ?? "", "utf8"));
+  }
+  return expected;
 }
 
 function expectModelEncoding(model: ModelGenerationContext): void {
@@ -2837,7 +2896,7 @@ function expectModelArtifact(content: GenerationModelInput, index: number, kind:
     sha256: artifact.state === "loaded" ? artifact.sha256 : null, bytes: bytes.length };
 }
 
-function directContextWithContractRanges() {
+function directContextWithContractRanges(ancestorSymbol = "processValue") {
   const fixture = directContextFixture();
   const ancestorCommon = "共同约束：保持请求次序 📘  \r\n";
   const providerCommon = "共同约束：保持输入标识 📮  \r\n";
@@ -2851,7 +2910,7 @@ function directContextWithContractRanges() {
   ].join("\r\n");
   const otherAncestor = clause("previewResult", "仅供预览的独立契约。");
   const otherProvider = clause("providePreview", "仅供预览的独立返回值。");
-  const ancestorInterface = ancestorCommon + otherAncestor + clause("processValue", "按原顺序处理值。");
+  const ancestorInterface = ancestorCommon + otherAncestor + clause(ancestorSymbol, "按原顺序处理值。");
   const providerInterface = providerCommon + otherProvider + clause("provideValue", "返回当前值。");
   const scopedDocument = (original: FixtureDocument, id: string, body: string) => {
     const { file, version, content, headerEndByte } = original.document;
@@ -2873,7 +2932,7 @@ function directContextWithContractRanges() {
     chunks: fixture.current.chunks.map((chunk) => changed.get(chunk.file)?.chunks.find(({ id }) => id === chunk.id) ?? chunk),
     interfaceExports: [
       ...fixture.current.interfaceExports.filter(({ boundary }) => boundary !== DIRECT_PROVIDER),
-      ...scopedExports(DIRECT_TOP_PARENT, ancestorInterface, [["processValue", DIRECT_MIDDLE_PARENT], ["previewResult", DIRECT_PUBLIC_TYPES]]),
+      ...scopedExports(DIRECT_TOP_PARENT, ancestorInterface, [[ancestorSymbol, DIRECT_MIDDLE_PARENT], ["previewResult", DIRECT_PUBLIC_TYPES]]),
       ...scopedExports(DIRECT_PROVIDER, providerInterface, [["provideValue", DIRECT_PROVIDER], ["providePreview", DIRECT_PROVIDER]]),
     ],
   });
@@ -2902,6 +2961,7 @@ describe("unit_codegen_prepare | model generation carrier", () => {
     const model = expectOk(buildGenerationModelInput(request), "model generation with scoped contracts");
     expectDirectReferenceCarrier(inline, references);
     expectModelEncoding(model);
+    expectExactModelSources(model, selection.selectedSources);
     expect(model).toMatchObject({ owner: DIRECT_UNIT_TEST, ownerFile: CONSUMER_TDD_FILE, target: fixture.unitPath, artifact, testedArtifact });
     const modelMetadata = JSON.parse(modelSourceBytes(model.content, 0).toString("utf8"));
 
@@ -3027,12 +3087,14 @@ describe("unit_codegen_prepare | model generation carrier", () => {
       const executionTitle = "Current TEST execution";
       const executionHeading = "\n\n## " + executionTitle + "\n\n";
       let firstArtifact = selectedSources.items.length + 1;
+      let testExecution: string | undefined;
       if (owner === CONSUMER_TDD) {
         expect(inline.content).not.toContain(executionHeading);
       } else {
         expect(inline.content.split(executionHeading)).toHaveLength(2);
         expect(content.sources[firstArtifact]).toMatchObject({ id: executionTitle, view: "current", roles: ["test"] });
         const execution = modelSourceBytes(content, firstArtifact).toString("utf8");
+        testExecution = execution;
         expect(inline.content).toContain(executionHeading + execution + "\n\n## Current ");
         const unitTestOwner = owner === DIRECT_UNIT_TEST;
         expect(JSON.parse(execution)).toEqual({
@@ -3056,6 +3118,7 @@ describe("unit_codegen_prepare | model generation carrier", () => {
       }
       artifacts.push(expectModelArtifact(content, firstArtifact + artifacts.length, "target", artifact));
       expect(content.sources).toHaveLength(firstArtifact + artifacts.length);
+      expectExactModelSources(model, selectedSources, testExecution === undefined ? {} : { execution: testExecution });
       const metadata = JSON.parse(modelSourceBytes(content, 0).toString("utf8"));
       expect(metadata).toMatchObject({ version: current.version, revision: selected.view.revision, owner, ownerFile,
         target: artifact.target, artifactAction: "write", fingerprint: selectedSources.fingerprint, edges: selectedSources.edges });
@@ -3090,6 +3153,50 @@ describe("unit_codegen_prepare | model generation carrier", () => {
     }
   });
 
+  it("shares repeated context fields only with lossless source mappings and net savings in both carriers", () => {
+    const fixture = directContextWithContractRanges("provideValue");
+    const selection = selectDirectGeneration(fixture.snapshot, CONSUMER_TDD_FILE, DIRECT_UNIT_TEST, fixture.prdChanges);
+    const nativeText = "// 当前原件 📦\r\nconst label = '原始内容';\n// 无末尾换行  ";
+    const loaded = (target: Protocol.ProjectPath) =>
+      ({ state: "loaded" as const, target, content: nativeText, sha256: sha256(nativeText) });
+    const request = { ...selection, artifact: loaded(fixture.unitPath), testedArtifact: loaded(fixture.testedPath) };
+    const { selectedSources } = selection;
+    const originalSources = JSON.stringify(selectedSources);
+    const providerWindows = selectedSources.items.filter(({ source, projection }) =>
+      source.chunk === DIRECT_PROVIDER && projection === "public-interface");
+    expect(providerWindows).toHaveLength(2);
+    expect(providerWindows[0]!.source).toEqual(providerWindows[1]!.source);
+    expect(providerWindows[0]!.ranges).not.toEqual(providerWindows[1]!.ranges);
+    const ancestor = selectedSources.items.find(({ source, projection }) =>
+      source.chunk === DIRECT_TOP_PARENT && projection === "content")!;
+    const providerDeclaration = providerWindows.find(({ text }) => text.includes(DIRECT_PROVIDER_DECLARATION.trimEnd()))!;
+    expect(ancestor.text).toContain(DIRECT_PROVIDER_DECLARATION.trimEnd());
+    expect(providerDeclaration.text).toContain(DIRECT_PROVIDER_DECLARATION.trimEnd());
+    expect(ancestor.source.file).not.toBe(providerDeclaration.source.file);
+    const requirement = selectedSources.items.filter(({ source }) => source.chunk === DIRECT_REQUIREMENT);
+    expect(requirement.map(({ view }) => view).sort()).toEqual(["before", "current"]);
+    expect(new Set(requirement.map(({ source }) => source.sha256)).size).toBe(2);
+
+    const inline = expectOk(buildGenerationContext(request), "full inline generation from the same sources");
+    const references = expectOk(buildGenerationContentReferences(request), "references generation from the same sources");
+    const model = expectOk(buildGenerationModelInput(request), "generation with repeated source fields");
+    expectDirectReferenceCarrier(inline, references);
+    expectModelEncoding(model);
+    const originalModelSources = expectExactModelSources(model, selectedSources);
+    // Use the same source renderer with the full context JSON and no metadata compaction.
+    const uncompressed = discussionSources.buildModelInput(originalModelSources);
+    for (const [index, { id }] of originalModelSources.entries()) {
+      expect(modelSourceBytes(model.content, index), id).toEqual(modelSourceBytes(uncompressed, index));
+    }
+    expect(model.content.sources[0]!.ranges.length).toBeGreaterThan(1);
+    expect(Buffer.byteLength(model.content.text, "utf8")).toBeLessThan(Buffer.byteLength(uncompressed.text, "utf8"));
+    expect(model.bytes).toBeLessThan(Buffer.byteLength(JSON.stringify(uncompressed), "utf8"));
+    expectModelArtifact(model.content, originalModelSources.length - 2, "tested", request.testedArtifact);
+    expectModelArtifact(model.content, originalModelSources.length - 1, "target", request.artifact);
+    expect(expectOk(buildGenerationModelInput(request), "repeat lossless model generation")).toEqual(model);
+    expect(JSON.stringify(selectedSources)).toBe(originalSources);
+  });
+
   it("binds absent and loaded-empty observations independently in the model fingerprint", () => {
     const { current, prdChanges, testedPath, unitPath } = directContextFixture();
     const selection = selectDirectGeneration(current, CONSUMER_TDD_FILE, DIRECT_UNIT_TEST, prdChanges);
@@ -3107,7 +3214,15 @@ describe("unit_codegen_prepare | model generation carrier", () => {
       const inline = expectOk(buildGenerationContext(request), "inline generation with the same file observations");
       expectDirectReferenceCarrier(inline, expectOk(buildGenerationContentReferences(request), "references with the same file observations"));
       expectModelEncoding(model);
+      const originalSources = expectExactModelSources(model, selection.selectedSources);
       const { content } = model;
+      const uncompressed = discussionSources.buildModelInput(originalSources);
+      if (content.text === uncompressed.text) {
+        expect(content.sources).toEqual(uncompressed.sources);
+      } else {
+        expect(Buffer.byteLength(content.text, "utf8")).toBeLessThan(Buffer.byteLength(uncompressed.text, "utf8"));
+        expect(model.bytes).toBeLessThan(Buffer.byteLength(JSON.stringify(uncompressed), "utf8"));
+      }
       expect(inline.content).not.toContain("## Current TEST execution");
       expect(content.sources.some(({ id }) => id === "Current TEST execution")).toBe(false);
       const firstArtifact = selection.selectedSources.items.length + 1;

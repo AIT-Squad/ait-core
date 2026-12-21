@@ -1,11 +1,11 @@
-import { existsSync, readdirSync } from "node:fs";
+import { readdirSync } from "node:fs";
 import path from "node:path";
 import type {
   BaselineStats,
   BaselineSummary,
   BaselineSummaryInput,
 } from "../api/types.js";
-import { parseFile } from "../doc-model/chunk-parser.js";
+import { ChunkParseError, parseFile } from "../doc-model/chunk-parser.js";
 import {
   hashSnapshot,
   SpecsSnapshotSchema,
@@ -187,16 +187,26 @@ export function baselineStats(root: ProjectRoot): BaselineStats {
 
   for (const layer of LAYERS) {
     const dir = path.join(root.docs, layer);
-    if (!existsSync(dir)) {
-      continue;
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
     }
-    for (const name of readdirSync(dir)) {
+    for (const name of names) {
       if (!name.endsWith(".md")) {
         continue;
       }
-      const parsed = parseFile(path.join(dir, name), root.docs);
+      try {
+        chunks += parseFile(path.join(dir, name), root.docs).chunks.length;
+      } catch (error) {
+        if (error instanceof ChunkParseError) {
+          error.message = `${error.file}:${error.line}: ${error.message}`;
+        }
+        throw error;
+      }
       docs[layer] += 1;
-      chunks += parsed.chunks.length;
     }
   }
 

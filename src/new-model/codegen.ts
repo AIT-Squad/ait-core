@@ -317,6 +317,10 @@ function sha256Text(content: string): Protocol.Sha256 {
   return createHash("sha256").update(Buffer.from(content, "utf8")).digest("hex");
 }
 
+function canonicalKeys(record: Record<string, unknown>): string[] {
+  return Object.keys(record).filter((key) => record[key] !== undefined).sort();
+}
+
 /** Stable JSON for context fingerprints; inputs are already validated protocol data. */
 function canonicalJson(value: unknown): string {
   if (value === null) return "null";
@@ -332,10 +336,7 @@ function canonicalJson(value: unknown): string {
   }
   if (typeof value === "object") {
     const record = value as Record<string, unknown>;
-    const fields = Object.keys(record)
-      .filter((key) => record[key] !== undefined)
-      .sort()
-      .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`);
+    const fields = canonicalKeys(record).map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`);
     return `{${fields.join(",")}}`;
   }
   throw new TypeError(`Context fingerprint contains unsupported ${typeof value}`);
@@ -1680,6 +1681,110 @@ export function buildGenerationContentReferences(input: GenerationContextInput):
   });
 }
 
+type ModelRange = GenerationModelInput["sources"][number]["ranges"][number];
+
+interface CompactGenerationMetadata {
+  text: string;
+  bytes: number;
+  ranges: ModelRange[];
+}
+
+/** Keep the first exact copy of each shared field; the ranges restore the canonical JSON. */
+function formatGenerationModelMetadata(
+  metadata: Record<string, unknown> & { items: readonly (Record<string, unknown> & { sourceNumber: number })[] },
+): { text: string; compact?: CompactGenerationMetadata } {
+  const note = '> In the JSON below, an "id" or "source" value of "#N" repeats that field from the item with "sourceNumber" N.\n\n';
+  const original: string[] = [];
+  const body = [note];
+  const ranges: ModelRange[] = [];
+  const fields = {
+    id: new Map<string, { sourceNumber: number; range: ModelRange }>(),
+    source: new Map<string, { sourceNumber: number; range: ModelRange }>(),
+  };
+  let offset = Buffer.byteLength(note, "utf8");
+  let localStart = offset;
+  const append = (part: string): void => {
+    original.push(part);
+    body.push(part);
+    offset += Buffer.byteLength(part, "utf8");
+  };
+  const appendObject = (record: Record<string, unknown>, field: (key: string, value: unknown) => void): void => {
+    append("{");
+    canonicalKeys(record).forEach((key, index) => {
+      if (index !== 0) append(",");
+      field(key, record[key]);
+    });
+    append("}");
+  };
+
+  appendObject(metadata, (key, value) => {
+    if (key !== "items") {
+      append(JSON.stringify(key) + ":" + canonicalJson(value));
+      return;
+    }
+    append('"items":[');
+    metadata.items.forEach((item, index) => {
+      if (index !== 0) append(",");
+      appendObject(item, (field, fieldValue) => {
+        const name = JSON.stringify(field) + ":";
+        const raw = name + canonicalJson(fieldValue);
+        if (field !== "id" && field !== "source") {
+          append(raw);
+          return;
+        }
+        const donor = fields[field].get(raw);
+        if (donor !== undefined) {
+          const reference = name + JSON.stringify("#" + donor.sourceNumber);
+          const referenceBytes = Buffer.byteLength(reference, "utf8");
+          if (referenceBytes < donor.range[1] - donor.range[0]) {
+            ranges.push([localStart, offset], donor.range);
+            original.push(raw);
+            body.push(reference);
+            offset += referenceBytes;
+            localStart = offset;
+            return;
+          }
+        }
+        const start = offset;
+        append(raw);
+        if (donor === undefined) fields[field].set(raw, { sourceNumber: item.sourceNumber, range: [start, offset] });
+      });
+    });
+    append("]");
+  });
+  const text = original.join("");
+  if (ranges.length === 0 || offset >= Buffer.byteLength(text, "utf8")) return { text };
+  ranges.push([localStart, offset]);
+  return { text, compact: { text: body.join(""), bytes: offset, ranges } };
+}
+
+function withCompactGenerationMetadata(
+  content: GenerationModelInput,
+  compact: CompactGenerationMetadata,
+): GenerationModelInput | undefined {
+  const [context, ...otherSources] = content.sources;
+  const region = context?.ranges[0];
+  if (context === undefined || context.ranges.length !== 1 || region === undefined) return undefined;
+  const [start, end] = region;
+  const delta = compact.bytes - (end - start);
+  // A source already using bytes from this region keeps the layout built by Sources.
+  if (delta >= 0 || otherSources.some(({ ranges }) => ranges.some(([a, b]) => a < end && b > start))) {
+    return undefined;
+  }
+  const bytes = Buffer.from(content.text, "utf8");
+  return {
+    mode: content.mode,
+    text: bytes.toString("utf8", 0, start) + compact.text + bytes.toString("utf8", end),
+    sources: [
+      { ...context, ranges: compact.ranges.map(([a, b]): ModelRange => [start + a, start + b]) },
+      ...otherSources.map((source) => ({
+        ...source,
+        ranges: source.ranges.map(([a, b]): ModelRange => a >= end ? [a + delta, b + delta] : [a, b]),
+      })),
+    ],
+  };
+}
+
 /** Produce the exact UTF-8 JSON used for model delivery and its fingerprint. */
 export function encodeGenerationModelInput(content: GenerationModelInput): Buffer {
   const { mode, text, sources } = content;
@@ -1756,25 +1861,26 @@ export function buildGenerationModelInput(input: GenerationContextInput): Protoc
       bytes: artifact.state === "loaded" ? Buffer.byteLength(artifact.content, "utf8") : 0,
     };
   });
+  const metadata = formatGenerationModelMetadata({
+    version: current.version,
+    revision: current.revision,
+    owner: target.owner,
+    ownerFile: target.ownerFile,
+    tdd: target.tdd,
+    target: target.target,
+    artifactAction: input.artifactAction ?? "write",
+    fingerprint: sources.fingerprint,
+    edges: sources.edges,
+    pendingOrigins: sources.pendingOrigins,
+    retirementSource: sources.retirementSource,
+    items: sourceMetadata,
+    artifacts: artifactMetadata,
+  });
   modelSources.unshift({
     id: "Generation context",
     view: "current",
     roles: ["context"],
-    text: canonicalJson({
-      version: current.version,
-      revision: current.revision,
-      owner: target.owner,
-      ownerFile: target.ownerFile,
-      tdd: target.tdd,
-      target: target.target,
-      artifactAction: input.artifactAction ?? "write",
-      fingerprint: sources.fingerprint,
-      edges: sources.edges,
-      pendingOrigins: sources.pendingOrigins,
-      retirementSource: sources.retirementSource,
-      items: sourceMetadata,
-      artifacts: artifactMetadata,
-    }),
+    text: metadata.text,
     preserveWhole: true,
   });
   let content: GenerationModelInput;
@@ -1783,7 +1889,17 @@ export function buildGenerationModelInput(input: GenerationContextInput): Protoc
   } catch (error) {
     return failure("SOURCE_INVALID", error instanceof Error ? error.message : String(error));
   }
-  const encoded = encodeGenerationModelInput(content);
+  let encoded = encodeGenerationModelInput(content);
+  if (metadata.compact !== undefined) {
+    const compact = withCompactGenerationMetadata(content, metadata.compact);
+    if (compact !== undefined) {
+      const compactEncoded = encodeGenerationModelInput(compact);
+      if (compactEncoded.length < encoded.length) {
+        content = compact;
+        encoded = compactEncoded;
+      }
+    }
+  }
   return success({
     version: current.version,
     revision: current.revision,
