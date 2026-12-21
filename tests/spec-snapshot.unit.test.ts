@@ -41,7 +41,9 @@ import {
   querySpecRelations,
   readMutationSnapshot,
   readSpecSnapshot,
+  readVersionHistorySource,
   withGenerationSourceReads,
+  withVersionHistoryReads,
 } from "../src/specgraph/snapshot.js";
 import { proposeSpecChange } from "../src/specgraph/model.js";
 import { applyLayerDecision, reviewLayer } from "../src/new-model/model-manager.js";
@@ -3105,5 +3107,204 @@ describe("ordinary project snapshot sources", () => {
     expect(failure.details?.issues).toEqual([expect.objectContaining({ code: "SOURCE_MISSING", ...issue })]);
     expect(observed.requests).toContainEqual({ path: missing, range: undefined });
     expect(existsSync(safeDiskPath(project.cwd, missing))).toBe(false);
+  });
+});
+
+
+describe("version history source read scopes", () => {
+  async function withIndexedHistory(
+    run: (input: { project: Protocol.ProjectContext; version: { kind: "version"; id: string }; historyPath: string; history: Specs.ChangeHistory }) => Promise<void>,
+  ): Promise<void> {
+    await withIndexedProject(async (project) => {
+      const before = expectOk(await readMutationSnapshot({
+        project,
+        version: INDEXED_WORK,
+        scope: INDEXED_SCOPE,
+      }), "read the indexed history fixture before applying a change");
+      const content = indexedPrdRoot("增加交付说明 🧪\r\n保留中文和相邻块 Ω");
+      const discussion = expectOk(await reviewLayer({
+        project,
+        layer: "prd",
+        request: INDEXED_REQUEST,
+        scope: { kind: "prd", file: INDEXED_PRD_FILE },
+      }), "discuss the indexed history fixture change");
+      expectOk(await applyLayerDecision({
+        project,
+        layer: "prd",
+        request: INDEXED_REQUEST,
+        contextToken: discussion.contextToken,
+        changes: indexedModify(before, content),
+      }), "apply the indexed history fixture change");
+      const selected = expectOk(await readMutationSnapshot({
+        project,
+        version: INDEXED_WORK,
+        scope: INDEXED_SCOPE,
+      }), "read the indexed history fixture after applying a change");
+      const history = selected.history;
+      if (history === null) throw new Error("indexed history fixture did not produce history");
+      const historyPath = layoutFor(INDEXED_WORK).historyPath;
+      if (historyPath === null) throw new Error("indexed history path missing");
+      await run({ project, version: INDEXED_WORK, historyPath, history });
+    });
+  }
+
+  it("shares one verified history read across complete, indexed, and selected snapshots", { timeout: 60_000 }, async () => {
+    await withIndexedHistory(async ({ project, version, historyPath, history }) => {
+      const historyBytes = readFileSync(e1ProjectFile(project, historyPath));
+      const historyText = historyBytes.toString("utf8");
+      const historyTextWithoutTerminator = historyText.endsWith("\n") ? historyText.slice(0, -1) : historyText;
+      const readBytes = vi.spyOn(fileIo, "readBytes");
+      const decode = vi.spyOn(recordCodec, "decodeRecord");
+      const parse = vi.spyOn(JSON, "parse");
+      try {
+        const observed = await withVersionHistoryReads(async () => {
+          const first = expectOk(await readVersionHistorySource(project, version.id), "read the fixed history source");
+          const complete = expectOk(await readSpecSnapshot({ project, version }), "read the complete snapshot");
+          const indexed = expectOk(await readMutationSnapshot({
+            project,
+            version,
+            scope: { ids: [], files: [] },
+          }), "read the indexed snapshot");
+          const selected = expectOk(await readMutationSnapshot({
+            project,
+            version,
+            selection: { files: [], chunks: [INDEXED_PRD_NEIGHBOR] },
+          }), "read the selected snapshot");
+          const second = expectOk(await readVersionHistorySource(project, version.id), "repeat the fixed history source");
+          if (first === null) throw new Error("fixed history source unexpectedly missing");
+          first.batches.length = 0;
+          const third = expectOk(await readVersionHistorySource(project, version.id), "read history after local mutation");
+          return { first, second, third, complete, indexed, selected };
+        });
+
+        expect(observed.second).toEqual(history);
+        expect(observed.third).toEqual(history);
+        expect(observed.complete).toEqual(expect.objectContaining({
+          project,
+          version,
+          revision: expect.any(String),
+        }));
+        expect(observed.indexed).toMatchObject({
+          project,
+          version,
+          history,
+          scope: { ids: [], files: [] },
+        });
+        expect(observed.selected.view).toMatchObject({ project, version, history });
+        expect(observed.selected.sections).toEqual([
+          expect.objectContaining({ source: expect.objectContaining({ chunk: INDEXED_PRD_NEIGHBOR }) }),
+        ]);
+
+        const physicalHistoryReads = readBytes.mock.calls.filter(([input]) => input.path === historyPath);
+        const historyDecodes = decode.mock.calls.filter(([input]) =>
+          input.format === "json" && Buffer.from(input.bytes).equals(historyBytes));
+        const historyParses = parse.mock.calls.filter(([input]) =>
+          input === historyText || input === historyTextWithoutTerminator);
+        expect(physicalHistoryReads).toHaveLength(1);
+        expect(historyDecodes).toHaveLength(1);
+        expect(historyParses).toHaveLength(1);
+      } finally {
+        parse.mockRestore();
+        decode.mockRestore();
+        readBytes.mockRestore();
+      }
+    });
+  });
+
+  it("isolates concurrent calls and releases history state after success or exception", { timeout: 60_000 }, async () => {
+    await withIndexedHistory(async ({ project, version, historyPath, history }) => {
+      const readBytes = vi.spyOn(fileIo, "readBytes");
+      const decode = vi.spyOn(recordCodec, "decodeRecord");
+      const parse = vi.spyOn(JSON, "parse");
+      const abort = new Error("history scope aborted");
+      try {
+        const concurrent = await withVersionHistoryReads(async () => Promise.all([
+          readVersionHistorySource(project, version.id),
+          readVersionHistorySource(project, version.id),
+        ]));
+        expect(concurrent).toEqual([{ ok: true, data: history }, { ok: true, data: history }]);
+        expect(readBytes.mock.calls.filter(([input]) => input.path === historyPath)).toHaveLength(1);
+
+        const independent = await readVersionHistorySource(project, version.id);
+        expect(independent).toEqual({ ok: true, data: history });
+        expect(readBytes.mock.calls.filter(([input]) => input.path === historyPath)).toHaveLength(2);
+
+        await expect(withVersionHistoryReads(async () => {
+          expect(await readVersionHistorySource(project, version.id)).toEqual({ ok: true, data: history });
+          throw abort;
+        })).rejects.toBe(abort);
+        expect(readBytes.mock.calls.filter(([input]) => input.path === historyPath)).toHaveLength(3);
+
+        const afterException = await readVersionHistorySource(project, version.id);
+        expect(afterException).toEqual({ ok: true, data: history });
+        expect(readBytes.mock.calls.filter(([input]) => input.path === historyPath)).toHaveLength(4);
+
+        const historyDecodes = decode.mock.calls.filter(([input]) => input.format === "json");
+        const historyParses = parse.mock.calls.filter(([input]) => typeof input === "string" && input.includes("ait-spec-history/1"));
+        expect(historyDecodes).toHaveLength(4);
+        expect(historyParses).toHaveLength(4);
+      } finally {
+        parse.mockRestore();
+        decode.mockRestore();
+        readBytes.mockRestore();
+      }
+    });
+  });
+
+  it("keeps the loose history read successful while snapshots reject a non-canonical JSON file", { timeout: 60_000 }, async () => {
+    await withIndexedHistory(async ({ project, version, historyPath, history }) => {
+      expect(await readVersionHistorySource(project, version.id)).toEqual({ ok: true, data: history });
+      const canonical = readFileSync(e1ProjectFile(project, historyPath));
+      writeFileSync(e1ProjectFile(project, historyPath), canonical.subarray(0, -1));
+      const parse = vi.spyOn(JSON, "parse");
+      try {
+        const observed = await withVersionHistoryReads(async () => ({
+          loose: await readVersionHistorySource(project, version.id),
+          complete: await readSpecSnapshot({ project, version }),
+          indexed: await readMutationSnapshot({ project, version, scope: { ids: [], files: [] } }),
+          selected: await readMutationSnapshot({
+            project,
+            version,
+            selection: { files: [], chunks: [INDEXED_PRD_NEIGHBOR] },
+          }),
+        }));
+        expect(observed.loose).toEqual({ ok: true, data: history });
+        for (const result of [observed.complete, observed.indexed, observed.selected]) {
+          expect(result).toMatchObject({
+            ok: false,
+            code: "SOURCE_INVALID",
+            details: { effect: "none", issues: [expect.objectContaining({ code: "SOURCE_INVALID", file: historyPath })] },
+          });
+        }
+        const nonCanonicalText = canonical.subarray(0, -1).toString("utf8");
+        expect(parse.mock.calls.filter(([input]) => input === nonCanonicalText)).toHaveLength(1);
+      } finally {
+        parse.mockRestore();
+      }
+    });
+  });
+
+  it("preserves bad UTF-8 history diagnostics in direct, complete, indexed, and selected reads", { timeout: 60_000 }, async () => {
+    await withIndexedHistory(async ({ project, version, historyPath }) => {
+      writeFileSync(e1ProjectFile(project, historyPath), new Uint8Array([0xff, 0xfe, 0x00]));
+      const results = await Promise.all([
+        readVersionHistorySource(project, version.id),
+        readSpecSnapshot({ project, version }),
+        readMutationSnapshot({ project, version, scope: { ids: [], files: [] } }),
+        readMutationSnapshot({ project, version, selection: { files: [], chunks: [INDEXED_PRD_NEIGHBOR] } }),
+      ]);
+      for (const result of results) {
+        expect(result).toMatchObject({
+          ok: false,
+          code: "SOURCE_INVALID",
+          details: { effect: "none", issues: [expect.objectContaining({ code: "SOURCE_INVALID" })] },
+        });
+      }
+      for (const result of results.slice(1)) {
+        expect(result).toMatchObject({
+          details: { issues: [expect.objectContaining({ file: historyPath })] },
+        });
+      }
+    });
   });
 });

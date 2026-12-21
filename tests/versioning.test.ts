@@ -11420,6 +11420,8 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
       expect(currentRuns?.every((run) => !Object.hasOwn(run, "test_tdd_root"))).toBe(true);
       expect(fs.existsSync(versionPlan(VERSION))).toBe(false);
       await assertGeneration(VERSION, false);
+      const unitFile = path.join(root, unitPath);
+      expect(fs.existsSync(unitFile)).toBe(false);
       let priorParentToken = "";
       for (const artifact of artifacts) {
         const delivery = await executeOperation(root, "delivery.prepare", { version: VERSION, ownerChunkId: artifact.id }) as MemoryDelivery;
@@ -11438,10 +11440,50 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
         expect(receipt).toMatchObject({ ...ownerFields(artifact), artifact_sha256: hash(Buffer.from(artifact.bytes)) });
       }
       await assertGeneration(VERSION, true);
-      const current = data(await queryProjectState({ project }), "current evidence for direct owners");
-      expect(current.generation?.receipts.map(({ owner, ownerFile, target, artifactAction }) => ({ owner, ownerFile, target, artifactAction })))
+      const initial = data(await queryProjectState({ project }), "current evidence for direct owners");
+      expect(initial.generation?.receipts.map(({ owner, ownerFile, target, artifactAction }) => ({ owner, ownerFile, target, artifactAction })))
         .toEqual(expect.arrayContaining(artifacts.map(({ id, file, target }) => ({ owner: id, ownerFile: file, target, artifactAction: "write" }))));
-      expect(current.generation?.receipts).toHaveLength(artifacts.length);
+      expect(initial.generation?.receipts).toHaveLength(artifacts.length);
+
+      const unitArtifact = artifacts[1];
+      const originals = data(await readVersionArtifacts({ project, version: VERSION }), "read saved originals before unit TEST revert");
+      expect(originals.entries).toContainEqual(expect.objectContaining({
+        owner: unitTest, ownerFile: tddFile, target: unitPath, state: "absent",
+      }));
+      const revertTarget = { kind: "artifacts" as const, version: VERSION, owners: [unitTest] };
+      const confirmedTdd = data(await readLayerConfirmations({ project, version: VERSION, layer: "tdd" }),
+        "read the accepted TDD before unit TEST revert");
+      const beforePreview = tree(root);
+      const hostBeforeRevert = treeDigest(root, [".git", "project-docs"]);
+      const preview = data(await planRevert({ project, target: revertTarget }), "preview a revert of the unit TEST owner alone");
+      expect(preview).toMatchObject({ target: revertTarget, preserveSpecs: true, invalidatedVersions: [], repositories: [], issues: [] });
+      expect(preview.files.filter((file) => !file.startsWith("project-docs/"))).toEqual([unitPath]);
+      expect(tree(root)).toEqual(beforePreview);
+      const restored = data(await executeRevert({ project, target: revertTarget, confirm: true, expectedFingerprint: preview.fingerprint }),
+        "restore the original absence of the unit TEST artifact");
+      expect(restored).toMatchObject({ kind: "artifacts", restoredVersion: VERSION, files: preview.files, phase: "tdd-confirm", remoteChanged: false });
+      expect(fs.existsSync(unitFile)).toBe(false);
+      const expectedHost = new Map(hostBeforeRevert);
+      expectedHost.delete(path.relative(root, unitFile));
+      expectSameDigest(expectedHost, treeDigest(root, [".git", "project-docs"]));
+      expect(await snapshot(version)).toEqual(activeGraph);
+      expect(data(await readLayerConfirmations({ project, version: VERSION, layer: "tdd" }), "read the preserved TDD confirmation"))
+        .toEqual(confirmedTdd);
+      const reverted = data(await readGenerationRecords({ project, version, mode: "historical" }), "read the selected receipt after revert");
+      expect(reverted.receipts).toEqual(initial.generation?.receipts.map((receipt) =>
+        receipt.owner === unitTest ? { ...receipt, active: false } : receipt));
+
+      const unitDelivery = await executeOperation(root, "delivery.prepare", { version: VERSION, ownerChunkId: unitTest }) as MemoryDelivery;
+      expect(unitDelivery).toMatchObject(ownerFields(unitArtifact));
+      fs.writeFileSync(unitFile, unitArtifact.bytes);
+      const unitReceipt = await executeOperation(root, "generation.registerReceipt", { generationToken: unitDelivery.generation_token });
+      expect(unitReceipt).toMatchObject({ ...ownerFields(unitArtifact), artifact_sha256: hash(Buffer.from(unitArtifact.bytes)) });
+      expectSameDigest(hostBeforeRevert, treeDigest(root, [".git", "project-docs"]));
+      await assertGeneration(VERSION, true);
+      const current = data(await queryProjectState({ project }), "current evidence after redelivery of the unit TEST");
+      expect(current.generation?.receipts.filter(({ owner, active }) => owner === unitTest && active)).toEqual([
+        expect.objectContaining({ ownerFile: tddFile, target: unitPath, artifactSha256: hash(Buffer.from(unitArtifact.bytes)) }),
+      ]);
       const firstFinal = data(await observeSelection("initial final confirmation", () =>
         confirmVersion({ project, version: VERSION, accepted: true }), "readview_unit"), "confirm without observation");
       expect(firstFinal).toMatchObject({ acceptance: { ran: true, passed: true, exitCode: 0 } });
@@ -11537,7 +11579,7 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
       };
       for (const artifact of unchangedArtifacts) {
         const reuse = initialReuses.find(({ target }) => target === artifact.target)!;
-        const original = current.generation?.receipts.find(({ target }) => target === artifact.target);
+        const original = current.generation?.receipts.find(({ active, target }) => active && target === artifact.target);
         const source = current.generation?.ledger.records.find(({ id }) => id === original?.id);
         if (source === undefined) throw new Error("Missing the merged receipt for " + artifact.target);
         expectReuse(reuse, artifact, VERSION, source.manifest.fingerprint);

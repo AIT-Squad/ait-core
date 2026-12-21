@@ -6626,6 +6626,46 @@ function compareDeltaFile(
     : indexedSourceFailure("SOURCE_INVALID", "Captured delta does not match its parent and effective rows", { file });
 }
 
+function compareCapturedHistoryFile(
+  entry: Extract<Specs.StorageEntry, { state: "loaded" }>,
+  history: Specs.ChangeHistory,
+): Protocol.Result<null> {
+  const label = "before.storage.history";
+  const expected = canonicalHistoryFromParsed(history, "before.history");
+  // Only reuse the strictly parsed history when its canonical projection
+  // preserves its shape and the captured original has those exact bytes.
+  if (expected.ok && expected.data !== null && isDeepStrictEqual(expected.data, history)) {
+    const canonical = encodeCanonicalFile({ schema: "ait-spec-history/1", history: expected.data });
+    if (
+      canonical.ok &&
+      rawSha256(entry.bytes) === entry.sha256 &&
+      bytesEqual(entry.bytes, canonical.data)
+    ) {
+      return specsSuccess(null);
+    }
+  }
+
+  const parsed = decodeStrictJsonFile(
+    entry,
+    specsSchema<{ schema: "ait-spec-history/1"; history: Specs.ChangeHistory }>(specsHistoryFileRaw),
+    label,
+  );
+  if (!parsed.ok) return parsed;
+  const parsedHistory = canonicalHistory(parsed.data.history, "before.storage.history.history");
+  if (!parsedHistory.ok || parsedHistory.data === null) {
+    return specsFailure("SOURCE_INVALID", "captured history is invalid", label);
+  }
+  if (!expected.ok || expected.data === null) {
+    return specsFailure("SOURCE_INVALID", "semantic history is invalid", "before.history");
+  }
+  return compareCanonicalFile(
+    entry,
+    { schema: "ait-spec-history/1", history: parsedHistory.data },
+    { schema: "ait-spec-history/1", history: expected.data },
+    label,
+  );
+}
+
 function verifyNewProfileStorageConsistency(
   before: Specs.MutationSnapshot,
   expected: Specs.LayoutView,
@@ -6828,40 +6868,7 @@ function verifyNewProfileStorageConsistency(
     } else {
       const loaded = requireLoadedEntry(historyEntry, "before.storage.history");
       if (!loaded.ok) return loaded;
-      const parsed = decodeStrictJsonFile(
-        loaded.data,
-        specsSchema<{
-          schema: "ait-spec-history/1";
-          history: Specs.ChangeHistory;
-        }>(specsHistoryFileRaw),
-        "before.storage.history",
-      );
-      if (!parsed.ok) return parsed;
-      const parsedHistory = canonicalHistory(
-        parsed.data.history,
-        "before.storage.history.history",
-      );
-      if (!parsedHistory.ok || parsedHistory.data === null) {
-        return specsFailure(
-          "SOURCE_INVALID",
-          "captured history is invalid",
-          "before.storage.history",
-        );
-      }
-    const expectedHistory = canonicalHistoryFromParsed(before.history, "before.history");
-      if (!expectedHistory.ok || expectedHistory.data === null) {
-        return specsFailure(
-          "SOURCE_INVALID",
-          "semantic history is invalid",
-          "before.history",
-        );
-      }
-      const compared = compareCanonicalFile(
-        loaded.data,
-        { schema: "ait-spec-history/1", history: parsedHistory.data },
-        { schema: "ait-spec-history/1", history: expectedHistory.data },
-        "before.storage.history",
-      );
+      const compared = compareCapturedHistoryFile(loaded.data, before.history);
       if (!compared.ok) return compared;
     }
   }

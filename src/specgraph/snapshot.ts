@@ -226,6 +226,25 @@ export async function withGenerationSourceReads<T>(read: () => Promise<T>): Prom
   }
 }
 
+interface VersionHistoryReadScope {
+  sources: Map<string, Protocol.AsyncResult<CapturedHistory>> | undefined;
+}
+
+const versionHistoryReads = new AsyncLocalStorage<VersionHistoryReadScope>();
+
+/** Share current history across nested reads in one operation. Finish reading before writing. */
+export async function withVersionHistoryReads<T>(read: () => Promise<T>): Promise<T> {
+  if (versionHistoryReads.getStore()?.sources !== undefined) return read();
+  const sources = new Map<string, Protocol.AsyncResult<CapturedHistory>>();
+  const scope: VersionHistoryReadScope = { sources };
+  try {
+    return await versionHistoryReads.run(scope, read);
+  } finally {
+    scope.sources = undefined;
+    sources.clear();
+  }
+}
+
 interface IndexedSnapshotRead {
   view: IndexedView;
   readScope(scope: Scope): Protocol.AsyncResult<IndexedView>;
@@ -259,22 +278,23 @@ function failure<T>(
     chunk?: Protocol.ChunkId;
     retryable?: boolean;
     issueCode?: string;
+    issues?: Protocol.Issue[];
   } = {},
 ): Protocol.Result<T> {
-  const issue: Protocol.Issue = {
+  const issues: Protocol.Issue[] = options.issues ?? [{
     code: options.issueCode ?? code,
     message: error,
     severity: "block",
     ...(options.file === undefined ? {} : { file: options.file }),
     ...(options.field === undefined ? {} : { field: options.field }),
     ...(options.chunk === undefined ? {} : { chunk: options.chunk }),
-  };
+  }];
   return {
     ok: false,
     code,
     error,
     details: {
-      issues: [issue],
+      issues,
       retryable: options.retryable ?? false,
       effect: "none",
     },
@@ -434,6 +454,10 @@ function isCanonicalSpecFile(value: string): boolean {
     parts[parts.length - 1] !== ".md";
 }
 
+function versionHistoryPath(version: Protocol.VersionId): Protocol.ProjectPath {
+  return `project-docs/.meta/spec-history/${version}.json`;
+}
+
 function layoutFor(version: Protocol.VersionRef, migration: boolean): Specs.LayoutView {
   if (version.kind === "baseline") {
     return {
@@ -451,7 +475,7 @@ function layoutFor(version: Protocol.VersionRef, migration: boolean): Specs.Layo
     documentsRoot: `project-docs/versions/${version.id}`,
     graphPath: `project-docs/.meta/specgraph-${version.id}.yaml`,
     indexPath: `project-docs/.meta/chunks-index-${version.id}.yaml`,
-    historyPath: `project-docs/.meta/spec-history/${version.id}.json`,
+    historyPath: versionHistoryPath(version.id),
     migrationPath: migration ? `project-docs/.meta/spec-migration/${version.id}.json` : null,
     retiringPath: `project-docs/.meta/spec-retiring/${version.id}.json`,
   };
@@ -719,15 +743,21 @@ function decodeRecordState(
   return success(decoded.data.value);
 }
 
-function decodeJsonEnvelope(
-  state: LoadedFileState,
-  file: string,
-): Protocol.Result<PlainRecord> {
+function requireJsonFileTerminator(state: LoadedFileState, file: string): Protocol.Result<null> {
   const text = decodeUtf8(state, file);
   if (!text.ok) return text;
   if (!text.data.endsWith("\n") || text.data.endsWith("\n\n")) {
     return failure("SOURCE_INVALID", `${file} must use the canonical JSON file terminator`, { file });
   }
+  return success(null);
+}
+
+function decodeJsonEnvelope(
+  state: LoadedFileState,
+  file: string,
+): Protocol.Result<PlainRecord> {
+  const terminated = requireJsonFileTerminator(state, file);
+  if (!terminated.ok) return terminated;
   const decoded = decodeRecordState(state, "json", file);
   if (!decoded.ok) return decoded;
   const record = plainRecord(decoded.data);
@@ -1430,6 +1460,10 @@ async function parseRetiringEnvelope(
   return continuation.ok ? success({ slices, continuation: continuation.data }) : continuation;
 }
 
+function isHistoryEnvelope(record: PlainRecord | null): record is PlainRecord {
+  return record !== null && hasExactKeys(record, ["schema", "history"]) && record.schema === "ait-spec-history/1";
+}
+
 function parseHistoryEnvelope(
   state: StableFileState,
   file: string,
@@ -1437,10 +1471,7 @@ function parseHistoryEnvelope(
   if (state.state === "absent") return success(null);
   const decoded = decodeJsonEnvelope(state, file);
   if (!decoded.ok) return decoded;
-  if (
-    !hasExactKeys(decoded.data, ["schema", "history"]) ||
-    decoded.data.schema !== "ait-spec-history/1"
-  ) {
+  if (!isHistoryEnvelope(decoded.data)) {
     return failure("SOURCE_INVALID", `${file} is not an ait-spec-history/1 envelope`, { file });
   }
   return schemaResult(SpecsChangeHistorySchema, decoded.data.history, `${file}.history`);
@@ -1715,7 +1746,7 @@ type ParsedMigrationEnvelope = {
   originals?: CapturedMigrationOriginal[];
 };
 
-function readGenerationSourceOnce<K, T>(
+function readSourceOnce<K, T>(
   sources: Map<K, Protocol.AsyncResult<T>> | undefined,
   key: K,
   read: () => Protocol.AsyncResult<T>,
@@ -1729,7 +1760,7 @@ function readGenerationSourceOnce<K, T>(
 
 function observeVersionIdentity(capture: Capture, version: Protocol.VersionId): Protocol.AsyncResult<VersionIdentity> {
   const sources = capture.workingDelta?.sources ?? capture.generation;
-  return readGenerationSourceOnce(sources?.versions, version, async () => {
+  return readSourceOnce(sources?.versions, version, async () => {
     const file = versionMetaPath(version);
     const state = await observeFile(capture, file);
     return state.ok ? parseVersionIdentity(state.data, file, version) : state;
@@ -1738,7 +1769,7 @@ function observeVersionIdentity(capture: Capture, version: Protocol.VersionId): 
 
 function readIndexedParentIdentity(capture: Capture, version: Protocol.VersionId): Protocol.AsyncResult<VersionIdentity> {
   const sources = capture.workingDelta?.sources ?? capture.generation;
-  return readGenerationSourceOnce(sources?.versions, version, async () => {
+  return readSourceOnce(sources?.versions, version, async () => {
     const source = await readVersionIdentitySource(capture.project, version);
     return source.ok ? success(source.data.identity) : source;
   });
@@ -1746,7 +1777,7 @@ function readIndexedParentIdentity(capture: Capture, version: Protocol.VersionId
 
 /** Verify the effective source index without loading graph or specification bodies. */
 function readMigrationSourceIndex(capture: Capture, source: VersionIdentity): Protocol.AsyncResult<Index | null> {
-  return readGenerationSourceOnce(capture.generation?.sourceIndexes, source.version,
+  return readSourceOnce(capture.generation?.sourceIndexes, source.version,
     () => readMigrationSourceIndexFromChain(capture, source));
 }
 
@@ -2337,6 +2368,83 @@ interface CapturedHistory {
   history: Specs.ChangeHistory | null;
 }
 
+function versionHistorySourceKey(project: Protocol.ProjectContext, version: Protocol.VersionId, file: Protocol.ProjectPath): string {
+  const { cwd, docsRoot, metaRoot } = project;
+  return JSON.stringify([pathIdentity(cwd), pathIdentity(docsRoot), pathIdentity(metaRoot), version, file]);
+}
+
+async function loadVersionHistorySource(
+  project: Protocol.ProjectContext,
+  file: Protocol.ProjectPath,
+): Protocol.AsyncResult<CapturedHistory> {
+  const read = await readBytes({ scope: { root: project.cwd }, path: file });
+  if (!read.ok) return read;
+  const state = read.data;
+  if (state.state === "unreadable") {
+    return failure("READ_FAILED", state.issue.message, { issues: [state.issue] });
+  }
+  if (state.state === "absent") return success({ state, history: null });
+  const decoded = decodeRecord({ format: "json", bytes: state.bytes });
+  if (!decoded.ok) return decoded;
+  const record = plainRecord(decoded.data.value);
+  if (!isHistoryEnvelope(record)) return failure("SOURCE_INVALID", "layer current history envelope is invalid", { file });
+  const parsed = SpecsChangeHistorySchema.safeParse(record.history);
+  if (!parsed.success) return failure("SOURCE_INVALID", "layer current history is invalid", { file });
+  return success({ state, history: parsed.data });
+}
+
+/** Read the fixed version history using the lifecycle reader's diagnostics. */
+export async function readVersionHistorySource(
+  project: Protocol.ProjectContext,
+  version: Protocol.VersionId,
+): Protocol.AsyncResult<Specs.ChangeHistory | null> {
+  const resolved = canonicalProject(project);
+  if (!resolved.ok) return resolved;
+  if (typeof version !== "string" || !VERSION_PATTERN.test(version)) {
+    return failure("USAGE_ERROR", "version must be a canonical v<major>.<minor> version", { field: "version" });
+  }
+  const file = versionHistoryPath(version);
+  const sources = versionHistoryReads.getStore()?.sources;
+  if (sources === undefined) {
+    const loaded = await loadVersionHistorySource(resolved.data, file);
+    return loaded.ok ? success(loaded.data.history) : loaded;
+  }
+  const key = versionHistorySourceKey(resolved.data, version, file);
+  const loaded = await readSourceOnce(sources, key, () => loadVersionHistorySource(resolved.data, file));
+  return structuredClone(loaded.ok ? success(loaded.data.history) : loaded);
+}
+
+async function readSnapshotHistory(
+  file: Protocol.ProjectPath,
+  read: (file: Protocol.ProjectPath) => Protocol.AsyncResult<StableFileState>,
+): Protocol.AsyncResult<CapturedHistory> {
+  const state = await read(file);
+  if (!state.ok) return state;
+  const history = parseHistoryEnvelope(state.data, file);
+  return history.ok ? success({ state: state.data, history: history.data }) : history;
+}
+
+async function readCurrentSnapshotHistory(
+  capture: Capture,
+  version: Protocol.VersionId,
+  file: Protocol.ProjectPath,
+): Protocol.AsyncResult<CapturedHistory> {
+  const scope = versionHistoryReads.getStore();
+  const pending = scope?.sources?.get(versionHistorySourceKey(capture.project, version, file));
+  if (pending !== undefined && !capture.files.has(file)) {
+    const shared = await pending;
+    if (scope?.sources !== undefined && shared.ok && shared.data.state.state === "loaded" && shared.data.history !== null) {
+      const terminated = requireJsonFileTerminator(shared.data.state, file);
+      if (!terminated.ok) return terminated;
+      const state = cloneState(shared.data.state);
+      capture.files.set(file, state);
+      return success({ state, history: structuredClone(shared.data.history) });
+    }
+  }
+  // Missing or invalid layer history keeps the snapshot reader's own diagnostics.
+  return readSnapshotHistory(file, (historyFile) => observeFile(capture, historyFile));
+}
+
 interface CapturedDeltaCore extends IndexedDeltaBase {
   deltaBase: IndexedDeltaBase;
   documentOwners: ReadonlyMap<Protocol.SpecFile, Protocol.VersionId>;
@@ -2344,19 +2452,23 @@ interface CapturedDeltaCore extends IndexedDeltaBase {
 }
 
 async function readIndexedHistory(
-  read: (file: Protocol.ProjectPath) => Protocol.AsyncResult<StableFileState>,
+  capture: Capture,
   layout: Specs.LayoutView,
+  readAncestor?: (file: Protocol.ProjectPath) => Protocol.AsyncResult<StableFileState>,
 ): Protocol.AsyncResult<CapturedHistory> {
-  if (layout.historyPath === null) return success({ state: { state: "absent" }, history: null });
-  const state = await read(layout.historyPath);
-  if (!state.ok) return state;
-  const history = parseHistoryEnvelope(state.data, layout.historyPath);
-  if (!history.ok) return history;
-  if (history.data !== null) {
-    const canonical = requireIndexedBytes(state.data, layout.historyPath, encodeIndexedHistory(history.data));
+  if (layout.version.kind === "baseline" || layout.historyPath === null) {
+    return success({ state: { state: "absent" }, history: null });
+  }
+  const captured = readAncestor === undefined
+    ? await readCurrentSnapshotHistory(capture, layout.version.id, layout.historyPath)
+    : await readSnapshotHistory(layout.historyPath, readAncestor);
+  if (!captured.ok) return captured;
+  const { state, history } = captured.data;
+  if (history !== null) {
+    const canonical = requireIndexedBytes(state, layout.historyPath, encodeIndexedHistory(history));
     if (!canonical.ok) return canonical;
   }
-  return success({ state: state.data, history: history.data });
+  return captured;
 }
 
 function verifyDirectFileMembership(graph: GraphEnvelope, graphPath: Protocol.ProjectPath): Protocol.Result<null> {
@@ -2605,7 +2717,7 @@ async function readIndexedDeltaCore(
     }
     let history: CapturedHistory | undefined;
     if (current || graphState.data.state === "absent" || indexState.data.state === "absent") {
-      const captured = await readIndexedHistory(current ? (file) => observeFile(capture, file) : readAncestor, layout);
+      const captured = await readIndexedHistory(capture, layout, current ? undefined : readAncestor);
       if (!captured.ok) return captured;
       history = captured.data;
       const declared = verifyDeclaredDelta(layout, { graph: graphState.data, index: indexState.data }, history.history);
@@ -2862,7 +2974,7 @@ async function readSectionAt(
     return readVerifiedSection(capture.project, originPath, row, whole.ok ? whole.data : undefined);
   };
   if (generation?.missingSectionFiles.has(originPath)) return success(null);
-  const content = generation === undefined ? await read() : await readGenerationSourceOnce(
+  const content = generation === undefined ? await read() : await readSourceOnce(
     generation.sections, JSON.stringify([originPath, startByte, endByte, sha256, id]), read);
   if (!content.ok) return capture.generation === undefined ? content : structuredClone(content);
   if (content.data === null) {
@@ -3399,7 +3511,7 @@ async function readIndexedView(
 
   if (layout.historyPath !== null) {
     const captured = delta === undefined
-      ? await readIndexedHistory((file) => observeFile(capture, file), layout)
+      ? await readIndexedHistory(capture, layout)
       : success(delta.history);
     if (!captured.ok) return captured;
     history = captured.data.history;
@@ -3626,7 +3738,7 @@ function selectMergedGraphIndexReads(capture: Capture, input: NewViewSource) {
     input.generation === "final-confirmation"];
   return (file: Protocol.ProjectPath): Protocol.AsyncResult<StableFileState> => {
     const key = JSON.stringify([...binding, file]);
-    return readGenerationSourceOnce(scope.views === undefined ? undefined : scope.mergedGraphIndexes,
+    return readSourceOnce(scope.views === undefined ? undefined : scope.mergedGraphIndexes,
       key, () => {
         const observed = capture.files.get(file);
         return observed === undefined ? readStableFile(capture.project, file) : Promise.resolve(success(observed));
@@ -3649,7 +3761,7 @@ async function readNewView(
     readMerged?: typeof readMergedGraphIndex,
   ): Protocol.AsyncResult<StableFileState> => {
     const observed = await (readMerged === undefined
-      ? readGenerationSourceOnce(shared?.files, file, () => observeFile(capture, file))
+      ? readSourceOnce(shared?.files, file, () => observeFile(capture, file))
       : readMerged(file));
     if (observed.ok) capture.files.set(file, observed.data);
     return observed;
@@ -3824,18 +3936,13 @@ async function readNewView(
 
   let history: Specs.ChangeHistory | null = null;
   let historyState: StableFileState | null = null;
-  if (layout.historyPath !== null) {
-    if (delta !== undefined) {
-      historyState = delta.history.state;
-      history = delta.history.history;
-    } else {
-      const capturedHistory = await observeFile(capture, layout.historyPath);
-      if (!capturedHistory.ok) return capturedHistory;
-      historyState = capturedHistory.data;
-      const parsedHistory = parseHistoryEnvelope(capturedHistory.data, layout.historyPath);
-      if (!parsedHistory.ok) return parsedHistory;
-      history = parsedHistory.data;
-    }
+  if (layout.version.kind === "version" && layout.historyPath !== null) {
+    const capturedHistory = delta === undefined
+      ? await readCurrentSnapshotHistory(capture, layout.version.id, layout.historyPath)
+      : success(delta.history);
+    if (!capturedHistory.ok) return capturedHistory;
+    historyState = capturedHistory.data.state;
+    history = capturedHistory.data.history;
   }
   const continuationHistory = verifyContinuationHistory(semantic.data, history, layout.historyPath ?? layout.retiringPath);
   if (!continuationHistory.ok) return continuationHistory;
@@ -5035,7 +5142,7 @@ async function readGenerationSnapshot(
   if (scope.views === undefined) return captureGenerationSnapshot(project, version, mode, false);
   if (first.ok && !first.data.migration) return first;
   // A migration can materialize different historical sources for each read mode.
-  return readGenerationSourceOnce(sources.byMode, mode,
+  return readSourceOnce(sources.byMode, mode,
     () => captureGenerationSnapshot(project, version, mode, true));
 }
 
