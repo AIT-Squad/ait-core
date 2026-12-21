@@ -16,14 +16,14 @@ import { effectiveVersionBatches, readLayerConfirmations, readLayerRound, readLa
 import { inspectRawArtifactFact, type RawArtifactFact } from "./generation-artifact.js";
 import {
   decodeGenerationPayload,
-  generationRecordOwner,
-  readGenerationRecords,
+  findGenerationRecordOwner,
+  readHistoricalGenerationRecords,
   recordSpecFile,
   retiringBindingFile,
   selectedRetirementSource,
   type GenerationEvidencePayload,
   type Records,
-} from "./generation-receipts.js";
+} from "./generation-records.js";
 
 export interface Invalidations {
   ids: string[];
@@ -509,7 +509,12 @@ export async function planVersionArtifacts(input: {
     const record = ownerFile === undefined
       ? { target, tdd: recordSpecFile(entry) }
       : { target, owner: entry.owner, ownerFile, ...(tdd === undefined ? {} : { tdd }) };
-    const owner = generationRecordOwner(snapshot, record);
+    const owner = findGenerationRecordOwner(
+      snapshot,
+      record,
+      (tdd, target) => resolveRetiringBeforeSnapshot({ snapshot, tdd, target }),
+      (tdd, target) => selectedRetirementSource(snapshot, tdd, target),
+    );
     if (!owner.ok) return owner;
     if (owner.data !== entry.owner) return failure("TARGET_NOT_UNIQUE", "Artifact original owner differs from snapshot", { file: entry.target });
   }
@@ -697,7 +702,7 @@ export async function planArtifactRestore(input: {
   if (!directory.ok) return directory;
   const savedByTarget = new Map(originals.data.entries.map((entry) => [entry.target, entry]));
   const readCodeBase = originalCodeBaseReader(project, version.id);
-  const records = await readGenerationRecords({ project, version, mode: "historical" });
+  const records = await readHistoricalGenerationRecords({ project, version });
   if (!records.ok) return records;
   const corrections = await verifyCorrectionRestoreScope({ project, version, originals: originals.data, targets: targets.data, records: records.data });
   if (!corrections.ok) return corrections;
