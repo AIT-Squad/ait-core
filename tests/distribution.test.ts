@@ -1669,8 +1669,8 @@ console.log('DOC_RESULT='+JSON.stringify({reverted,deliveries:delivered.map(({ve
     const prd = "[PRD]-documentation", fsd = "[FSD]-documentation", responsibility = fsd + ":report";
     const root = "[TDD]-documentation_report", unit = root + ":TEST", module = fsd + ":TEST";
     const prdFile = `prd/${prd}.md`, fsdFile = `fsd/${fsd}.md`, tddFile = `tdd/${root}.md`;
-    const implementation = "src/report.txt", unitFile = "tests/报告 & 单测.test.mjs", moduleFile = "tests/报告 & 验收.test.mjs";
-    const reportGroup = "published-report";
+    const implementation = "src/report.txt", unitFile = "tests/报告 & 单测.test.ts", moduleFile = "tests/报告 & 验收.test.ts";
+    const reportGroup = "published-report", summaryGroup = "published-summary";
     const userRequest = "生成并独立验证报告：雪🌏";
     const report = "报告：雪🌏\n";
     const design = "Write the complete report as UTF-8 with one LF.";
@@ -1684,13 +1684,16 @@ console.log('DOC_RESULT='+JSON.stringify({reverted,deliveries:delivered.map(({ve
     );
     const runnerExamples = fences(document(DOCS[0])).filter(({ language, text }) =>
       language === "json" && text.includes('"ait-test-runner/1"') && text.includes("node_modules/vitest/vitest.mjs"));
-    expect(runnerExamples, "The shipped guide supplies the file, group and list commands").toHaveLength(1);
-    const { protocol, file, group, list, timeoutMs } = JSON.parse(runnerExamples[0]!.text) as NonNullable<AcceptanceSetInput["runner"]>;
+    expect(runnerExamples, "The shipped guide supplies the file, group, list and session commands").toHaveLength(1);
+    const { protocol, file, group, list, session, timeoutMs } = JSON.parse(runnerExamples[0]!.text) as NonNullable<AcceptanceSetInput["runner"]>;
     expect(group).toBeDefined();
     expect(list).toBeDefined();
+    expect(session).toBeDefined();
     const workerLimit = ["--minWorkers=1", "--maxWorkers=1"];
-    const runner = { protocol, file: [...file, ...workerLimit], group: [...group!, ...workerLimit], list: [...list!, ...workerLimit], timeoutMs };
+    const runner = { protocol, file: [...file, ...workerLimit], group: [...group!, ...workerLimit], list: [...list!, ...workerLimit], session: [...session!], timeoutMs };
+    fs.copyFileSync(path.join(ROOT, "vitest.config.ts"), path.join(cwd, "vitest.config.ts"));
     fs.symlinkSync(path.join(ROOT, "node_modules/vitest"), path.join(cwd, "node_modules/vitest"), process.platform === "win32" ? "junction" : "dir");
+    fs.symlinkSync(path.join(ROOT, "node_modules/vite-node"), path.join(cwd, "node_modules/vite-node"), process.platform === "win32" ? "junction" : "dir");
     const cliExamples = fences(document(DOCS[1])).filter(({ language, text }) =>
       language === "powershell" && text.includes(".capabilities.direct_test_artifacts") &&
       /Invoke-Ait\s+@\('codegen',\s*'prepare',[^\r\n]*'--content-mode',\s*'references'\)/u.test(text) &&
@@ -1713,14 +1716,14 @@ console.log('DOC_RESULT='+JSON.stringify({reverted,deliveries:delivered.map(({ve
     fs.mkdirSync(carriers);
     const fixture = { version, prd, root, unit, module, fsd, responsibility, prdFile, tddFile, fsdFile,
       implementation, unitFile, moduleFile, userRequest, report, design, moduleBody, moduleCriterion, bin: BIN, carriers,
-      graphArgs, prepareArgs, receiptArgs, verifyArgs, reportGroup, runner };
+      graphArgs, prepareArgs, receiptArgs, verifyArgs, reportGroup, summaryGroup, runner };
     const observed = await executeExample(cwd, nodeExample, `const fixture = ${JSON.stringify(fixture)};\n` + String.raw`
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 const {version,prd,root,unit,module,fsd,responsibility,prdFile,tddFile,fsdFile,implementation,unitFile,moduleFile,
-  userRequest,report,design,moduleBody,moduleCriterion,bin,carriers,graphArgs,prepareArgs,receiptArgs,verifyArgs,reportGroup,runner}=fixture;
+  userRequest,report,design,moduleBody,moduleCriterion,bin,carriers,graphArgs,prepareArgs,receiptArgs,verifyArgs,reportGroup,summaryGroup,runner}=fixture;
 const core=createCoreApi();
 function cli(args,status=0){
   const result=spawnSync(process.execPath,[bin,...args],{encoding:'utf8',windowsHide:true,timeout:45000,
@@ -1777,7 +1780,10 @@ async function prepareDesign(client, selectedVersion){
   fsdGraph.artifacts.set.push({ owner_chunk: module, target_file: moduleFile });
   const moduleCoverage = (unit_targets) => ({
     test_chunk: module, kind: "module", test_tdd_roots: [], subjects: [responsibility], child_tests: [], unit_targets,
-    runs: [{ id: "module_report", scenario_chunk: module, execution: { select: { group: reportGroup } } }],
+    runs: [
+      { id: "module_report", scenario_chunk: module, execution: { select: { group: reportGroup } } },
+      { id: "module_summary", scenario_chunk: module, execution: { select: { group: summaryGroup } } },
+    ],
   });
   fsdGraph.tests.set.push(moduleCoverage([]));
   const fsdToken = discussionToken(readResult(await core.fsd.create({ ...fsdIntent, evolution: analyze })));
@@ -1811,7 +1817,9 @@ const checkReport = 'assert.equal(fs.readFileSync(new URL("../src/report.txt",im
 const unitProgram = imports + 'test("writes the complete report",()=>{'+checkReport+'});\n';
 const moduleProgram = imports + 'describe('+JSON.stringify(reportGroup)+',()=>{\n'+
   'test("provides the published report to readers",()=>{'+checkReport+
-  'assert.equal(fs.existsSync('+JSON.stringify(failureFlag)+'),false,"reader environment is unavailable");});\n});\n';
+  'assert.equal(fs.existsSync('+JSON.stringify(failureFlag)+'),false,"reader environment is unavailable");});\n});\n'+
+  'describe('+JSON.stringify(summaryGroup)+',()=>{\n'+
+  'test("summarizes the published report",()=>{'+checkReport+'});\n});\n';
 function write(target,text){fs.mkdirSync(path.dirname(target),{recursive:true});fs.writeFileSync(target,text,'utf8');}
 const expectedArtifacts=new Map([[implementation,report],[unitFile,unitProgram],[moduleFile,moduleProgram]]);
 let originalModuleDelivery;
@@ -1846,7 +1854,7 @@ const body=carrier.content_refs.map(ref=>decoder.decode(Buffer.from(carrier.text
 assert.ok(body.includes(moduleCriterion));
 const [artifactBody, runnerSelection] = body.split('\n\n## Current TEST runner selection\n\n');
 assert.ok(artifactBody.endsWith(moduleProgram));
-assert.deepEqual(JSON.parse(runnerSelection), { protocol: runner.protocol, group: runner.group, list: runner.list, timeoutMs: runner.timeoutMs });
+assert.deepEqual(JSON.parse(runnerSelection), { protocol: runner.protocol, list: runner.list, session: runner.session, timeoutMs: runner.timeoutMs });
 assert.equal(cli(documented(receiptArgs,{'$delivery.generation_token':originalModuleDelivery.generation_token}),1).code,'GENERATION_TOKEN_STALE');
 const receipt=readResult(cli(documented(receiptArgs,{'$delivery.generation_token':pointer.generation_token})));
 assert.deepEqual([receipt.owner_chunk_id,receipt.owner_file,receipt.owner_kind,receipt.target_file,receipt.version],
@@ -1883,23 +1891,27 @@ assert.equal(planned.version, version);
 assert.equal(planned.plan.version, version);
 assert.equal(planned.complete, false);
 assert.deepEqual(planned.evidence, []);
-assert.deepEqual([...planned.uncovered_runs].sort(), ['module_report', 'unit_report']);
+assert.deepEqual([...planned.uncovered_runs].sort(), ['module_report', 'module_summary', 'unit_report']);
 const requiredRuns = new Map(planned.required_runs.map(run => [run.id, run]));
-assert.deepEqual([...requiredRuns.keys()].sort(), ['module_report', 'unit_report']);
+assert.deepEqual([...requiredRuns.keys()].sort(), ['module_report', 'module_summary', 'unit_report']);
 assert.deepEqual(requiredRuns.get('unit_report'), {
   id: 'unit_report', test_chunk: unit, scenario_chunk: null, file: unitFile, execution: { select: 'file' },
 });
 assert.deepEqual(requiredRuns.get('module_report'), {
   id: 'module_report', test_chunk: module, scenario_chunk: module, file: moduleFile, execution: { select: { group: reportGroup } },
 });
+assert.deepEqual(requiredRuns.get('module_summary'), {
+  id: 'module_summary', test_chunk: module, scenario_chunk: module, file: moduleFile, execution: { select: { group: summaryGroup } },
+});
 const unitRun = planned.plan.runs.find(run => run.id === 'unit_report');
 const moduleRun = planned.plan.runs.find(run => run.id === 'module_report');
-assert.ok(unitRun && moduleRun);
+const summaryRun = planned.plan.runs.find(run => run.id === 'module_summary');
+assert.ok(unitRun && moduleRun && summaryRun);
 assert.deepEqual(unitRun.argv, runner.file.map(argument => argument === '{file}' ? unitFile : argument));
-assert.deepEqual(moduleRun.after, ['unit_report']);
-assert.ok(moduleRun.argv.includes(moduleFile));
-const groupPattern = moduleRun.argv[moduleRun.argv.indexOf('-t') + 1];
-assert.match(reportGroup + ' provides the published report to readers', new RegExp(groupPattern));
+for (const run of [moduleRun, summaryRun]) {
+  assert.deepEqual(run.after, ['unit_report']);
+  assert.deepEqual(run.argv, runner.session.map(argument => argument === '{file}' ? moduleFile : argument));
+}
 
 const beforeResume = [implementation, unitFile, moduleFile].map(file => checksum(fs.readFileSync(file)));
 let initial;
@@ -1916,8 +1928,9 @@ try {
 }
 const initialUnit = initial.current.acceptance.evidence.find(entry => entry.run_id === 'unit_report' && entry.status === 'passed');
 const initialModule = initial.current.acceptance.evidence.find(entry => entry.run_id === 'module_report' && entry.status === 'failed');
-assert.ok(initialUnit?.evidence_id && initialModule?.evidence_id);
-assert.ok(initialUnit.started_at && initialUnit.finished_at && initialModule.started_at && initialModule.finished_at);
+const initialSummary = initial.current.acceptance.evidence.find(entry => entry.run_id === 'module_summary' && entry.status === 'passed');
+assert.ok(initialUnit?.evidence_id && initialModule?.evidence_id && initialSummary?.evidence_id);
+assert.ok(initialUnit.started_at && initialUnit.finished_at && initialModule.started_at && initialModule.finished_at && initialSummary.started_at && initialSummary.finished_at);
 assert.equal(initialUnit.exit_code, 0);
 assert.notEqual(initialModule.exit_code, 0);
 assert.deepEqual([implementation, unitFile, moduleFile].map(file => checksum(fs.readFileSync(file))), beforeResume);
@@ -1928,8 +1941,10 @@ const { layered: accepted } = resumed.confirmed.acceptance;
 assert.equal(resumed.merged.version, version);
 const acceptedUnit = accepted.evidence.find(entry => entry.run_id === 'unit_report' && entry.status === 'passed');
 const acceptedModule = accepted.evidence.find(entry => entry.run_id === 'module_report' && entry.status === 'passed');
+const acceptedSummary = accepted.evidence.find(entry => entry.run_id === 'module_summary' && entry.status === 'passed');
 assert.deepEqual(acceptedUnit, initialUnit, 'The resumed confirmation keeps the original whole-file pass');
 assert.ok(acceptedModule?.evidence_id && acceptedModule.evidence_id !== initialModule.evidence_id);
+assert.deepEqual(acceptedSummary, initialSummary, 'The resumed confirmation keeps the independently passed session item');
 assert.equal(acceptedModule.exit_code, 0);
 assert.equal(accepted.plan_fingerprint, planned.plan_fingerprint);
 const history = readResult(await core.version.inspect({ version }));

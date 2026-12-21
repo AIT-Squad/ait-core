@@ -53,7 +53,7 @@ const LOCAL_PROJECT_FILE = "project-docs/.meta/config.local.yaml";
 const ACCEPTANCE_KEYS = ["acceptance_command", "acceptanceCommand"] as const;
 const MACHINE_KEYS = ["skillDir", "cliPath", "wrapperPath"] as const;
 const ACCEPTANCE_RUNNER = "acceptance_runner";
-const RUNNER_FIELDS = ["protocol", "file", "group", "list", "prepare", "timeoutMs"];
+const RUNNER_FIELDS = ["protocol", "file", "group", "list", "session", "prepare", "timeoutMs"];
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
 export const DEFAULT_ACCEPTANCE_RUNNER_TIMEOUT_MS = 600_000;
@@ -242,6 +242,19 @@ export function parseAcceptanceRunner(
     const command = runnerCommand(record[key], file, ACCEPTANCE_RUNNER + "." + key);
     if (!command.ok) return command;
     runner[key] = command.data;
+  }
+  if (Object.hasOwn(record, "session")) {
+    const field = ACCEPTANCE_RUNNER + ".session";
+    const command = runnerCommand(record.session, file, field);
+    if (!command.ok) return command;
+    const args = command.data.slice(1);
+    if (!args.includes("{file}")) {
+      return runnerFailure(file, field, "must include {file} as a separate argument");
+    }
+    if (args.some((arg) => arg === "{group}" || arg === "{groupPattern}" || arg === "{runId}")) {
+      return runnerFailure(file, field, "must not include {group}, {groupPattern}, or {runId}");
+    }
+    runner.session = command.data;
   }
   if (Object.hasOwn(record, "prepare")) {
     const prepare = dataRecord(record.prepare);

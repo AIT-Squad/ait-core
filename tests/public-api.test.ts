@@ -10,6 +10,7 @@ import { parse, stringify } from "yaml";
 import * as publicApi from "../src/index.js";
 import type * as T from "../src/index.js";
 import { encodeIndexedGraph } from "../src/doc-model/schemas.js";
+import { sessionTestProgram } from "./fixtures/lifecycle.js";
 
 // Every business call in this file enters through the public package surface.
 // Raw fixture edits below are deliberate corruptions/historical data, never a
@@ -1691,6 +1692,13 @@ process.stdout.write(JSON.stringify({profile:'spec-evolution/1',merged:true,arti
     const cwd = directory();
     const carriers = directory();
     const graph = trackedApiGraph();
+  const childProgram = sessionTestProgram({
+    owned_child: 'const { childGreeting } = await import("../src/owned_files.mjs"); assert.equal(childGreeting().trim().split(/\\s+/u).length, 2); assert.throws(() => childGreeting(1), TypeError); const control = ' + JSON.stringify(path.join(carriers, 'fail-run.txt')) + '; if (fs.existsSync(control) && fs.readFileSync(control, "utf8").trim() === runId) throw new Error("controlled direct module failure");',
+    owned_child_other: 'const { childGreeting } = await import("../src/owned_files.mjs"); assert.equal(childGreeting(), "雪 🧪");',
+  }, { owned_child: "child greeting", owned_child_other: "other greetings" }).replace(
+    "fs.appendFileSync(path.join(cwd, file), JSON.stringify(entry) + '\\n');",
+    "fs.appendFileSync(" + JSON.stringify(path.join(carriers, 'acceptance-runs.jsonl')) + ", JSON.stringify(entry) + '\\n');",
+  );
     const result = await node(cwd, `const carrierRoot = ${JSON.stringify(carriers)};\nconst emptyGraph = ${JSON.stringify(graph)};\n` + String.raw`
 const { createCoreApi, dispatch } = await import(entry);
 const { spawnSync } = await import('node:child_process');
@@ -1724,7 +1732,7 @@ const fsdFile = spec('fsd', fsd), childFile = spec('fsd', child), tddFile = spec
 const specPath = file => path.join('project-docs', 'versions', version, file);
 const target = 'src/owned_files.mjs';
 const moduleTarget = 'tests/owned_files.module.test.mjs';
-const childTarget = 'tests/owned_files.child.test.mjs';
+const childTarget = 'tests/owned_files.child.test.cjs';
 const unitTarget = 'tests/owned_files.unit.test.mjs';
 const moduleContract = 'export function moduleGreeting(): string;';
 const childContract = 'export function childGreeting(): string;';
@@ -1829,13 +1837,15 @@ assert.equal(opened.graph_schema, 'ait-specgraph/2');
 assert.equal(opened.based_on, null);
 assert.equal(value(await core.session.get()).active_version, version);
 const runnerFile = path.join(carrierRoot, 'runner.json');
-fs.writeFileSync(runnerFile, JSON.stringify({
+const runner = {
   protocol: 'ait-test-runner/1',
   file: ['node', '--test', '{file}'],
   group: ['node', '--test', '--test-name-pattern', '{groupPattern}', '{file}'],
   list: ['node', '{file}', '--list-groups'],
+  session: ['node', '{file}', '--session'],
   timeoutMs: 20_000,
-}));
+};
+fs.writeFileSync(runnerFile, JSON.stringify(runner));
 value(cli(['acceptance', 'set', '--runner-file', runnerFile]));
 await apply('prd', prd, null, [
   [prd, 'root', '独立制品交付', '交付一份实现和两份独立测试。'],
@@ -1914,34 +1924,25 @@ assert.equal(versionStatus.phase, 'tdd-confirm');
 assert.equal(versionStatus.graph_schema, 'ait-specgraph/2');
 assert.deepEqual(value(await dispatch(['version', 'status', version])), versionStatus);
 
-const runTrace = path.join(carrierRoot, 'acceptance-runs.txt');
+const runTrace = path.join(carrierRoot, 'acceptance-runs.jsonl');
 const failureControl = path.join(carrierRoot, 'fail-run.txt');
-const observedRuns = () => fs.existsSync(runTrace) ? fs.readFileSync(runTrace, 'utf8').trimEnd().split('\n') : [];
+const observedRecords = () => fs.existsSync(runTrace) ? fs.readFileSync(runTrace, 'utf8').trimEnd().split('\n').filter(Boolean).map(line => JSON.parse(line)).filter(record => typeof record.pid === 'number') : [];
+const observedRuns = () => observedRecords().map(({ runId }) => runId);
 const script = (id, api, assertion) => [
-  'import test, { describe } from "node:test";',
+  'import test from "node:test";',
   'import assert from "node:assert/strict";',
   'import fs from "node:fs";',
   'import { ' + api + ' } from "../src/owned_files.mjs";',
   'const trace = ' + JSON.stringify(runTrace) + ';',
   'const run = (caseName, check) => test(caseName, () => {',
-  '  fs.appendFileSync(trace, caseName + "\\n");',
+  '  fs.appendFileSync(trace, JSON.stringify({ runId: caseName, pid: process.pid }) + "\\n");',
   '  check();',
   '  const control = ' + JSON.stringify(failureControl) + ';',
   '  if (fs.existsSync(control)) assert.notEqual(fs.readFileSync(control, "utf8"), caseName);',
   '});',
-  ...(id === childRun ? [
-    'const groups = ' + JSON.stringify(childGroups) + ';',
-    'if (process.argv[2] === "--list-groups") {',
-    '  process.stdout.write(JSON.stringify({ groups }));',
-    '} else {',
-    '  const [primary, other] = groups;',
-    '  describe(primary.id, () => run(primary.cases[0], () => { ' + assertion + ' }));',
-    '  describe(other.id, () => run(other.cases[0], () => {',
-    '    assert.equal(childGreeting(), "雪 🧪");',
-    '  }));',
-    '}',
-  ] : ['run(' + JSON.stringify(id) + ', () => { ' + assertion + ' });']),
+  'run(' + JSON.stringify(id) + ', () => { ' + assertion + ' });',
 ].join('\n') + '\n';
+const childProgram = ${JSON.stringify(childProgram)};
 const implementationCode = [
   'export const greeting = "雪 🧪";',
   'export function childGreeting(...args) {',
@@ -1958,8 +1959,7 @@ const cases = [
   [moduleTest, fsdFile, 'fsd-test', moduleTarget, script(moduleRun, 'moduleGreeting',
     'assert.match(moduleGreeting(), /雪/u); assert.throws(() => moduleGreeting(1), TypeError);')],
   [unitTest, tddFile, 'tdd-test', unitTarget, script(unitRun, 'greeting', 'assert.equal(greeting, "雪 🧪");')],
-  [childTest, childFile, 'fsd-test', childTarget, script(childRun, 'childGreeting',
-    'assert.equal(childGreeting().trim().split(/\\s+/u).length, 2); assert.throws(() => childGreeting(1), TypeError);')],
+  [childTest, childFile, 'fsd-test', childTarget, childProgram],
 ];
 function assertOwner(result, [id, file, kind, artifact]) {
   assert.deepEqual([result.owner_chunk_id, result.owner_file, result.owner_kind, result.target_file], [id, file, kind, artifact]);
@@ -2036,6 +2036,29 @@ for (const run of planned.required_runs) assert.equal(Object.hasOwn(run, 'test_t
 assert.equal(planned.plan.version, version);
 assert.deepEqual(planned.evidence, []);
 assert.deepEqual(observedRuns(), []);
+for (const capability of ['session', 'list']) {
+  const missingRunner = structuredClone(runner);
+  delete missingRunner[capability];
+  const nodeConfigured = value(await core.acceptance.set({ runner: missingRunner }));
+  assert.equal(nodeConfigured.command, null);
+  const nodeShown = value(await core.acceptance.show());
+  assert.equal(nodeShown.layered.plan, null);
+  const nodeBlocked = await core.acceptance.run();
+  refused(nodeBlocked, 'ACCEPTANCE_PLAN_REQUIRED');
+  assert.equal(nodeBlocked.details.effect, 'none');
+  assert.ok(nodeBlocked.details.issues.some(issue => issue.message.includes('acceptance_runner.' + capability)));
+  const runnerPath = path.join(carrierRoot, 'runner-without-' + capability + '.json');
+  fs.writeFileSync(runnerPath, JSON.stringify(missingRunner));
+  value(cli(['acceptance', 'set', '--runner-file', runnerPath]));
+  const cliShown = value(cli(['acceptance', 'show']));
+  assert.equal(cliShown.layered.plan, null);
+  const cliBlocked = cli(['acceptance', 'run'], 1);
+  refused(cliBlocked, 'ACCEPTANCE_PLAN_REQUIRED');
+  assert.equal(cliBlocked.details.effect, 'none');
+  assert.ok(cliBlocked.details.issues.some(issue => issue.message.includes('acceptance_runner.' + capability)));
+}
+value(await core.acceptance.set({ runner }));
+assert.equal(value(await core.acceptance.show()).layered.plan.version, version);
 const explicitPlanPath = path.join('project-docs', '.meta', 'acceptance', version, 'plan.local.json');
 assert.equal(fs.existsSync(explicitPlanPath), false);
 const evidenceByRun = outcome => {
@@ -2063,6 +2086,9 @@ assert.equal(confirmed.passed, true);
 assert.equal(confirmed.acceptance.exitCode, 0);
 assert.equal(confirmed.acceptance.layered.complete, true);
 assertFullRunOrder(observedRuns());
+const childRecords = observedRecords().filter(({ runId }) => [childRun, otherChildRun].includes(runId));
+assert.equal(childRecords.length, 2);
+assert.equal(new Set(childRecords.map(({ pid }) => pid)).size, 1);
 const confirmedEvidence = evidenceByRun(confirmed.acceptance);
 for (const item of confirmedEvidence.values()) assertExecuted(item, 'passed', 0);
 assert.equal(new Set([...confirmedEvidence.values()].map(item => item.evidence_id)).size, runs.length);

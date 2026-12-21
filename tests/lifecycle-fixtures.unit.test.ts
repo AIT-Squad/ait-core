@@ -317,6 +317,106 @@ describe("unit-lifecycle_test_fixtures", () => {
     expect(() => new Script(program, { filename: "direct-fixture-run.cjs" })).not.toThrow();
   });
 
+  it("runs two selected groups in one session with independent results and keeps direct mode compatible", async () => {
+    const { createLifecycleWorkspace, directTestProgram, readTrace, sessionTestProgram } = await import("./fixtures/lifecycle.js");
+    const workspace = createLifecycleWorkspace({ initializeGit: false });
+    workspaces.add(workspace);
+    const cwd = workspace.project.cwd;
+    const sessionFile = join(cwd, "session fixture.cjs");
+    const sessionSource = sessionTestProgram(
+      {
+        "session-pass": String.raw`
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          assert.equal(runId, "session-pass");
+          assert.equal(event.runId, runId);
+          assert.equal(event.testFile, "session fixture.cjs");
+        `,
+        "session-fail": String.raw`
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          assert.equal(runId, "session-fail");
+          assert.fail("intentional session assertion failure");
+        `,
+      },
+      { "session-pass": "pass-group", "session-fail": "fail-group" },
+    );
+    writeFileSync(sessionFile, sessionSource);
+
+    const sessionResult = spawnSync(process.execPath, [sessionFile, "--session"], {
+      cwd,
+      env: workspace.env,
+      input: [
+        JSON.stringify({
+          type: "run", id: "session-pass", testChunkId: "fixture-test", file: "session fixture.cjs",
+          select: { group: "pass-group" }, timeoutMs: 2_000,
+        }),
+        JSON.stringify({
+          type: "run", id: "session-fail", testChunkId: "fixture-test", file: "session fixture.cjs",
+          select: { group: "fail-group" }, timeoutMs: 2_000,
+        }),
+      ].join("\n") + "\n",
+      encoding: "utf8",
+      timeout: 10_000,
+      windowsHide: true,
+    });
+    expect(sessionResult.error).toBeUndefined();
+    expect(sessionResult.status).toBe(0);
+    const protocol = sessionResult.stdout.trim().split(/\r?\n/u).filter(Boolean).map((line) => JSON.parse(line) as {
+      type: "started" | "result";
+      id: string;
+      select: "file" | { group: string };
+      status?: string;
+      exitCode?: number | null;
+      signal?: string | null;
+      count?: number;
+      reason?: string | null;
+    });
+    const started = new Map(protocol.filter((message) => message.type === "started").map((message) => [message.id, message]));
+    const results = new Map(protocol.filter((message) => message.type === "result").map((message) => [message.id, message]));
+    expect([...started.keys()].sort()).toEqual(["session-fail", "session-pass"]);
+    expect([...results.keys()].sort()).toEqual(["session-fail", "session-pass"]);
+    expect(started.get("session-pass")).toMatchObject({ id: "session-pass", select: { group: "pass-group" } });
+    expect(started.get("session-fail")).toMatchObject({ id: "session-fail", select: { group: "fail-group" } });
+    expect(results.get("session-pass")).toMatchObject({
+      id: "session-pass", select: { group: "pass-group" }, status: "passed", exitCode: 0, signal: null, count: 1, reason: null,
+    });
+    expect(results.get("session-fail")).toMatchObject({
+      id: "session-fail", select: { group: "fail-group" }, status: "failed", exitCode: 1, signal: null, count: 1,
+    });
+    expect(results.get("session-fail")?.reason).toContain("intentional session assertion failure");
+
+    const events = readTrace<{ runId: string; testFile: string; pid: number; nonce: string; cwd: string; startedAt: number }>(join(cwd, "run-events.jsonl"));
+    const finishes = readTrace<{ runId: string; nonce: string; finishedAt: number }>(join(cwd, "run-finishes.jsonl"));
+    expect(events).toHaveLength(2);
+    expect(finishes).toHaveLength(2);
+    expect(new Set(events.map((event) => event.pid)).size).toBe(1);
+    for (const event of events) {
+      expect(["session-pass", "session-fail"]).toContain(event.runId);
+      expect(event.testFile).toBe("session fixture.cjs");
+      expect(event.cwd).toBe(cwd);
+      expect(Number.isInteger(event.startedAt)).toBe(true);
+      expect(event.startedAt).toBeGreaterThan(0);
+      const finish = finishes.find((candidate) => candidate.runId === event.runId);
+      expect(finish?.nonce).toBe(event.nonce);
+      expect(finish?.finishedAt).toBeGreaterThanOrEqual(event.startedAt);
+    }
+
+    const directFile = join(cwd, "direct fixture.cjs");
+    writeFileSync(directFile, directTestProgram({
+      "direct-pass": "assert.equal(runId, 'direct-pass');",
+    }));
+    const directResult = spawnSync(process.execPath, [directFile, "direct-pass"], {
+      cwd,
+      env: workspace.env,
+      encoding: "utf8",
+      timeout: 10_000,
+      windowsHide: true,
+    });
+    expect(directResult.error).toBeUndefined();
+    expect(directResult.status).toBe(0);
+    expect(directResult.stdout).toBe("");
+    expect(readTrace<{ runId: string }>(join(cwd, "run-events.jsonl")).filter((event) => event.runId === "direct-pass")).toHaveLength(1);
+    expect(readTrace<{ runId: string }>(join(cwd, "run-finishes.jsonl")).filter((event) => event.runId === "direct-pass")).toHaveLength(1);
+  });
   it("prepares only the applicable, locked npm tarballs and preserves the source inputs", async () => {
     const { writeFile } = await import("./fixtures/lifecycle.js");
     const {

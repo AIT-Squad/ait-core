@@ -3,7 +3,7 @@
 // 每个用例只在独立临时项目中建立业务状态；实际 TEST 由 AIT 验收入口运行。
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { emptyGraph, node as graphNode } from "./fixtures/lifecycle.js";
+import { emptyGraph, node as graphNode, readTrace, sessionTestProgram } from "./fixtures/lifecycle.js";
 
 vi.mock("node:child_process", async (importOriginal) => {
   const original =
@@ -11245,7 +11245,11 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
         { id: parentDuty, role: "responsibility", body: "## 展示子模块\n子模块负责格式化单个阶段和成组阶段。\n### 对外接口\n" },
         { id: parentTest, role: "test", body: "## TEST 根模块验收\n1. WHEN 组合阶段显示 THEN 验收 SHALL 核对两个阶段的完整输出顺序。\n### 对外接口\n" },
       ]);
-      const leafCoverage = coverage(leafTest, "module", leafDuty, "readview_leaf");
+      const leafGroups = { readview_leaf: "format-stage", readview_leaf_invalid: "reject-invalid-stage" };
+      const leafCoverage: Specs.TestCoverage = {
+        ...coverage(leafTest, "module", leafDuty, "readview_leaf"),
+        requiredRuns: Object.entries(leafGroups).map(([id, group]) => ({ id, scenario: null, execution: { select: { group } } })),
+      };
       const leafGraph = emptyGraph();
       leafGraph.add.push({ src: parentDuty, dst: leaf, rel: "decomposes" });
       leafGraph.artifactBindings.set.push({ owner: leafTest, target: leafPath });
@@ -11298,15 +11302,35 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
         coverage(unitTest, "unit", implementation, "readview_unit"),
       ]));
       expect(activeGraph.testCoverage).toHaveLength(3);
-      const leafChecks = "const assert = require('node:assert/strict'); const { format } = require('../src/readview-format.cjs'); " +
-        "assert.equal(format('working'), 'stage:working'); assert.throws(() => format(null), TypeError);";
+      const leafTrace = path.join(home, "run-events.jsonl");
+      const leafStarts = () => readTrace<{ runId: string; pid: number }>(leafTrace);
+      const expectSharedLeafSession = (offset: number) => {
+        const starts = leafStarts().slice(offset);
+        expect(starts.map(({ runId }) => runId).sort()).toEqual(Object.keys(leafGroups).sort());
+        expect(starts.map(({ pid }) => pid)).toEqual([starts[0]!.pid, starts[0]!.pid]);
+        expect(starts[0]!.pid).not.toBe(process.pid);
+      };
+      const leafProgram = (extraChecks = "") => {
+        const check = (name: string, body: string) => [
+          "fs.appendFileSync(" + JSON.stringify(runLog) + ", " + JSON.stringify(name + "\n") + ");",
+          "const { format } = require('../src/readview-format.cjs');",
+          body,
+        ].join("\n");
+        return sessionTestProgram({
+          readview_leaf: check("leaf", "assert.equal(format('working'), 'stage:working');" + extraChecks),
+          readview_leaf_invalid: check("leaf-invalid", "assert.throws(() => format(null), TypeError);"),
+        }, leafGroups)
+          .replace("path.join(cwd, file)", "path.join(" + JSON.stringify(home) + ", file)")
+          .replace("path.join(cwd, 'fail-' + runId)", "path.join(" + JSON.stringify(home) + ", 'fail-' + runId)")
+          .replace("status: 'failed', exitCode: 23", "status: 'failed', exitCode: 7");
+      };
       const artifacts = [
         { id: implementation, file: tddFile, target: implementationPath, kind: "tdd-root", bytes:
           "exports.format = stage => { if (typeof stage !== 'string') throw new TypeError('stage'); return 'stage:' + stage; };\n" +
           "exports.formatStages = stages => stages.map(exports.format).join(' / ');\n" },
         { id: unitTest, file: tddFile, target: unitPath, kind: "tdd-test", bytes: trackedTest("unit",
           "require('node:assert/strict').equal(require('../src/readview-format.cjs').format('confirmed'), 'stage:confirmed');") },
-        { id: leafTest, file: leafFile, target: leafPath, kind: "fsd-test", bytes: trackedTest("leaf", leafChecks) },
+        { id: leafTest, file: leafFile, target: leafPath, kind: "fsd-test", bytes: leafProgram() },
         { id: parentTest, file: parentFile, target: parentPath, kind: "fsd-test", bytes: trackedTest("parent",
           "const assert = require('node:assert/strict'); const { formatStages } = require('../src/readview-format.cjs'); " +
           "assert.equal(formatStages(['working', 'confirmed']), 'stage:working / stage:confirmed');") },
@@ -11325,14 +11349,18 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
         }
       };
       const runs = [
-        { id: "readview_unit", testChunkId: unitTest, target: unitPath },
-        { id: "readview_leaf", testChunkId: leafTest, target: leafPath },
-        { id: "readview_parent", testChunkId: parentTest, target: parentPath },
+        { id: "readview_unit", testChunkId: unitTest, target: unitPath, execution: { select: "file" } },
+        ...leafCoverage.requiredRuns.map(({ id, execution }) => ({ id, testChunkId: leafTest, target: leafPath, execution })),
+        { id: "readview_parent", testChunkId: parentTest, target: parentPath, execution: { select: "file" } },
       ];
-      const requiredRuns = runs.map(({ id, testChunkId, target }) => ({
-        id, test_chunk: testChunkId, scenario_chunk: null, file: target, execution: { select: "file" },
+      const requiredRuns = runs.map(({ id, testChunkId, target, execution }) => ({
+        id, test_chunk: testChunkId, scenario_chunk: null, file: target, execution,
       }));
-      const testRunByFile = new Map(runs.map(({ target, id }) => [path.resolve(root, target), id]));
+      const testRunByFile = new Map([
+        [path.resolve(root, unitPath), "readview_unit"],
+        [path.resolve(root, leafPath), "readview_leaf"],
+        [path.resolve(root, parentPath), "readview_parent"],
+      ]);
       const specBodyPath = (file: unknown): string | null => {
         const name = file instanceof URL ? fileURLToPath(file) : Buffer.isBuffer(file) ? file.toString("utf8") : file;
         if (typeof name !== "string") return null;
@@ -11352,7 +11380,8 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
         try {
           result = await action();
           launches = starts.mock.calls.flatMap(([, args, options]) => {
-            const argument = Array.isArray(args) ? args.at(-1) : undefined;
+            if (Array.isArray(args) && args.includes("--list-groups")) return [];
+            const argument = Array.isArray(args) ? args[0] : undefined;
             if (argument === undefined || typeof options?.cwd !== "string" || path.relative(root, options.cwd) !== "") return [];
             const run = testRunByFile.get(path.resolve(root, argument));
             return run === undefined ? [] : [run];
@@ -11369,16 +11398,20 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
         expect(launches[0], label + " first TEST launch").toBe(firstRun);
         return result;
       };
-      const runner = { protocol: "ait-test-runner/1", file: ["node", "{file}"], timeoutMs: 10_000 };
+      const runner = { protocol: "ait-test-runner/1", file: ["node", "{file}"],
+        list: ["node", "{file}", "--list-groups"], session: ["node", "{file}", "--session"], timeoutMs: 10_000 };
       const registered = await observeSelection("register the shared runner", () =>
         executeOperation(root, "acceptance.set", { runner }));
       const after = new Map([
-        ["readview_unit", []], ["readview_leaf", ["readview_unit"]], ["readview_parent", ["readview_leaf"]],
+        ["readview_unit", []], ["readview_leaf", ["readview_unit"]], ["readview_leaf_invalid", ["readview_unit"]],
+        ["readview_parent", ["readview_leaf", "readview_leaf_invalid"]],
       ]);
       expect(registered).toMatchObject({ command: null, layered: {
         version: VERSION, required_runs: expect.arrayContaining(requiredRuns), complete: false, evidence: [],
         plan: { protocol: "spec-evolution/1", version: VERSION, runs: expect.arrayContaining(
-          runs.map(({ id, testChunkId, target }) => ({ id, testChunkId, argv: ["node", target], after: after.get(id), timeoutMs: 10_000 }))),
+          runs.map(({ id, testChunkId, target }) => ({ id, testChunkId,
+            argv: testChunkId === leafTest ? ["node", target, "--session"] : ["node", target],
+            after: after.get(id), timeoutMs: 10_000 }))),
         },
       } });
       const currentRuns = (await inspect(VERSION)).acceptance?.required_runs;
@@ -11415,7 +11448,9 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
       expect(firstFinal).not.toHaveProperty("observed");
       expect(data(await readFinalConfirmation({ project, version: VERSION }), "read first saved final result")?.result).toEqual(firstFinal);
       const firstRuns = runEvents();
-      expect(firstRuns).toEqual(["unit", "leaf", "parent"]);
+      const allStarts = ["unit", "leaf", "leaf-invalid", "parent"];
+      expect(firstRuns).toEqual(allStarts);
+      expectSharedLeafSession(0);
       expect(fs.existsSync(versionPlan(VERSION))).toBe(false);
       const firstMerge = await executeOperation(root, "version.merge", { version: VERSION });
       const docsCommit = git(docsRepository, ["rev-parse", "HEAD"]);
@@ -11568,7 +11603,7 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
       expect(leafDelivery.delivery.record).not.toHaveProperty("tdd");
       if (leafDelivery.delivery.output !== "memory") throw new Error("Expected the current leaf TEST sources in memory");
       expect(leafDelivery.delivery.content).toContain(revisedCriterion.trim());
-      const updatedLeaf = trackedTest("leaf", leafChecks + " assert.equal(format(''), 'stage:');" +
+      const updatedLeaf = leafProgram(" assert.equal(format(''), 'stage:');" +
         " assert.equal(format(' working'), 'stage: working');");
       fs.writeFileSync(path.join(root, leafPath), updatedLeaf);
       const generatedLeaf = data(await completeGeneration({ project, generationToken: leafDelivery.delivery.token,
@@ -11580,7 +11615,7 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
       fs.writeFileSync(runLog, "");
       const independent = await executeOperation(root, "acceptance.run", {}) as VersionConfirmResult["acceptance"];
       expect(independent).toMatchObject({ ran: true, passed: true, exitCode: 0, layered: { complete: true } });
-      expect(runEvents()).toEqual(["unit", "leaf", "parent"]);
+      expect(runEvents()).toEqual(allStarts);
       const independentIds = new Set(independent.layered!.evidence.map(({ evidence_id }) => evidence_id));
       expect(independentIds.size).toBe(runs.length);
       const independentPaths = [...independentIds].map((id) => acceptanceRecordPath(next.id, id));
@@ -11613,7 +11648,8 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
       } finally {
         fs.writeFileSync(implementationFile, verifiedImplementation);
       }
-      fs.writeFileSync(failMarker("leaf"), "fail the leaf TEST\n");
+      const leafBeforeFailure = leafStarts().length;
+      fs.writeFileSync(failMarker("readview_leaf"), "fail one required leaf group\n");
       const confirmationScript = path.join(home, "readview-confirmation.mjs");
       const interruptedExit = 74;
       fs.writeFileSync(confirmationScript, [
@@ -11646,16 +11682,22 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
       const leafFailed = await confirmationAttempt("read the first confirmation attempt");
       expect(leafFailed.evidence.map(({ runId }) => runId).sort()).toEqual(runs.map(({ id }) => id).sort());
       expect(leafFailed.evidence).toEqual(expect.arrayContaining([
-        expect.objectContaining({ target: leafTest, status: "failed", exitCode: 7 }),
-        expect.objectContaining({ target: parentTest, status: "not-run", startedAt: null, finishedAt: null,
+        expect.objectContaining({ runId: "readview_leaf", target: leafTest, status: "failed", exitCode: 7,
+          startedAt: expect.any(String), finishedAt: expect.any(String), reason: "controlled direct module failure" }),
+        expect.objectContaining({ runId: "readview_parent", target: parentTest, status: "not-run", startedAt: null, finishedAt: null,
           exitCode: null, reason: expect.stringMatching(/prerequisite/i) }),
       ]));
-      expect([...runEvents()].sort()).toEqual(["leaf", "unit"]);
+      const retainedLeafPeer = leafFailed.evidence.find(({ runId }) => runId === "readview_leaf_invalid")!;
+      expect(retainedLeafPeer).toMatchObject({ target: leafTest, status: "passed", id: expect.any(String),
+        startedAt: expect.any(String), finishedAt: expect.any(String), exitCode: 0 });
+      expectSharedLeafSession(leafBeforeFailure);
+      const startsAfterLeafFailure = runEvents();
+      expect(startsAfterLeafFailure).toEqual(["unit", "leaf", "leaf-invalid"]);
       expect(data(await readFinalConfirmation({ project, version: next.id }), "child failure saves no final result")).toBeNull();
       expect(await deniedMerge()).toMatchObject({ ok: false, code: "CONFIRMATION_REQUIRED" });
-      expect([...runEvents()].sort()).toEqual(["leaf", "unit"]);
+      expect(runEvents()).toEqual(startsAfterLeafFailure);
 
-      fs.unlinkSync(failMarker("leaf"));
+      fs.unlinkSync(failMarker("readview_leaf"));
       const retainedUnit = leafFailed.evidence.find(({ runId, status }) => runId === "readview_unit" && status === "passed");
       expect(retainedUnit).toMatchObject({ target: unitTest, id: expect.any(String), startedAt: expect.any(String),
         finishedAt: expect.any(String), exitCode: 0 });
@@ -11666,14 +11708,16 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
       const parentFailed = await confirmationAttempt("read only results added on the first retry", firstAttemptIds);
       expect(parentFailed.evidence.map(({ runId }) => runId).sort()).toEqual(["readview_leaf", "readview_parent"]);
       expect(parentFailed.records.get(retainedUnit!.id)).toEqual(leafFailed.records.get(retainedUnit!.id));
+      expect(parentFailed.records.get(retainedLeafPeer.id)).toEqual(leafFailed.records.get(retainedLeafPeer.id));
       expect(parentFailed.evidence).toEqual(expect.arrayContaining([
         expect.objectContaining({ target: leafTest, status: "passed", exitCode: 0 }),
         expect.objectContaining({ target: parentTest, status: "failed", startedAt: expect.any(String), exitCode: 7 }),
       ]));
-      expect(runEvents().slice(2)).toEqual(["leaf", "parent"]);
+      const startsAfterParentFailure = [...startsAfterLeafFailure, "leaf", "parent"];
+      expect(runEvents()).toEqual(startsAfterParentFailure);
       expect(data(await readFinalConfirmation({ project, version: next.id }), "parent failure saves no final result")).toBeNull();
       expect(await deniedMerge()).toMatchObject({ ok: false, code: "CONFIRMATION_REQUIRED" });
-      expect(runEvents().slice(2)).toEqual(["leaf", "parent"]);
+      expect(runEvents()).toEqual(startsAfterParentFailure);
 
       fs.unlinkSync(failMarker("parent"));
       const retainedLeaf = parentFailed.evidence.find(({ runId, status }) => runId === "readview_leaf" && status === "passed");
@@ -11689,7 +11733,7 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
         startedAt: expect.any(String), finishedAt: expect.any(String),
       })]);
       const resumedRuns = runEvents();
-      expect(resumedRuns).toEqual(["unit", "leaf", "leaf", "parent", "parent"]);
+      expect(resumedRuns).toEqual([...startsAfterParentFailure, "parent"]);
       expect(data(await readFinalConfirmation({ project, version: next.id }), "interruption precedes formal confirmation")).toBeNull();
       expect(git(root, ["rev-parse", "HEAD"])).toBe(hostCommit);
       expect(git(docsRepository, ["rev-parse", "HEAD"])).toBe(docsCommit);
@@ -11720,7 +11764,6 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
       }));
       expect(independentBindings.size).toBe(1);
       const resultByRun = new Map(final.acceptance.evidence.map((row) => [row.runId, row]));
-      const directPrerequisite = new Map([["readview_leaf", "readview_unit"], ["readview_parent", "readview_leaf"]]);
       const roundBindings = new Set<string>();
       for (const evidence of final.acceptance.evidence) {
         const run = byId.get(evidence.id)!;
@@ -11737,10 +11780,10 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
             sha256: hash(fs.readFileSync(path.join(root, target))) }))),
         });
         roundBindings.add(binding.id);
-        const dependency = directPrerequisite.get(evidence.runId);
-        const predecessor = dependency === undefined ? undefined : resultByRun.get(dependency)!;
-        expect(payload.prerequisites).toEqual(predecessor === undefined ? [] : [{ runId: predecessor.runId,
-          recordId: predecessor.id, payloadHash: byId.get(predecessor.id)!.payloadHash }]);
+        expect(payload.prerequisites).toEqual(after.get(evidence.runId)!.map((dependency) => {
+          const predecessor = resultByRun.get(dependency)!;
+          return { runId: predecessor.runId, recordId: predecessor.id, payloadHash: byId.get(predecessor.id)!.payloadHash };
+        }));
         expect(run.manifest.sources.some(({ kind, id }) => kind === "artifact" || kind === "chunk" ||
           id.startsWith("acceptance-run:") && id !== "acceptance-run:" + evidence.runId)).toBe(false);
       }
@@ -11751,6 +11794,8 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
       expect(byId.get(savedBeforeConfirmation.evidence[0]!.id))
         .toEqual(savedBeforeConfirmation.records.get(savedBeforeConfirmation.evidence[0]!.id));
       expect(byId.get(retainedUnit!.id)).toEqual(leafFailed.records.get(retainedUnit!.id));
+      expect(byId.get(retainedLeafPeer.id)).toEqual(leafFailed.records.get(retainedLeafPeer.id));
+      expect(resultByRun.get("readview_leaf_invalid")).toEqual(retainedLeafPeer);
       expect(byId.get(retainedLeaf!.id)).toEqual(parentFailed.records.get(retainedLeaf!.id));
       expect(ledger.records.map((row) => JSON.parse(Buffer.from(row.payload).toString("utf8")))
         .filter(({ schema, purpose }) => schema === "ait-acceptance-round/1" && purpose === "version.confirm")).toHaveLength(1);
@@ -11764,8 +11809,8 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
       expect(final.observed.snapshot).not.toHaveProperty("documents");
       expect(final.observed.snapshot).not.toHaveProperty("chunks");
       expect(final.observed.acceptance.evidence).toEqual(final.acceptance.evidence);
-      expect(final.acceptance.evidence.map(({ target, status, exitCode }) => [target, status, exitCode]).sort())
-        .toEqual([unitTest, leafTest, parentTest].sort().map((target) => [target, "passed", 0]));
+      expect(final.acceptance.evidence.map(({ runId, target, status, exitCode }) => [runId, target, status, exitCode]).sort())
+        .toEqual(runs.map(({ id, testChunkId }) => [id, testChunkId, "passed", 0]).sort());
       expect(fs.existsSync(versionPlan(next.id))).toBe(false);
       const record = data(await readFinalConfirmation({ project, version: next.id }), "read successor confirmation and its saved binding");
       if (record === null) throw new Error("Expected the saved successor confirmation");
@@ -11797,12 +11842,14 @@ if (fs.existsSync(${JSON.stringify(failMarker(run))})) process.exitCode = 7;
       }
       expect(tree(root)).toEqual(beforeStaleMerge);
 
+      const leafBeforeFreshConfirmation = leafStarts().length;
       const fresh = await observeSelection("actively confirm again after the saved round succeeds", () =>
         executeOperation(root, "version.confirm", { version: next.id }) as Promise<VersionConfirmResult>, "readview_unit");
       expect(fresh).toMatchObject({ passed: true, code_result: resumedHost,
         acceptance: { ran: true, passed: true, exitCode: 0, layered: { complete: true } } });
       const finalRuns = runEvents();
-      expect(finalRuns).toEqual([...resumedRuns, "unit", "leaf", "parent"]);
+      expect(finalRuns).toEqual([...resumedRuns, ...allStarts]);
+      expectSharedLeafSession(leafBeforeFreshConfirmation);
       const reconfirmed = data(await readFinalConfirmation({ project, version: next.id }), "read the fresh final confirmation");
       if (reconfirmed === null) throw new Error("Expected the fresh final confirmation to be saved");
       expect(reconfirmed.result.binding).toEqual(record.result.binding);

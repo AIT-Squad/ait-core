@@ -246,6 +246,150 @@ export function directTestProgram(scenarios: Record<string, string>): string {
   ].join("\n");
 }
 
+export function sessionTestProgram(
+  scenarios: Record<string, string>,
+  groups: Record<string, string> = {},
+): string {
+  const entries = Object.entries(scenarios).map(([id, body]) => {
+    const group = Object.hasOwn(groups, id) ? groups[id] : null;
+    return [
+      "  [" + JSON.stringify(id) + ", { group: " + JSON.stringify(group) + ",",
+      "    check: async ({ require, runId, cwd, fs, assert, path, event, signal }) => {",
+      body,
+      "    },",
+      "  }],",
+    ].join("\n");
+  });
+  return [
+    "const scenarios = new Map([",
+    ...entries,
+    "]);",
+    String.raw`
+const fs = require('node:fs');
+const path = require('node:path');
+const assert = require('node:assert/strict');
+const { randomUUID } = require('node:crypto');
+const { createInterface } = require('node:readline');
+const cwd = process.cwd();
+const testFile = path.relative(cwd, __filename).split(path.sep).join('/');
+
+function listGroups() {
+  const groups = new Map();
+  const fileCases = [];
+  for (const [id, { group }] of scenarios) {
+    if (group === null) {
+      fileCases.push(id);
+    } else {
+      if (!groups.has(group)) groups.set(group, []);
+      groups.get(group).push(id);
+    }
+  }
+  if (fileCases.length > 0) {
+    let fileGroup = 'file';
+    while (groups.has(fileGroup)) fileGroup += ':';
+    groups.set(fileGroup, fileCases);
+  }
+  return { groups: Array.from(groups, ([id, cases]) => ({ id, cases })) };
+}
+
+function matchesSelection(scenario, select) {
+  if (scenario === undefined) return false;
+  if (scenario.group === null) return select === 'file';
+  return select !== null && typeof select === 'object' &&
+    Object.keys(select).length === 1 && select.group === scenario.group;
+}
+
+function trace(file, entry) {
+  fs.appendFileSync(path.join(cwd, file), JSON.stringify(entry) + '\n');
+}
+
+async function runScenario(runId, scenario, signal, started = () => {}) {
+  const nonce = randomUUID();
+  const event = { runId, testFile, pid: process.pid, nonce, cwd, marker: null, startedAt: Date.now() };
+  trace('run-events.jsonl', event);
+  started();
+  let count = 0;
+  try {
+    if (fs.existsSync(path.join(cwd, 'skip-' + runId))) {
+      return { status: 'skipped', exitCode: 0, signal: null, count, reason: 'fixture condition' };
+    }
+    count = 1;
+    await scenario.check({ require, runId, cwd, fs, assert, path, event, signal });
+    if (fs.existsSync(path.join(cwd, 'fail-' + runId))) {
+      return { status: 'failed', exitCode: 23, signal: null, count, reason: 'controlled direct module failure' };
+    }
+    return { status: 'passed', exitCode: 0, signal: null, count, reason: null };
+  } catch (error) {
+    console.error(error);
+    const reason = error instanceof Error ? error.message || error.name : String(error);
+    return { status: 'failed', exitCode: 1, signal: null, count, reason };
+  } finally {
+    trace('run-finishes.jsonl', { runId, nonce, finishedAt: Date.now() });
+  }
+}
+
+function reportError(error) {
+  console.error(error);
+  process.exitCode = 1;
+}
+
+function runSession() {
+  const writeProtocol = process.stdout.write.bind(process.stdout);
+  process.stdout.write = process.stderr.write.bind(process.stderr);
+  const emit = (message) => writeProtocol(JSON.stringify(message) + '\n');
+  const runs = new Map();
+  const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  input.on('line', (line) => {
+    try {
+      const { type, id, file, select } = JSON.parse(line);
+      if (type === 'cancel') {
+        runs.get(id)?.abort(new Error('fixture run cancelled'));
+        return;
+      }
+      const scenario = scenarios.get(id);
+      assert.ok(type === 'run' && file === testFile && matchesSelection(scenario, select),
+        'this file owns the requested run and selection');
+      assert.ok(!runs.has(id), 'a run can be dispatched only once per session: ' + id);
+      const controller = new AbortController();
+      const { signal } = controller;
+      runs.set(id, controller);
+      const started = () => emit({ type: 'started', id, select });
+      runScenario(id, scenario, signal, started).then((result) => {
+        runs.set(id, null);
+        // Cancellation wins even when the scenario handles the abort and returns normally.
+        if (signal.aborted) {
+          result = { status: 'failed', exitCode: null, signal: null, count: result.count, reason: signal.reason.message };
+        }
+        emit({ type: 'result', id, select, ...result });
+      }).catch(reportError);
+    } catch (error) {
+      reportError(error);
+    }
+  });
+  input.on('error', reportError);
+}
+
+const [, , mode, group] = process.argv;
+if (mode === '--list-groups') {
+  process.stdout.write(JSON.stringify(listGroups()) + '\n');
+} else if (mode === '--session') {
+  runSession();
+} else {
+  const scenario = scenarios.get(mode);
+  const select = group === undefined ? 'file' : { group };
+  assert.ok(matchesSelection(scenario, select), 'this file owns the requested run and selection');
+  runScenario(mode, scenario, new AbortController().signal).then((result) => {
+    if (result.status === 'skipped') {
+      process.stdout.write('TAP version 13\nok 1 - direct check # SKIP fixture condition\n1..1\n');
+    }
+    if (result.exitCode === 23) process.stderr.write(result.reason + '\n');
+    process.exitCode = result.exitCode;
+  }).catch(reportError);
+}
+`,
+  ].join("\n");
+}
+
 export function readTrace<T>(file: string): T[] {
   return fs.readFileSync(file, "utf8").trimEnd().split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line) as T);
 }

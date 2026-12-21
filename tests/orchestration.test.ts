@@ -121,6 +121,7 @@ import { buildInterfaceReviewContext, readInterfaceReviewRecords,
 import { evaluateWriteGuard, type GuardInput } from "../src/orchestration/guard-decisions.js";
 import { getSessionContext } from "../src/orchestration/session-context.js";
 import { applyFileSets } from "../src/transactions/mutations.js";
+import { readTrace, sessionTestProgram } from "./fixtures/lifecycle.js";
 
 const VERSION = "v0.10";
 const PRD = "[PRD]-orchestration";
@@ -1486,14 +1487,24 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
     const unassignedGroup = "unselected";
     const unassignedCase = "doubles a positive value";
     const discoveryConfig = "vitest.config.cjs";
-    const discoveryPath = path.join(cwd, discoveryConfig);
+    const sessionConfig = "session-discovery.cjs";
+    const sessionConfigPath = path.join(cwd, sessionConfig);
     const discoveryBytes = "module.exports = { includeExtra: false };\n";
-    fs.writeFileSync(discoveryPath, discoveryBytes, "utf8");
+    fs.writeFileSync(path.join(cwd, discoveryConfig), discoveryBytes, "utf8");
+    fs.writeFileSync(sessionConfigPath, discoveryBytes, "utf8");
     const moduleRuns = [range, zero];
     const groups = Object.fromEntries(moduleRuns.map(({ group, name, input, expected }) => [group, [{ name, input, expected }]]));
+    const listingsPath = path.join(boundary.homeRoot, "direct-module-listings.jsonl");
+    const groupChecks = Object.fromEntries(moduleRuns.map(({ id, group }) => [id, [
+      "const double = require('../src/direct-value.cjs');",
+      "const selected = tests[" + JSON.stringify(group) + "];",
+      "assert.ok(selected?.length);",
+      "for (const { input, expected } of selected) assert.equal(double(input), expected);",
+    ].join("\n")]));
+    const runGroups = Object.fromEntries(moduleRuns.map(({ id, group }) => [id, group]));
     const moduleProgram = (cases = groups, options: { format?: "groups"; reportedFile?: string } = {}) => [
       "const tests = " + JSON.stringify(cases) + ";",
-      "const [, , option, group] = process.argv;",
+      "const option = process.argv[2];",
       "const config = process.argv[process.argv.indexOf('--config') + 1];",
       "const { includeExtra } = require(require('node:path').resolve(config));",
       "if (includeExtra) tests[" + JSON.stringify(unassignedGroup) + "] = "
@@ -1503,12 +1514,11 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
         ? "  const listing = { groups: Object.entries(tests).map(([id, cases]) => ({ id, cases: cases.map(({ name }) => name) })) };"
         : "  const listing = Object.entries(tests).flatMap(([suite, cases]) => cases.map(({ name }) => ({ name: suite + ' > ' + name, file: "
           + (options.reportedFile === undefined ? "__filename" : JSON.stringify(options.reportedFile)) + " })));",
+      "  const file = require('node:path').relative(process.cwd(), __filename).split(require('node:path').sep).join('/');",
+      "  require('node:fs').appendFileSync(" + JSON.stringify(listingsPath) + ", JSON.stringify({ file, listing }) + '\\n');",
       "  process.stdout.write(JSON.stringify(listing));",
       "} else {",
-      "  const assert = require('node:assert/strict');",
-      "  const double = require('../src/direct-value.cjs');",
-      "  assert.ok(tests[group]?.length);",
-      "  for (const { input, expected } of tests[group]) assert.equal(double(input), expected);",
+      sessionTestProgram(groupChecks, runGroups),
       "}",
       "",
     ].join("\r\n");
@@ -1600,14 +1610,15 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
 
     const readHistory = async () => e3Data(await readGenerationRecords({ project, version, mode: "historical" }),
       "read generation history");
-    const runner = {
+    const runnerWithoutSession = {
       protocol: "ait-test-runner/1" as const,
       file: ["node", "{file}"],
-      group: ["node", "{file}", "--group", "{group}", "--config", discoveryConfig],
+      group: ["node", "{file}", "{runId}", "{group}", "--config", discoveryConfig],
       list: ["node", "{file}", "--list", "--config", discoveryConfig],
       timeoutMs: 20_000,
     };
-    publicData(await client.acceptance.set({ runner }), "configure the fixture's shared TEST runner");
+    const runner = { ...runnerWithoutSession, session: ["node", "{file}", "--session", "--config", sessionConfig] };
+    publicData(await client.acceptance.set({ runner: runnerWithoutSession }), "configure a runner without a common TEST session");
 
     const moduleIdentity = { owner_chunk_id: moduleTest.owner, owner_file: moduleTest.ownerFile,
       owner_kind: moduleTest.ownerKind, target_file: moduleTest.target };
@@ -1617,6 +1628,20 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
       trackDirectory(path.dirname(pointer.bundle_path));
       return pointer;
     };
+    const withoutSession = await prepareModule();
+    const modulePath = path.join(cwd, moduleTest.target);
+    fs.writeFileSync(modulePath, moduleTest.result, "utf8");
+    const beforeMissingSession = e3Image(workspace);
+    expect(await completeGeneration({ project, generationToken: withoutSession.generation_token, changedFiles: [moduleTest.target] }))
+      .toMatchObject({ ok: false, code: "GENERATION_INVALID", details: { effect: "none",
+        issues: moduleRuns.map(({ id }) => ({ code: "GENERATION_INVALID", chunk: moduleTest.owner,
+          field: id, file: moduleTest.target, message: expect.stringContaining("acceptance_runner.session") })),
+      } });
+    expect(e3Image(workspace)).toEqual(beforeMissingSession);
+    expect(fs.existsSync(listingsPath)).toBe(false);
+    fs.writeFileSync(modulePath, moduleTest.before, "utf8");
+    publicData(await client.acceptance.set({ runner }), "configure a file-scoped shared TEST session");
+
     const moduleDelivery = await prepareModule();
     const bundle = fs.readFileSync(moduleDelivery.bundle_path);
     expect(moduleDelivery).toMatchObject({ ...moduleIdentity, version: version.id, bytes: bundle.length, sha256: sha256(bundle) });
@@ -1634,7 +1659,7 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
       selections: moduleRuns.map(({ id, group }) => ({ select: { group }, requiredRuns: [{ id }] })),
     });
     expect(JSON.parse(sourceText("Current TEST runner selection").toString("utf8"))).toEqual({
-      protocol: runner.protocol, group: runner.group, list: runner.list, timeoutMs: runner.timeoutMs,
+      protocol: runner.protocol, session: runner.session, list: runner.list, timeoutMs: runner.timeoutMs,
     });
     expect(sourceText(`Current target artifact: ${moduleTest.target}`)).toEqual(Buffer.from(moduleTest.before));
     expect(model.text).toContain(moduleBody);
@@ -1676,6 +1701,9 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
         .toMatchObject({ ok: true, data: { ...identity, artifact_sha256: sha256(result), bundle_sha256: delivery.sha256 } });
     }
     expect(new Set(tokens.values()).size).toBe(artifacts.length);
+    expect(readTrace(listingsPath)).toEqual([{ file: moduleTest.target,
+      listing: moduleRuns.map(({ group, name }) => ({ name: `${group} > ${name}`, file: modulePath })),
+    }]);
 
     const beforeVerification = e3Image(workspace);
     expect(await client.generation.verifyReceipts({ version: version.id }))
@@ -1692,7 +1720,6 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
 
     const replacement = await prepareModule();
     expect(replacement.generation_token).not.toBe(moduleDelivery.generation_token);
-    const modulePath = path.join(cwd, moduleTest.target);
     const pendingModule = await readHistory();
     const originalModuleReceipt = observed.receipts.find(({ owner }) => owner === moduleTest.owner)!;
     expect(pendingModule.receipts.find(({ id }) => id === originalModuleReceipt.id)?.active).toBe(false);
@@ -1748,19 +1775,28 @@ describe("module_generation_orchestration_tests | direct TEST generation", () =>
         sha256: expect.stringMatching(/^[a-f0-9]{64}$/) }),
     ]));
 
-    fs.writeFileSync(discoveryPath, "module.exports = { includeExtra: true };\n", "utf8");
+    fs.writeFileSync(sessionConfigPath, "module.exports = { includeExtra: true };\n", "utf8");
     try {
       expect(fs.readFileSync(modulePath, "utf8")).toBe(moduleTest.result);
-      const current = publicData(await client.generation.verifyReceipts({ version: version.id }), "verify against the changed discovery configuration");
+      const current = publicData(await client.generation.verifyReceipts({ version: version.id }), "verify against the changed session discovery configuration");
       expect(current.findings.length).toBeGreaterThan(0);
       expect(current.findings.every(({ owner_chunk_id, target_file }) =>
         owner_chunk_id === moduleTest.owner && target_file === moduleTest.target)).toBe(true);
       expect(current.findings).toContainEqual(expect.objectContaining({ ...moduleIdentity, code: "GENERATION_SPEC_CHANGED" }));
       expect(await readHistory()).toEqual(signed);
     } finally {
-      fs.writeFileSync(discoveryPath, discoveryBytes, "utf8");
+      fs.writeFileSync(sessionConfigPath, discoveryBytes, "utf8");
     }
     expect(await client.generation.verifyReceipts({ version: version.id })).toMatchObject({ ok: true, data: { passed: true, findings: [] } });
+    const executed = publicData(await client.acceptance.run(), "execute both signed groups in the file's shared session");
+    expect(executed).toMatchObject({ ran: true, passed: true, layered: { complete: true, evidence: [
+      expect.objectContaining({ run_id: "direct_unit", test_chunk: unit.owner, status: "passed" }),
+      ...moduleRuns.map(({ id }) => expect.objectContaining({ run_id: id, test_chunk: moduleTest.owner, status: "passed" })),
+    ] } });
+    const moduleEvents = readTrace<{ runId: string; testFile: string; pid: number }>(path.join(cwd, "run-events.jsonl"));
+    expect(moduleEvents.map(({ runId }) => runId).sort()).toEqual(moduleRuns.map(({ id }) => id).sort());
+    expect(moduleEvents.map(({ testFile }) => testFile)).toEqual([moduleTest.target, moduleTest.target]);
+    expect(new Set(moduleEvents.map(({ pid }) => pid)).size).toBe(1);
 
     const pendingUnit = await client.delivery.prepare({ ownerChunkId: unit.owner });
     if (!pendingUnit.ok) throw new Error(pendingUnit.error);

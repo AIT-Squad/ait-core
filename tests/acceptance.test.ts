@@ -27,7 +27,7 @@ import { completeGeneration, prepareGeneration } from "../src/versioning/generat
 import { executeRevert, planRevert } from "../src/versioning/recovery.js";
 import { readGenerationRecords } from "../src/orchestration/generation-receipts.js";
 import {
-  createLifecycleWorkspace, directModuleCoverage, directTestProgram, git, graph, isolatedGitEnvironment,
+  createLifecycleWorkspace, directModuleCoverage, git, graph, isolatedGitEnvironment, sessionTestProgram,
   managedRunnerCommand, node, ordinaryProjectRoot, readTrace, writeFile, type LifecycleWorkspace,
 } from "./fixtures/lifecycle.js";
 
@@ -45,6 +45,8 @@ const DIRECT_GROUPS: Readonly<Record<string, string>> = {
   module_leaf_contract: "Leaf API & 错误",
   root_dogfood: "Root dogfood",
   root_system_contract: "Root contract",
+  root_contract_followup: "Root contract follow-up",
+  unit_normalizer: "Normalizer API",
 };
 const PREPARATION_NAME = "fixture-data";
 const PREPARATION_SCRIPT = "scripts/prepare 测试 & data.cjs";
@@ -59,6 +61,7 @@ const SHARED_RUNNER: SharedRunner = {
   file: ["node", "{file}", "{runId}"],
   group: ["node", "{file}", "{runId}", "{group}"],
   list: ["node", "{file}", "--list-groups"],
+  session: ["node", "{file}", "--session"],
   prepare: { [PREPARATION_NAME]: ["node", PREPARATION_SCRIPT, PREPARATION_ARGUMENT] },
   timeoutMs: RUNNER_TIMEOUT_MS,
 };
@@ -141,6 +144,7 @@ type SandboxAllocation = Pick<LifecycleWorkspace, "base" | "home" | "project" | 
 interface Fixture extends Sandbox { modules: Module[]; baseline: Specs.MutationSnapshot; }
 interface Event { runId: string; pid: number; nonce: string; cwd: string; marker: string | null; startedAt?: number; testFile?: string; }
 interface ChildFinish { runId: string; nonce: string; finishedAt: number; releaseNonce?: string; }
+interface ToolStart { testFile: string; pid: number; }
 type Behavior = { mode?: "controlled" | "delay" | "exit" | "json";
   exitCode?: number; waitMs?: number; timeoutMs?: number; report?: unknown; reporter?: "split"; env?: Record<string, string>; };
 
@@ -270,13 +274,14 @@ function moduleDefinitions(depth: 1 | 3, rootRuns: string[], format: FixtureGrap
 function directCoverage(module: Module, childTests: string[] = [], unitTargets: string[] = []): Specs.TestCoverage {
   const coverage = directModuleCoverage(module, childTests, unitTargets);
   if (module.localResponsibility !== undefined) coverage.subjects.push(module.localResponsibility);
-  return { ...coverage, requiredRuns: coverage.requiredRuns.map((run) => ({ ...run, execution: directExecution(run.id) })) };
+  return { ...coverage, requiredRuns: coverage.requiredRuns.map((run) => ({ ...run, execution: directExecution(run.id, module.test) })) };
 }
 
-function directExecution(runId: string): Specs.TestRunExecution {
+function directExecution(runId: string, owner: string): Specs.TestRunExecution {
   const group = DIRECT_GROUPS[runId];
   return {
     select: group === undefined ? "file" : { group },
+    ...(runId === "root_contract_followup" ? { after: [{ test: owner, run: "root_system_contract" }] } : {}),
     ...(["module_leaf", "unit_parent_label", "root_dogfood"].includes(runId) ? { prepare: [PREPARATION_NAME] } : {}),
   };
 }
@@ -285,21 +290,31 @@ function saveSharedRunner(fixture: Fixture, runner: SharedRunner = SHARED_RUNNER
   return executeOperation(fixture.project.cwd, "acceptance.set", { runner }) as Promise<AcceptanceConfigResult>;
 }
 
-function groupedDirectTestProgram(scenarios: Record<string, string>): string {
-  const groups = Object.fromEntries(Object.keys(scenarios).map((runId) => [DIRECT_GROUPS[runId], runId]));
-  return [
-    "const groups = " + JSON.stringify(groups) + ";",
-    "if (process.argv[2] === '--list-groups') {",
-    "  process.stdout.write(JSON.stringify({ groups: Object.entries(groups).map(([id, run]) => ({ id, cases: [run] })) }));",
-    "} else {",
-    "  const [, , expectedRun, group] = process.argv;",
-    "  require('node:assert/strict').equal(groups[group], expectedRun, 'the selected group owns this run');",
-    "  process.argv[2] = groups[group];",
-    directTestProgram(scenarios),
-    "}",
-    "",
-  ].join("\n");
+function observedDirectTestProgram(scenarios: Record<string, string>): string {
+  return String.raw`
+if (process.argv[2] !== '--list-groups') {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const testFile = path.relative(process.cwd(), __filename).split(path.sep).join('/');
+  fs.appendFileSync('tool-starts.jsonl', JSON.stringify({ testFile, pid: process.pid }) + '\n');
 }
+` + sessionTestProgram(scenarios, DIRECT_GROUPS);
+}
+
+const HOLD_DIRECT_RUN = String.raw`
+const hold = 'hold-' + runId;
+if (fs.existsSync(hold)) {
+  const ready = 'ready-' + runId;
+  fs.writeFileSync(ready + '.tmp', event.nonce);
+  fs.renameSync(ready + '.tmp', ready);
+  const deadline = Date.now() + 120_000;
+  while (fs.existsSync(hold)) {
+    signal.throwIfAborted();
+    assert.ok(Date.now() < deadline, 'fixture hold was not released');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+`;
 
 function writeFixturePreparation(fixture: Fixture): void {
   writeFile(fixture.project.cwd, PREPARATION_SCRIPT, [
@@ -520,7 +535,7 @@ const DIRECT_IMPLEMENTATIONS = [
 ];
 
 async function makeDirectFixture(sandbox: Sandbox): Promise<Fixture> {
-  const fixture = await openFixtureDesign(sandbox, 3, ["root_dogfood", "root_system_contract"], "ait-specgraph/2");
+  const fixture = await openFixtureDesign(sandbox, 3, ["root_dogfood", "root_system_contract", "root_contract_followup"], "ait-specgraph/2");
   const [root, parent, leaf] = fixture.modules as [Module, Module, Module];
   const parentResponsibility = parent.localResponsibility;
   if (parentResponsibility === undefined) throw new Error("Parent fixture has no direct responsibility");
@@ -540,7 +555,7 @@ async function makeDirectFixture(sandbox: Sandbox): Promise<Fixture> {
     change.add.push({ src: responsibility, dst: owner, rel: "details" });
     change.artifactBindings.set.push({ owner, target }, { owner: unit, target: test });
     change.testCoverage.set.push({ test: unit, kind: "unit", subjects: [owner], testTdds: [], childTests: [], unitTargets: [],
-      requiredRuns: [{ id: run, scenario: null, execution: directExecution(run) }] }, coverage);
+      requiredRuns: [{ id: run, scenario: null, execution: directExecution(run, unit) }] }, coverage);
     await apply(fixture, "tdd", scope, { graph: change, decisions: [
       add(owner, file, tddChunk(owner, target, "普通制品完整设计"), null),
       add(unit, file, tddChunk(unit, test, "TEST 文件级单元验证"), owner),
@@ -564,34 +579,22 @@ async function makeDirectFixture(sandbox: Sandbox): Promise<Fixture> {
 
   const tests = [
     ...DIRECT_IMPLEMENTATIONS.map(({ owner, file, test, run, assertion }) => ({
-      owner: owner + ":TEST", file, target: test, content: directTestProgram({ [run]: assertion }),
+      owner: owner + ":TEST", file, target: test, content: observedDirectTestProgram({ [run]: assertion }),
     })),
-    { owner: leaf.test, file: leaf.file, target: leaf.artifact, content: groupedDirectTestProgram({
+    { owner: leaf.test, file: leaf.file, target: leaf.artifact, content: observedDirectTestProgram({
       module_leaf: "const { sum } = require('../src/engine.cjs'); const normalize = require('../src/normalizer.cjs'); assert.equal(normalize('  total ' + sum(-3, 3) + ' '), 'total 0');",
       module_leaf_contract: "const { layer2 } = require('../src/engine.cjs'); assert.equal(await layer2('input'), 'ok'); await assert.rejects(layer2(42), { code: 'USAGE_ERROR' });",
     }) },
-    { owner: parent.test, file: parent.file, target: parent.artifact, content: directTestProgram({
-      [INTERRUPTED_RUN]: [
-        "const { sum, layer1 } = require('../src/engine.cjs'); const label = require('../src/parent-label.cjs');",
-        "assert.equal(await layer1('input'), 'ok'); assert.equal(label('  total ' + sum(sum(1, 2), 4) + ' '), '[total 7]');",
-        "await assert.rejects(layer1(42), { code: 'USAGE_ERROR' });",
-        "const hold = " + JSON.stringify(INTERRUPTION_HOLD) + ";",
-        "if (fs.existsSync(hold)) {",
-        "  const ready = " + JSON.stringify(INTERRUPTION_READY) + ";",
-        "  fs.writeFileSync(ready + '.tmp', event.nonce);",
-        "  fs.renameSync(ready + '.tmp', ready);",
-        "  const deadline = Date.now() + 120_000;",
-        "  while (fs.existsSync(hold)) {",
-        "    assert.ok(Date.now() < deadline, 'fixture hold was not released');",
-        "    await new Promise((resolve) => setTimeout(resolve, 20));",
-        "  }",
-        "}",
-      ].join("\n"),
+    { owner: parent.test, file: parent.file, target: parent.artifact, content: observedDirectTestProgram({
+      [INTERRUPTED_RUN]: "const { sum, layer1 } = require('../src/engine.cjs'); const label = require('../src/parent-label.cjs');" +
+        "assert.equal(await layer1('input'), 'ok'); assert.equal(label('  total ' + sum(sum(1, 2), 4) + ' '), '[total 7]');" +
+        "await assert.rejects(layer1(42), { code: 'USAGE_ERROR' });" + HOLD_DIRECT_RUN,
     }) },
-    { owner: root.test, file: root.file, target: root.artifact, content: groupedDirectTestProgram({
+    { owner: root.test, file: root.file, target: root.artifact, content: observedDirectTestProgram({
       root_dogfood: "const { sum, layer0 } = require('../src/engine.cjs'); assert.deepEqual([await layer0('input'), sum(3, 4)], ['ok', 7]); " +
-        "assert.deepEqual(JSON.parse(fs.readFileSync(" + JSON.stringify(PREPARATION_ARGUMENT) + ", 'utf8')), { prepared: true });",
+        "assert.deepEqual(JSON.parse(fs.readFileSync(" + JSON.stringify(PREPARATION_ARGUMENT) + ", 'utf8')), { prepared: true });" + HOLD_DIRECT_RUN,
       root_system_contract: "const { layer0 } = require('../src/engine.cjs'); await assert.rejects(layer0('io-failure'), { code: 'READ_FAILED' });",
+      root_contract_followup: "const { layer0 } = require('../src/engine.cjs'); await assert.rejects(layer0('state-boundary'), { code: 'PHASE_NOT_OPEN' });",
     }) },
   ];
   const artifacts = [...products, ...tests];
@@ -660,6 +663,22 @@ const directFixture = fixtureTemplate(async () => undefined, 3, makeDirectFixtur
 
 async function withFixture<T>(work: (fixture: Fixture) => Promise<T>, depth: 1 | 3 = 1): Promise<T> {
   return (depth === 1 ? rootFixture : layeredFixture)(work);
+}
+
+function toolStarts(fixture: Fixture): ToolStart[] {
+  const file = path.join(fixture.project.cwd, "tool-starts.jsonl");
+  return fs.existsSync(file) ? readTrace<ToolStart>(file) : [];
+}
+
+function assertToolStarts(fixture: Fixture, plan: Acceptance.Plan, before: ToolStart[], executed: Event[]): void {
+  const observed = toolStarts(fixture);
+  expect(observed.slice(0, before.length)).toEqual(before);
+  const starts = observed.slice(before.length);
+  const files = new Set(executed.map(({ runId }) => plan.runs.find(({ id }) => id === runId)!.targetFile));
+  expect(starts.map(({ testFile }) => testFile).sort()).toEqual([...files].sort());
+  for (const { testFile, runId, pid } of executed) {
+    expect(starts.find((start) => start.testFile === testFile)?.pid, runId).toBe(pid);
+  }
 }
 
 function events(fixture: Pick<Fixture, "project">): Event[] {
@@ -814,7 +833,9 @@ function publicConfirm(fixture: Fixture): Promise<VersionConfirmResult> {
 }
 
 function launchFixtureConfirmation(fixture: Fixture) {
-  const child = spawn(process.execPath, [path.join(ORIGINAL_ROOT, "dist", "src", "bin.js"), "version", "confirm", VERSION], {
+  const runner = path.join(ORIGINAL_ROOT, "node_modules", "vite-node", "vite-node.mjs");
+  const entrypoint = path.join(ORIGINAL_ROOT, "src", "bin.ts");
+  const child = spawn(process.execPath, [runner, "--script", entrypoint, "version", "confirm", VERSION], {
     cwd: fixture.project.cwd, env: { ...process.env }, windowsHide: true,
     stdio: ["ignore", "pipe", "pipe"], timeout: 120_000, killSignal: "SIGKILL",
   });
@@ -1273,7 +1294,7 @@ describe("module_acceptance_acceptance_tests", () => {
     });
   });
 
-  it("runs every first-version TEST and selects both groups of the bound file independently", { timeout: 300_000 }, async () => {
+  it("runs every first-version TEST once per file and releases a successor while its sibling group is held", { timeout: 300_000 }, async () => {
     await directFixture(async (fixture) => {
       const [root, parent, leaf] = fixture.modules as [Module, Module, Module];
       const expected = [
@@ -1285,6 +1306,7 @@ describe("module_acceptance_acceptance_tests", () => {
         { id: "module_parent", testChunkId: parent.test, file: parent.artifact, prerequisites: ["module_leaf", "module_leaf_contract", "unit_parent_label"] },
         { id: "root_dogfood", testChunkId: root.test, file: root.artifact, prerequisites: ["module_parent"] },
         { id: "root_system_contract", testChunkId: root.test, file: root.artifact, prerequisites: ["module_parent"] },
+        { id: "root_contract_followup", testChunkId: root.test, file: root.artifact, prerequisites: ["module_parent", "root_system_contract"] },
       ];
       const registered = await withoutSpecBodyReads(fixture, "acceptance.set", () => saveSharedRunner(fixture));
       const shown = await withoutSpecBodyReads(fixture, "acceptance.show", () =>
@@ -1297,27 +1319,58 @@ describe("module_acceptance_acceptance_tests", () => {
       expect(evidenceByRun(shown.layered!.required_runs.map(({ id, ...run }) => ({ runId: id, ...run })))).toEqual(evidenceByRun(
         expected.map(({ id, testChunkId, file }) => ({ runId: id, test_chunk: testChunkId, file,
           scenario_chunk: fixture.modules.find(({ test }) => test === testChunkId)?.responsibility ?? null,
-          execution: directExecution(id),
+          execution: directExecution(id, testChunkId),
         })),
       ));
       expect(publicPlan.runs).toHaveLength(expected.length);
       for (const { id, testChunkId, file, prerequisites } of expected) {
         const group = DIRECT_GROUPS[id];
+        const shared = fixture.modules.some(({ test, runs }) => test === testChunkId && runs.length > 1);
+        const argv = shared ? ["node", file, "--session"] : ["node", file, id, ...(group === undefined ? [] : [group])];
         expect(publicPlan.runs.find((run) => run.id === id), id).toEqual({ id, testChunkId,
-          argv: ["node", file, id, ...(group === undefined ? [] : [group])], after: prerequisites, timeoutMs: RUNNER_TIMEOUT_MS });
+          argv, after: prerequisites, timeoutMs: RUNNER_TIMEOUT_MS });
       }
       expect(events(fixture)).toEqual([]);
+      expect(toolStarts(fixture)).toEqual([]);
       const preparationFile = path.join(fixture.project.cwd, "preparation-events.jsonl");
       expect(fs.existsSync(preparationFile)).toBe(false);
 
       const configured = data(await Acceptance.readAcceptanceConfiguration({ project: fixture.project }), "first graph plan");
       if (configured.plan === null) throw new Error("The confirmed graph has no derived plan");
       const { plan } = configured;
-      const confirmation = await withoutSpecBodyReads(fixture, "first graph version.confirm", () => publicConfirm(fixture),
-        { runs: publicPlan.runs, expectedFirst: ["unit_engine", "unit_normalizer", "unit_parent_label"] });
+      const physicalCores = readPhysicalCoreCount();
+      expect(Number.isSafeInteger(physicalCores) && physicalCores > 0).toBe(true);
+      const held = path.join(fixture.project.cwd, "hold-root_dogfood");
+      const ready = path.join(fixture.project.cwd, "ready-root_dogfood");
+      if (physicalCores > 1) fs.writeFileSync(held, "");
+      let settled = false;
+      const confirming = withoutSpecBodyReads(fixture, "first graph version.confirm", () => publicConfirm(fixture),
+        { runs: publicPlan.runs, expectedFirst: ["unit_engine", "unit_normalizer", "unit_parent_label"] })
+        .finally(() => { settled = true; });
+      const observeWhileHeld = async () => {
+        if (physicalCores === 1) return;
+        try {
+          await expect.poll(() => settled || fs.existsSync(ready) && events(fixture).some(({ runId }) => runId === "root_contract_followup"),
+            { timeout: 60_000 }).toBe(true);
+          expect(settled).toBe(false);
+          const heldNonce = fs.readFileSync(ready, "utf8");
+          const finishes = readTrace<ChildFinish>(path.join(fixture.project.cwd, "run-finishes.jsonl"));
+          expect(finishes.some(({ nonce }) => nonce === heldNonce)).toBe(false);
+          const partial = data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION }), "durable group results during a live session");
+          expect(partial.evidence).toContainEqual(expect.objectContaining({ runId: "root_system_contract", status: "passed" }));
+          expect(partial.evidence.some(({ runId }) => runId === "root_dogfood")).toBe(false);
+        } finally {
+          fs.unlinkSync(held);
+        }
+      };
+      const [result, observed] = await Promise.allSettled([confirming, observeWhileHeld()]);
+      if (result.status === "rejected") throw result.reason;
+      if (observed.status === "rejected") throw observed.reason;
+      const confirmation = result.value;
       const outcome = await assertPublicConfirmation(fixture, plan, confirmation);
       assertRunEvents(fixture, plan, [], expected.map(({ id }) => id), "parallel");
       const started = events(fixture);
+      assertToolStarts(fixture, plan, [], started);
       const intervals = childIntervals(fixture, started);
       for (const { id, file, prerequisites } of expected) {
         expect(started.find(({ runId }) => runId === id)?.testFile, id).toBe(file);
@@ -1337,18 +1390,25 @@ describe("module_acceptance_acceptance_tests", () => {
     });
   });
 
-  it("reports the missing runner entries, bound file, and declared group before running the plan", { timeout: 300_000 }, async () => {
+  it("locates missing session, group and list capabilities before running the plan", { timeout: 300_000 }, async () => {
     await directFixture(async (fixture) => {
       const leaf = fixture.modules[2]!;
-      const { group: _group, list: _list, ...fileRunner } = SHARED_RUNNER;
-      const missingCommands = await saveSharedRunner(fixture, fileRunner);
-      expect(missingCommands.layered).toMatchObject({ version: VERSION, plan: null, complete: false });
-      await expect(executeOperation(fixture.project.cwd, "acceptance.run", {})).rejects.toMatchObject({
-        code: "ACCEPTANCE_PLAN_REQUIRED", details: { issues: expect.arrayContaining([
-          expect.objectContaining({ code: "ACCEPTANCE_RUN_NOT_CONFIGURED", field: "runs.module_leaf", chunk: leaf.test,
-            message: expect.stringContaining("acceptance_runner.group and acceptance_runner.list") }),
-        ]) },
-      });
+      const unit = DIRECT_IMPLEMENTATIONS.find(({ run }) => run === "unit_normalizer")!;
+      for (const [capability, id, owner, ownerFile, artifact] of [
+        ["session", "module_leaf", leaf.test, leaf.file, leaf.artifact],
+        ["group", unit.run, unit.owner + ":TEST", unit.file, unit.test],
+        ["list", "module_leaf_contract", leaf.test, leaf.file, leaf.artifact],
+      ] as const) {
+        const { [capability]: _entry, ...runner } = SHARED_RUNNER;
+        const configured = await saveSharedRunner(fixture, runner);
+        expect(configured.layered).toMatchObject({ version: VERSION, plan: null, complete: false });
+        await expect(executeOperation(fixture.project.cwd, "acceptance.run", {})).rejects.toMatchObject({
+          code: "ACCEPTANCE_PLAN_REQUIRED", details: { issues: expect.arrayContaining([
+            expect.objectContaining({ code: "ACCEPTANCE_RUN_NOT_CONFIGURED", field: "runs." + id, chunk: owner,
+              file: ownerFile, message: expect.stringContaining(`(${artifact}): requires acceptance_runner.${capability}`) }),
+          ]) },
+        });
+      }
       expect(await saveSharedRunner(fixture)).toMatchObject({ layered: { plan: { version: VERSION } } });
       const leafFile = path.join(fixture.project.cwd, leaf.artifact);
       const original = fs.readFileSync(leafFile);
@@ -1363,7 +1423,7 @@ describe("module_acceptance_acceptance_tests", () => {
 
       const prepared = data(await prepareGeneration({ project: fixture.project, owner: leaf.test }), "prepare grouped artifact");
       if (prepared.mode !== "prepare") throw new Error("Expected the leaf TEST delivery");
-      writeFile(fixture.project.cwd, leaf.artifact, groupedDirectTestProgram({ module_leaf: "assert.equal(require('../src/engine.cjs').sum(2, 3), 5);" }));
+      writeFile(fixture.project.cwd, leaf.artifact, observedDirectTestProgram({ module_leaf: "assert.equal(require('../src/engine.cjs').sum(2, 3), 5);" }));
       const missingGroup = failure(await completeGeneration({ project: fixture.project, generationToken: prepared.delivery.token,
         changedFiles: [leaf.artifact] }), "GENERATION_INVALID");
       expect(missingGroup.details?.issues).toEqual(expect.arrayContaining([
@@ -1371,6 +1431,7 @@ describe("module_acceptance_acceptance_tests", () => {
           message: expect.stringContaining(DIRECT_GROUPS.module_leaf_contract!) }),
       ]));
       expect(events(fixture)).toEqual([]);
+      expect(toolStarts(fixture)).toEqual([]);
       expect(fs.existsSync(path.join(fixture.project.cwd, "preparation-events.jsonl"))).toBe(false);
     });
   });
@@ -1386,8 +1447,10 @@ describe("module_acceptance_acceptance_tests", () => {
       await expect(publicConfirm(fixture)).rejects.toMatchObject({ code: "ACCEPTANCE_FAILED" });
       const independentRuns = ["unit_engine", "unit_normalizer", "module_leaf_contract"];
       const blockedByPreparation = ["unit_parent_label", "module_leaf"];
-      const blockedAncestors = ["module_parent", "root_dogfood", "root_system_contract"];
+      const blockedAncestors = ["module_parent", ...fixture.modules[0]!.runs];
       assertRunEvents(fixture, plan, [], independentRuns, "parallel");
+      const initialStarts = toolStarts(fixture);
+      assertToolStarts(fixture, plan, [], events(fixture));
       const failed = data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION }), "failed preparation results");
       expect(failed.check.passed).toBe(false);
       assertRunResults(failed.evidence, [
@@ -1411,6 +1474,8 @@ describe("module_acceptance_acceptance_tests", () => {
         issues: expect.arrayContaining([expect.objectContaining({ code: "ACCEPTANCE_SKIPPED", field: "runs.module_leaf" })]),
       } });
       assertRunEvents(fixture, plan, beforeSkip, blockedByPreparation, "parallel");
+      const startsAfterSkip = toolStarts(fixture);
+      assertToolStarts(fixture, plan, initialStarts, events(fixture).slice(beforeSkip.length));
       const skipped = data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION }), "skipped prepared group");
       const skippedLeaf = skipped.evidence.filter(({ runId }) => runId === "module_leaf").at(-1);
       expect(skippedLeaf).toMatchObject({ status: "skipped", exitCode: 0 });
@@ -1423,6 +1488,7 @@ describe("module_acceptance_acceptance_tests", () => {
       const beforeRepair = events(fixture);
       const outcome = await assertPublicConfirmation(fixture, plan, await publicConfirm(fixture), [...retained, parentUnit!]);
       assertRunEvents(fixture, plan, beforeRepair, ["module_leaf", ...blockedAncestors], "parallel");
+      assertToolStarts(fixture, plan, startsAfterSkip, events(fixture).slice(beforeRepair.length));
       expect(readTrace<{ exitCode: number }>(preparationFile).map(({ exitCode }) => exitCode)).toEqual([19, 0]);
       const repaired = data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION }), "completed graph retry");
       expect(repaired.check.passed).toBe(true);
@@ -1478,6 +1544,8 @@ describe("module_acceptance_acceptance_tests", () => {
       const retained = partial.evidence;
       const retainedRunIds = plan.runs.map(({ id }) => id).filter((id) => !pendingRuns.includes(id));
       assertRunEvents(fixture, plan, [], [...retainedRunIds, INTERRUPTED_RUN], "parallel");
+      const initialStarts = toolStarts(fixture);
+      assertToolStarts(fixture, plan, [], started);
       assertRunResults(retained, retainedRunIds.map((runId) => ({ runId, status: "passed", exitCode: 0 })), plan);
       const originalRound = evidenceRound(partial, retained[0]!);
       expect(originalRound.purpose).toBe("version.confirm");
@@ -1496,6 +1564,7 @@ describe("module_acceptance_acceptance_tests", () => {
       const confirmed = data(JSON.parse(restarted.stdout) as Protocol.Result<VersionConfirmResult>, "restarted confirmation");
       const outcome = await assertPublicConfirmation(fixture, plan, confirmed, retained);
       assertRunEvents(fixture, plan, started, pendingRuns, "parallel");
+      assertToolStarts(fixture, plan, initialStarts, events(fixture).slice(started.length));
       const completed = data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION }), "recovered confirmation results");
       expect(completed.check.passed).toBe(true);
       expect(evidenceByRun(completed.evidence)).toEqual(evidenceByRun(outcome.evidence));

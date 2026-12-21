@@ -92,7 +92,13 @@ const graphAcceptanceInput = {
   },
 } satisfies T.AcceptanceSetInput;
 const configuredGraphAcceptance: T.R<T.AcceptanceConfigResult> = api.acceptance.set(graphAcceptanceInput);
+const sessionAcceptanceInput = {
+  runner: { ...graphAcceptanceInput.runner, session: ['node', 'tools/test runner.mjs', 'session', '{file}'] },
+} satisfies T.AcceptanceSetInput;
+const configuredSessionAcceptance: T.R<T.AcceptanceConfigResult> = api.acceptance.set(sessionAcceptanceInput);
+const acceptanceSessionField: Assert<Equal<NonNullable<T.AcceptanceSetInput['runner']>['session'], string[] | undefined>> = true;
 void acceptanceRunFields; void configuredAcceptance; void configuredGraphAcceptance;
+void configuredSessionAcceptance; void acceptanceSessionField;
 const publicRuntimeExports: Assert<Equal<keyof typeof import('ait-core'), 'createCoreApi' | 'dispatch'>> = true;
 void publicRuntimeExports;
 type DiscussionReturns<Document extends object, Decompose extends object> = readonly [
@@ -843,6 +849,10 @@ const numericArgv: T.AcceptanceRun = { ...runIdentity, argv: ['node', 42] };
 void scalarArgv; void numericArgv;
 // @ts-expect-error a graph runner cannot be combined with a legacy command
 api.acceptance.set({ ...graphAcceptanceInput, command: 'node tests/default.mjs' });
+// @ts-expect-error every session argument must be a string
+api.acceptance.set({ runner: { ...graphAcceptanceInput.runner, session: ['node', 42] } });
+// @ts-expect-error a graph runner with a session cannot be combined with a legacy command
+api.acceptance.set({ ...sessionAcceptanceInput, command: 'node tests/default.mjs' });
 // @ts-expect-error a graph runner cannot be combined with a legacy plan
 api.acceptance.set({ ...graphAcceptanceInput, plan: acceptancePlan });
 // @ts-expect-error a plan on its own does not configure the legacy runner

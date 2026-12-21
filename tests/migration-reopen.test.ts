@@ -120,6 +120,8 @@ import {
   initializeRepository as initRepo,
   isolatedGitEnvironment,
   node as e3Node,
+  readTrace,
+  sessionTestProgram,
   writeFile,
   type LifecycleWorkspace,
 } from "./fixtures/lifecycle.js";
@@ -1049,15 +1051,18 @@ const e48ParentClause = "The engine must return 5 when sum receives 2 and 3.";
 const e48ModuleSignature = "export function sum(a: number, b: number): number;";
 const e48ModuleCriterion = "WHEN a caller invokes sum(2, 3) through the module interface THEN the module SHALL return 5.";
 
+const e48ModuleChecks = String.raw`assert.equal(sum(2, 3), 5);
+assert.throws(() => sum('2', 3), TypeError);`;
+const e48CombinedModuleCheck = "assert.deepEqual([sum(1, 2), sum(-3, 3)], [3, 0]);";
+
 const e48ModuleProgram = String.raw`'use strict';
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { sum } = require(path.join(process.cwd(), process.argv[2]));
 const runId = process.argv[3];
 assert.ok(runId === 'module_generation' || runId === 'quality_generation_test');
-assert.equal(sum(2, 3), 5);
-assert.throws(() => sum('2', 3), TypeError);
-if (runId === 'module_generation') assert.deepEqual([sum(1, 2), sum(-3, 3)], [3, 0]);
+${e48ModuleChecks}
+if (runId === 'module_generation') ${e48CombinedModuleCheck}
 `;
 
 const e48ChildClause = (result: number) => `This file implements sum(2, 3) as ${result}.`;
@@ -1121,7 +1126,8 @@ async function e48CloseFsdCoverage(project: Protocol.ProjectContext, version: st
     "confirm unchanged FSD clauses and current test coverage").phase).toBe("fsd-confirm");
 }
 
-async function e48WriteArtifacts(project: Protocol.ProjectContext, version: string) {
+async function e48WriteArtifacts(project: Protocol.ProjectContext, version: string,
+  moduleProgram = e48ModuleProgram) {
   const completed = [];
   for (const identity of e48Owners) {
     const result = e4Data(await prepareGeneration({ project, version, owner: identity.owner, output: "memory" }),
@@ -1152,7 +1158,7 @@ async function e48WriteArtifacts(project: Protocol.ProjectContext, version: stri
     const unitProgram = e4TestProgram.replace("const runId = process.argv[3];",
       "const runId = process.argv[3];\nassert.equal(runId, 'unit_generation_impl');");
     const program = identity.owner === e3IMPL_ROOT ? e4Implementation + "// /2 managed implementation\n"
-      : identity.owner === e3FSD_TEST ? e48ModuleProgram : unitProgram;
+      : identity.owner === e3FSD_TEST ? moduleProgram : unitProgram;
     const receipt = await e4WriteReceipt(project, delivery, program);
     expect(receipt).toMatchObject({ ...identity, deliveryId: delivery.record.id, artifactAction: "write", active: true });
     completed.push({ ...identity, receipt, token: delivery.token, bytes: Buffer.from(program) });
@@ -1363,6 +1369,7 @@ describe("unit_version_recovery | explicit artifacts discard and layer reopen", 
       const version = e3VERSION;
       const preparation = "fixture_ready";
       const runner = { protocol: "ait-test-runner/1", file: ["node", "{file}", e4IMPL_ARTIFACT, "{runId}"],
+        session: ["node", "{file}", "--session"],
         prepare: { [preparation]: ["node", "-e", "process.stdout.write('fixture ready')"] }, timeoutMs: 10_000 };
       fs.appendFileSync(path.join(project.metaRoot, "config.yaml"), "\nacceptance_runner: " + JSON.stringify(runner) + "\n");
       const original = Buffer.from("module.exports = { value: 'before this round' };\r\n");
@@ -1392,19 +1399,29 @@ describe("unit_version_recovery | explicit artifacts discard and layer reopen", 
       await e48CloseFsdCoverage(project, version);
       await e4ReviewApply(project, "tdd", e48TddScope, { decisions: [], graph: e3EmptyGraph() });
       e4Data(await confirmLayer({ project, layer: "tdd" }), "confirm the TDD");
-      await e48WriteArtifacts(project, version);
+      const moduleChecks = `const { sum } = require(path.join(cwd, ${JSON.stringify(e4IMPL_ARTIFACT)}));
+${e48ModuleChecks}`;
+      const moduleProgram = sessionTestProgram({
+        module_generation: moduleChecks + "\n" + e48CombinedModuleCheck,
+        quality_generation_test: moduleChecks,
+      });
+      await e48WriteArtifacts(project, version, moduleProgram);
 
       const config = e4Data(await E4Acceptance.readAcceptanceConfiguration({ project }), "read the routed TEST plan");
       expect(config.check.passed, JSON.stringify(config.check.issues)).toBe(true);
       const { plan } = config;
       if (plan === null) throw new Error("Missing the fixture's actual TEST plan");
-      expect(plan.runs.map(({ id }) => id)).toEqual(["unit_generation_impl", "module_generation", "quality_generation_test"]);
+      expect(plan.runs.map(({ id, target, targetFile }) => [id, target, targetFile])).toEqual([
+        ["unit_generation_impl", e3IMPL_TEST, e48UnitArtifact],
+        ["module_generation", e3FSD_TEST, e4TEST_ARTIFACT],
+        ["quality_generation_test", e3FSD_TEST, e4TEST_ARTIFACT],
+      ]);
 
       const otherVersionLog = "project-docs/.meta/acceptance/v0.9/logs/retained.log";
       const retainedBytes = Buffer.from("retained log from a different version\n");
       writeFile(base, otherVersionLog, retainedBytes);
       const formerCheckout = path.join(path.dirname(base), "former checkout");
-      const formerLogPath = "project-docs/.meta/acceptance/" + version + "/logs/unit.log";
+      const formerLogPath = "project-docs/.meta/acceptance/" + version + "/logs/previous-run.log";
       const externalLog = path.join(formerCheckout, formerLogPath);
       const externalBytes = Buffer.from("recorded output from the previous checkout\n");
       if (hasResult) writeFile(formerCheckout, formerLogPath, externalBytes);
@@ -1413,6 +1430,7 @@ describe("unit_version_recovery | explicit artifacts discard and layer reopen", 
         E4Acceptance.AcceptanceRoundBinding | E4Acceptance.AcceptancePreparationResult | LedgerPayload;
       const interruption: Protocol.Failure = { ok: false, code: "WRITE_FAILED", error: "Interrupted at the acceptance ledger boundary" };
       const openAppender = E4Registry.openAcceptanceAppender;
+      let firstModuleRun: string | undefined;
       const appender = vi.spyOn(E4Registry, "openAcceptanceAppender").mockImplementation(async (input) => {
         const opened = await openAppender(input);
         if (!opened.ok) return opened;
@@ -1424,8 +1442,17 @@ describe("unit_version_recovery | explicit artifacts discard and layer reopen", 
             const saved = await opened.data.append(record);
             return saved.ok && !hasResult ? interruption : saved;
           }
-          expect(fact.evidence).toMatchObject({ runId: "unit_generation_impl", status: "passed", exitCode: 0, logRef: null });
-          // Represent the actual completed unit run in the historical log-bearing format.
+          expect(fact.evidence).toMatchObject({ status: "passed", exitCode: 0, logRef: null });
+          if (fact.evidence.runId === "unit_generation_impl") {
+            expect(fact.evidence.target).toBe(e3IMPL_TEST);
+            return opened.data.append(record);
+          }
+          expect(fact.evidence.target).toBe(e3FSD_TEST);
+          if (firstModuleRun === undefined) {
+            firstModuleRun = fact.evidence.runId;
+            return opened.data.append(record);
+          }
+          // Fail the current publication while retaining the executed result in the historical log-bearing format.
           const { schema, evidence, command, materialFingerprint } = fact;
           const payload = Buffer.from(JSON.stringify({ schema, evidence: { ...evidence, logRef: externalLog, attempt: 1 },
             command, materialFingerprint, logSha256: e2Sha256(externalBytes) }));
@@ -1446,17 +1473,44 @@ describe("unit_version_recovery | explicit artifacts discard and layer reopen", 
       const facts = ledger.records.map(payloadOf);
       const expectedSchemas = ["ait-acceptance-round/1"];
       if (hasPreparation) expectedSchemas.push("ait-acceptance-preparation/1");
-      if (hasResult) expectedSchemas.push("ait-acceptance-result/1");
+      if (hasResult) expectedSchemas.push("ait-acceptance-result/1", "ait-acceptance-result/1", "ait-acceptance-result/1");
       expect(facts.map(({ schema }) => schema).sort()).toEqual(expectedSchemas.sort());
       const round = ledger.records.find((record) => payloadOf(record).schema === "ait-acceptance-round/1")!;
       expect(payloadOf(round)).toMatchObject({ roundId: round.id, purpose: "acceptance.run", planId: plan.id });
-      if (hasPreparation) expect(facts.find(({ schema }) => schema === "ait-acceptance-preparation/1")).toMatchObject({
+      const preparationRecord = ledger.records.find((record) => payloadOf(record).schema === "ait-acceptance-preparation/1");
+      if (preparationRecord !== undefined) expect(payloadOf(preparationRecord)).toMatchObject({
         name: preparation, status: "passed", exitCode: 0, roundBinding: { recordId: round.id, payloadHash: round.payloadHash },
       });
-      if (hasResult) expect(facts.find(({ schema }) => schema === "ait-acceptance-result/1")).toMatchObject({
-        evidence: { runId: "unit_generation_impl", status: "passed", exitCode: 0, logRef: externalLog },
-        logSha256: e2Sha256(externalBytes),
-      });
+      if (hasResult) {
+        const trace = readTrace<{ runId: string; testFile: string; pid: number }>(path.join(base, "run-events.jsonl"));
+        expect(trace.map(({ runId, testFile }) => [runId, testFile]).sort()).toEqual([
+          ["module_generation", e4TEST_ARTIFACT], ["quality_generation_test", e4TEST_ARTIFACT],
+        ]);
+        expect(new Set(trace.map(({ pid }) => pid)).size).toBe(1);
+        const executions = facts.filter((fact) => fact.schema === "ait-acceptance-result/1");
+        const unit = executions.find(({ evidence }) => evidence.runId === "unit_generation_impl");
+        const retainedModule = executions.find(({ evidence }) => evidence.runId === firstModuleRun);
+        const historicalModule = executions.find(({ evidence }) => evidence.target === e3FSD_TEST && evidence.runId !== firstModuleRun);
+        const unitRecord = ledger.records.find(({ id }) => id === unit?.evidence.id);
+        expect(unit).toMatchObject({ evidence: { target: e3IMPL_TEST, status: "passed", exitCode: 0, logRef: null },
+          roundBinding: { recordId: round.id, payloadHash: round.payloadHash },
+          preparations: [{ name: preparation, recordId: preparationRecord?.id, payloadHash: preparationRecord?.payloadHash }] });
+        expect(retainedModule).toMatchObject({ evidence: { target: e3FSD_TEST, status: "passed", exitCode: 0, logRef: null },
+          roundBinding: { recordId: round.id, payloadHash: round.payloadHash },
+          prerequisites: [{ runId: "unit_generation_impl", recordId: unitRecord?.id, payloadHash: unitRecord?.payloadHash }] });
+        expect(historicalModule).toMatchObject({
+          evidence: { target: e3FSD_TEST, status: "passed", exitCode: 0, logRef: externalLog },
+          logSha256: e2Sha256(externalBytes),
+        });
+        expect(historicalModule?.roundBinding).toBeUndefined();
+        const acceptance = e4Data(await E4Acceptance.readAcceptanceRecords({ project, version }),
+          "read the current and historical acceptance results");
+        expect(acceptance.evidence).toEqual(expect.arrayContaining(executions.map(({ evidence }) => expect.objectContaining({
+          id: evidence.id, runId: evidence.runId, status: "passed", exitCode: 0, logRef: evidence.logRef,
+        }))));
+      } else {
+        expect(fs.existsSync(path.join(base, "run-events.jsonl"))).toBe(false);
+      }
       const owned = e4Data(await E4Registry.listRecordPaths(ledgerInput), "list the current version's index and records");
       expect(owned).toHaveLength(facts.length + 1);
       for (const file of owned) expect(fs.existsSync(path.join(base, file))).toBe(true);

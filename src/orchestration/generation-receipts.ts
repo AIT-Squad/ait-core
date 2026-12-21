@@ -2574,11 +2574,15 @@ type TestDiscoveryReader = (routes: readonly DiscoveryRoute[]) => Protocol.Async
   fingerprint: Protocol.Sha256; paths: ReadonlySet<Protocol.ProjectPath>;
 }>;
 
-function runnerOption(argv: readonly string[], ...names: string[]): string | undefined {
-  let value: string | undefined;
+function runnerOption(argv: readonly string[], ...names: string[]): string | false | undefined {
+  let value: string | false | undefined;
   for (let index = 1; index < argv.length; index += 1) {
     const item = argv[index]!;
     if (item === "--") break;
+    if (item === "--no-config" && names.includes("--config")) {
+      value = false;
+      continue;
+    }
     const equals = item.indexOf("=");
     if (equals >= 0 && names.includes(item.slice(0, equals))) value = item.slice(equals + 1);
     else if (names.includes(item)) value = argv[index + 1];
@@ -2586,39 +2590,64 @@ function runnerOption(argv: readonly string[], ...names: string[]): string | und
   return value;
 }
 
-function projectDiscoveryPath(project: Protocol.ProjectContext, cwd: string, candidate: string): string | undefined {
-  if (candidate.includes("\0") || candidate.includes("{") || candidate.includes("}")) return undefined;
+function projectDiscoveryPath(project: Protocol.ProjectContext, cwd: string, candidate: string, legacy = false): string | undefined {
+  if (candidate.includes("\0") || legacy && (candidate.includes("{") || candidate.includes("}"))) return undefined;
   const absolute = path.resolve(cwd, candidate);
   if (!isWithin(project.cwd, absolute)) return undefined;
   const relative = path.relative(project.cwd, absolute).split(path.sep).join("/");
   return relative.split("/").some(part => ["node_modules", ".git"].includes(part.toLowerCase())) ? undefined : relative;
 }
 
-function runnerDiscoveryRoute(project: Protocol.ProjectContext, argv: readonly string[]): DiscoveryRoute {
+function runtimeScriptIndex(args: readonly string[]): number {
+  let options = true;
+  for (const [index, arg] of args.entries()) {
+    if (options && arg === "--") {
+      options = false;
+      continue;
+    }
+    if (options && ["-e", "--eval", "-p", "--print", "-c", "-Command", "-m"].includes(arg)) return -1;
+    if (options && (arg.startsWith("-") ||
+        ["-r", "--require", "--import", "--loader", "--experimental-loader", "--env-file", "--env-file-if-exists"].includes(args[index - 1] ?? ""))) continue;
+    return index;
+  }
+  return -1;
+}
+
+function runnerDiscoveryRoute(project: Protocol.ProjectContext, argv: readonly string[], target?: Protocol.ProjectPath): DiscoveryRoute {
   const [executable, ...args] = argv;
+  const legacy = target === undefined;
   const command = path.basename(executable ?? "").replace(/\.(?:exe|cmd)$/iu, "");
   const vitestTool = (arg: string) => /(?:^|\/)vitest(?:\.(?:mjs|js|cmd|exe))?$/iu.test(arg.replaceAll("\\", "/"));
   const runtime = /^(?:node|tsx|ts-node|bun|deno|python3?|pwsh|powershell|sh|bash)$/iu.test(command);
   const manager = /^(?:npm|npx|pnpm|yarn|bunx)$/iu.test(command);
-  const scriptIndex = runtime ? args.findIndex((arg, index) => !arg.startsWith("-") &&
-    !["-r", "--require", "--import", "--loader", "--experimental-loader"].includes(args[index - 1] ?? "") &&
-    /\.(?:[cm]?[jt]s|py|ps1|sh)$/iu.test(arg)) : manager ? args.findIndex(vitestTool) : -1;
+  let scriptIndex = -1;
+  if (runtime) {
+    scriptIndex = legacy || /^(?:bun|deno|pwsh|powershell)$/iu.test(command)
+      ? args.findIndex((arg, index) => !arg.startsWith("-") &&
+        !["-r", "--require", "--import", "--loader", "--experimental-loader"].includes(args[index - 1] ?? "") &&
+        /\.(?:[cm]?[jt]s|py|ps1|sh)$/iu.test(arg))
+      : runtimeScriptIndex(args);
+  } else if (manager) {
+    scriptIndex = args.findIndex(vitestTool);
+  }
   const script = scriptIndex >= 0 ? args[scriptIndex] : executable;
-  const file = script === undefined ? undefined : projectDiscoveryPath(project, project.cwd, script);
+  const file = script === undefined ? undefined : projectDiscoveryPath(project, project.cwd, script, legacy);
   const vitest = script !== undefined && vitestTool(script) && (file === undefined || !/[./\\]/u.test(script) ||
     scriptIndex < 0 && !path.isAbsolute(script) && !script.startsWith("."));
   const toolArgv = scriptIndex < 0 ? argv : args.slice(scriptIndex);
   const rootArg = vitest ? runnerOption(toolArgv, "--root", "-r") : undefined;
-  const root = projectDiscoveryPath(project, project.cwd, rootArg ?? ".");
+  const root = projectDiscoveryPath(project, project.cwd, typeof rootArg === "string" ? rootArg : ".", legacy);
   const required: string[] = [];
-  if (file && /\.(?:[cm]?[jt]s|py|ps1|sh|cmd|bat)$/iu.test(file)) required.push(file);
+  if (file && (target === undefined || !sameAbsolutePath(file, target)) && (legacy
+    ? /\.(?:[cm]?[jt]s|py|ps1|sh|cmd|bat)$/iu.test(file)
+    : runtime && !vitest && scriptIndex >= 0)) required.push(file);
   const explicit = runnerOption(toolArgv, "--config", "-c");
-  if (explicit !== undefined && root !== undefined) {
-    const config = projectDiscoveryPath(project, path.resolve(project.cwd, root), explicit);
+  if (typeof explicit === "string" && root !== undefined) {
+    const config = projectDiscoveryPath(project, path.resolve(project.cwd, root), explicit, legacy);
     if (config) required.push(config);
   }
   const defaults: string[] = [];
-  if (vitest && explicit === undefined && root !== undefined) {
+  if (vitest && (explicit === undefined || explicit === "") && root !== undefined) {
     let directory = root;
     while (true) {
       defaults.push(...VITEST_DISCOVERY_CONFIGS.map(file => path.posix.join(directory, file)));
@@ -2630,7 +2659,21 @@ function runnerDiscoveryRoute(project: Protocol.ProjectContext, argv: readonly s
   return { required, defaults };
 }
 
-function testDiscoveryRoutes(project: Protocol.ProjectContext, runner: NonNullable<TestRunnerConfiguration["testRunner"]>): DiscoveryRoute[] {
+type TestRunner = NonNullable<TestRunnerConfiguration["testRunner"]>;
+type TestRunSelection = { id: string; select: Specs.TestRunExecution["select"] };
+type TestRunnerEntry = "file" | "group" | "session";
+
+function runnerDiscoveryRoutes(project: Protocol.ProjectContext, target: Protocol.ProjectPath,
+  entry: readonly string[], list?: readonly string[]): DiscoveryRoute[] {
+  const selected = [list, entry].flatMap(argv => {
+    if (argv === undefined) return [];
+    const route = runnerDiscoveryRoute(project, argv, target);
+    return route.required.length + route.defaults.length === 0 ? [] : [route];
+  });
+  return [...new Map(selected.map(route => [canonical(route), route])).values()];
+}
+
+function legacyDiscoveryRoutes(project: Protocol.ProjectContext, runner: TestRunner): DiscoveryRoute[] {
   return [runner.list, runner.group, runner.file].filter((argv): argv is string[] => argv !== undefined)
     .map(argv => runnerDiscoveryRoute(project, argv));
 }
@@ -2681,12 +2724,12 @@ function testDiscoveryReader(project: Protocol.ProjectContext,
 interface TestEntrypointPlan {
   owner: Protocol.ChunkId;
   target: Protocol.ProjectPath;
-  runs: { id: string; select: Specs.TestRunExecution["select"] }[];
+  runs: TestRunSelection[];
   list?: string[];
-  discoveryRoutes?: readonly DiscoveryRoute[];
+  discoveryRoutes: readonly DiscoveryRoute[];
   timeoutMs: number;
   selectionSha256: Protocol.Sha256;
-  legacySelectionSha256: Protocol.Sha256;
+  legacy?: { selection: Protocol.Sha256; complete: Protocol.Sha256; discoveryRoutes: readonly DiscoveryRoute[] };
   preparationSha256?: Protocol.Sha256;
 }
 
@@ -2897,8 +2940,7 @@ function testEntrypointPlan(
   const [coverage] = rows;
   if (coverage === undefined) return resultSuccess(null);
   if (rows.length !== 1) return testEntrypointFailure(owner, target, [], "TEST entrypoints require unique graph coverage");
-  const legacy = coverage.requiredRuns.every(run => run.execution === undefined);
-  if (legacy) return resultSuccess(null);
+  if (coverage.requiredRuns.every(run => run.execution === undefined)) return resultSuccess(null);
   const runs: TestEntrypointPlan["runs"] = [];
   for (const { id, execution } of coverage.requiredRuns) {
     if (execution === undefined) return resultFailure("GENERATION_INVALID", "TEST run has no graph execution definition", {
@@ -2919,52 +2961,71 @@ function testEntrypointPlan(
     if (groups.length === 0 && !bindPreparation && !hasPreparations) return resultSuccess(null);
     return testEntrypointFailure(owner, target, runs, "TEST entrypoints require acceptance_runner for the bound file");
   }
-  const fileRuns = runs.filter(run => run.select === "file");
-  if (fileRuns.length > 0 && !runner.file.includes("{file}"))
-    return testEntrypointFailure(owner, target, fileRuns, "acceptance_runner.file must pass the bound {file}");
-  let list: string[] | undefined;
-  if (groups.length > 0) {
-    if (!runner.group?.includes("{file}") || !runner.group.some(arg => arg === "{group}" || arg === "{groupPattern}") ||
-        !runner.list?.includes("{file}")) {
-      return testEntrypointFailure(owner, target, groups, "Grouped TEST runs require acceptance_runner.group and acceptance_runner.list for the bound {file}");
-    }
-    const command = expandAcceptanceRunnerArgv(runner.list, { file: target }, { file: configuration.shared.file, field: "acceptance_runner.list" });
-    if (!command.ok) return testEntrypointFailure(owner, target, groups, command.error);
-    list = command.data;
-  }
+  const commands = testEntrypointCommands(snapshot.project, configuration.shared.file, runner, owner, target, runs);
+  if (!commands.ok) return commands;
+  const { mode, argv, list, discoveryRoutes } = commands.data;
   const preparation = bindPreparation ? testPreparationFingerprint(configuration.shared.file, runner, owner, target, coverage)
     : resultSuccess(undefined);
   if (!preparation.ok) return preparation;
-  const selection = { owner, target, artifact: artifactSha256, runs, protocol: runner.protocol,
-    ...(fileRuns.length === 0 ? {} : { file: runner.file }),
-    ...(groups.length === 0 ? {} : { group: runner.group, list }) };
-  return resultSuccess({ owner, target, runs, ...(list === undefined ? {} : { list, discoveryRoutes: testDiscoveryRoutes(snapshot.project, runner) }),
+  const selection = { owner, target, artifact: artifactSha256, runs, protocol: runner.protocol };
+  let legacy: TestEntrypointPlan["legacy"];
+  if (runs.length === 1) {
+    const prior = { ...selection, ...(mode === "file" ? { file: runner.file } : { group: runner.group, list }) };
+    legacy = { selection: digest(canonical(prior)),
+      complete: digest(canonical({ ...prior, file: runner.file, coverage: "complete-file/1" })),
+      discoveryRoutes: list === undefined ? [] : legacyDiscoveryRoutes(snapshot.project, runner) };
+  }
+  return resultSuccess({ owner, target, runs, ...(list === undefined ? {} : { list }), discoveryRoutes,
     timeoutMs: runner.timeoutMs ?? DEFAULT_ACCEPTANCE_RUNNER_TIMEOUT_MS,
     ...(preparation.data === undefined ? {} : { preparationSha256: preparation.data }),
-    selectionSha256: digest(canonical({ ...selection, file: runner.file, coverage: "complete-file/1" })),
-    legacySelectionSha256: digest(canonical(selection)),
+    selectionSha256: digest(canonical({ ...selection, entry: { mode, template: runner[mode], argv }, list, coverage: "complete-file/1" })),
+    ...(legacy === undefined ? {} : { legacy }),
   });
 }
 
+function testEntrypointCommands(project: Protocol.ProjectContext, configurationFile: string, runner: TestRunner,
+  owner: Protocol.ChunkId, target: Protocol.ProjectPath, runs: TestRunSelection[]): Protocol.Result<{
+    mode: TestRunnerEntry; argv: string[]; list?: string[]; discoveryRoutes: readonly DiscoveryRoute[];
+  }> {
+  const run = runs[0]!;
+  const select = run.select;
+  const group = select === "file" ? undefined : select.group;
+  const mode = runs.length > 1 ? "session" : group === undefined ? "file" : "group";
+  const template = runner[mode];
+  const field = "acceptance_runner." + mode;
+  if (!template?.slice(1).includes("{file}"))
+    return testEntrypointFailure(owner, target, runs, field + " must pass the bound {file} as a separate argument");
+  if (mode === "group" && !template.some(arg => arg === "{group}" || arg === "{groupPattern}"))
+    return testEntrypointFailure(owner, target, runs, field + " must pass {group} or {groupPattern}");
+  const bindings = mode === "session" ? { file: target }
+    : { file: target, runId: run.id, ...(group === undefined ? {} : { group }) };
+  const command = expandAcceptanceRunnerArgv(template, bindings, { file: configurationFile, field });
+  if (!command.ok) return testEntrypointFailure(owner, target, runs, command.error);
+  const groups = runs.filter(run => run.select !== "file");
+  let list: string[] | undefined;
+  if (groups.length > 0) {
+    if (!runner.list?.slice(1).includes("{file}"))
+      return testEntrypointFailure(owner, target, groups, "Grouped TEST runs require acceptance_runner.list for the bound {file}");
+    const listed = expandAcceptanceRunnerArgv(runner.list, { file: target }, { file: configurationFile, field: "acceptance_runner.list" });
+    if (!listed.ok) return testEntrypointFailure(owner, target, groups, listed.error);
+    list = listed.data;
+  }
+  return resultSuccess({ mode, argv: command.data, ...(list === undefined ? {} : { list }),
+    discoveryRoutes: runnerDiscoveryRoutes(project, target, command.data, list) });
+}
+
 /** Bind only the preparations consumed by this TEST. Case selection has its own evidence. */
-function testPreparationFingerprint(configurationFile: string, runner: NonNullable<TestRunnerConfiguration["testRunner"]>,
+function testPreparationFingerprint(configurationFile: string, runner: TestRunner,
   owner: Protocol.ChunkId, target: Protocol.ProjectPath, coverage: Specs.TestCoverage): Protocol.Result<Protocol.Sha256> {
   const preparations: { id: string; name: string; argv: string[] }[] = [];
   for (const { id, execution } of coverage.requiredRuns) {
     if (execution === undefined) continue;
     const { select } = execution;
-    const mode = select === "file" ? "file" : "group";
     const bindings = { file: target, runId: id, ...(select === "file" ? {} : { group: select.group }) };
-    const check = (argv: readonly string[] | undefined, field: string) => {
-      const expanded = expandAcceptanceRunnerArgv(argv, bindings, { file: configurationFile, field });
-      return expanded.ok ? expanded : testEntrypointFailure(owner, target, [{ id, select }], "TEST entrypoint: " + expanded.error);
-    };
-    const command = check(runner[mode], "acceptance_runner." + mode);
-    if (!command.ok) return command;
     for (const name of execution.prepare ?? []) {
       const preparation = runner.prepare !== undefined && Object.hasOwn(runner.prepare, name) ? runner.prepare[name] : undefined;
-      const checked = check(preparation, "acceptance_runner.prepare." + name);
-      if (!checked.ok) return checked;
+      const checked = expandAcceptanceRunnerArgv(preparation, bindings, { file: configurationFile, field: "acceptance_runner.prepare." + name });
+      if (!checked.ok) return testEntrypointFailure(owner, target, [{ id, select }], "TEST entrypoint: " + checked.error);
       preparations.push({ id, name, argv: checked.data });
     }
   }
@@ -3163,13 +3224,17 @@ async function listTestCases(project: Protocol.ProjectContext, plan: TestEntrypo
 }
 
 function testResultEntries(plan: TestEntrypointPlan, version: Protocol.VersionRef, cases: Protocol.Sha256 | undefined,
-  complete = true, discovery?: Protocol.Sha256): Evidence.SourceEntry[] {
-  const selection = complete ? plan.selectionSha256 : plan.legacySelectionSha256;
+  discovery: Protocol.Sha256 | undefined, selection = plan.selectionSha256): Evidence.SourceEntry[] {
   return [testResultSource(GENERATION_TEST_ENTRYPOINTS, version, selection),
     ...(cases === undefined ? [] : [testResultSource(GENERATION_TEST_CASES, version, cases)]),
     ...(discovery === undefined ? [] : [testResultSource(GENERATION_TEST_DISCOVERY, version, discovery)]),
     ...(plan.preparationSha256 === undefined ? [] :
       [testResultSource(GENERATION_TEST_PREPARATIONS, version, plan.preparationSha256)])];
+}
+
+function legacyDiscoveryCoversCurrent(plan: TestEntrypointPlan): boolean {
+  const signed = new Set(plan.legacy?.discoveryRoutes.map(canonical));
+  return plan.discoveryRoutes.every(route => signed.has(canonical(route)));
 }
 
 async function bindTestEntrypoints(input: {
@@ -3181,31 +3246,44 @@ async function bindTestEntrypoints(input: {
 }): Protocol.AsyncResult<{ manifest: Evidence.Manifest; replacedLegacySelection: boolean } | null> {
   const { snapshot, record, fact, manifest, configuration, original, bindPreparation = false } = input;
   if (fact.target !== record.target) return resultFailure("GENERATION_INVALID", "TEST entrypoints require the actual bound artifact", { file: record.target });
-  const plan = testEntrypointPlan(snapshot, record, fact.sha256, configuration, bindPreparation);
-  if (!plan.ok) return plan;
-  if (plan.data === null) return resultSuccess({ manifest, replacedLegacySelection: false });
-  let cases: Protocol.Sha256 | undefined, discovery: Protocol.Sha256 | undefined;
-  if (plan.data.discoveryRoutes !== undefined) {
-    const observed = await (input.discovery ?? testDiscoveryReader(snapshot.project))(plan.data.discoveryRoutes);
-    if (!observed.ok) return testEntrypointFailure(plan.data.owner, plan.data.target, plan.data.runs, observed.error);
-    discovery = observed.data.fingerprint;
-    cases = reusableTestCases(plan.data, discovery, original);
+  const planned = testEntrypointPlan(snapshot, record, fact.sha256, configuration, bindPreparation);
+  if (!planned.ok) return planned;
+  const plan = planned.data;
+  if (plan === null) return resultSuccess({ manifest, replacedLegacySelection: false });
+  const observe = input.discovery ?? testDiscoveryReader(snapshot.project);
+  const observed = await observe(plan.discoveryRoutes);
+  if (!observed.ok) return testEntrypointFailure(plan.owner, plan.target, plan.runs, observed.error);
+  const discovery = observed.data.fingerprint;
+  const previous = storedTestResultSource(original, GENERATION_TEST_ENTRYPOINTS);
+  const legacySelection = plan.legacy !== undefined &&
+    (previous?.sha256 === plan.legacy.selection || previous?.sha256 === plan.legacy.complete);
+  let cases: Protocol.Sha256 | undefined;
+  if (plan.list !== undefined) {
+    cases = reusableTestCases(plan, discovery, original);
     if (cases === undefined && original !== undefined && input.refresh !== undefined) {
-      const refreshed = await input.refresh.read(original, input.refresh.version, plan.data, discovery);
+      const refreshed = await input.refresh.read(original, input.refresh.version, plan, discovery);
       if (!refreshed.ok) return refreshed;
       cases = refreshed.data;
     }
+    if (cases === undefined && plan.legacy !== undefined && previous?.version != null &&
+        previous.sha256 === plan.legacy.complete && legacyDiscoveryCoversCurrent(plan)) {
+      const priorInputs = storedTestResultSource(original, GENERATION_TEST_DISCOVERY, previous.version);
+      if (priorInputs !== undefined) {
+        const prior = await observe(plan.legacy.discoveryRoutes);
+        if (prior.ok && prior.data.fingerprint === priorInputs.sha256)
+          cases = storedTestResultSource(original, GENERATION_TEST_CASES, previous.version)?.sha256 ?? undefined;
+      }
+    }
     if (cases === undefined) {
       if (input.existingCasesOnly === true) return resultSuccess(null);
-      const listed = await listTestCases(snapshot.project, plan.data);
+      const listed = await listTestCases(snapshot.project, plan);
       if (!listed.ok) return listed;
       cases = listed.data;
     }
   }
   const bound = Evidence.bindSources({ policyVersion: manifest.policyVersion,
-    sources: [...manifest.sources, ...testResultEntries(plan.data, snapshot.version, cases, true, discovery)] });
-  const previous = storedTestResultSource(original, GENERATION_TEST_ENTRYPOINTS);
-  return bound.ok ? resultSuccess({ manifest: bound.data, replacedLegacySelection: previous?.sha256 === plan.data.legacySelectionSha256 }) : bound;
+    sources: [...manifest.sources, ...testResultEntries(plan, snapshot.version, cases, discovery)] });
+  return bound.ok ? resultSuccess({ manifest: bound.data, replacedLegacySelection: legacySelection }) : bound;
 }
 
 async function checkedTestEntrypoints(input: {
@@ -3218,45 +3296,63 @@ async function checkedTestEntrypoints(input: {
 }): Protocol.AsyncResult<Evidence.SourceEntry[]> {
   const { snapshot, record, artifactSha256, manifest, configuration, requireComplete = true } = input;
   const stored = manifest.sources.filter(isTestEntrypointSource);
-  // Older receipts without this source can be used with the explicit version plan. A newly
-  // configured runner still requires its own entrypoint proof for these artifacts.
   const bindPreparation = stored.some(source => source.id === GENERATION_TEST_PREPARATIONS);
-  const plan = testEntrypointPlan(snapshot, record, artifactSha256, configuration, bindPreparation);
-  if (!plan.ok) return plan;
-  if (plan.data === null && stored.length === 0) return resultSuccess([]);
+  const planned = testEntrypointPlan(snapshot, record, artifactSha256, configuration, bindPreparation);
+  if (!planned.ok) return planned;
+  const plan = planned.data;
+  if (plan === null && stored.length === 0) return resultSuccess([]);
   let message = "TEST entrypoint evidence does not match the current file or runner selection";
-  if (plan.data !== null) {
-    const selection = storedTestResultSource(manifest, GENERATION_TEST_ENTRYPOINTS, snapshot.version);
-    const complete = selection?.sha256 === plan.data.selectionSha256;
-    const cases = plan.data.list === undefined ? undefined : storedTestResultSource(manifest, GENERATION_TEST_CASES, snapshot.version)?.sha256 ?? undefined;
-    const storedDiscovery = storedTestResultSource(manifest, GENERATION_TEST_DISCOVERY, snapshot.version);
-    let discovery: Protocol.Sha256 | undefined;
-    if (plan.data.discoveryRoutes !== undefined && (storedDiscovery !== undefined || input.refresh !== undefined)) {
-      const observed = await (input.discovery ?? testDiscoveryReader(snapshot.project))(plan.data.discoveryRoutes);
-      if (!observed.ok && (storedDiscovery !== undefined || input.allowHistoricalDiscovery !== true))
-        return testEntrypointFailure(plan.data.owner, plan.data.target, plan.data.runs, observed.error);
-      if (observed.ok) discovery = observed.data.fingerprint;
+  if (plan !== null) {
+    const version = snapshot.version;
+    const selection = storedTestResultSource(manifest, GENERATION_TEST_ENTRYPOINTS, version);
+    const storedDiscovery = storedTestResultSource(manifest, GENERATION_TEST_DISCOVERY, version);
+    const cases = plan.list === undefined ? undefined : storedTestResultSource(manifest, GENERATION_TEST_CASES, version)?.sha256 ?? undefined;
+    const matches = (expected: Evidence.SourceEntry[]) => (plan.list === undefined || cases !== undefined) &&
+      canonical([...stored].sort((a, b) => compare(a.id, b.id))) === canonical(expected.sort((a, b) => compare(a.id, b.id)));
+    const currentSelection = selection?.sha256 === plan.selectionSha256;
+    const legacy = plan.legacy;
+    const priorSelection = legacy !== undefined && (selection?.sha256 === legacy.complete || selection?.sha256 === legacy.selection)
+      ? selection?.sha256 ?? undefined : undefined;
+    const observe = input.discovery ?? testDiscoveryReader(snapshot.project);
+    if (currentSelection || input.refresh !== undefined) {
+      const observed = await observe(plan.discoveryRoutes);
+      if (!observed.ok) {
+        if (currentSelection || priorSelection === undefined || input.allowHistoricalDiscovery !== true)
+          return testEntrypointFailure(plan.owner, plan.target, plan.runs, observed.error);
+      } else {
+        const discovery = observed.data.fingerprint;
+        const expected = testResultEntries(plan, version, cases, discovery);
+        if (currentSelection && matches(expected)) return resultSuccess(expected);
+        if (input.refresh !== undefined && (!currentSelection || discovery !== storedDiscovery?.sha256)) {
+          const refresh = await input.refresh(manifest, version, plan, discovery);
+          if (!refresh.ok) return refresh;
+          const preparation = storedTestResultSource(manifest, GENERATION_TEST_PREPARATIONS, version);
+          if (refresh.data !== undefined && (plan.list !== undefined || refresh.data === discovery) &&
+              plan.preparationSha256 === preparation?.sha256) return resultSuccess(stored);
+        }
+      }
     }
-    if (discovery !== undefined && discovery !== storedDiscovery?.sha256 && input.refresh !== undefined) {
-      const refresh = await input.refresh(manifest, snapshot.version, plan.data, discovery);
-      if (!refresh.ok) return refresh;
-      const preparation = storedTestResultSource(manifest, GENERATION_TEST_PREPARATIONS, snapshot.version);
-      if (refresh.data !== undefined && plan.data.preparationSha256 === preparation?.sha256) return resultSuccess(stored);
-    }
-    const expected = testResultEntries(plan.data, snapshot.version, cases, complete,
-      storedDiscovery === undefined && input.allowHistoricalDiscovery === true ? undefined : discovery);
-    if ((plan.data.list === undefined || cases !== undefined) &&
-        canonical([...stored].sort((a, b) => compare(a.id, b.id))) === canonical(expected.sort((a, b) => compare(a.id, b.id)))) {
-      // The original whole-file command already covered its bound file. Old grouped
-      // inventories only proved that their declared groups selected something.
-      if (complete || plan.data.runs.some(run => run.select === "file") || !requireComplete) return resultSuccess(expected);
-      message = "TEST entrypoint evidence requires a complete file inventory";
+    // Older single-item proofs keep their own selection and discovery rules. A legacy
+    // grouped inventory only carries forward if it proves the inputs actually used today.
+    if (priorSelection !== undefined && legacy !== undefined) {
+      let discovery: Protocol.Sha256 | undefined;
+      const historical = plan.list !== undefined && storedDiscovery === undefined && input.allowHistoricalDiscovery === true;
+      if (plan.list !== undefined && !historical && legacyDiscoveryCoversCurrent(plan) && storedDiscovery !== undefined) {
+        const observed = await observe(legacy.discoveryRoutes);
+        if (!observed.ok) return testEntrypointFailure(plan.owner, plan.target, plan.runs, observed.error);
+        discovery = observed.data.fingerprint;
+      }
+      const expected = testResultEntries(plan, version, cases, discovery, priorSelection);
+      if ((plan.list === undefined || historical || discovery !== undefined) && matches(expected)) {
+        if (priorSelection === legacy.complete || plan.list === undefined || !requireComplete) return resultSuccess(expected);
+        message = "TEST entrypoint evidence requires a complete file inventory";
+      }
     }
   }
   return resultFailure("STALE_INPUT", message, {
     file: record.target, ...(record.owner === undefined ? {} : { chunk: record.owner }),
-    ...(plan.data === null ? {} : { issues: plan.data.runs.map(run => generationIssue("GENERATION_SPEC_CHANGED",
-      message, { file: record.target, chunk: plan.data!.owner, field: run.id })) }),
+    ...(plan === null ? {} : { issues: plan.runs.map(run => generationIssue("GENERATION_SPEC_CHANGED",
+      message, { file: record.target, chunk: plan.owner, field: run.id })) }),
   });
 }
 
@@ -6181,7 +6277,7 @@ function generationSourcesMatchAfterTddReopen(input: {
   if (stored === undefined || current === undefined || current.sha256 !== digest(canonical(input.round)) ||
       !isEarlierGenerationEpoch(stored, input.round)) return resultSuccess(false);
   const updated = (source: Evidence.SourceEntry) => isIndexedSelectionSource(source) ||
-    input.replacedLegacySelection === true && source.id === GENERATION_TEST_ENTRYPOINTS ||
+    input.replacedLegacySelection === true && (source.id === GENERATION_TEST_ENTRYPOINTS || source.id === GENERATION_TEST_DISCOVERY) ||
     input.scopedDesign?.(source) === true;
   const rebound = Evidence.bindSources({ policyVersion: input.stored.policyVersion,
     sources: [...input.stored.sources.filter(source => !updated(source))
@@ -11125,25 +11221,33 @@ async function refreshDiscoveryResults(observed: ReceiptObservationData): Protoc
   const { artifactAction, target } = observed.payload.delivery;
   if (artifactAction !== "write" || snapshot.graphSchema !== "ait-specgraph/2" || snapshot.version.kind !== "version" ||
       snapshot.migration !== undefined) return resultSuccess([]);
-  const hasGroup = (row: Specs.TestCoverage) => row.requiredRuns.some(run => typeof run.execution?.select === "object");
-  if (!snapshot.testCoverage.some(hasGroup)) return resultSuccess([]);
+  const configuredRows = snapshot.testCoverage.filter(row => row.requiredRuns.length > 0 &&
+    row.requiredRuns.every(run => run.execution !== undefined));
+  if (configuredRows.length === 0) return resultSuccess([]);
   const configuration = await observed.readRunnerConfiguration();
   if (!configuration.ok) return configuration;
   const runner = configuration.data.testRunner;
-  if (runner === undefined || !testDiscoveryRoutes(snapshot.project, runner).some(route =>
-    route.required.includes(target) || route.defaults.includes(target))) return resultSuccess([]);
+  if (runner === undefined) return resultSuccess([]);
+  const bindings = new Map(snapshot.artifacts.map(binding => [binding.owner, binding]));
+  const affected = configuredRows.flatMap(row => {
+    const binding = bindings.get(row.test);
+    if (binding === undefined || binding.target === target) return [];
+    const runs = row.requiredRuns.map(({ id, execution }) => ({ id, select: execution!.select }));
+    const commands = testEntrypointCommands(snapshot.project, configuration.data.shared.file, runner, row.test, binding.target, runs);
+    return commands.ok && commands.data.discoveryRoutes.some(route =>
+      [...route.required, ...route.defaults].some(file => sameAbsolutePath(file, target))) ? [binding] : [];
+  });
+  if (affected.length === 0) return resultSuccess([]);
   const documents = new Map((observed.selected?.view.index.documents ?? snapshot.documents)
     .map(document => [document.file, document.sha256]));
   const facts = indexedSelectionFacts(snapshot, observed.analysis.retirementGraphs);
   const recordsFor = cachedGenerationTargetRecords();
-  const bindings = new Map(snapshot.artifacts.map(binding => [binding.owner, binding]));
   const version = snapshot.version;
   const currentInstance = generationInstanceSource(observed.manifest, version);
   const { discovery, refresh } = observed.readRunnerConfiguration;
   const updates: Evidence.SourceEntry[] = [];
-  for (const row of snapshot.testCoverage.filter(hasGroup)) {
-    const binding = bindings.get(row.test);
-    if (binding === undefined || binding.target === target || !normalBinding(snapshot, binding)) continue;
+  for (const binding of affected) {
+    if (!normalBinding(snapshot, binding)) continue;
     const records = recordsFor(observed.decoded, binding.target);
     const [completed] = records.selected.filter(entry => entry.active && completedGenerationHash(entry) !== null);
     if (completed === undefined || !writeLinksMatch(records, completed)) continue;
@@ -11171,15 +11275,19 @@ async function refreshDiscoveryResults(observed: ReceiptObservationData): Protoc
     const plan = testEntrypointPlan(snapshot, record, artifact.data.sha256, configuration.data,
       manifest.sources.some(source => source.id === GENERATION_TEST_PREPARATIONS));
     if (!plan.ok) return plan;
-    if (plan.data?.discoveryRoutes === undefined) continue;
+    if (plan.data === null) continue;
     const inputs = await discovery(plan.data.discoveryRoutes);
     if (!inputs.ok) return testEntrypointFailure(plan.data.owner, plan.data.target, plan.data.runs, inputs.error);
-    if (!inputs.data.paths.has(target)) continue;
+    if (![...inputs.data.paths].some(file => sameAbsolutePath(file, target))) continue;
     const { fingerprint } = inputs.data;
-    if (reusableTestCases(plan.data, fingerprint, manifest) !== undefined) continue;
+    const selection = storedTestResultSource(manifest, GENERATION_TEST_ENTRYPOINTS, version);
+    const previousDiscovery = storedTestResultSource(manifest, GENERATION_TEST_DISCOVERY, version);
+    if (plan.data.list === undefined ? selection?.sha256 === plan.data.selectionSha256 && previousDiscovery?.sha256 === fingerprint
+      : reusableTestCases(plan.data, fingerprint, manifest) !== undefined) continue;
     const previous = refresh === undefined ? resultSuccess(undefined) : await refresh(manifest, version, plan.data, fingerprint);
     if (!previous.ok) return previous;
-    const listed = previous.data !== undefined ? resultSuccess(previous.data) : await listTestCases(snapshot.project, plan.data);
+    const listed = plan.data.list === undefined ? resultSuccess(fingerprint)
+      : previous.data !== undefined ? resultSuccess(previous.data) : await listTestCases(snapshot.project, plan.data);
     if (!listed.ok) return listed;
     updates.push(testResultSource(testDiscoveryRefreshId(manifest, plan.data, fingerprint), version, listed.data));
   }

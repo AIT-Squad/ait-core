@@ -340,6 +340,7 @@ function computeRunMaterial(snapshot: AcceptanceGraph, run: TestRun, target: Spe
   return sha(canonical({ policy: POLICY, profile: snapshot.profile, run: identity,
     target: preparations === undefined ? target : graphRunTarget(target, run.id),
     ...(preparations === undefined ? {} : { preparations: preparations.map(({ name, command }) => ({ name, command })) }),
+    ...(preparations !== undefined && target.requiredRuns.length > 1 ? { session: true } : {}),
     graph: { ...closure, chunks, coverage: coverage.sort((a, b) => a.test.localeCompare(b.test)) },
     artifacts: sources.artifacts.filter(entry => paths.has(entry.path)).sort((a, b) => a.path.localeCompare(b.path)),
     configurationFingerprint: sources.runConfigurationFingerprint ?? sources.configurationFingerprint,
@@ -987,6 +988,18 @@ interface GraphRunCommands {
   configurationIssues: Protocol.Issue[];
 }
 
+type GraphRunnerEntry = "file" | "group" | "list" | "session";
+
+function graphRunnerTemplateProblem(entry: GraphRunnerEntry, argv: readonly string[]): string | undefined {
+  const args = argv.slice(1);
+  if (!args.includes("{file}")) return "must pass the selected {file} as a separate argument";
+  const selectsGroup = args.includes("{group}") || args.includes("{groupPattern}");
+  if (entry === "group" && !selectsGroup) return "must pass {group} or {groupPattern}";
+  if (entry !== "group" && selectsGroup || (entry === "list" || entry === "session") && args.includes("{runId}"))
+    return "uses a placeholder that is unavailable for this command";
+  return undefined;
+}
+
 async function graphRunCommands(scope: Specs.TestScope, configuration: Config.Snapshot, runner: GraphRunner,
   registering = false):
   Protocol.AsyncResult<GraphRunCommands> {
@@ -1017,6 +1030,13 @@ async function graphRunCommands(scope: Specs.TestScope, configuration: Config.Sn
     if (executable === undefined) { report(`cannot find a local executable for ${name} in ${field}`); return null; }
     return { argv: expanded.data, command: { executable, args, cwd, timeoutMs: timeout } };
   };
+  const emitEntry = async (entry: GraphRunnerEntry, template: readonly string[], bindings: AcceptanceRunnerBindings,
+    timeout: number, report: (message: string) => void) => {
+    const field = `acceptance_runner.${entry}`;
+    const problem = graphRunnerTemplateProblem(entry, template);
+    if (problem !== undefined) { report(`${field} ${problem}`); return null; }
+    return emitCommand(template, bindings, field, timeout, report);
+  };
   for (const { target, spec } of required.values()) {
     const { id, execution } = spec;
     const report = (reason: string, code = "ACCEPTANCE_RUN_NOT_CONFIGURED") => {
@@ -1039,22 +1059,17 @@ async function graphRunCommands(scope: Specs.TestScope, configuration: Config.Sn
       after.add(prerequisite.run);
     }
     const group = execution.select === "file" ? undefined : execution.select.group;
-    const mode = group === undefined ? "file" : "group";
+    // The complete graph determines the entry even when a retry only schedules one item.
+    const mode = target.requiredRuns.length > 1 ? "session" : group === undefined ? "file" : "group";
     const template = runner[mode];
-    if (template === undefined || group !== undefined && runner.list === undefined) {
-      report(`requires acceptance_runner.group and acceptance_runner.list for group ${group}`);
-      continue;
-    }
-    if (!template.includes("{file}") || group !== undefined && !template.includes("{group}") && !template.includes("{groupPattern}")) {
-      reportConfiguration(`acceptance_runner.${mode} must pass the selected ${group === undefined ? "{file}" : "{file} and {group} or {groupPattern}"}`);
-      continue;
-    }
-    const bindings = { file: target.targetFile, runId: id, ...(group === undefined ? {} : { group }) };
-    const command = await emitCommand(template, bindings, `acceptance_runner.${mode}`, execution.timeoutMs ?? timeoutMs, reportConfiguration);
-    if (command === null) continue;
+    const list = group === undefined ? undefined : runner.list;
+    if (template === undefined) report(`requires acceptance_runner.${mode}`);
+    if (group !== undefined && list === undefined) report(`requires acceptance_runner.list for group ${group}`);
+    const file = { file: target.targetFile };
+    const bindings = { ...file, runId: id, ...(group === undefined ? {} : { group }) };
     for (const name of sorted(execution.prepare ?? [])) {
       const preparation = runner.prepare !== undefined && Object.hasOwn(runner.prepare, name) ? runner.prepare[name] : undefined;
-      if (preparation === undefined) { report(`requires undefined preparation ${name}`); continue; }
+      if (preparation === undefined) { report(`requires undefined preparation ${name} (acceptance_runner.prepare.${name})`); continue; }
       const resolved = await emitCommand(preparation, bindings, `acceptance_runner.prepare.${name}`, timeoutMs, reportConfiguration);
       if (resolved === null) continue;
       const existing = preparations.get(name);
@@ -1062,6 +1077,11 @@ async function graphRunCommands(scope: Specs.TestScope, configuration: Config.Sn
       else if (!same(existing.command, resolved.command)) reportConfiguration(`preparation ${name} has different arguments for its consumers`);
       else existing.runIds.push(id);
     }
+    if (template === undefined || group !== undefined && list === undefined) continue;
+    if (list !== undefined && await emitEntry("list", list, file, timeoutMs, reportConfiguration) === null) continue;
+    const command = await emitEntry(mode, template, mode === "session" ? file : bindings,
+      execution.timeoutMs ?? timeoutMs, reportConfiguration);
+    if (command === null) continue;
     const dependencies = sorted(after);
     result.configuredRuns.push({ id, target: target.id, targetFile: target.targetFile, scenario: spec.scenario,
       after: dependencies, command: command.command });
@@ -1069,23 +1089,22 @@ async function graphRunCommands(scope: Specs.TestScope, configuration: Config.Sn
       timeoutMs: command.command.timeoutMs! });
   }
   if (registering) {
-    const declarations = new Map<string, string[]>([["file", runner.file]]);
-    if (runner.group !== undefined) declarations.set("group", runner.group);
-    if (runner.list !== undefined) declarations.set("list", runner.list);
-    for (const [name, argv] of Object.entries(runner.prepare ?? {})) declarations.set(`prepare.${name}`, argv);
-    for (const [name, argv] of declarations) {
-      const field = `acceptance_runner.${name}`;
-      const report = (reason: string) => result.configurationIssues.push({ ...issue("ACCEPTANCE_PLAN_INVALID", reason),
-        file: configuration.shared.file, field });
-      const selectsFile = name === "file" || name === "group" || name === "list";
-      const selectsGroup = argv.includes("{group}") || argv.includes("{groupPattern}");
-      if (selectsFile && !argv.includes("{file}")) report(`${field} must pass the selected {file}`);
-      if (name === "group" && !selectsGroup) report(`${field} must pass {group} or {groupPattern}`);
-      if ((name === "file" || name === "list") && selectsGroup || name === "list" && argv.includes("{runId}"))
-        report(`${field} uses a placeholder that is unavailable for this command`);
-      const executable = await tool(argv[0]!);
-      if (executable === undefined) report(`Cannot find a local executable for ${argv[0]} in ${field}`);
+    const report = (field: string, reason: string) => result.configurationIssues.push({
+      ...issue("ACCEPTANCE_PLAN_INVALID", reason), file: configuration.shared.file, field,
+    });
+    const validateTool = async (field: string, name: string) => {
+      if (await tool(name) === undefined) report(field, `Cannot find a local executable for ${name} in ${field}`);
+    };
+    for (const entry of ["file", "group", "list", "session"] as const) {
+      const argv = runner[entry];
+      if (argv === undefined) continue;
+      const field = `acceptance_runner.${entry}`;
+      const problem = graphRunnerTemplateProblem(entry, argv);
+      if (problem !== undefined) report(field, `${field} ${problem}`);
+      await validateTool(field, argv[0]!);
     }
+    for (const [name, argv] of Object.entries(runner.prepare ?? {}))
+      await validateTool(`acceptance_runner.prepare.${name}`, argv[0]!);
     if (result.configurationIssues.length > 0) return fail("ACCEPTANCE_PLAN_INVALID",
       "The acceptance runner is invalid on this project or host", result.configurationIssues);
   }

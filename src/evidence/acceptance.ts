@@ -116,6 +116,14 @@ type ProcessExecution = Pick<Evidence, "startedAt" | "finishedAt" | "exitCode" |
 };
 type ProcessStream = "stdout" | "stderr";
 
+function spawnCommand(command: Command, stdio: "ignore" | ["ignore" | "pipe", "pipe", "pipe"]) {
+  const windowsCommand = process.platform === "win32" && path.basename(command.executable).toLowerCase() === "cmd.exe" &&
+    command.args.length === 4 && same(command.args.slice(0, 3).map((arg) => arg.toLowerCase()), ["/d", "/s", "/c"]);
+  const args = windowsCommand ? [...command.args.slice(0, 3), `"${command.args[3]!}"`] : command.args;
+  return spawn(command.executable, args, { cwd: command.cwd, env: { ...process.env, ...command.env }, shell: false,
+    windowsHide: true, ...(windowsCommand ? { windowsVerbatimArguments: true } : {}), stdio });
+}
+
 async function executeCommand(command: Command, onStarted: () => void,
   capture?: (stream: ProcessStream, chunk: Buffer) => void): Promise<ProcessExecution> {
   const processResult: ProcessExecution = {
@@ -125,12 +133,7 @@ async function executeCommand(command: Command, onStarted: () => void,
     let child: ReturnType<typeof spawn>;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const windowsCommand = process.platform === "win32" && path.basename(command.executable).toLowerCase() === "cmd.exe" &&
-        command.args.length === 4 && same(command.args.slice(0, 3).map((arg) => arg.toLowerCase()), ["/d", "/s", "/c"]);
-      const args = windowsCommand ? [...command.args.slice(0, 3), `"${command.args[3]!}"`] : command.args;
-      child = spawn(command.executable, args, { cwd: command.cwd, env: { ...process.env, ...command.env }, shell: false,
-        windowsHide: true, ...(windowsCommand ? { windowsVerbatimArguments: true } : {}),
-        stdio: capture === undefined ? "ignore" : ["ignore", "pipe", "pipe"] });
+      child = spawnCommand(command, capture === undefined ? "ignore" : ["ignore", "pipe", "pipe"]);
     } catch (error) {
       processResult.error = error instanceof Error ? error.message : String(error);
       resolve();
@@ -239,6 +242,297 @@ async function runProcess(run: TestRun, evidenceId: string, plan: Plan, onStarte
   }
   return { evidence, issues };
 }
+const SESSION_START_TIMEOUT = 10_000;
+const SESSION_CLEANUP_TIMEOUT = 1000;
+type SessionSelect = NonNullable<Plan["targets"][number]["requiredRuns"][number]["execution"]>["select"];
+
+interface SessionTerminal {
+  status: "passed" | "failed" | "skipped";
+  exitCode: number | null;
+  signal: string | null;
+  count: number;
+  reason: string | null;
+}
+
+interface SessionItem {
+  run: TestRun;
+  select: SessionSelect;
+  evidenceId: string;
+  sourceFingerprint: Protocol.Sha256;
+  resolve: (result: ProcessResult) => void;
+  startedAt: Protocol.Timestamp | null;
+  terminalAt: Protocol.Timestamp | null;
+  terminal: SessionTerminal | null;
+  terminationSignal?: NodeJS.Signals;
+  failure: string | null;
+  timer?: ReturnType<typeof setTimeout>;
+  awaitingCleanup: boolean;
+}
+
+function sessionTerminal(message: Record<string, unknown>): SessionTerminal | null {
+  const { status, exitCode, signal, count, reason } = message;
+  if (Object.keys(message).length !== 8 || (status !== "passed" && status !== "failed" && status !== "skipped") ||
+      (exitCode !== null && (typeof exitCode !== "number" || !Number.isSafeInteger(exitCode))) ||
+      (signal !== null && (typeof signal !== "string" || signal.length === 0)) ||
+      typeof count !== "number" || !Number.isSafeInteger(count) || count < 0 ||
+      (reason !== null && typeof reason !== "string")) return null;
+  return { status, exitCode, signal, count, reason };
+}
+
+interface SessionTarget {
+  testChunkId: Protocol.ChunkId;
+  file: Protocol.ProjectPath;
+  selects: ReadonlyMap<string, SessionSelect>;
+}
+
+class RunnerSession {
+  private readonly active = new Map<string, SessionItem>();
+  private readonly undecided: Set<string>;
+  private readonly premature = new Set<string>();
+  private readonly completed = new Set<SessionItem>();
+  private resolveClosed!: () => void;
+  private readonly done = new Promise<void>(resolve => { this.resolveClosed = resolve; });
+  private child?: ReturnType<typeof spawnCommand>;
+  private flush: ReturnType<typeof setImmediate> | undefined;
+  private closeTimer?: ReturnType<typeof setTimeout>;
+  private closing = false;
+  private closed = false;
+  private retirement: string | null = null;
+  private transportIssue: string | null = null;
+  private lineParts: Buffer[] = [];
+  private lineBytes = 0;
+
+  constructor(private readonly target: SessionTarget, pending: readonly string[],
+    private readonly planId: string, private readonly onStarted: () => void) {
+    this.undecided = new Set(pending);
+  }
+
+  run(run: TestRun, evidenceId: string, sourceFingerprint: Protocol.Sha256): Promise<ProcessResult> {
+    this.undecided.delete(run.id);
+    return new Promise<ProcessResult>((resolve) => {
+      const item: SessionItem = { run, select: this.target.selects.get(run.id)!, evidenceId, sourceFingerprint, resolve,
+        startedAt: null, terminalAt: null, terminal: null, failure: null, awaitingCleanup: false };
+      if (this.retirement !== null || this.premature.has(run.id)) {
+        item.failure = this.premature.has(run.id) ? "The shared runner reported this item before dispatch" : this.retirement;
+        resolve(this.result(item));
+        this.maybeClose();
+        return;
+      }
+      this.active.set(run.id, item);
+      if (this.child === undefined) this.open(run.command);
+      if (this.closed) return;
+      const timeoutMs = run.command.timeoutMs ?? DEFAULT_TIMEOUT;
+      const startupTimeout = Math.max(1000, Math.min(timeoutMs, SESSION_START_TIMEOUT));
+      item.timer = setTimeout(() => this.cancel(item, "The shared runner did not start the item within the startup timeout"), startupTimeout);
+      this.send({ type: "run", id: run.id, testChunkId: this.target.testChunkId, file: this.target.file, select: item.select, timeoutMs });
+    });
+  }
+
+  skip(runId: string): void {
+    this.undecided.delete(runId);
+    this.maybeClose();
+  }
+
+  finish(): Promise<void> {
+    this.undecided.clear();
+    if (this.child === undefined) this.resolveClosed();
+    else this.maybeClose();
+    return this.done;
+  }
+
+  private open(command: Command): void {
+    try {
+      const child = this.child = spawnCommand(command, ["pipe", "pipe", "pipe"]);
+      const transportError = (description: string) => (error: Error): void => {
+        this.retirement ??= "The shared runner " + description + ": " + redactProcessMessage(error.message);
+        this.maybeClose();
+      };
+      child.stdout!.on("data", (chunk: Buffer) => this.read(chunk));
+      child.stderr!.resume();
+      child.stdin!.on("error", transportError("input failed"));
+      child.stdout!.on("error", transportError("output failed"));
+      child.stderr!.on("error", transportError("diagnostic output failed"));
+      child.on("error", transportError("process failed"));
+      child.once("close", (code, signal) => {
+        const outcome = signal === null ? "exit " + String(code) : "signal " + signal;
+        this.close("The shared runner ended without a complete item report (" + outcome + ")", signal);
+      });
+    } catch (error) {
+      this.close("The shared runner could not start: " + redactProcessMessage(error instanceof Error ? error.message : String(error)));
+    }
+  }
+
+  private send(message: object): void {
+    this.child!.stdin!.write(JSON.stringify(message) + "\n");
+  }
+
+  private read(chunk: Buffer): void {
+    let offset = 0;
+    while (offset < chunk.length) {
+      const newline = chunk.indexOf(10, offset);
+      const end = newline === -1 ? chunk.length : newline;
+      if (this.lineBytes <= MAX_REPORT_CHARS) {
+        this.lineBytes += end - offset;
+        if (this.lineBytes > MAX_REPORT_CHARS) this.lineParts = [];
+        else this.lineParts.push(chunk.subarray(offset, end));
+      }
+      if (newline === -1) return;
+      if (this.lineBytes <= MAX_REPORT_CHARS) this.observe(Buffer.concat(this.lineParts, this.lineBytes));
+      else this.transportIssue = "The shared runner exceeded the verification budget for a protocol line";
+      this.lineParts = [];
+      this.lineBytes = 0;
+      offset = newline + 1;
+    }
+  }
+
+  private observe(line: Buffer): void {
+    let parsed: unknown;
+    try { parsed = strictJson(line); } catch {
+      this.transportIssue = "The shared runner emitted an invalid UTF-8 JSON protocol line";
+      return;
+    }
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      this.transportIssue = "The shared runner emitted a protocol line without an item identity";
+      return;
+    }
+    const message = parsed as Record<string, unknown>;
+    if (typeof message.id !== "string") {
+      this.transportIssue = "The shared runner emitted a protocol line without an item identity";
+      return;
+    }
+    const item = this.active.get(message.id);
+    if (item === undefined) {
+      if (this.undecided.has(message.id)) this.premature.add(message.id);
+      return;
+    }
+    if (item.terminalAt !== null) {
+      item.failure ??= "The shared runner emitted a duplicate or conflicting item report";
+      item.terminal = null;
+      return;
+    }
+    if (message.type === "result") {
+      if (!same(message.select, item.select)) item.failure ??= "The shared runner reported a different file or group selection";
+      else if (item.startedAt === null) item.failure ??= "The shared runner reported a result without a valid start event";
+      else {
+        item.terminal = sessionTerminal(message);
+        if (item.terminal === null) item.failure ??= "The shared runner emitted an invalid item result";
+      }
+      this.complete(item);
+      return;
+    }
+    if (message.type !== "started" || Object.keys(message).length !== 3 || !same(message.select, item.select) || item.startedAt !== null) {
+      this.cancel(item, "The shared runner emitted an invalid, duplicate or mismatched item start");
+      return;
+    }
+    item.startedAt = new Date().toISOString();
+    this.onStarted();
+    if (item.failure !== null) return;
+    clearTimeout(item.timer);
+    item.timer = setTimeout(() => this.cancel(item, "The shared runner item exceeded its configured timeout"),
+      item.run.command.timeoutMs ?? DEFAULT_TIMEOUT);
+  }
+
+  private cancel(item: SessionItem, reason: string): void {
+    if (item.failure !== null) return;
+    item.failure = reason;
+    clearTimeout(item.timer);
+    this.send({ type: "cancel", id: item.run.id });
+    item.timer = setTimeout(() => {
+      item.awaitingCleanup = true;
+      this.retirement ??= "The shared runner did not finish cancellation and cannot accept further items";
+      this.maybeClose();
+    }, SESSION_CLEANUP_TIMEOUT);
+  }
+
+  private complete(item: SessionItem): void {
+    clearTimeout(item.timer);
+    item.terminalAt = new Date().toISOString();
+    this.completed.add(item);
+    // Match related reports already delivered on stdout before admitting a terminal result.
+    this.flush ??= setImmediate(() => this.flushCompleted());
+  }
+
+  private flushCompleted(): void {
+    clearImmediate(this.flush);
+    this.flush = undefined;
+    for (const item of this.completed) {
+      this.active.delete(item.run.id);
+      item.resolve(this.result(item));
+    }
+    this.completed.clear();
+    this.maybeClose();
+  }
+
+  private result(item: SessionItem): ProcessResult {
+    const { testChunkId, file } = this.target;
+    const terminal = item.terminal;
+    const signal = item.terminationSignal ?? (terminal?.signal == null ? null : redactProcessMessage(terminal.signal) || "unknown");
+    const exitCode = signal === null ? terminal?.exitCode ?? null : null;
+    let reason = item.failure;
+    let status: Evidence["status"] = item.startedAt === null ? "not-run" : "failed";
+    if (terminal !== null && reason === null) {
+      if (terminal.status === "passed" && terminal.count > 0 && exitCode === 0 && signal === null && terminal.reason === null) {
+        status = "passed";
+      } else {
+        if (terminal.status === "skipped" && (exitCode === 0 || exitCode === null) && signal === null) status = "skipped";
+        reason = terminal.reason === null ? null : redactProcessMessage(terminal.reason);
+        reason ||= signal !== null ? "The shared runner item exited with signal " + signal :
+          exitCode !== null && exitCode !== 0 ? "The shared runner item exited with " + String(exitCode) :
+          status === "skipped" ? "The shared runner skipped the item" :
+          terminal.count === 0 ? "The shared runner reported zero executed cases" : "The shared runner did not prove a passing item result";
+      }
+    }
+    const evidence: Evidence = { id: item.evidenceId, planId: this.planId, runId: item.run.id, target: item.run.target, status,
+      sourceFingerprint: item.sourceFingerprint, startedAt: item.startedAt,
+      finishedAt: item.startedAt === null ? null : item.terminalAt, exitCode, signal, logRef: null, reason };
+    const issues = reason === null ? [] : [issue("ACCEPTANCE_" + status.toUpperCase().replace("-", "_"),
+      testChunkId + " (" + file + ") / " + item.run.id + ": " + reason, item.run.id)];
+    return { evidence, issues };
+  }
+
+  private maybeClose(): void {
+    if (this.child === undefined || this.closing || this.closed || this.completed.size > 0) return;
+    // An unresponsive cancellation keeps its slot until the tool is reaped. Let the other items finish first.
+    if (this.active.size > 0 && (this.retirement === null || [...this.active.values()].some(item => !item.awaitingCleanup))) return;
+    if (this.undecided.size > 0 && this.retirement === null) return;
+    this.closing = true;
+    const child = this.child;
+    child.stdin!.end();
+    const kill = (signal: NodeJS.Signals): void => { child.kill(signal); };
+    this.closeTimer = setTimeout(() => {
+      kill("SIGTERM");
+      this.closeTimer = setTimeout(() => {
+        kill("SIGKILL");
+        this.closeTimer = setTimeout(() => {
+          child.stdin!.destroy();
+          child.stdout!.destroy();
+          child.stderr!.destroy();
+          child.unref();
+          this.close("The shared runner did not exit within the cleanup timeout");
+        }, SESSION_CLEANUP_TIMEOUT);
+      }, SESSION_CLEANUP_TIMEOUT);
+    }, SESSION_CLEANUP_TIMEOUT);
+  }
+
+  private close(reason: string, signal: NodeJS.Signals | null = null): void {
+    if (this.closed) return;
+    this.closed = true;
+    clearTimeout(this.closeTimer);
+    this.flushCompleted();
+    this.retirement ??= this.transportIssue ?? reason;
+    for (const item of this.active.values()) {
+      clearTimeout(item.timer);
+      item.failure ??= this.retirement;
+      if (item.startedAt !== null && signal !== null) item.terminationSignal = signal;
+      item.terminalAt = new Date().toISOString();
+      item.resolve(this.result(item));
+    }
+    this.active.clear();
+    this.lineParts = [];
+    this.resolveClosed();
+  }
+}
+
 const readProcessorInfo = promisify(execFile);
 
 async function physicalCoreCount(): Protocol.AsyncResult<number> {
@@ -368,7 +662,7 @@ function orderRunsBySuccessorLength(runs: ScheduledRun[], prerequisites: Readonl
 }
 
 async function scheduleAcceptance(plan: Plan, evidenceByRun: Map<string, Evidence>, existing: Evidence[], coreCount: number,
-  preparationInputs: {
+  sessionTargets: ReadonlyMap<string, SessionTarget>, preparationInputs: {
     byRun: ReadonlyMap<string, ScheduledPreparation[]>;
     retained: ReadonlyMap<string, AcceptancePreparationReference>;
     roundBinding: AcceptanceRecordReference;
@@ -384,6 +678,21 @@ async function scheduleAcceptance(plan: Plan, evidenceByRun: Map<string, Evidenc
   const ordered = coreCount > 1 ? orderRunsBySuccessorLength(scheduled, prerequisites) : scheduled;
   const pending = new Map(ordered.map((entry) => [entry.run.id, entry]));
   const fingerprints = new Map(plan.runFingerprints.map((entry) => [entry.runId, entry.fingerprint]));
+  const members = new Map<SessionTarget, string[]>();
+  for (const run of runs) {
+    const target = sessionTargets.get(run.id);
+    if (target === undefined) continue;
+    const ids = members.get(target);
+    if (ids === undefined) members.set(target, [run.id]);
+    else ids.push(run.id);
+  }
+  const sessions: RunnerSession[] = [];
+  const sessionsByRun = new Map<string, RunnerSession>();
+  for (const [target, ids] of members) {
+    const session = new RunnerSession(target, ids, plan.id, onStarted);
+    sessions.push(session);
+    for (const id of ids) sessionsByRun.set(id, session);
+  }
   const results = new Map<string, ProcessResult>();
   const active = new Set<Promise<void>>();
   const publications: (() => Protocol.AsyncResult<void>)[] = [];
@@ -433,6 +742,7 @@ async function scheduleAcceptance(plan: Plan, evidenceByRun: Map<string, Evidenc
         if (!required.every(id => evidenceByRun.has(id))) continue;
         if (required.some(id => evidenceByRun.get(id)!.status !== "passed")) {
           pending.delete(runId);
+          sessionsByRun.get(runId)?.skip(runId);
           queueRun(run, prerequisiteBlocked(run, evidenceId, plan, fingerprints.get(runId)!));
           continue;
         }
@@ -441,6 +751,7 @@ async function scheduleAcceptance(plan: Plan, evidenceByRun: Map<string, Evidenc
         const failed = available.find(result => result !== undefined && result.reason !== null);
         if (failed !== undefined) {
           pending.delete(runId);
+          sessionsByRun.get(runId)?.skip(runId);
           queueRun(run, prerequisiteBlocked(run, evidenceId, plan, fingerprints.get(runId)!, failed));
           continue;
         }
@@ -465,7 +776,9 @@ async function scheduleAcceptance(plan: Plan, evidenceByRun: Map<string, Evidenc
           continue;
         }
         pending.delete(runId);
-        start(runProcess(run, evidenceId, plan, onStarted), (result) => {
+        const execution = sessionsByRun.get(runId)?.run(run, evidenceId, fingerprints.get(runId)!) ??
+          runProcess(run, evidenceId, plan, onStarted);
+        start(execution, (result) => {
           const references = available.map(preparation => preparation!.reference);
           queueRun(run, references.length === 0 ? result : { ...result, preparations: references });
         });
@@ -479,7 +792,7 @@ async function scheduleAcceptance(plan: Plan, evidenceByRun: Map<string, Evidenc
     return success(runs.map((run) => results.get(run.id)!));
   } finally {
     // A failed write stops publication and dispatch. Collect already-started processes.
-    await Promise.allSettled(active);
+    await Promise.allSettled([...active, ...sessions.map(session => session.finish())]);
   }
 }
 
@@ -582,6 +895,35 @@ function bindRunRecord(plan: Plan, manifest: Registry.Manifest, identity: RoundI
   const sources = Registry.bindSources({ policyVersion: manifest.policyVersion,
     sources: [...manifest.sources.filter(source => source.kind !== configuration.kind || source.id !== configuration.id), configuration] });
   return sources.ok ? manifestWithRound(sources.data, plan.version, identity) : sources;
+}
+
+function bindSessions(plan: Plan, manifests: ReadonlyMap<string, Registry.Manifest>):
+  Protocol.Result<Map<string, SessionTarget>> {
+  const runs = new Map(plan.runs.map(run => [run.id, run]));
+  const byRun = new Map<string, SessionTarget>();
+  const isGraphRunner = (id: string): boolean => manifests.get(id)?.sources.some(source =>
+    source.kind === "policy" && source.id === GRAPH_RUNNER_SOURCE) ?? false;
+  for (const target of plan.targets) {
+    const { requiredRuns, targetFile } = target;
+    if (requiredRuns.length < 2 || !requiredRuns.some(({ id }) => isGraphRunner(id))) continue;
+    const selects = new Map<string, SessionSelect>();
+    let sharedCommand: Omit<Command, "timeoutMs"> | undefined;
+    for (const { id, execution } of requiredRuns) {
+      const run = runs.get(id);
+      if (targetFile === undefined || run === undefined || run.target !== target.id || run.targetFile !== targetFile ||
+          execution === undefined || !isGraphRunner(id))
+        return fail("SOURCE_INVALID", "Shared runner sources do not match TEST " + target.id + " / " + id);
+      const { executable, args, cwd, env } = run.command;
+      const command = { executable, args, cwd, ...(env === undefined ? {} : { env }) };
+      if (sharedCommand !== undefined && !same(sharedCommand, command))
+        return fail("SOURCE_INVALID", "Shared runner command differs for TEST " + target.id + " (" + targetFile + ") / " + id);
+      sharedCommand = command;
+      selects.set(id, execution.select);
+    }
+    const binding = { testChunkId: target.id, file: targetFile!, selects };
+    for (const id of selects.keys()) byRun.set(id, binding);
+  }
+  return success(byRun);
 }
 
 function bindPreparations(plan: Plan, preparations: readonly PlannedPreparation[], identity: RoundIdentity,
@@ -691,6 +1033,8 @@ export async function executeAcceptance(input: { project: Protocol.ProjectContex
         plan.runs.some(run => !sourcesByRun.has(run.id)))
       return fail("SOURCE_INVALID", "Acceptance run sources do not cover the current plan");
     const manifestByRun = new Map(runSources.map(({ runId, manifest }) => [runId, manifest]));
+    const sessionTargets = bindSessions(plan, manifestByRun);
+    if (!sessionTargets.ok) return sessionTargets;
     const prerequisitesByRun = new Map(plan.after.map(entry => [entry.run, entry.prerequisites]));
     const round = selectRound(plan, input.purpose, observed.records, manifestByRun, preparations, confirmedEvidenceIds);
     if (!round.ok) return round;
@@ -775,7 +1119,7 @@ export async function executeAcceptance(input: { project: Protocol.ProjectContex
       return written;
     };
     const onStarted = (): void => { started = true; };
-    const results = await scheduleAcceptance(plan, evidenceByRun, observed.records.evidence, cores.data, {
+    const results = await scheduleAcceptance(plan, evidenceByRun, observed.records.evidence, cores.data, sessionTargets.data, {
       byRun: preparationSources.data, retained: retainedPreparations, roundBinding: binding.data.reference, remember,
     }, { append, run: publishRun }, onStarted);
     if (!results.ok) return publicationFailed(results);

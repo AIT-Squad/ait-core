@@ -14,6 +14,7 @@ import {
   proposeLocalConfiguration,
   readConfiguration,
 } from "../src/foundation/config.js";
+import { proposeSharedConfiguration } from "../src/foundation/config-change.js";
 import type { LocalPatch, Profile, Proposal } from "../src/foundation/config-types.js";
 import type { JsonValue, Write } from "../src/foundation/types.js";
 import { decodeRecord } from "../src/foundation/yaml.js";
@@ -460,6 +461,83 @@ describe("module_configuration_configuration_tests", () => {
     writeBytes(fixture.sharedPath, sharedBytes);
     expect(dataOf(await readConfiguration(input))).toEqual(updated);
     expect(treeSnapshot(fixture.root)).toEqual(committed);
+
+    const updatedRunner = {
+      protocol: "ait-test-runner/1" as const,
+      file: ["node", "tools/新版 runner.mjs", "{file}", "参数 含空格 & Unicode"],
+      group: ["node", "tools/新版 runner.mjs", "{file}", "{group}", "组 名"],
+      list: ["node", "tools/新版 runner.mjs", "{file}", "--list", "{groupPattern}", "列表 参数"],
+      session: ["node", "tools/新版 runner.mjs", "--session", "{file}", "会话 参数 & Unicode"],
+    };
+    const sharedProposal = dataOf(proposeSharedConfiguration({
+      snapshot: updated,
+      testRunner: updatedRunner,
+      expectedFingerprint: updated.fingerprint,
+    }));
+    expect(sharedProposal.beforeFingerprint).toBe(updated.fingerprint);
+    expect(sharedProposal.changedKeys).toEqual(["acceptance_runner"]);
+    expect(sharedProposal.writes.scope.root).toBe(fixture.project.cwd);
+    const sharedWrite = onlyWrite(sharedProposal);
+    expect(sharedWrite).toMatchObject({
+      path: "project-docs/.meta/config.yaml",
+      before: { state: "loaded", sha256: rawSha256(sharedBytes) },
+    });
+    expect(decodedYaml(sharedWrite.bytes)).toEqual({
+      acceptance_runner: updatedRunner,
+      teamName: "shared",
+    });
+    expect(fs.readFileSync(fixture.sharedPath)).toEqual(sharedBytes);
+    expect(fs.readFileSync(fixture.localPath)).toEqual(Buffer.from(localWrite.bytes));
+    expect(fs.readFileSync(repositoriesPath)).toEqual(repositoriesBytes);
+    expect(treeSnapshot(fixture.root)).toEqual(committed);
+
+    expect(dataOf(await executeProposal(fixture, input.profile, sharedProposal)).changed)
+      .toEqual([fixture.sharedPath]);
+    const reread = dataOf(await readConfiguration(input));
+    const committedWithSharedRunner = treeSnapshot(fixture.root);
+    expect(reread).toEqual(sharedProposal.after);
+    expect(reread.fingerprint).not.toBe(updated.fingerprint);
+    expect(reread.testRunner).toEqual(updatedRunner);
+    expect(reread.effective).toMatchObject({ teamName: "shared", wrapperPath: newWrapper });
+    expect(fs.readFileSync(fixture.localPath)).toEqual(Buffer.from(localWrite.bytes));
+    expect(fs.readFileSync(repositoriesPath)).toEqual(repositoriesBytes);
+    expect(fs.readFileSync(fixture.sharedPath)).toEqual(Buffer.from(sharedWrite.bytes));
+    expect(committedWithSharedRunner.filter((entry) => entry.path !== sharedWrite.path)).toEqual(
+      committed.filter((entry) => entry.path !== sharedWrite.path),
+    );
+
+    const localRunner = {
+      protocol: "ait-test-runner/1",
+      file: ["node", "tools/本地 runner.mjs", "{file}", "本地 参数"],
+    };
+    writeBytes(fixture.localPath, Buffer.concat([
+      localWrite.bytes,
+      Buffer.from(`\nacceptance_runner: ${JSON.stringify(localRunner)}\n`, "utf8"),
+    ]));
+    const withLocalRunner = dataOf(await readConfiguration(input));
+    expect(withLocalRunner.shared.values.acceptance_runner).toEqual(updatedRunner);
+    expect(withLocalRunner.testRunner).toStrictEqual(localRunner);
+    expect(withLocalRunner.effective).toMatchObject({ teamName: "shared", wrapperPath: newWrapper });
+    const committedWithLocalRunner = treeSnapshot(fixture.root);
+
+    writeBytes(fixture.sharedPath, sharedConfigBytes({
+      ...updatedRunner,
+      session: updatedRunner.session.filter((arg) => arg !== "{file}"),
+    }));
+    const damagedSessionTree = treeSnapshot(fixture.root);
+    const damagedSession = failureOf(await readConfiguration(input), "CONFIG_UNREADABLE");
+    expect(damagedSession.details).toMatchObject({
+      effect: "none",
+      issues: [{ file: sharedWrite.path, field: "acceptance_runner.session" }],
+    });
+    expect(treeSnapshot(fixture.root)).toEqual(damagedSessionTree);
+
+    writeBytes(fixture.sharedPath, sharedWrite.bytes);
+    expect(dataOf(await readConfiguration(input))).toEqual(withLocalRunner);
+    expect(treeSnapshot(fixture.root)).toEqual(committedWithLocalRunner);
+    writeBytes(fixture.localPath, localWrite.bytes);
+    expect(dataOf(await readConfiguration(input))).toEqual(reread);
+    expect(treeSnapshot(fixture.root)).toEqual(committedWithSharedRunner);
   });
 
   it("reports the damaged layer and rereads the original configuration after its bytes are restored", async () => {

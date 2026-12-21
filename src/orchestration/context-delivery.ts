@@ -586,13 +586,16 @@ async function readTestRunnerRules(
   }
   const { testRunner } = configuration.data;
   if (testRunner === undefined) return success(undefined);
-  const selectFile = runs.some(({ execution }) => execution?.select === "file");
-  const selectGroup = runs.some(({ execution }) => typeof execution?.select === "object");
+  const usesSession = runs.length > 1;
+  const selectsGroup = runs.some(({ execution }) => typeof execution?.select === "object");
+  const { protocol, file, group, session, list, timeoutMs } = testRunner;
   return success(canonical({
-    protocol: testRunner.protocol,
-    ...(selectFile ? { file: testRunner.file } : {}),
-    ...(selectGroup ? { group: testRunner.group, list: testRunner.list } : {}),
-    timeoutMs: testRunner.timeoutMs ?? DEFAULT_ACCEPTANCE_RUNNER_TIMEOUT_MS,
+    protocol,
+    ...(usesSession ? { session } : {}),
+    ...(!usesSession && !selectsGroup ? { file } : {}),
+    ...(!usesSession && selectsGroup ? { group } : {}),
+    ...(selectsGroup ? { list } : {}),
+    timeoutMs: timeoutMs ?? DEFAULT_ACCEPTANCE_RUNNER_TIMEOUT_MS,
   }));
 }
 

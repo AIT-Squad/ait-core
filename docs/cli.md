@@ -281,7 +281,7 @@ ait version confirm <version>
 | --- | --- |
 | Node映射 | `core.version.confirm` |
 | 成功data | {version,passed:true,plan_fingerprint,planned_operations,conflict_policy,acceptance,generation_receipts,warnings,code_result}。 |
-| 最终确认调度 | 同时运行的 TEST 不超过执行机器的物理 CPU 核心总数。图上的自动前置（直属 TDD 单测、直接子模块 TEST）及声明的 `after` 均须实际通过且各自的结果已可靠保存，后继才可启动。使用项目运行器时，仍需运行的项还要等待自己声明的准备。空位释放后立即调度就绪项。允许并发时优先启动后继依赖链较长的项，链长相同或单核运行时按计划顺序。前置失败、超时或所需准备未通过时，受阻项在 `acceptance.layered.evidence` 中记 `not_run` 并给出原因，独立分支继续。 |
+| 最终确认调度 | 准备命令与实际运行项共同计入并发，合计最多占用执行机器的物理 CPU 核心总数。等待前置的会话不占运行名额。图上的自动前置（直属 TDD 单测、直接子模块 TEST）及声明的 `after` 均须实际通过且各自的结果已可靠保存，后继才可启动。使用项目运行器时，仍需运行的项还要等待自己声明的准备。空位释放后立即调度就绪项。允许并发时优先启动后继依赖链较长的项，链长相同或单核运行时按计划顺序。前置失败、超时或所需准备未通过时，受阻项在 `acceptance.layered.evidence` 中记 `not_run` 并给出原因，独立分支继续。 |
 | 逐项结果 | 以 `run_id` 对应本轮清单，`acceptance.layered.evidence` 按计划顺序返回。`acceptance.ran` 和 `acceptance.exitCode` 描述本次调用实际启动的 TEST，`acceptance.passed` 和 `acceptance.layered.complete` 描述整轮。失败用 `version status <version> --inspect` 的 `data.acceptance.evidence` 读取该轮的失败和受阻状态。 |
 | 旧版确定验收失败 | legacy-v019 的验收进程正常正整数退出、无启动错误且无信号时，返回 `{ok:false,code:"ACCEPTANCE_FAILED",error}`，CLI退出1且省略details，不生成有效新确认。实际命令可能已改文件；不能据此自动重试或推断无效果。其它不确定终态和执行后的失败仍按权威原结果／TRANSPORT_RESULT_UNKNOWN处理，spec-evolution/1不变。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
@@ -1026,7 +1026,7 @@ ait codegen prepare <ownerChunkId> [--version <v>] [--artifact-action delete] [-
 
 复用 [完整调用模板](#完整-powershell-调用模板) 中的 `Invoke-Ait`、`Read-AitTextRef`、`Get-AitSha256`、`Read-AitGenerationBundle` 和 `Get-AitTestedFile`。运行模板到 `tdd confirm` 成功后可改用本节片段，从仍处于活动状态的 `/2` 版本图选出实际文件属主。初建示例依次选 `tdd` 的 `root`、`fsd` 的 `test` 和 `tdd` 的 `test`，分别交付普通文件、模块验收和单测。每次调用只处理自己绑定的文件。
 
-PowerShell 7 示例用 .NET 的 JSON 读取器原样取得正文字符串，保留看起来像日期的内容。复制完整调用模板中的上述函数定义到当前会话后，再运行本节的调用片段。解析器先核对指针的实际文件字节，再按引用顺序还原与 `inline` 相同的正文。来源段之后，已声明执行定义的直接 TEST 写入交付含 `Current TEST execution`，随后依次是可选的被测制品和必需的目标制品。启用共享运行器时，实际选择规则在末尾的 `Current TEST runner selection`。已有旧交付按各自的段结构读取。来源和已加载制品正文使用各段声明的字节数和 SHA-256 核验；两个 TEST 段与同版图的运行定义及本次公开交付指针对照。只有 TDD 单测的写入交付带被测制品，文件路径从同版图的所属 TDD 根取得。
+PowerShell 7 示例用 .NET 的 JSON 读取器原样取得正文字符串，保留看起来像日期的内容。复制完整调用模板中的上述函数定义到当前会话后，再运行本节的调用片段。解析器先核对指针的实际文件字节，再按引用顺序还原与 `inline` 相同的正文。来源段之后，已声明执行定义的直接 TEST 写入交付含 `Current TEST execution`，随后依次是可选的被测制品和必需的目标制品。启用共享运行器时，末尾的 `Current TEST runner selection` 提供 `protocol`、`timeoutMs` 和该 TEST 实际需要的命令模板。整份 TEST 只有一个整文件运行项时交付 `file`，只有一个组运行项时交付 `group` 和 `list`。整份 TEST 有多个必需运行项时交付 `session`，含分组选择时还交付 `list`。已有旧交付按各自的段结构读取。来源和已加载制品正文使用各段声明的字节数和 SHA-256 核验；两个 TEST 段与同版图的运行定义及本次公开交付指针对照。只有 TDD 单测的写入交付带被测制品，文件路径从同版图的所属 TDD 根取得。
 
 ```powershell
 $Version = $tddConfirmed.version
@@ -1456,6 +1456,7 @@ ait acceptance set --runner-file <path>
 | `plan.version` | 必填。`"current"` 在登记时绑定唯一活动版本。显式传入 `vMAJOR.MINOR` 时须与该活动版本相同。 |
 | `runs[].command` | 可选的显式 shell 命令字符串，与同一项的 `argv` 互斥。既有字符串命令继续适用。 |
 | `runs[].argv` | 可选的非空字符串数组。首项为本机可解析的工具名，例如 `"node"`，须省略路径，且不能包含空白或以 `-` 开头。其余每项原样作为一个参数传给本机可执行程序，允许空格、Unicode 和 shell 特殊字符，禁止 NUL。运行目录为项目根，相对路径参数以此为基准。 |
+| `runner.session` | 可选的非空参数数组，供同一 TEST 文件有多个必需运行项时启动一个共享会话。必须把 `{file}` 作为独立参数传入，不能包含 `{group}`、`{groupPattern}` 或 `{runId}`。会话从标准输入读取逐行 JSON，并为每个运行项按原 `id` 与 `select` 返回 `started` 和 `result`。 |
 
 | 结果与执行 | 规约 |
 | --- | --- |
@@ -1463,8 +1464,8 @@ ait acceptance set --runner-file <path>
 | 成功data | `{command,layered?:AcceptanceStatus}`。`command` 为有效旧式命令或 `null`。工作版 `data.layered.version` 为实际版本。清单可组成时，`data.layered.plan.version` 为实际活动版本号，`plan.runs` 返回使用的 `argv` 或适用的 shell 命令。图尚有缺项时 `plan` 可为 `null`，覆盖缺项仍可查询。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
-| 副作用/错误/重试 | `--runner-file` 在唯一活动的直接 TEST 版本登记项目共享运行定义 `acceptance_runner`，可在开版后、规格绑定尚未建立时设置。它适用于后续版本，命令不会写逐版显式计划或启动测试。旧显式模式保存本机有效验收命令与计划。测试由 `acceptance run` 或 `version confirm` 执行。每个 run 的 `id` 与 `testChunkId` 精确对应公开 `required_runs`。`/2` 用同版图中的 `test_chunk` 定位测试文件及场景，旧图保留测试 TDD 的身份。改变命令或计划可使相关旧证据失效。 |
-| 计划拒绝 | 同一项同时提供 `command` 和 `argv`、空 `argv` 或非法输入形状返回 `USAGE_ERROR`。登记项目运行器或显式计划时，无活动版本返回 `NO_ACTIVE_VERSION`，多活动版本返回 `ACTIVE_VERSION_CONFLICT`。显式版本不匹配、工具名不合规、无法找到本机工具、命令指定另一平台的绝对程序路径，或计划缺项、重复、目标不存在、依赖成环时返回 `ACCEPTANCE_PLAN_INVALID`。现行图不支持共享运行器、运行器工具不可解析、模板缺所需占位符，或启用共享运行器后另行登记显式计划时，返回 `ACCEPTANCE_PLAN_INVALID`。图内仍缺少有效运行入口或准备的对象由 `layered` 报告。配置或来源损坏沿用其实际诊断。 |
+| 副作用/错误/重试 | `--runner-file` 在唯一活动的直接 TEST 版本登记项目共享运行定义 `acceptance_runner`，可在开版后、规格绑定尚未建立时设置。它适用于后续版本，命令不会写逐版显式计划或启动测试。单个必需运行项继续按 `file` 或 `group` 选择执行，使用 `group` 时仍须用 `list` 发现整文件的组。同一 TEST 声明多个必需运行项时必须配置 `session`，含分组选择时还需要 `list`。每次调用中，AIT 只为有可执行项的文件启动一个会话。AIT 核对前置与准备的实际结果并分配运行名额，然后通过同一标准输入逐项发送运行身份、绑定文件、选择和超时。前置和准备由 AIT 自己调度。每个运行项独立保存终态。旧显式模式保存本机有效验收命令和版本绑定的计划，仍独立于共享运行器。测试由 `acceptance run` 或 `version confirm` 执行。每个 run 的 `id` 与 `testChunkId` 精确对应公开 `required_runs`。`/2` 用同版图中的 `test_chunk` 定位测试文件及场景，旧图保留测试 TDD 的身份。改变命令或计划可使相关旧证据失效。 |
+| 计划拒绝 | 同一项同时提供 `command` 和 `argv`、空 `argv` 或非法输入形状返回 `USAGE_ERROR`。登记项目运行器或显式计划时，无活动版本返回 `NO_ACTIVE_VERSION`，多活动版本返回 `ACTIVE_VERSION_CONFLICT`。显式版本不匹配、工具名不合规、无法找到本机工具、命令指定另一平台的绝对程序路径，或计划缺项、重复、目标不存在、依赖成环时返回 `ACCEPTANCE_PLAN_INVALID`。现行图不支持共享运行器、运行器工具不可解析、模板缺所需占位符，或启用共享运行器后另行登记显式计划时，返回 `ACCEPTANCE_PLAN_INVALID`。多项 TEST 缺少 `session`、任一分组运行缺少 `list` 或仍缺准备对象时，由 `layered` 报告实际运行项及其 `ACCEPTANCE_RUN_NOT_CONFIGURED` 定位。配置或来源损坏沿用其实际诊断。 |
 
 #### 以已合入版本跨平台交接
 
@@ -1509,7 +1510,7 @@ Linux 和 macOS：
 
 ### 配置项目运行器并绑定 TEST
 
-在项目根运行 `ait version status --capabilities`，确认 `data.capabilities.graph_test_execution === 1`。先用 `version create` 开版并查看返回的 `graph_schema`。工作版采用 `ait-specgraph/2` 时，使用 `--runner-file` 登记一次项目工具。配置文件正文如下，保存到项目根的 `test-runner.json`。示例需要项目实际安装 Vitest，并提供准备脚本与它消费的输入文件。
+在项目根运行 `ait version status --capabilities`，确认 `data.capabilities.graph_test_execution === 1`。先用 `version create` 开版并查看返回的 `graph_schema`。工作版采用 `ait-specgraph/2` 时，使用 `--runner-file` 登记一次项目工具。配置文件正文如下，保存到项目根的 `test-runner.json`。下列配置可供每个 TEST 只有单个必需运行项的项目使用。Vitest 须已安装。订单示例引用的 `fixtures` 准备命令需要项目已有对应的实际脚本和输入文件。已有单项配置可以省略 `session`。如果有多项 TEST，请在登记前加入下文的会话入口。
 
 ~~~json
 {
@@ -1529,7 +1530,28 @@ Linux 和 macOS：
 | Windows PowerShell | `& .\project-docs\.ait\ait-cli.cmd acceptance set --runner-file .\test-runner.json` |
 | Linux / macOS | `./project-docs/.ait/ait-cli acceptance set --runner-file ./test-runner.json` |
 
-`file`、`group`、`list` 及每个 `prepare` 值都是非空参数数组。首项为本机可解析且不带路径、不含空白、不以 `-` 开头的可执行工具名。命令在项目根直接启动工具，其余元素按原样分别传入，禁止 NUL。相对路径以项目根为准，路径中的空格、Unicode 及 `&` 等字符保留原参数边界。AIT 替换完全等于 `{file}`、`{group}`、`{groupPattern}`、`{runId}` 的整个元素。`{groupPattern}` 将组名转义为按空白边界匹配的正则。`file` 使用 `{file}`，分组使用 `group` 并传 `{file}` 和组名或组模式。`list` 按 `{file}` 列举整个文件的用例，它不接收组名或运行项占位符。组模式须提供 `group` 和 `list`。`prepare` 的名称必须以字母或数字开头，其余字符限字母、数字、下划线及连字符。`timeoutMs` 缺省 600000 毫秒，接受 1..2147483647 的整数，同时用于准备和组枚举。运行项可单独覆盖超时。
+`file`、`group`、`list`、`session` 及每个 `prepare` 值都是非空参数数组。首项为本机可解析且不带路径、不含空白、不以 `-` 开头的可执行工具名。命令在项目根直接启动工具，其余元素按原样分别传入，禁止 NUL。相对路径以项目根为准，路径中的空格、Unicode 及 `&` 等字符保留原参数边界。AIT 替换完全等于占位符所在的整个元素。`{groupPattern}` 将组名转义为按空白边界匹配的正则。单项运行使用 `file` 的 `{file}`，或使用 `group` 的 `{file}` 与 `{group}`/`{groupPattern}`。`list` 按 `{file}` 列举整个文件的用例，它不接收组名或运行项占位符，组选择必须同时提供 `list`。多项 TEST 按该 TEST 在图中声明的必需运行项总数选择 `session`，同轮补验只剩一项时仍用这一路径。`session` 要传独立的 `{file}`，不能带 `{group}`、`{groupPattern}` 或 `{runId}`。`prepare` 的名称必须以字母或数字开头，其余字符限字母、数字、下划线及连字符。`timeoutMs` 缺省 600000 毫秒，接受 1..2147483647 的整数，同时用于准备和组枚举。运行项可单独覆盖超时。
+
+会话的标准输入和标准输出使用 UTF-8，每行一个 JSON 对象。AIT 向标准输入发送 `{type:"run",id,testChunkId,file,select,timeoutMs}`。`file` 为项目相对绑定路径，`select` 为 `"file"` 或 `{group:string}`。运行器按每项实际开始和完成的顺序，在标准输出用相同的 `id` 和 `select` 返回 `{type:"started",id,select}` 与 `{type:"result",id,select,status,exitCode,signal,count,reason}`。不同运行项的报告可以交错，诊断写标准错误。`status` 为 `passed`、`failed` 或 `skipped`，`exitCode` 为整数或 `null`，`signal` 和 `reason` 为字符串或 `null`，`count` 为实际用例数的非负整数。通过需要匹配的 `started` 和唯一可信的 `result`，实际执行用例数大于零，全部选中的用例和钩子已完成，且结果为 `status:"passed"`、`exitCode:0`、`signal:null`、`reason:null`。缺少报告、报告冲突或选择不符均无法计入通过，会话进程的退出码也不能代替逐项结果。AIT 按项从实际启动计时，超时发送 `{type:"cancel",id}`，运行器只中止该项并结束其执行。收齐该会话所属项或判明受阻后，AIT 关闭标准输入，运行器释放资源并退出。
+
+本仓库的 `vitest.config.ts` 提供实际会话入口。从 ait-core 源码仓根目录运行，需要 Node.js 22 或以上以及本仓库锁文件对应的 Vitest 和 vite-node 开发依赖。在本仓库的运行器配置对象中添加下面的顶层字段，已有的 `file`、`group` 和 `list` 可继续使用。
+
+~~~json
+{
+  "session": ["node", "node_modules/vite-node/vite-node.mjs", "--script", "vitest.config.ts", "--ait-session", "{file}"]
+}
+~~~
+
+以下 PowerShell 7 片段直接向一个会话发送两条运行请求，用 `tests/baseline-summary.unit.test.ts` 中已有的 `baseline_summary` 和 `baseline_stats` 组演示协议。两组各执行自己的用例并报告真实结果，同一个 Vitest 会话为实际启动的组选用隔离的 worker。该片段直接调用测试工具，仅演示标准输入和输出协议。受管验收仍通过 `acceptance run` 或 `version confirm` 调度并保存证据。
+
+~~~powershell
+@'
+{"type":"run","id":"baseline_summary","testChunkId":"[TDD]-baseline_summary:TEST","file":"tests/baseline-summary.unit.test.ts","select":{"group":"baseline_summary"},"timeoutMs":120000}
+{"type":"run","id":"baseline_stats","testChunkId":"[TDD]-baseline_summary:TEST","file":"tests/baseline-summary.unit.test.ts","select":{"group":"baseline_stats"},"timeoutMs":120000}
+'@ | node node_modules/vite-node/vite-node.mjs --script vitest.config.ts --ait-session tests/baseline-summary.unit.test.ts
+~~~
+
+按输出中各行的 `id` 与 `select` 对应原请求，分别读取 `started` 和 `result`。两组可以按任意先后完成。`result.count` 和 `result.status` 由选中用例与实际收尾决定。
 
 `fsd create`、`fsd decompose` 和 `tdd create` 的 apply JSON 使用原 `--evolution-file`，并通过 `--context-token` 或 `--context-token-file` 提供同次讨论的令牌。在该份规格的 `graph.artifacts.set` 写入 TEST 的实际文件绑定，同时在 `graph.tests.set` 为该 TEST 声明运行项。下例是两次提交各自的 `graph.tests.set` 中的一项。使用项目中真实 TEST、被测职责及已声明的组。将文件 `tests/订单 验收.test.ts` 绑定到模块 TEST，将 `tests/订单 单测.test.ts` 绑定到单测 TEST。
 
@@ -1567,7 +1589,7 @@ Linux 和 macOS：
 
 示例 FSD 首次提交尚无下游 TDD，因而 `unit_targets` 为空。TDD 细化后，单测按实际 `details` 关系纳入所属模块的前置。若更新已有模块，取同版有效图的真实直属单测与直接子模块 TEST。`execution.after` 和 `execution.prepare` 都可省略，缺省为空。显式前置由真实 TEST 与运行 ID 组成，错误归属、自指、重复及成环会拒绝本次写入。AIT 合并自动推导与显式前置。多个运行项等待同名准备时，展开到的命令须一致，所需准备实际通过并保存结果后，各消费者仍按自己的前置和选择执行。同一轮按需共享准备。同轮续验时，AIT 核实已保存的准备结果及准备产物是否仍可用。无法核实时，仅为仍需运行的消费者重做该准备。已保存且仍有效的通过项继续沿用。
 
-本例的 Vitest 文件用两个稳定的 `describe` 名 `orders-read`、`orders-write` 分组，每组须含真实用例。签收时 `list` 可返回 Vitest 的 `[{name,file}, ...]` JSON 列表，或者由项目工具输出 `{"groups":[{"id":"orders-read","cases":["returns existing orders"]}]}` 这种形状的 JSON 对象，包含所有已声明组及其实际非空用例集合。签收验证文件和实际选择，轮次执行前不会为每次确认重新枚举用例。这一步只核对入口。
+订单模块有两个必需运行项，按上文配置 `session` 与 `list`，实际 Vitest 文件用两个稳定的 `describe` 名 `orders-read`、`orders-write` 分组，每组须含真实用例。单测只有一个整文件运行项，使用 `file`。签收时 `list` 可返回 Vitest 的 `[{name,file}, ...]` JSON 列表，或者由项目工具输出 `{"groups":[{"id":"orders-read","cases":["returns existing orders"]},{"id":"orders-write","cases":["stores a new order"]}]}` 这种形状的 JSON 对象，列出实际分组和各自的非空用例。所有声明的选择合起来须覆盖整文件的常规用例。签收验证文件和实际选择，轮次执行前不会为每次确认重新枚举用例。这一步只核对入口。
 
 从 PRD 开始逐层确认，完成实际制品及 TEST 的生成和回执后执行 `ait acceptance show`。在 `data.layered.required_runs` 查看 `id`、`test_chunk`、`file` 和 `execution`，并用同版 `ait specgraph export --version <版本>` 查对应 TEST 的绑定与覆盖。`data.layered.plan` 提供当版组合清单，缺少清单时 `plan` 和 `plan_fingerprint` 均为 `null`，`uncovered_runs` 与 `uncovered_targets` 定位当前还未通过的对象。运行 `ait version confirm <本次开版返回的版本>`，完整通过后用同一 ID 执行 `ait version merge <版本>`。按图执行无需逐版登记计划。命令和出错后的实际查询见 [同轮补验](#同轮补验再次确认与历史结果)。
 
@@ -1591,7 +1613,7 @@ ait acceptance run
 
 首次独立验收、上一轮成功后的主动重验、产品或测试代码变化、新版本，均从完整计划开始。中断或失败后，先等已启动的工作结束，再查看 `ait acceptance show` 的 `layered.evidence` 和 `layered.uncovered_runs`。从同一项目根再次运行 `ait acceptance run` 可继续未结束的独立验收轮，即使此前只有部分通过且没有失败。产品及测试代码未变时，保留本轮已保存且仍适用的通过结果，只补失败、超时、未启动、未完成或未保存的项，以及前置就绪后解锁的项。仅增加失败项的 `timeoutMs` 时，仍适用的其他通过结果可以承接。共享准备无法核实时，只为仍需运行的消费者重做。
 
-`ran` 表示本次调用实际启动了至少一个 TEST 进程，`exitCode` 也只取本次调用的进程结果。`layered.evidence` 和 `layered.complete` 覆盖整轮，包含仍有效的已保存通过项。即使业务返回 `passed:false`，可信的 `ok:true` 信封仍退出 0。完整的逐项字段见[验收结果字段](#验收结果字段)。
+`ran` 表示本次至少启动了一项 TEST 运行，`exitCode` 只取本次实际启动项的结果。共享会话按逐项报告确定这些字段。`layered.evidence` 和 `layered.complete` 覆盖整轮，包含仍有效的已保存通过项。即使业务返回 `passed:false`，可信的 `ok:true` 信封仍退出 0。完整的逐项字段见[验收结果字段](#验收结果字段)。
 
 ### `acceptance show`
 
@@ -1763,7 +1785,7 @@ ait repos show
 | GraphChanges | nodes:{set:[{id,file,layer,containing_chunk,role}],remove:[]}；add/remove:[{src,dst,rel}]；artifacts:{set:[ArtifactBinding],remove:[]}；tests:{set:[TestBinding],remove:[]}；interfaces:{set:[InterfaceBinding],remove:[]}；uses:{set:[DependencyUse],remove:[]}。所有集合显式提供，无差异用 `[]`。`nodes.remove` 必须为空。 |
 | TestBinding | `{test_chunk,kind,subjects,child_tests,unit_targets,test_tdd_roots,runs}`。`/2` 使用 `test_tdd_roots:[]`，run 为 `{id,scenario_chunk,execution?}`。启用共享运行器时须为每项提供 `execution`。旧图填写真实根 ID 的 `test_tdd_roots` 和各 run 的 `test_tdd_root`。两版 `scenario_chunk` 均允许 `null`。 |
 | InterfaceBinding | `{boundary_chunk,symbol,definition_chunk,implementation_chunk,project_public?:true}`。`project_public` 是 FSD 写入时可选的项目公开标记，省略时按既有模块接口处理。`DependencyUse` 为 `{consumer_chunk,provider_chunk,symbols,boundary_consumer,boundary_provider}`。 |
-| ProjectTestRunner | `--runner-file` 的完整 JSON 对象，字段为 `protocol:"ait-test-runner/1"`、`file`、可选 `group`、`list`、`prepare`、`timeoutMs`。默认及组合见 [acceptance set](#acceptance-set)。 |
+| ProjectTestRunner | `--runner-file` 的完整 JSON 对象，必填字段为 `protocol:"ait-test-runner/1"` 和 `file`，可选字段为 `group`、`list`、`session`、`prepare` 和 `timeoutMs`。默认及组合见 [acceptance set](#acceptance-set)。 |
 | AcceptancePlan | `{protocol:'spec-evolution/1',version,runs:[{id,testChunkId,command?,argv?:string[],after?:string[],timeoutMs?}]}`。`version` 可为 `current` 或实际活动版本。`command` 与 `argv` 互斥，均省略时使用命令位置参数。`after` 缺省 `[]`，`timeoutMs` 缺省 600000 且为 1..2147483647 的整数。`id` 和 `testChunkId` 取当前必需运行项。 |
 | Review | `fsd confirm --review-context` 返回 `{protocol,version,rule_version,request_fingerprint,targets,sources}`。加 `--content-mode model` 使用 `ModelReviewContext`。submission:{protocol:'interface-review/1',mutationId,requestFingerprint,reviewer:{kind,identity},items}。每个item匹配targetChunk/sourceFingerprint，完整 checks/scenarios/anchors 见本页后文。 |
 | Migration | version create的baselineFingerprint来自preflight；每层 apply 的 `migration` 只处置本层分析返回的真实旧 `chunks`、`artifacts` 和 `auxiliary_files`。`migration.chunks` 的动作是 `retain`、`replace`、`retire`，均不可用来移除当前有效节点。 |
@@ -1971,7 +1993,7 @@ type ReviewStatus = {protocol:'interface-review/1';state:'stale'|'missing'|'bloc
   request_fingerprint:string;required_targets:string[];valid_targets:string[];
   issues:{code:string;message:string;severity:'block'|'warning';file?:string;chunk?:string;field?:string;line?:number}[]};
 type ProjectTestRunner = {
-  protocol:'ait-test-runner/1';file:string[];group?:string[];list?:string[];
+  protocol:'ait-test-runner/1';file:string[];group?:string[];list?:string[];session?:string[];
   prepare?:Record<string,string[]>;timeoutMs?:number
 };
 type AcceptanceRun = {id:string;testChunkId:string;command?:string;argv?:string[];after?:string[];timeoutMs?:number};
@@ -1996,11 +2018,11 @@ type AcceptanceStatus = {
 
 #### 验收结果字段
 
-旧显式计划的 `AcceptanceRun.id` 使用 1–128 个字母、数字、下划线或连字符。`id` 和 `testChunkId` 精确匹配 `required_runs`。`command` 与 `argv` 均省略时使用 `acceptance set` 的命令，`after` 缺省 `[]`，`timeoutMs` 缺省 600000 毫秒且为 1..2147483647 的整数。core 根据覆盖绑定自动加入由单元到模块再到父模块的前置关系，这些子项实际通过并成功保存结果后，才启动本模块的独立 run。每个进程对应一个声明的 run，逐项记录实际运行、退出状态及失败或未运行原因。混合模块的 `unit_targets` 与 `child_tests` 共同提供前置，模块自身的 run 需要两组前置均满足该条件。
+旧显式计划的 `AcceptanceRun.id` 使用 1–128 个字母、数字、下划线或连字符。`id` 和 `testChunkId` 精确匹配 `required_runs`。`command` 与 `argv` 均省略时使用 `acceptance set` 的命令，`after` 缺省 `[]`，`timeoutMs` 缺省 600000 毫秒且为 1..2147483647 的整数。core 根据覆盖绑定自动加入由单元到模块再到父模块的前置关系，这些子项实际通过并成功保存结果后，才启动本模块的独立 run。旧显式计划中每个进程对应一个 run。按图执行时，一个多项 TEST 的会话共享工具进程，独立报告每个运行项。证据逐项记录实际执行、退出状态及失败或未运行原因。混合模块的 `unit_targets` 与 `child_tests` 共同提供前置，模块自身的 run 需要两组前置均满足该条件。
 
 | 字段 | 含义 |
 | --- | --- |
-| `ran` | 本次调用是否实际启动至少一个 TEST 进程。legacy 在没有配置命令时可返回 `ran:false, passed:true, exitCode:null`。 |
+| `ran` | 本次调用是否实际启动至少一个 TEST 运行项。legacy 在没有配置命令时可返回 `ran:false, passed:true, exitCode:null`。 |
 | `passed`、`layered.complete` | 新格式下表示当前轮所有 `required_runs` 都有已保存且仍有效的实际通过。使用这两个字段判断整轮，使用 `ran` 观察本次调用是否启动了 TEST。 |
 | `exitCode` | 在本次实际启动的 TEST 中，按计划顺序取第一个非零退出码，否则取最后一个实际启动项的退出码。本次没有启动 TEST 时为 `null`，即使整轮已通过。 |
 | `layered.required_runs`、`layered.uncovered_runs`、`layered.evidence` | 分别是完整必需项、尚未覆盖的项，以及整轮的逐项证据。最终确认的逐项证据以 `run_id` 按计划顺序返回。前置 TEST 失败、超时或所需准备未通过时，受阻项为 `not_run`，`reason` 记录原因，起止时间和退出码为 `null`。其他就绪分支继续。`not_run`、`skipped` 和 `stale` 无法计入通过。 |
@@ -2281,7 +2303,6 @@ function Read-AitGenerationBundle($Delivery, [string]$TestedFile = '', $TestCove
     }
     $hasTestExecution = $Delivery.artifact_action -cne 'delete' -and $Delivery.owner_kind -cin @('fsd-test', 'tdd-test') -and
         @($TestCoverage.requiredRuns | Where-Object { $null -ne $_.execution }).Count -gt 0
-    $hasFiles = $false
     $hasGroups = $false
     if ($hasTestExecution) {
         if ($i + 1 -ge $parts.Count -or $parts[$i] -cne "`n`n## Current TEST execution`n`n" -or
@@ -2306,7 +2327,7 @@ function Read-AitGenerationBundle($Delivery, [string]$TestedFile = '', $TestCove
                     throw 'TEST 运行身份、场景或文件/组选择与同版图不符'
                 }
             }
-            if ($selection.select -ceq 'file') { $hasFiles = $true } else { $hasGroups = $true }
+            if ($selection.select -cne 'file') { $hasGroups = $true }
         }
         if ($seenRuns.Count -ne $TestCoverage.requiredRuns.Count) { throw 'TEST 执行段缺少必需运行项' }
     }
@@ -2338,8 +2359,10 @@ function Read-AitGenerationBundle($Delivery, [string]$TestedFile = '', $TestCove
         $runnerSection = [regex]::Match($parts[$i], '\A\n\n## Current TEST runner selection\n\n(?<json>\{[^\r\n]*\})\n\z')
         if (-not $runnerSection.Success) { throw '项目运行器选择段边界不符' }
         $entries = @(
-            if ($hasFiles) { 'file' }
-            if ($hasGroups) { 'group'; 'list' }
+            if ($TestCoverage.requiredRuns.Count -gt 1) { 'session' }
+            elseif ($hasGroups) { 'group' }
+            else { 'file' }
+            if ($hasGroups) { 'list' }
         )
         $fields = @('protocol', 'timeoutMs') + $entries
         $runnerDocument = [System.Text.Json.JsonDocument]::Parse($runnerSection.Groups['json'].Value,
@@ -2358,7 +2381,12 @@ function Read-AitGenerationBundle($Delivery, [string]$TestedFile = '', $TestCove
                     $argument.GetString()
                 })
                 if ('{file}' -cnotin $argv) { throw '运行器缺少绑定文件参数' }
-                if ($entry -ceq 'group' -and '{group}' -cnotin $argv -and '{groupPattern}' -cnotin $argv) { throw '运行器缺少组参数' }
+                $groupArg = '{group}' -cin $argv -or '{groupPattern}' -cin $argv
+                if ($entry -ceq 'group' -and -not $groupArg) { throw '运行器缺少组参数' }
+                if (($entry -cne 'group' -and $groupArg) -or
+                    ($entry -cin @('list', 'session') -and '{runId}' -cin $argv)) {
+                    throw '运行器命令含当前入口不支持的占位符'
+                }
             }
         } finally { $runnerDocument.Dispose() }
         $i++

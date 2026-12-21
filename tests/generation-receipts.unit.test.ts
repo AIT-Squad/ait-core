@@ -1677,16 +1677,56 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       file: ["node", "{file}"],
       group: ["node", "receipt-runner.cjs", "group", "{file}", "{groupPattern}"],
       list: ["node", unitExecution ? defaultRunner : runnerTarget, "list", "{file}", ...(lateDiscovery ? ["--config", widthTarget] : [])],
+      session: ["node", runnerTarget, "--session", "{file}"],
       ...(unitExecution ? { prepare: { check_fixture: ["node", "--check", "{file}"] } } : {}),
     };
+    const { session: _session, ...runnerWithoutSession } = runner;
     const workspace = await initializeManagedGeneration("direct", rootContractFormat ? ({ project }) => {
       writeLocalConfig(project.metaRoot, { generation_receipts: { enforcement: "block" } });
     } : grouped || unitExecution ? ({ root, project }) => {
-      fs.appendFileSync(path.join(project.metaRoot, "config.yaml"), "\nacceptance_runner: " + JSON.stringify(runner) + "\n");
+      const initialRunner = lateDiscovery ? runnerWithoutSession : runner;
+      fs.appendFileSync(path.join(project.metaRoot, "config.yaml"), "\nacceptance_runner: " + JSON.stringify(initialRunner) + "\n");
       fs.writeFileSync(path.join(root, runnerTarget), [
         'const fs = require("node:fs");',
         'const path = require("node:path");',
         'const [mode, file, pattern, discoveryConfig] = process.argv.slice(2);',
+        'if (!fs.statSync(file).isFile()) process.exit(1);',
+        'if (mode === "--session") {',
+        '  const { createInterface } = require("node:readline");',
+        '  const input = createInterface({ input: process.stdin, crlfDelay: Infinity });',
+        '  let chain = Promise.resolve();',
+        '  const runSelection = async select => {',
+        '    const selected = select === "file" ? null : String(select.group);',
+        '    const suites = [], pending = [];',
+        '    let executed = 0;',
+        '    const defineTests = require(path.resolve(file));',
+        '    defineTests({',
+        '      describe(name, collect) { suites.push(name); collect(); suites.pop(); },',
+        '      it(name, run) {',
+        '        const fullName = [...suites, name].join(" ");',
+        '        if (selected === null || fullName.split(" ").includes(selected)) { executed++; pending.push(Promise.resolve().then(run)); }',
+        '      },',
+        '    });',
+        '    await Promise.all(pending);',
+        '    return executed;',
+        '  };',
+        '  input.on("line", line => {',
+        '    chain = chain.then(async () => {',
+        '      const message = JSON.parse(line);',
+        '      if (message.type === "cancel") return;',
+        '      if (message.type !== "run" || message.file !== file || typeof message.id !== "string") throw new Error("invalid session request");',
+        '      process.stdout.write(JSON.stringify({ type: "started", id: message.id, select: message.select }) + "\\n");',
+        '      try {',
+        '        const count = await runSelection(message.select);',
+        '        const passed = count > 0;',
+        '        process.stdout.write(JSON.stringify({ type: "result", id: message.id, select: message.select, status: passed ? "passed" : "failed", exitCode: passed ? 0 : 1, signal: null, count, reason: passed ? null : "no selected cases" }) + "\\n");',
+        '      } catch (error) {',
+        '        const reason = error instanceof Error ? error.message : String(error);',
+        '        process.stdout.write(JSON.stringify({ type: "result", id: message.id, select: message.select, status: "failed", exitCode: 1, signal: null, count: 0, reason }) + "\\n");',
+        '      }',
+        '    }).catch(error => { console.error(error); process.exitCode = 1; });',
+        '  });',
+        '} else {',
         'if ((mode !== "list" && mode !== "group") || !fs.statSync(file).isFile()) process.exit(1);',
         'if (mode === "list") {',
         '  const log = ' + JSON.stringify(listingPath) + ';',
@@ -1715,6 +1755,7 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
         '  process.stdout.write(JSON.stringify(rows.reverse()));',
         '}',
         'else if (executed === 0) process.exitCode = 1;',
+        '}',
       ].join("\n"));
       if (unitExecution) {
         const executable = path.join(root, defaultRunner);
@@ -2360,6 +2401,15 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
         expect(beforeReceipt.deliveries).toEqual([delivery.record]);
         expect(beforeReceipt.receipts).toEqual([]);
         expect(captureListings()).toEqual([]);
+        expect(await completeGeneration(resultRequest)).toMatchObject({ ok: false, code: "GENERATION_INVALID",
+          details: { effect: "none", issues: [alpha.id, beta.id].map(field => expect.objectContaining({
+            code: "GENERATION_INVALID", file: leafTarget, chunk: leafTest, field,
+            message: expect.stringContaining("acceptance_runner.session"),
+          })) } });
+        expect(captureListings()).toEqual([]);
+        expect(await readHistory()).toEqual(beforeReceipt);
+        e3Data(await Acceptance.configureAcceptance({ project, runner }), "configure the shared session for the existing delivery");
+        expect(await readHistory()).toEqual(beforeReceipt);
         for (const { output, runs, message } of [
           { output: [alphaCase], runs: [beta.id], message: "missing or empty" },
           { output: { groups: [{ id: alpha.group, cases: [] }, { id: beta.group, cases: [beta.name] }] },
@@ -3427,16 +3477,19 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
         expect(indexed.check.passed).toBe(false);
         expect(indexed.check.issues).toEqual(expect.arrayContaining([alpha.id, beta.id].map(field => expect.objectContaining({
           code: "GENERATION_SPEC_CHANGED", file: leafTarget, chunk: leafTest, field,
-          message: expect.stringContaining("complete file inventory"),
+          message: expect.stringContaining("TEST entrypoint evidence does not match"),
         }))));
         expect(captureListings()).toEqual(originalListings);
       }
 
       const configPath = path.join(project.metaRoot, "config.yaml");
       const configBytes = fs.readFileSync(configPath);
-      const changedRunner = { ...runner, group: [...runner.group, "changed-selection-rule"] };
-      const changedConfig = configBytes.toString("utf8").replace(JSON.stringify(runner), JSON.stringify(changedRunner));
-      expect(changedConfig).not.toBe(configBytes.toString("utf8"));
+      const changedRunner = { ...runner, session: [...runner.session, "changed-selection-rule"] };
+      const config = e3Data(await ConfigurationReads.readConfiguration({ project, profile: "spec-evolution/1" }),
+        "read the shared configuration before changing the session");
+      const { bytes: changedConfig } = e3Data(Yaml.encodeRecord({ format: "yaml", value: {
+        ...config.shared.values, acceptance_runner: changedRunner,
+      } }), "encode the changed session configuration");
       const observed = { snapshot: await readDesign(E3_WORKING) };
       fs.writeFileSync(configPath, changedConfig);
       try {
@@ -3608,6 +3661,31 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
         deliveries: original.deliveries, reuses: [], ledger: original.ledger });
     expect(indexed.files).toEqual(expect.arrayContaining(artifacts.map(({ target }) => target)));
     expect(e3Image(workspace)).toEqual(beforeIndexedRead);
+
+    if (unitExecution) {
+      const configPath = path.join(project.metaRoot, "config.yaml");
+      const config = fs.readFileSync(configPath, "utf8");
+      const changedRunner = { ...runner, group: [...runner.group, "changed-group-entrypoint"] };
+      const changedConfig = config.replace(JSON.stringify(runner), JSON.stringify(changedRunner));
+      expect(changedConfig).not.toBe(config);
+      const originalListings = captureListings();
+      fs.writeFileSync(configPath, changedConfig);
+      try {
+        const readSelections = () => readGenerationRecords({ project, version: E3_WORKING, observed: { snapshot: designAtDelivery } });
+        const observedSelections = historicalOwned && issuedDesign !== undefined
+          ? await withIssuedGenerationRules(issuedDesign, readSelections) : await readSelections();
+        const checked = e3Data(observedSelections, "verify the signed TEST selections after changing the single-group entrypoint");
+        expect(checked.check).toMatchObject({ passed: false, issues: [expect.objectContaining({
+          code: "GENERATION_SPEC_CHANGED", file: widthFile, message: expect.stringContaining("runner selection"),
+        })] });
+        expect(checked.receipts.find(({ owner }) => owner === unitTest))
+          .toEqual(original.receipts.find(({ owner }) => owner === unitTest));
+        expect(checked.ledger).toEqual(original.ledger);
+        expect(captureListings()).toEqual(originalListings);
+      } finally {
+        fs.writeFileSync(configPath, config);
+      }
+    }
 
     const implementationPath = path.join(workspace.root, implementationTarget);
     const implementationBytes = fs.readFileSync(implementationPath);

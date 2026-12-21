@@ -43,6 +43,7 @@ export interface Snapshot {
     file: string[];
     group?: string[];
     list?: string[];
+    session?: string[];
     prepare?: Record<string, string[]>;
     timeoutMs?: number;
   };

@@ -1,4 +1,4 @@
-// [TDD]-config_store:TEST v0.69
+// [TDD]-config_store:TEST v0.100
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -475,6 +475,7 @@ describe("unit_config_store", () => {
       writeBytes(fixture.sharedPath, `acceptance_runner: ${JSON.stringify(sharedRunner)}\n`);
       const shared = dataOf(await readConfiguration(input));
       expect(shared.testRunner).toEqual(sharedRunner);
+      expect(shared.testRunner).not.toHaveProperty("session");
       expect(shared.configuredPolicy.graphTestExecution).toBe(true);
 
       const localRunner = {
@@ -508,6 +509,75 @@ describe("unit_config_store", () => {
         expect(snapshot.configuredPolicy).toEqual(defaultPolicy());
       },
     );
+
+    it.each([
+      { platform: "Windows", tool: "node.exe" },
+      { platform: "Linux", tool: "node" },
+      { platform: "macOS", tool: "vitest" },
+    ])("reads and expands a file-bound session for the $platform tool name $tool", async ({ tool }) => {
+      const fixture = makeFixture();
+      const input = { project: fixture.project, profile: "spec-evolution/1" } as const;
+      const legacyBytes = `# shared runner\r\nacceptance_runner: ${JSON.stringify(sharedRunner)}\r\n`;
+      writeBytes(fixture.sharedPath, legacyBytes);
+      const previous = dataOf(await readConfiguration(input));
+
+      const literal = "--label=含 空格 & | < >";
+      const session = [tool, "tools/session runner.mjs", "--file={file}", "--group={group}", literal, "{file}", ""];
+      const runner = { ...sharedRunner, session };
+      const bytes = Buffer.from(`# shared runner\r\nacceptance_runner: ${JSON.stringify(runner)}\r\n`, "utf8");
+      writeBytes(fixture.sharedPath, bytes);
+
+      const snapshot = dataOf(await readConfiguration(input));
+      expect(snapshot.testRunner).toEqual(runner);
+      expect(snapshot.configuredPolicy.graphTestExecution).toBe(true);
+      expect(snapshot.shared.sha256).toBe(rawSha256(bytes));
+      expect(snapshot.fingerprint).not.toBe(previous.fingerprint);
+      expect(fs.readFileSync(fixture.sharedPath)).toEqual(bytes);
+      expect(dataOf(expandAcceptanceRunnerArgv(
+        snapshot.testRunner?.session,
+        { file: "tests\\fixtures\\..\\含 空格 & 测试.test.ts" },
+        { file: SHARED_RELATIVE, field: "acceptance_runner.session" },
+      ))).toEqual([
+        tool, "tools/session runner.mjs", "--file={file}", "--group={group}", literal, "tests/含 空格 & 测试.test.ts", "",
+      ]);
+
+      writeBytes(fixture.localPath, `acceptance_runner: ${JSON.stringify(sharedRunner)}\n`);
+      const local = dataOf(await readConfiguration(input));
+      expect(local.testRunner).toEqual(sharedRunner);
+      expect(local.testRunner).not.toHaveProperty("session");
+      expect(local.shared.values.acceptance_runner).toEqual(runner);
+    });
+
+    it.each([
+      { name: "non-array", value: "node", file: LOCAL_RELATIVE, reason: /array/ },
+      { name: "empty argv", value: [], file: SHARED_RELATIVE, reason: /non-empty/ },
+      { name: "empty tool", value: ["", "{file}"], file: LOCAL_RELATIVE, reason: /portable tool/ },
+      { name: "POSIX tool path", value: ["/usr/bin/node", "{file}"], file: SHARED_RELATIVE, reason: /portable tool/ },
+      { name: "Windows tool path", value: ["C:\\Tools\\node.exe", "{file}"], file: LOCAL_RELATIVE, reason: /portable tool/ },
+      { name: "file argument omitted", value: ["node", "runner.mjs"], file: SHARED_RELATIVE, reason: /\{file\}.*separate/ },
+      { name: "embedded file argument", value: ["node", "--file={file}"], file: LOCAL_RELATIVE, reason: /\{file\}.*separate/ },
+      { name: "group argument", value: ["node", "{file}", "{group}"], file: SHARED_RELATIVE, reason: /\{group\}/ },
+      { name: "group pattern argument", value: ["node", "{file}", "{groupPattern}"], file: LOCAL_RELATIVE, reason: /\{groupPattern\}/ },
+      { name: "run ID argument", value: ["node", "{file}", "{runId}"], file: SHARED_RELATIVE, reason: /\{runId\}/ },
+    ])("locates the invalid session $name in $file", async ({ value, file, reason }) => {
+      const fixture = makeFixture();
+      const secret = "fixture-private-session-config";
+      const healthy = `acceptance_runner: ${JSON.stringify(sharedRunner)}\n`;
+      writeBytes(fixture.sharedPath, healthy);
+      writeBytes(fixture.localPath, healthy);
+      const runner = { ...sharedRunner, session: value };
+      writeBytes(path.join(fixture.root, file), `private_token: ${secret}\nacceptance_runner: ${JSON.stringify(runner)}\n`);
+      const before = treeSnapshot(fixture.root);
+
+      const result = await readConfiguration({ project: fixture.project, profile: "spec-evolution/1" });
+      const failure = failureOf(result, "CONFIG_UNREADABLE");
+      expect(failure.details).toMatchObject({
+        effect: "none",
+        issues: [{ file, field: "acceptance_runner.session", message: expect.stringMatching(reason) }],
+      });
+      expect(JSON.stringify(failure)).not.toContain(secret);
+      expect(treeSnapshot(fixture.root)).toEqual(before);
+    });
 
     it.each([
       { field: "protocol", value: "ait-test-runner/2", file: SHARED_RELATIVE },

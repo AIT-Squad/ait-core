@@ -43,6 +43,14 @@ function typeBoundaryExamples(snapshot: Snapshot, proposal: Proposal, runner: Pr
   const shellGroup: ProjectTestRunner = { ...runner, group: "node test-runner.mjs" };
   // @ts-expect-error Listing the file's groups requires argv as well.
   const shellList: ProjectTestRunner = { ...runner, list: "node test-runner.mjs" };
+  // @ts-expect-error A session command uses argv rather than shell text.
+  const shellSession: ProjectTestRunner = { ...runner, session: "node test-runner.mjs" };
+  // @ts-expect-error Every argument in a session command must be a string.
+  const mixedSession: ProjectTestRunner = { ...runner, session: ["node", 42] };
+  // @ts-expect-error The optional session command cannot be null.
+  const nullSession: ProjectTestRunner = { ...runner, session: null };
+  // @ts-expect-error The optional session command is omitted when absent.
+  const undefinedSession: ProjectTestRunner = { ...runner, session: undefined };
   // @ts-expect-error Named preparation values also use argv.
   const shellPrepare: ProjectTestRunner = { ...runner, prepare: { build: "npm run build" } };
   // @ts-expect-error The default timeout override is a number of milliseconds.
@@ -53,6 +61,7 @@ function typeBoundaryExamples(snapshot: Snapshot, proposal: Proposal, runner: Pr
   const policyPatch: LocalPatch = { graphTestExecution: true };
   void [invalidProfile, unreadableLayer, missingFingerprint, missingChangedKeys, invalidPatch];
   void [missingFile, invalidProtocol, unknownRunnerField, shellGroup, shellList, shellPrepare, stringTimeout];
+  void [shellSession, mixedSession, nullSession, undefinedSession];
   void [disabledGraphPolicy, policyPatch];
 }
 void typeBoundaryExamples;
@@ -162,6 +171,23 @@ describe("unit_configuration_types", () => {
       acceptanceSource: "shared",
       testRunner: groupedRunner,
       configuredPolicy: { graphTestExecution: true },
+    });
+    expect(withRunner.testRunner).not.toHaveProperty("session");
+
+    const sessionRunner = {
+      ...groupedRunner,
+      session: ["node", "test-runner.mjs", "session", "{file}"],
+    } satisfies ProjectTestRunner;
+    const sharedSessionValues = { ...sharedValues, acceptance_runner: sessionRunner };
+    const withSession: Snapshot = {
+      ...withRunner,
+      shared: { ...withRunner.shared, values: sharedSessionValues },
+      effective: sharedSessionValues,
+      testRunner: sessionRunner,
+    };
+    expect(withSession.testRunner).toEqual({
+      ...groupedRunner,
+      session: ["node", "test-runner.mjs", "session", "{file}"],
     });
 
     const patch = { acceptance_command: "npm run test:local" } satisfies LocalPatch;

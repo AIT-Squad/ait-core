@@ -310,30 +310,39 @@ describe("unit_api_reads", () => {
     ];
     const runner: NonNullable<T.AcceptanceSetInput["runner"]> = {
       protocol: "ait-test-runner/1", file: ["node", "--test", "{file}"], timeoutMs: 30_000,
+      group: ["node", "--test", "--test-name-pattern", "{group}", "{file}"],
+      prepare: { build: ["node", "--check", sourceTarget] },
     };
-    const missingGroup = publicData(await api.acceptance.set({ runner }), "configure a runner without group commands");
+    const pending = publicData(await api.acceptance.set({ runner }), "configure a runner without a session or group discovery");
     const beforePendingReads = bytes(root);
-    expect(missingGroup.layered).toStrictEqual({ ...status, plan_fingerprint: null, plan: null, required_runs: graphRequiredRuns });
-    expect(publicData(await api.acceptance.show(), "show the missing group configuration")).toStrictEqual(missingGroup);
-    expect(publicData(await api.version.inspect({ version }), "inspect the missing group configuration").acceptance)
-      .toStrictEqual(missingGroup.layered);
+    expect(pending.layered).toStrictEqual({ ...status, plan_fingerprint: null, plan: null, required_runs: graphRequiredRuns });
+    expect(publicData(await api.acceptance.show(), "show the incomplete runner configuration")).toStrictEqual(pending);
+    expect(publicData(await api.version.inspect({ version }), "inspect the incomplete runner configuration").acceptance)
+      .toStrictEqual(pending.layered);
     const pendingView = await readAcceptanceView({ project, version });
     if (!pendingView.ok) throw new Error(pendingView.code + ": " + pendingView.error);
-    expect(pendingView.data.check.issues).toContainEqual(expect.objectContaining({
-      code: "ACCEPTANCE_RUN_NOT_CONFIGURED", chunk: moduleTest, field: "runs." + moduleState,
-      message: expect.stringContaining("run " + moduleState + " (" + moduleTarget + "): requires acceptance_runner.group and acceptance_runner.list"),
-    }));
+    const issueForRun = (run: string, reason: string) => expect.objectContaining({
+      code: "ACCEPTANCE_RUN_NOT_CONFIGURED", severity: "block", chunk: moduleTest,
+      file: "fsd/" + fsd + ".md", field: "runs." + run,
+      message: expect.stringContaining("run " + run + " (" + moduleTarget + "): " + reason),
+    });
+    expect(pendingView.data.check.issues).toEqual(expect.arrayContaining([
+      issueForRun(moduleBytes, "requires acceptance_runner.session"),
+      issueForRun(moduleState, "requires acceptance_runner.session"),
+      issueForRun(moduleState, "requires acceptance_runner.list for group state"),
+    ]));
     expect(bytes(root)).toEqual(beforePendingReads);
 
-    const groupedRunner = { ...runner, group: ["node", "--test", "--test-name-pattern", "{group}", "{file}"],
-      list: ["node", "--test", "{file}"], prepare: { build: ["node", "--check", sourceTarget] } };
-    const configured = publicData(await api.acceptance.set({ runner: groupedRunner }), "configure the current graph runner");
+    // This fixture observes planning only. Its command templates deliberately differ.
+    const sessionArgs = ["node", "--test", "--test-reporter=tap"];
+    const sessionRunner = { ...runner, list: ["node", "--test", "{file}"], session: [...sessionArgs, "{file}"] };
+    const configured = publicData(await api.acceptance.set({ runner: sessionRunner }), "configure the shared test-file command");
     const beforeConfiguredReads = bytes(root);
     expect(configured.layered).toStrictEqual({ ...status, plan_fingerprint: expect.stringMatching(/^[a-f0-9]{64}$/),
       required_runs: graphRequiredRuns, plan: { protocol: "spec-evolution/1", version, runs: [
         { id: unitFile, testChunkId: unitTest, argv: ["node", "--test", unitTarget], after: [], timeoutMs: 30_000 },
-        { id: moduleBytes, testChunkId: moduleTest, argv: ["node", "--test", moduleTarget], after: [unitFile], timeoutMs: 30_000 },
-        { id: moduleState, testChunkId: moduleTest, argv: ["node", "--test", "--test-name-pattern", "state", moduleTarget],
+        { id: moduleBytes, testChunkId: moduleTest, argv: [...sessionArgs, moduleTarget], after: [unitFile], timeoutMs: 30_000 },
+        { id: moduleState, testChunkId: moduleTest, argv: [...sessionArgs, moduleTarget],
           after: [moduleBytes, unitFile], timeoutMs: 10_000 },
       ] } });
     expect(publicData(await api.acceptance.show(), "show the current graph runner")).toStrictEqual(configured);
@@ -342,6 +351,8 @@ describe("unit_api_reads", () => {
 
     const currentView = await readAcceptanceView({ project, version });
     if (!currentView.ok) throw new Error(currentView.code + ": " + currentView.error);
+    expect(projectAcceptanceStatus(currentView.data, { graphSchema }, true)).toStrictEqual(configured.layered);
+    expect(projectAcceptanceStatus(currentView.data, snapshot.data, true)).toStrictEqual(configured.layered);
     const currentPlan = currentView.data.plan;
     if (currentPlan === null) throw new Error("Expected the current graph runner's observed plan");
     for (const { cwd, executable } of [

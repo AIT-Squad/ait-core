@@ -43,7 +43,7 @@ import { completeGeneration, prepareGeneration } from "../src/versioning/generat
 import { readGenerationRecords } from "../src/orchestration/generation-receipts.js";
 import {
   createLifecycleWorkspace, directModuleCoverage, git, graph, isolatedGitEnvironment,
-  managedRunnerCommand, node, ordinaryProjectRoot, readTrace, writeFile, type LifecycleWorkspace,
+  managedRunnerCommand, node, ordinaryProjectRoot, readTrace, sessionTestProgram, writeFile, type LifecycleWorkspace,
 } from "./fixtures/lifecycle.js";
 
 const processorTopology = vi.hoisted(() => ({ cores: undefined as number | undefined }));
@@ -441,11 +441,19 @@ function graphHistoryCoverage(coverage: Specs.TestCoverage): Specs.TestCoverage 
   })) };
 }
 
+function sharedSessionCoverage(coverage: Specs.TestCoverage, shared: boolean): Specs.TestCoverage {
+  if (!shared) return coverage;
+  return { ...coverage, requiredRuns: coverage.requiredRuns.map((run, index) => ({ ...run,
+    execution: coverage.requiredRuns.length > 1 ? { select: { group: "session-" + run.id },
+      ...(index === 0 ? {} : { after: [{ test: coverage.test, run: coverage.requiredRuns[index - 1]!.id }] }) } : { select: "file" },
+  })) };
+}
+
 async function openFixtureDesign(sandbox: Sandbox, depth: 1 | 3, rootRuns: string[], format: FixtureGraph,
-  graphHistory = false): Promise<Fixture> {
+  graphHistory = false, sharedSession = false): Promise<Fixture> {
   const baseline = await initialize(sandbox, format);
   const modules = moduleDefinitions(depth, rootRuns);
-  if (format === "ait-specgraph/2") modules.at(-1)!.runs.push("module_leaf_contract");
+  if (format === "ait-specgraph/2" && (!sharedSession || graphHistory)) modules.at(-1)!.runs.push("module_leaf_contract");
   const fixture = { ...sandbox, baseline, modules };
   expect(data(await openVersion({ project: fixture.project, version: VERSION }), "open actual version").phase).toBe("empty");
   const prdRoot = "[PRD]-acceptance_fixture", requirement = `${prdRoot}:layered_runs`, prdFile = `prd/${prdRoot}.md`;
@@ -467,8 +475,12 @@ async function openFixtureDesign(sandbox: Sandbox, depth: 1 | 3, rootRuns: strin
     if (format === "ait-specgraph/2") {
       change.artifactBindings.set.push({ owner: current.test, target: current.artifact });
       const coverage = directModuleCoverage(current);
-      change.testCoverage.set.push(graphHistory ? graphHistoryCoverage(coverage) : coverage);
-      if (parent !== undefined) change.testCoverage.set.push(directModuleCoverage(parent, [current.test]));
+      const configured = sharedSession ? sharedSessionCoverage(coverage, parent === undefined) : coverage;
+      change.testCoverage.set.push(graphHistory ? graphHistoryCoverage(configured) : configured);
+      if (parent !== undefined) {
+        const parentCoverage = directModuleCoverage(parent, [current.test]);
+        change.testCoverage.set.push(sharedSession ? sharedSessionCoverage(parentCoverage, false) : parentCoverage);
+      }
     }
     const api = `export function layer${index}(input: string): Promise<string>;`;
     await apply(fixture, "fsd", parent === undefined ? { kind: "fsd", file: current.file, parent: prdRoot } : { kind: "decompose", file: current.file, parent: parent.responsibility, childRoot: current.root }, {
@@ -679,9 +691,10 @@ async function writeIndexedArtifact(fixture: Fixture, owner: string, target: str
   });
 }
 
-async function makeIndexedFixture(sandbox: Sandbox, graphHistory = false, prepareUnit = false): Promise<Fixture> {
-  const fixture = await openFixtureDesign(sandbox, graphHistory ? 1 : 3,
-    graphHistory ? ["root_dogfood"] : ["root_dogfood", "root_system_contract"], "ait-specgraph/2", graphHistory);
+async function makeIndexedFixture(sandbox: Sandbox, graphHistory = false, prepareUnit = false,
+  sharedSession = false, rootRuns = graphHistory ? ["root_dogfood"] : ["root_dogfood", "root_system_contract"]): Promise<Fixture> {
+  const fixture = await openFixtureDesign(sandbox, graphHistory || sharedSession ? 1 : 3, rootRuns,
+    "ait-specgraph/2", graphHistory, sharedSession);
   const leaf = fixture.modules.at(-1)!;
   const scope = { kind: "tdd", file: IMPL_FILE, parent: leaf.responsibility } as const;
   const design = graph();
@@ -689,10 +702,11 @@ async function makeIndexedFixture(sandbox: Sandbox, graphHistory = false, prepar
   design.add = [{ src: leaf.responsibility, dst: IMPL_ROOT, rel: "details" }];
   design.artifactBindings.set = [{ owner: IMPL_ROOT, target: IMPL_ARTIFACT }, { owner: IMPL_TEST, target: INDEXED_UNIT_TARGET }];
   const moduleCoverage = directModuleCoverage(leaf, [], [IMPL_TEST]);
-  design.testCoverage.set = [graphHistory ? graphHistoryCoverage(moduleCoverage) : moduleCoverage, {
+  const configuredModuleCoverage = sharedSession ? sharedSessionCoverage(moduleCoverage, true) : moduleCoverage;
+  design.testCoverage.set = [graphHistory ? graphHistoryCoverage(configuredModuleCoverage) : configuredModuleCoverage, {
     test: IMPL_TEST, kind: "unit", subjects: [IMPL_ROOT], testTdds: [], childTests: [], unitTargets: [],
-    requiredRuns: [{ id: "unit_engine", scenario: null, ...(graphHistory ? { execution: { select: "file" as const,
-      ...(prepareUnit ? { prepare: [HISTORY_PREPARATION] } : {}) } } : {}) }],
+    requiredRuns: [{ id: "unit_engine", scenario: null, ...(graphHistory || sharedSession ? { execution: { select: "file" as const,
+      ...(graphHistory && prepareUnit ? { prepare: [HISTORY_PREPARATION] } : {}) } } : {}) }],
   }];
   await apply(fixture, "tdd", scope, { graph: design, decisions: [
     add(IMPL_ROOT, IMPL_FILE, tddChunk(IMPL_ROOT, IMPL_ARTIFACT, "实际运算接口设计"), null),
@@ -714,13 +728,34 @@ async function makeIndexedFixture(sandbox: Sandbox, graphHistory = false, prepar
   expect(data(await confirmLayer({ project: fixture.project, layer: "tdd" }), "confirm the direct TEST graph").phase).toBe("tdd-confirm");
   if (graphHistory) {
     data(await Acceptance.configureAcceptance({ project: fixture.project, runner: { protocol: "ait-test-runner/1",
-      file: ["node", "{file}", "{runId}", "{}", "--continuity-control"], timeoutMs: 60_000,
+      file: ["node", "{file}", "{runId}", "{}", "--continuity-control"],
+      session: ["node", "{file}", "--session"], timeoutMs: 60_000,
       prepare: { [HISTORY_PREPARATION]: ["node", "-e", "process.exitCode = 0"] },
     } }), "configure the shared graph runner before generating TEST entrypoints");
+  } else if (sharedSession) {
+    data(await Acceptance.configureAcceptance({ project: fixture.project, runner: { protocol: "ait-test-runner/1",
+      file: ["node", "{file}", "{runId}"], group: ["node", "{file}", "{runId}", "{group}"],
+      list: ["node", "{file}", "--list-groups"], session: ["node", "{file}", "--session", "{file}"], timeoutMs: 5_000,
+    } }), "configure the shared graph runner before generating TEST entrypoints");
   }
+  const sessionProgram = (module: Module): string => {
+    const body = "assert.equal(require('../src/engine.cjs').sum(2, 3), 5);";
+    const groups = sharedSession && module === fixture.modules[0]
+      ? Object.fromEntries(module.runs.map((run) => [run, "session-" + run])) : {};
+    return sessionTestProgram(Object.fromEntries(module.runs.map((run) => [run, body])), groups)
+      .replace("function runSession() {\n  const writeProtocol", "function runSession() {\n  const traceWire = (entry) => trace('session-wire.jsonl', { ...entry, pid: process.pid, file: testFile });\n  traceWire({ type: 'open' });\n  const writeProtocol")
+      .replace("      const { type, id, file, select } = JSON.parse(line);", "      const request = JSON.parse(line);\n      traceWire(request);\n      const { type, id, file, select } = request;")
+      .replace("        emit({ type: 'result', id, select, ...result });", "        if (fs.existsSync(path.join(cwd, 'omit-' + id))) process.exit(0);\n        emit({ type: 'result', id, select, ...result });")
+      .replace("return { status: 'failed', exitCode: 23, signal: null, count, reason: 'controlled direct module failure' };",
+        graphHistory ? "return { status: 'failed', exitCode: 7, signal: null, count, reason: 'controlled direct module failure' };" :
+          "return { status: 'failed', exitCode: 23, signal: null, count, reason: 'controlled direct module failure' };");
+  };
   await writeIndexedArtifact(fixture, IMPL_ROOT, IMPL_ARTIFACT, IMPLEMENTATION);
-  await writeIndexedArtifact(fixture, IMPL_TEST, INDEXED_UNIT_TARGET, INDEXED_TEST_PROGRAM);
-  for (const module of fixture.modules) await writeIndexedArtifact(fixture, module.test, module.artifact, INDEXED_TEST_PROGRAM);
+  await writeIndexedArtifact(fixture, IMPL_TEST, INDEXED_UNIT_TARGET,
+    sharedSession ? sessionProgram({ ...fixture.modules.at(-1)!, runs: ["unit_engine"] }) : INDEXED_TEST_PROGRAM);
+  for (const module of fixture.modules)
+    await writeIndexedArtifact(fixture, module.test, module.artifact,
+      graphHistory || sharedSession ? sessionProgram(module) : INDEXED_TEST_PROGRAM);
   return fixture;
 }
 
@@ -1594,7 +1629,7 @@ describe("unit_acceptance_results | unit_acceptance_engine", () => {
         evidence: confirmed.acceptance.evidence, check: { passed: true, issues: [] } });
       expect(historical.publicPlan?.runs.find(run => run.id === runId)).toMatchObject({
         testChunkId: final.target, after: ["module_leaf_contract", "unit_engine"], timeoutMs: 60_000,
-        argv: [expect.stringMatching(/^node(?:\.exe)?$/i), fixture.modules[0]!.artifact, runId, "{}", "--continuity-control"],
+        argv: [expect.stringMatching(/^node(?:\.exe)?$/i), fixture.modules[0]!.artifact, "--session"],
       });
       const ledger = data(await Registry.readRecords({ project, version: VERSION, kind: "acceptance" }), "read the archived acceptance ledger");
       expect(ledger.records.map(({ id }) => id)).toContain(failed.id);
@@ -2014,6 +2049,87 @@ describe("unit_acceptance_results | unit_acceptance_engine", () => {
       const after = data(Acceptance.planAcceptance(await planInput(fixture)), "plan after actual results");
       expect(after.fingerprint).toBe(plan.fingerprint); expect(after.reusableEvidenceIds.sort()).toEqual(outcome.evidence.map((entry) => entry.id).sort());
       expect(data(await Acceptance.readAcceptanceRecords({ project: fixture.project, version: VERSION, targets: [] }), "empty target selection").evidence).toEqual([]);
+    });
+  });
+
+  it("keeps one shared session per TEST while recording selections, prerequisites, exits, retries and missing results", { timeout: 240_000 }, async () => {
+    await withSandbox(async (sandbox) => {
+      const rootRuns = ["root_dogfood", "root_system_contract", "root_missing"] as const;
+      const fixture = await makeIndexedFixture(sandbox, false, false, true, [...rootRuns]);
+      const { project } = fixture;
+      const configuration = data(await Acceptance.readAcceptanceConfiguration({ project }), "read the shared session acceptance configuration");
+      if (configuration.plan === null) throw new Error("The shared session plan was not derived");
+      const plan = configuration.plan;
+      const root = fixture.modules[0]!;
+      const rootTarget = plan.targets.find((target) => target.id === root.test);
+      expect(rootTarget?.requiredRuns.map(({ id }) => id).sort()).toEqual([...rootRuns].sort());
+      const plannedSelections = new Map(rootTarget?.requiredRuns.map(({ id, execution }) => [id, execution?.select]));
+      for (const run of rootRuns) expect(plannedSelections.get(run)).toEqual({ group: "session-" + run });
+      const wireFile = path.join(project.cwd, "session-wire.jsonl");
+      const wire = () => fs.existsSync(wireFile)
+        ? readTrace<{ type: string; id?: string; pid: number; file: string; select?: unknown }>(wireFile) : [];
+      const rootRequests = () => wire().filter((entry) => entry.type === "run" && rootRuns.includes(entry.id as typeof rootRuns[number]));
+      const rootEvents = () => events(fixture).filter((entry) => rootRuns.includes(entry.runId as typeof rootRuns[number]));
+      const execute = async () => data(await Acceptance.executeAcceptance({ project, plan, purpose: "acceptance.run" }),
+        "execute the shared session acceptance");
+      const first = await execute();
+      expect(first).toMatchObject({ ran: true, passed: true, exitCode: 0 });
+      const firstRequests = rootRequests();
+      expect(firstRequests.map(({ id }) => id)).toEqual([...rootRuns]);
+      expect(firstRequests.map(({ select }) => select)).toEqual(rootRuns.map((run) => ({ group: "session-" + run })));
+      expect(new Set(firstRequests.map(({ pid }) => pid)).size).toBe(1);
+      expect(wire().filter(({ type, file }) => type === "open" && file === root.artifact)).toHaveLength(1);
+      const firstEvents = rootEvents();
+      expect(firstEvents.map(({ runId }) => runId)).toEqual([...rootRuns]);
+      expect(new Set(firstEvents.map(({ pid }) => pid)).size).toBe(1);
+
+      writeFile(project.cwd, "fail-" + rootRuns[1], "fail the second selected item\n");
+      const second = await execute();
+      const secondByRun = new Map(second.evidence.map((entry) => [entry.runId, entry]));
+      expect(second.passed).toBe(false);
+      expect(secondByRun.get(rootRuns[0])).toMatchObject({ status: "passed", exitCode: 0 });
+      expect(secondByRun.get(rootRuns[1])).toMatchObject({ status: "failed", exitCode: 23, signal: null });
+      expect(secondByRun.get(rootRuns[2])).toMatchObject({ status: "not-run", startedAt: null, finishedAt: null,
+        exitCode: null, signal: null, reason: expect.stringMatching(/prerequisite/i) });
+      const secondRequests = rootRequests().slice(firstRequests.length);
+      expect(secondRequests.map(({ id }) => id)).toEqual(rootRuns.slice(0, 2));
+      expect(secondRequests.map(({ select }) => select)).toEqual(rootRuns.slice(0, 2).map((run) => ({ group: "session-" + run })));
+      expect(new Set(secondRequests.map(({ pid }) => pid)).size).toBe(1);
+      expect(rootEvents().slice(firstEvents.length).map(({ runId }) => runId)).toEqual(rootRuns.slice(0, 2));
+      const secondRecords = data(await Registry.readRecords({ project, version: VERSION, kind: "acceptance" }), "read blocked shared session records");
+      const blockedRecord = secondRecords.records.find(({ id }) => id === secondByRun.get(rootRuns[2])!.id)!;
+      expect(decodePayload<LedgerPayload>(blockedRecord).prerequisites?.map(({ runId }) => runId))
+        .toEqual(plan.after.find((entry) => entry.run === rootRuns[2])!.prerequisites);
+
+      fs.unlinkSync(path.join(project.cwd, "fail-" + rootRuns[1]));
+      const third = await execute();
+      const thirdByRun = new Map(third.evidence.map((entry) => [entry.runId, entry]));
+      expect(third).toMatchObject({ ran: true, passed: true, exitCode: 0 });
+      expect(thirdByRun.get(rootRuns[0])).toEqual(secondByRun.get(rootRuns[0]));
+      expect(thirdByRun.get(rootRuns[1])).toMatchObject({ status: "passed", exitCode: 0 });
+      expect(thirdByRun.get(rootRuns[1])!.id).not.toBe(secondByRun.get(rootRuns[1])!.id);
+      expect(thirdByRun.get(rootRuns[2])).toMatchObject({ status: "passed", exitCode: 0 });
+      const thirdRequests = rootRequests().slice(firstRequests.length + secondRequests.length);
+      expect(thirdRequests.map(({ id }) => id)).toEqual(rootRuns.slice(1));
+      expect(thirdRequests.map(({ select }) => select)).toEqual(rootRuns.slice(1).map((run) => ({ group: "session-" + run })));
+      expect(new Set(thirdRequests.map(({ pid }) => pid)).size).toBe(1);
+      expect(rootEvents().slice(firstEvents.length + rootRuns.length - 1).map(({ runId }) => runId)).toEqual(rootRuns.slice(1));
+
+      writeFile(project.cwd, "omit-" + rootRuns[1], "omit the selected result\n");
+      const fourth = await execute();
+      const fourthByRun = new Map(fourth.evidence.map((entry) => [entry.runId, entry]));
+      expect(fourth.passed).toBe(false);
+      expect(fourthByRun.get(rootRuns[1])).toMatchObject({ status: "failed", startedAt: expect.any(String),
+        finishedAt: expect.any(String), exitCode: null, signal: null, reason: expect.stringMatching(/without a complete item report/i) });
+      expect(fourthByRun.get(rootRuns[2])).toMatchObject({ status: "not-run", startedAt: null, finishedAt: null,
+        exitCode: null, signal: null, reason: expect.stringMatching(/prerequisite/i) });
+      const fourthRequests = rootRequests().slice(firstRequests.length + secondRequests.length + thirdRequests.length);
+      expect(fourthRequests.map(({ id }) => id)).toEqual(rootRuns.slice(0, 2));
+      expect(fourthRequests.map(({ select }) => select)).toEqual(rootRuns.slice(0, 2).map((run) => ({ group: "session-" + run })));
+      expect(new Set(fourthRequests.map(({ pid }) => pid)).size).toBe(1);
+      const history = data(await Acceptance.readAcceptanceRecords({ project, version: VERSION }), "retain shared session history");
+      expect(history.evidence.some(({ id }) => id === first.evidence.find(({ runId }) => runId === rootRuns[1])!.id)).toBe(true);
+      expect(history.evidence.some(({ id }) => id === thirdByRun.get(rootRuns[2])!.id)).toBe(true);
     });
   });
 

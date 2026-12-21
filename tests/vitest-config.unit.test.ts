@@ -1,11 +1,13 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { relative, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { loadConfigFromFile } from "vite";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const configFile = fileURLToPath(new URL("../vitest.config.ts", import.meta.url));
@@ -194,6 +196,153 @@ describe("unit_vitest_config", () => {
     expect([...slots]).toEqual(["1"]);
     expect(JSON.parse(stdout)).toMatchObject({ success: true, numPassedTests: 1 });
   }, 75_000);
+
+  it("shares a real Vitest engine and source transform across separately released isolated session groups", async () => {
+    const sampleProject = fs.mkdtempSync(resolve(tmpdir(), "ait-vitest-session-test-"));
+    const coverageDir = resolve(sampleProject, "coverage");
+    const sampleName = "session-probe.test.ts";
+    const sampleFile = `tests/${sampleName}`;
+    const tool = resolve(root, "node_modules/vite-node/vite-node.mjs");
+    const dependencies = resolve(sampleProject, "node_modules");
+    fs.mkdirSync(coverageDir);
+    fs.mkdirSync(resolve(sampleProject, "tests"));
+    fs.writeFileSync(resolve(sampleProject, sampleFile), `
+      import { existsSync, writeFileSync } from "node:fs";
+      import { setTimeout as delay } from "node:timers/promises";
+      import { afterAll, describe, expect, it } from "vitest";
+
+      let activeGroup;
+      async function hold(id) {
+        expect(activeGroup).toBeUndefined();
+        expect(process.env.AIT_VITEST_PROBE_GROUP).toBe("");
+        activeGroup = id;
+        process.env.AIT_VITEST_PROBE_GROUP = id;
+        process.stdout.write("fixture stdout " + id + "\\n");
+        console.error("fixture console " + id);
+        writeFileSync(id + ".pid", String(process.pid));
+        while (!existsSync(id + ".release")) await delay(20);
+        expect(activeGroup).toBe(id);
+        expect(process.env.AIT_VITEST_PROBE_GROUP).toBe(id);
+      }
+
+      describe("first [ready]", () => {
+        it("waits for release", () => hold("first"), 40_000);
+        it("reports a second passing case", () => {});
+      });
+      describe("failing group", () => {
+        it("reports its own error", async () => {
+          await hold("failure");
+          throw new Error("fixture assertion failed");
+        }, 40_000);
+      });
+      describe("cancel group", () => {
+        it("remains active until cancelled", () => hold("cancel"), 40_000);
+      });
+      describe("teardown group", () => {
+        afterAll(() => { throw new Error("fixture afterAll failed"); });
+        it("passes its body before the hook fails", () => {});
+      });
+    `);
+    fs.symlinkSync(resolve(root, "node_modules"), dependencies, process.platform === "win32" ? "junction" : "dir");
+    const session = spawn(process.execPath, [tool, "--script", configFile, "--ait-session", sampleFile], {
+      cwd: sampleProject, windowsHide: true, timeout: cliTimeout,
+      env: {
+        ...process.env, AIT_VITEST_PROBE_GROUP: "", NODE_V8_COVERAGE: coverageDir,
+        DEBUG: "vite:transform", DEBUG_COLORS: "0", NO_COLOR: "1", VITE_DEBUG_FILTER: sampleName,
+      },
+    });
+    const closed = once(session, "close");
+    let diagnostics = "";
+    session.stderr.setEncoding("utf8").on("data", (data: string) => { diagnostics += data; });
+    session.stdin.on("error", (error) => { diagnostics += `${error.message}\n`; });
+    const output = createInterface({ input: session.stdout, crlfDelay: Infinity });
+    const lines = output[Symbol.asyncIterator]();
+
+    const receive = async () => {
+      const line = await lines.next();
+      expect(line.done, diagnostics).toBe(false);
+      return JSON.parse(line.value as string) as unknown;
+    };
+    const send = (message: object) => new Promise<void>((done, reject) => {
+      session.stdin.write(`${JSON.stringify(message)}\n`, (error) => error ? reject(error) : done());
+    });
+    const start = async (id: string, group: string, timeoutMs = 40_000) => {
+      const select = { group };
+      await send({ type: "run", id, testChunkId: "session-probe", file: sampleFile, select, timeoutMs });
+      expect(await receive()).toEqual({ type: "started", id, select });
+      return { type: "result", id, select };
+    };
+    const workerPid = (id: string) => vi.waitFor(() => {
+      const pid = Number(fs.readFileSync(resolve(sampleProject, `${id}.pid`), "utf8"));
+      expect(pid).toBeGreaterThan(0);
+      return pid;
+    }, { timeout: 20_000 });
+    const release = (id: string) => fs.writeFileSync(resolve(sampleProject, `${id}.release`), "");
+
+    try {
+      const first = await start("first", "first [ready]");
+      const firstPid = await workerPid("first");
+      const failure = await start("failure", "failing group");
+      expect(await workerPid("failure")).not.toBe(firstPid);
+      release("failure");
+      expect(await receive()).toEqual({
+        ...failure, status: "failed", exitCode: 1, signal: null, count: 1, reason: "fixture assertion failed",
+      });
+
+      const cancel = await start("cancel", "cancel group");
+      expect(await workerPid("cancel")).not.toBe(firstPid);
+      await send({ type: "cancel", id: "cancel" });
+      expect(await receive()).toEqual({
+        ...cancel, status: "failed", exitCode: null, signal: expect.any(String), count: 0,
+        reason: expect.stringMatching(/cancel/i),
+      });
+      release("first");
+      expect(await receive()).toEqual({
+        ...first, status: "passed", exitCode: 0, signal: null, count: 2, reason: null,
+      });
+
+      const teardown = await start("teardown", "teardown group");
+      expect(await receive()).toEqual({
+        ...teardown, status: "failed", exitCode: 1, signal: null, count: 1, reason: "fixture afterAll failed",
+      });
+      const unmatched = await start("unmatched", "first [missing]");
+      expect(await receive()).toEqual({
+        ...unmatched, status: "failed", exitCode: 1, signal: null, count: 0,
+        reason: expect.stringMatching(/no selected/i),
+      });
+      const timeout = await start("timeout", "cancel group", 1_000);
+      expect(await receive()).toEqual({
+        ...timeout, status: "failed", exitCode: null, signal: expect.any(String), count: 0,
+        reason: expect.stringMatching(/timed out/i),
+      });
+
+      session.stdin.end();
+      expect((await lines.next()).done).toBe(true);
+      expect(await closed, diagnostics).toEqual([0, null]);
+      expect(diagnostics).toContain("fixture stdout first");
+      expect(diagnostics).toContain("fixture console first");
+      expect(diagnostics.split(/\r?\n/).filter((line) => line.includes("vite:transform") && line.includes(sampleName)))
+        .toHaveLength(1);
+
+      // Count executed createVitest calls in every subprocess using Node's native coverage.
+      const calls = fs.readdirSync(coverageDir).flatMap((name) => {
+        const coverage: { result: Array<{
+          url: string;
+          functions: Array<{ functionName: string; ranges: Array<{ count: number }> }>;
+        }> } = JSON.parse(fs.readFileSync(resolve(coverageDir, name), "utf8"));
+        return coverage.result.filter(({ url }) => /\/vitest\/dist\/chunks\/cli-api\.[^/]+\.js$/.test(url))
+          .flatMap(({ functions }) => functions.filter(({ functionName }) => functionName === "createVitest")
+            .map(({ ranges }) => ranges[0]!.count));
+      });
+      expect(calls.reduce((total, count) => total + count, 0)).toBe(1);
+    } finally {
+      if (session.exitCode === null && session.signalCode === null) session.kill();
+      await closed;
+      output.close();
+      fs.unlinkSync(dependencies);
+      fs.rmSync(sampleProject, { recursive: true, force: true });
+    }
+  }, cliTimeout + 15_000);
 
   it(workerConfigCase, async () => {
     const invocations = [

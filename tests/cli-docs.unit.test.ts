@@ -409,7 +409,10 @@ function readModelSource(model: ModelInput, index: number): string {
   }).join("");
 }
 
-function assertModelGeneration(carrier: string, version: string, owner: string, target: string, testedFile: string, testedText: string): void {
+function assertModelGeneration(
+  carrier: string, version: string, owner: string, target: string, testedFile: string, testedText: string,
+  expectedRunner: Partial<ProjectRunner>,
+): void {
   const model = JSON.parse(carrier) as ModelInput;
   expect(model.sources[0]?.id).toBe("Generation context");
   const context = JSON.parse(readModelSource(model, 0)) as {
@@ -436,6 +439,9 @@ function assertModelGeneration(carrier: string, version: string, owner: string, 
   expect(Buffer.from(readModelSource(model, tested!.sourceNumber - 1), "utf8")).toEqual(Buffer.from(testedText, "utf8"));
   expect(model.text).toContain(testedText);
   expect(model.sources[absent!.sourceNumber - 1]?.ranges).toEqual([]);
+  const runnerIndex = model.sources.length - 1;
+  expect(model.sources[runnerIndex]).toMatchObject({ id: "Current TEST runner selection", view: "current", roles: ["test"] });
+  expect(JSON.parse(readModelSource(model, runnerIndex))).toEqual(expectedRunner);
 }
 
 type ExpectedBundleArtifact = { kind: "tested" | "target"; file: string; content?: string };
@@ -584,15 +590,18 @@ function exerciseDocumentedCli(
   const preparedInput = path.join(temp, "prepared-input.txt");
   const rejectUnit = path.join(temp, "reject-unit");
   const prepareScript = "scripts/prepare test fixtures.mjs";
-  // Use the documented object shape with the isolated project's Node scripts.
-  const runner: ProjectRunner = {
+  const sessionLaunches = path.join(temp, "session-launches.txt");
+  // Use the documented runner shape with the isolated project's Node scripts.
+  const singleItemRunner = {
     ...runnerExample,
     file: ["node", "{file}", fixtureArgument],
     group: ["node", "{file}", "{group}"],
     list: ["node", "{file}", "--list"],
     prepare: { fixtures: ["node", prepareScript, fixtureArgument] },
-  };
+  } satisfies ProjectRunner;
+  const runner = { ...singleItemRunner, session: ["node", "{file}", "--session"] } satisfies ProjectRunner;
   const { prepare: _prepare, ...incompleteRunner } = runner;
+  const { list: _list, ...runnerWithoutList } = runner;
   const runnerFile = jsonFile("test runner 配置.json", runner);
   const incompleteRunnerFile = jsonFile("runner with missing preparation.json", incompleteRunner);
   const runnerSelection = (file: string) => ["acceptance", "set", "--runner-file", file];
@@ -787,15 +796,39 @@ function exerciseDocumentedCli(
     const imports = 'import assert from "node:assert/strict";\nimport fs from "node:fs";\n';
     const reportCheck = 'assert.equal(fs.readFileSync(new URL("../src/report.txt", import.meta.url), "utf8"), ' + JSON.stringify(report) + ');';
     const unitBody = imports + [
-      'const group = process.argv[2];',
-      'const names = ' + JSON.stringify(unitExecutions.map(({ execution }) => execution.select.group)) + ';',
-      'if (group === "--list") {',
-      '  console.log(JSON.stringify({ groups: names.map(id => ({ id, cases: [id] })) }));',
+      'import { createInterface } from "node:readline";',
+      'const runs = new Map(' + JSON.stringify(unitExecutions.map(({ id, execution }) => [id, execution.select])) + ');',
+      'if (process.argv[2] === "--list") {',
+      '  const groups = Array.from(runs.values(), ({ group: id }) => ({ id, cases: [id] }));',
+      '  console.log(JSON.stringify({ groups }));',
       '} else {',
-      '  assert.equal(process.argv.length, 3);',
-      '  assert.ok(names.includes(group));',
-      '  ' + reportCheck,
-      '  if (group === names[1] && fs.existsSync(' + JSON.stringify(rejectUnit) + ')) process.exitCode = 7;',
+      '  assert.deepEqual(process.argv.slice(2), ["--session"]);',
+      '  fs.appendFileSync(' + JSON.stringify(sessionLaunches) + ', process.pid + "\\n");',
+      '  const input = createInterface({ input: process.stdin, crlfDelay: Infinity });',
+      '  const seen = new Set();',
+      '  for await (const line of input) {',
+      '    const { type, id, testChunkId, file, select, timeoutMs } = JSON.parse(line);',
+      '    if (type === "cancel") continue;',
+      '    assert.equal(type, "run");',
+      '    assert.equal(testChunkId, ' + JSON.stringify(unit) + ');',
+      '    assert.equal(file, ' + JSON.stringify(unitFile) + ');',
+      '    assert.ok(runs.has(id) && !seen.has(id));',
+      '    assert.deepEqual(select, runs.get(id));',
+      '    assert.equal(timeoutMs, ' + JSON.stringify(runner.timeoutMs) + ');',
+      '    seen.add(id);',
+      '    console.log(JSON.stringify({ type: "started", id, select }));',
+      '    let reason = null;',
+      '    try {',
+      '      ' + reportCheck,
+      '      if (id === "unit_rejected") {',
+      '        assert.ok(!fs.existsSync(' + JSON.stringify(rejectUnit) + '), "The invalid report check failed");',
+      '      }',
+      '    } catch (error) {',
+      '      reason = error.message;',
+      '    }',
+      '    console.log(JSON.stringify({ type: "result", id, select, count: 1, signal: null, reason,',
+      '      status: reason === null ? "passed" : "failed", exitCode: reason === null ? 0 : 7 }));',
+      '  }',
       '}', '',
     ].join("\n");
     const moduleBody = imports + [
@@ -835,6 +868,11 @@ function exerciseDocumentedCli(
       expect(bytes.length).toBe(delivery.bytes);
       expect(createHash("sha256").update(bytes).digest("hex")).toBe(delivery.sha256);
       const carrier = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      const unitOwner = node.chunk_id === unit;
+      const selectedRunner = {
+        protocol: runner.protocol, timeoutMs: runner.timeoutMs ?? 600_000,
+        ...(unitOwner ? { session: runner.session, list: runner.list } : { file: runner.file }),
+      };
       if (mode.length > 0) {
         const encoded = JSON.parse(carrier) as { mode: string; texts: string[]; content_refs: TextRef[] };
         expect(encoded.mode).toBe("generation-content-references");
@@ -847,7 +885,6 @@ function exerciseDocumentedCli(
           type === "tdd" && metadata.role === "root" &&
           (metadata.artifact_binding as { owner?: string } | undefined)?.owner === chunk_id);
         const artifacts: ExpectedBundleArtifact[] = [{ kind: "target", file: delivery.target_file }];
-        const unitOwner = node.chunk_id === unit;
         if (unitOwner) {
           expect(testedRoots).toHaveLength(1);
           const tested = testedRoots[0]!.metadata.artifact_binding as { target: string };
@@ -861,10 +898,7 @@ function exerciseDocumentedCli(
           : [{ select: "file", requiredRuns: [{ id: "module_report", scenario: module, prepare: ["fixtures"] }] }];
         assertReferencedGenerationParts(parts, artifacts, {
           owner: node.chunk_id, target_file: delivery.target_file, childTests: [], unitTargets: unitOwner ? [] : [unit], selections,
-        }, {
-          protocol: runner.protocol, timeoutMs: runner.timeoutMs ?? 600_000,
-          ...(unitOwner ? { group: runner.group!, list: runner.list! } : { file: runner.file }),
-        });
+        }, selectedRunner);
       } else {
         expect(carrier).toMatch(/^# AIT source bundle/u);
         const targetState = carrier.split("\n## Current target artifact\n").at(-1);
@@ -883,7 +917,7 @@ function exerciseDocumentedCli(
         expect(fileBytes.length).toBe(resultDelivery.bytes);
         expect(createHash("sha256").update(fileBytes).digest("hex")).toBe(resultDelivery.sha256);
         assertModelGeneration(new TextDecoder("utf-8", { fatal: true }).decode(fileBytes),
-          version, node.chunk_id, binding.target, implementation, report);
+          version, node.chunk_id, binding.target, implementation, report, selectedRunner);
       }
       const body = bodies.get(delivery.target_file);
       if (body === undefined) throw new Error("Unexpected target " + delivery.target_file);
@@ -912,6 +946,25 @@ function exerciseDocumentedCli(
         message: expect.stringContaining("undefined preparation fixtures") }),
     ]));
     expect(fs.existsSync(preparedInput)).toBe(false);
+    const unitRunIds = unitExecutions.map(({ id }) => id);
+    for (const [capability, configuration] of [["session", singleItemRunner], ["list", runnerWithoutList]] as const) {
+      // The older runner configuration remains readable. The active graph identifies the missing capability.
+      const inputFile = jsonFile("runner without " + capability + ".json", configuration);
+      expect(invoke<AcceptanceConfigResult>(...runnerSelection(inputFile))).toMatchObject({ command: null });
+      expect(parse(readSharedConfig()!.toString("utf8")).acceptance_runner).toEqual(configuration);
+      const located = invoke<AcceptanceConfigResult>("acceptance", "show");
+      expect(located.layered).toMatchObject({ version, plan: null, plan_fingerprint: null, complete: false, evidence: [],
+        uncovered_runs: expect.arrayContaining(unitRunIds), required_runs: expect.arrayContaining(unitExecutions.map((run) =>
+          expect.objectContaining({ ...run, test_chunk: unit, file: unitFile }))),
+      });
+      const refused = reject(["acceptance", "run"], "ACCEPTANCE_PLAN_REQUIRED");
+      expect(refused.details?.issues).toEqual(expect.arrayContaining(unitRunIds.map((id) => expect.objectContaining({
+        code: "ACCEPTANCE_RUN_NOT_CONFIGURED", chunk_id: unit,
+        message: expect.stringContaining("TEST " + unit + ", run " + id + " (" + unitFile + "): requires acceptance_runner." + capability),
+      }))));
+      expect(fs.existsSync(preparedInput)).toBe(false);
+      expect(fs.existsSync(sessionLaunches)).toBe(false);
+    }
 
     invoke<AcceptanceConfigResult>(...runnerSelection(runnerFile));
     expect(parse(readSharedConfig()!.toString("utf8"))).toMatchObject({ acceptance_runner: runner });
@@ -931,7 +984,8 @@ function exerciseDocumentedCli(
     ]));
     for (const run of requiredRuns) expect(run).not.toHaveProperty("test_tdd_root");
     expect(currentPlan.runs).toEqual(expect.arrayContaining([
-      ...unitExecutions.map(({ id, execution }) => expect.objectContaining({ id, argv: ["node", unitFile, execution.select.group] })),
+      ...unitExecutions.map(({ id }) => expect.objectContaining({ id, testChunkId: unit,
+        argv: ["node", unitFile, "--session"] })),
       expect.objectContaining({ id: "module_report", argv: ["node", moduleFile, fixtureArgument],
         after: expect.arrayContaining(unitExecutions.map(({ id }) => id)) }),
     ]));
@@ -939,16 +993,20 @@ function exerciseDocumentedCli(
     const failed = invoke<AcceptanceOutcome>("acceptance", "run");
     expect(failed).toMatchObject({ ran: true, passed: false, exitCode: 7, layered: { complete: false } });
     expect(failed.layered?.evidence).toEqual(expect.arrayContaining([
-      expect.objectContaining({ run_id: "unit_report", status: "passed", log_ref: null }),
-      expect.objectContaining({ run_id: "unit_rejected", status: "failed", exit_code: 7, log_ref: null }),
+      expect.objectContaining({ run_id: "unit_report", test_chunk: unit, status: "passed", exit_code: 0, reason: null, log_ref: null }),
+      expect.objectContaining({ run_id: "unit_rejected", test_chunk: unit, status: "failed", exit_code: 7,
+        reason: "The invalid report check failed", log_ref: null }),
       expect.objectContaining({ run_id: "module_report", status: "not_run", reason: expect.any(String),
         started_at: null, finished_at: null, exit_code: null }),
     ]));
+    const sessionStarts = () => fs.readFileSync(sessionLaunches, "utf8").trim().split("\n");
+    expect(sessionStarts()).toHaveLength(1);
     fs.unlinkSync(rejectUnit);
     const confirmed = invoke<VersionConfirmResult>("version", "confirm", version);
     expect(confirmed).toMatchObject({ version, passed: true, acceptance: {
       ran: true, passed: true, exitCode: 0, layered: { complete: true, uncovered_runs: [] },
     } });
+    expect(sessionStarts()).toHaveLength(2);
     const evidence = confirmed.acceptance.layered!.evidence;
     expect(evidence.map(({ run_id }) => run_id)).toEqual(currentPlan.runs.map(({ id }) => id));
     const standaloneEvidenceIds = new Set(failed.layered?.evidence.map(({ evidence_id }) => evidence_id));
@@ -1131,7 +1189,8 @@ describe("unit_cli_docs", () => {
     expect(scope).toMatch(/多条路径[^。]*去重[^。]*。[^。]*不同确认[^。]*保留/u);
     expect(scope).toMatch(/历史兼容[^。]*迁移原来源[^。]*允许省略/u);
     const schedule = documentedMethodRow(file, "version confirm", "最终确认调度");
-    expect(schedule).toMatch(/同时运行的 TEST[^。]*不超过[^。]*物理 CPU 核心总数/u);
+    expect(schedule).toMatch(/准备命令与实际运行项共同计入并发[^。]*最多占用执行机器的物理 CPU 核心总数/u);
+    expect(schedule).toMatch(/等待前置的会话不占运行名额/u);
     expect(schedule).toMatch(/自动前置[^。]*after[^。]*实际通过[^。]*结果已可靠保存[^。]*后继才可启动/u);
     expect(schedule).toMatch(/前置失败、超时或所需准备未通过[^。]*受阻项[^。]*not_run[^。]*原因[^。]*独立分支继续/u);
     expect(documentedMethodRow(file, "version confirm", "逐项结果")).toMatch(/run_id[^。]*layered\.evidence[^。]*计划顺序/u);
@@ -1178,6 +1237,14 @@ describe("unit_cli_docs", () => {
     const configure = documentedMethodRow(CLI_DOC, set, "副作用/错误/重试");
     expect(configure).toMatch(/唯一活动[^。]*共享运行定义[^。]*acceptance_runner/u);
     expect(configure).toMatch(/后续版本[^。]*不会写逐版显式计划或启动测试/u);
+    expect(configure).toMatch(/单个必需运行项继续按 file 或 group[^。]*list/u);
+    expect(configure).toMatch(/同一 TEST 声明多个必需运行项[^。]*session[^。]*分组选择[^。]*list/u);
+    expect(documentedMethodRow(CLI_DOC, set, "runner.session"))
+      .toMatch(/\{file\} 作为独立参数[^。]*不能包含 \{group\}、\{groupPattern\} 或 \{runId\}/u);
+    expect(documentedMethodRow(CLI_DOC, set, "计划拒绝"))
+      .toMatch(/缺少 session[^。]*缺少 list[^。]*layered[^。]*实际运行项[^。]*ACCEPTANCE_RUN_NOT_CONFIGURED/u);
+    expect(documentedMethodRow(CLI_DOC, "acceptance run", "副作用/错误/重试"))
+      .toMatch(/清单缺项报 ACCEPTANCE_PLAN_REQUIRED[^。]*details\.issues[^。]*对应运行项或配置/u);
     expect(documentedMethodRow(CLI_DOC, "acceptance show", "副作用/错误/重试"))
       .toMatch(/当前有效图[^。]*。[^。]*。[^。]*不会启动 TEST、枚举测试组、执行准备或写入计划/u);
     expect(documentedMethodRow(CLI_DOC, "version confirm", "副作用/错误/重试"))
@@ -1191,6 +1258,26 @@ describe("unit_cli_docs", () => {
       prepare: { fixtures: ["node", "scripts/prepare test fixtures.mjs", fixtureArgument] },
       timeoutMs: 120_000,
     } satisfies ProjectRunner);
+    const runnerSection = text.split("\n### 配置项目运行器并绑定 TEST\n")[1]?.split("\n### ")[0];
+    if (runnerSection === undefined) throw new Error("Missing the project runner examples");
+    expect(runnerSection).toMatch(/已有单项配置可以省略 .session/u);
+    expect(runnerSection).toMatch(/实际执行用例数大于零[^。]*status:"passed"[^。]*exitCode:0[^。]*signal:null[^。]*reason:null/u);
+    expect(runnerSection).toMatch(/会话进程的退出码也不能代替逐项结果/u);
+    expect(runnerSection).toMatch(/\{type:"cancel",id\}[^。]*只中止该项/u);
+    const runnerExamples = fences(runnerSection);
+    const sessionConfig = runnerExamples.find(({ language, text }) => language === "json" && /^\s*"session"\s*:/mu.test(text));
+    if (sessionConfig === undefined) throw new Error("Missing the runnable session configuration");
+    const sessionArgs = ["node", "node_modules/vite-node/vite-node.mjs", "--script", "vitest.config.ts", "--ait-session", "{file}"];
+    expect(JSON.parse(sessionConfig.text)).toEqual({ session: sessionArgs });
+    const sessionExample = runnerExamples.find(({ language, text }) => language === "powershell" && text.includes("--ait-session"));
+    if (sessionExample === undefined) throw new Error("Missing the public session protocol example");
+    const [hereString, ...sessionLines] = sessionExample.text.split("\n");
+    const testFile = "tests/baseline-summary.unit.test.ts";
+    expect(hereString).toBe("@'");
+    expect(sessionLines.pop()).toBe("'@ | " + sessionArgs.map((arg) => arg === "{file}" ? testFile : arg).join(" "));
+    expect(sessionLines.map((line) => JSON.parse(line))).toEqual(["baseline_summary", "baseline_stats"].map((group) => ({
+      type: "run", id: group, testChunkId: "[TDD]-baseline_summary:TEST", file: testFile, select: { group }, timeoutMs: 120_000,
+    })));
     expect(text).toMatch(/Windows PowerShell[^\n]*acceptance set --runner-file[^\n]*test-runner\.json/u);
     expect(text).toMatch(/Linux \/ macOS[^\n]*acceptance set --runner-file[^\n]*test-runner\.json/u);
     expect(documentedMethodRow(CLI_DOC, set, "plan.version")).toMatch(/"current".*唯一活动版本.*vMAJOR\.MINOR/u);

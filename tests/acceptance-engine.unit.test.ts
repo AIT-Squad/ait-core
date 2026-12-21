@@ -46,7 +46,7 @@ import { completeGeneration, prepareGeneration } from "../src/versioning/generat
 import { readGenerationRecords } from "../src/orchestration/generation-receipts.js";
 
 import {
-  createLifecycleWorkspace, directModuleCoverage, git, graph, managedRunnerCommand, node, readTrace, writeFile,
+  createLifecycleWorkspace, directModuleCoverage, git, graph, managedRunnerCommand, node, readTrace, sessionTestProgram, writeFile,
 } from "./fixtures/lifecycle.js";
 
 const processorTopology = vi.hoisted(() => ({ cores: undefined as number | undefined }));
@@ -108,6 +108,12 @@ const IMPL_ROOT = "[TDD]-acceptance_fixture_engine";
 const IMPL_TEST = `${IMPL_ROOT}:TEST`;
 
 const IMPL_ARTIFACT = "src/engine.cjs";
+
+const PEER_ROOT = "[TDD]-acceptance_fixture_peer";
+const PEER_TEST = `${PEER_ROOT}:TEST`;
+const PEER_FILE = `tdd/${PEER_ROOT}.md`;
+const PEER_ARTIFACT = "src/peer-engine.cjs";
+const PEER_TEST_ARTIFACT = "tests/peer-engine.unit.test.cjs";
 
 const mutableOs = createRequire(import.meta.url)("node:os") as typeof os;
 
@@ -193,7 +199,7 @@ interface Fixture extends Sandbox { modules: Module[]; baseline: Specs.MutationS
 
 interface Event { runId: string; pid: number; nonce: string; cwd: string; marker: string | null; startedAt?: number; testFile?: string; }
 
-interface ChildFinish { runId: string; nonce: string; releasedAt: number; finishedAt: number; }
+interface ChildFinish { runId: string; nonce: string; releasedAt?: number; finishedAt: number; }
 
 type Behavior = { mode?: "normal" | "controlled" | "exit" | "wait" | "signal" | "tap_skip" | "tap_empty" | "text_skipped" | "json";
   exitCode?: number; waitMs?: number; timeoutMs?: number; report?: unknown; reportPadding?: number; reporter?: "joined" | "split";
@@ -287,7 +293,9 @@ type FixtureGraph = "ait-specgraph/1" | "ait-specgraph/2";
 
 interface FixtureGraphRunner {
   configuration: NonNullable<ConfigurationSnapshot["testRunner"]>;
-  preparationsByRun: Readonly<Record<string, string[]>>;
+  executionsByRun: Readonly<Record<string, NonNullable<Specs.TestCoverage["requiredRuns"][number]["execution"]>>>;
+  programsByOwner?: Readonly<Record<string, string>>;
+  interleavedUnits?: { primary: string[]; peer: string[] };
 }
 
 async function initialize(sandbox: Sandbox, format: FixtureGraph = "ait-specgraph/2"): Promise<Specs.MutationSnapshot> {
@@ -441,7 +449,7 @@ async function openFixtureDesign(sandbox: Sandbox, depth: 1 | 3, rootRuns: strin
     const coverage = directModuleCoverage(owner, childTests);
     if (graphRunner !== undefined) {
       coverage.requiredRuns = coverage.requiredRuns.map((run) => ({ ...run,
-        execution: { select: "file", prepare: graphRunner.preparationsByRun[run.id] ?? [] },
+        execution: graphRunner.executionsByRun[run.id] ?? { select: "file" },
       }));
     }
     return coverage;
@@ -540,15 +548,42 @@ async function makeDirectFixture(sandbox: Sandbox, moduleRuns: string[], graphRu
   const admittedDesign = data(await readMutationSnapshot({ project: fixture.project, version }), "read admitted FSD coverage");
   const moduleCoverage = admittedDesign.semantic.testCoverage.find(({ test }) => test === root.test);
   if (moduleCoverage === undefined) throw new Error("The admitted FSD has no module TEST coverage");
-  change.testCoverage.set.push({ test: IMPL_TEST, kind: "unit", subjects: [IMPL_ROOT], testTdds: [], childTests: [], unitTargets: [],
-    requiredRuns: [{ id: "unit_engine", scenario: null, ...(graphRunner === undefined ? {} : { execution: { select: "file" } }) }],
-  }, { ...moduleCoverage, unitTargets: [...moduleCoverage.unitTargets, IMPL_TEST] });
+  const primaryIds = graphRunner?.interleavedUnits?.primary ?? ["unit_engine"];
+  const peerIds = graphRunner?.interleavedUnits?.peer;
+  const unitCoverage = (test: string, owner: string, ids: string[], peerDeclared: boolean): Specs.TestCoverage => ({
+    test, kind: "unit", subjects: [owner], testTdds: [], childTests: [], unitTargets: [],
+    requiredRuns: ids.map((id) => {
+      if (graphRunner === undefined) return { id, scenario: null };
+      const execution = graphRunner.executionsByRun[id] ?? { select: "file" };
+      const after = execution.after?.filter(({ test }) => peerDeclared || test !== PEER_TEST);
+      return { id, scenario: null, execution: { ...execution, ...(after === undefined ? {} : { after }) } };
+    }),
+  });
+  const moduleWithUnits = { ...moduleCoverage, unitTargets: [...moduleCoverage.unitTargets, IMPL_TEST] };
+  change.testCoverage.set.push(unitCoverage(IMPL_TEST, IMPL_ROOT, primaryIds, false), moduleWithUnits);
   await apply(fixture, "tdd", tddScope, { graph: change, decisions: [
     add(IMPL_ROOT, IMPL_FILE, tddChunk(IMPL_ROOT, IMPL_ARTIFACT, "普通制品完整设计"), null),
     add(IMPL_TEST, IMPL_FILE, tddChunk(IMPL_TEST, unitArtifact, "TEST 文件级单元验证"), IMPL_ROOT),
   ] });
 
-  // Reconfirm the module against the file unit TEST that now precedes it.
+  const peerScope = { kind: "tdd", file: PEER_FILE, parent: root.responsibility } as const;
+  if (peerIds !== undefined) {
+    const peer = graph();
+    peer.nodes.set.push(node(PEER_ROOT, PEER_FILE, "tdd", null, "root"), node(PEER_TEST, PEER_FILE, "tdd", PEER_ROOT, "test"));
+    peer.add.push({ src: root.responsibility, dst: PEER_ROOT, rel: "details" });
+    peer.artifactBindings.set.push({ owner: PEER_ROOT, target: PEER_ARTIFACT }, { owner: PEER_TEST, target: PEER_TEST_ARTIFACT });
+    peer.testCoverage.set.push(unitCoverage(PEER_TEST, PEER_ROOT, peerIds, true),
+      { ...moduleWithUnits, unitTargets: [...moduleWithUnits.unitTargets, PEER_TEST] });
+    await apply(fixture, "tdd", peerScope, { graph: peer, decisions: [
+      add(PEER_ROOT, PEER_FILE, tddChunk(PEER_ROOT, PEER_ARTIFACT, "同模块第二普通制品设计"), null),
+      add(PEER_TEST, PEER_FILE, tddChunk(PEER_TEST, PEER_TEST_ARTIFACT, "TEST 第二文件级单元验证"), PEER_ROOT),
+    ] });
+    const interleaving = graph();
+    interleaving.testCoverage.set.push(unitCoverage(IMPL_TEST, IMPL_ROOT, primaryIds, true));
+    await apply(fixture, "tdd", tddScope, { graph: interleaving, decisions: [] });
+  }
+
+  // Reconfirm the module against the file unit TESTs that now precede it.
   data(await reopenLayer({ project: fixture.project, layer: "fsd" }), "reopen FSD for direct unit coverage");
   const retainedDesign = { graph: graph(), decisions: [] };
   await apply(fixture, "fsd", { kind: "fsd", file: root.file, parent: "[PRD]-acceptance_fixture" }, retainedDesign);
@@ -558,14 +593,19 @@ async function makeDirectFixture(sandbox: Sandbox, moduleRuns: string[], graphRu
   const review = data(buildInterfaceReviewContext({ snapshot: current, existing: reviews.records }), "direct interface review context");
   expect(data(await confirmLayer({ project: fixture.project, layer: "fsd", review: reviewSubmission(review) }), "confirm direct FSD").phase).toBe("fsd-confirm");
   await apply(fixture, "tdd", tddScope, retainedDesign);
+  if (peerIds !== undefined) await apply(fixture, "tdd", peerScope, retainedDesign);
   expect(data(await confirmLayer({ project: fixture.project, layer: "tdd" }), "confirm direct TDD").phase).toBe("tdd-confirm");
 
   const programFor = (runIds: string[]) => "require('node:assert/strict').ok(" + JSON.stringify(runIds) +
     ".includes(process.argv[2]), 'this file owns the requested run');\n" + TEST_PROGRAM;
   const artifacts = [
     { owner: IMPL_ROOT, file: IMPL_FILE, target: IMPL_ARTIFACT, content: IMPLEMENTATION },
-    { owner: IMPL_TEST, file: IMPL_FILE, target: unitArtifact, content: programFor(["unit_engine"]) },
-    { owner: root.test, file: root.file, target: root.artifact, content: programFor(root.runs) },
+    { owner: IMPL_TEST, file: IMPL_FILE, target: unitArtifact, content: graphRunner?.programsByOwner?.[IMPL_TEST] ?? programFor(primaryIds) },
+    { owner: root.test, file: root.file, target: root.artifact, content: graphRunner?.programsByOwner?.[root.test] ?? programFor(root.runs) },
+    ...(peerIds === undefined ? [] : [
+      { owner: PEER_ROOT, file: PEER_FILE, target: PEER_ARTIFACT, content: IMPLEMENTATION },
+      { owner: PEER_TEST, file: PEER_FILE, target: PEER_TEST_ARTIFACT, content: graphRunner?.programsByOwner?.[PEER_TEST] ?? programFor(peerIds) },
+    ]),
   ];
   for (const { owner, file, target, content } of artifacts) {
     const prepared = data(await prepareGeneration({ project: fixture.project, owner }), "prepare direct owner " + owner);
@@ -630,6 +670,64 @@ async function configureSchedule(fixture: Fixture, settings: Record<string, { af
     ...command, args: [...command.args, "--schedule-control"], timeoutMs: settings[id]?.timeoutMs ?? 60_000,
   }));
   return savePlan(fixture, input, "managed scheduling fixtures");
+}
+
+interface SessionTrace {
+  type: "open" | "run" | "cancel";
+  pid: number;
+  file: string;
+  id?: string;
+  testChunkId?: string;
+  select?: "file" | { group: string };
+  timeoutMs?: number;
+}
+
+function sessionTrace(fixture: Fixture): SessionTrace[] {
+  const filename = path.join(fixture.project.cwd, "session-wire.jsonl");
+  return fs.existsSync(filename) ? readTrace<SessionTrace>(filename) : [];
+}
+
+function controlledSessionProgram(runIds: readonly string[], groups: Record<string, string> = {},
+  implementationPath = "../src/engine.cjs"): string {
+  const controlled = String.raw`
+const control = fs.readFileSync(path.join(cwd, 'schedule-control'), 'utf8');
+const ready = path.join(control, runId + '.ready');
+const release = path.join(control, event.nonce + '.release');
+fs.writeFileSync(ready + '.tmp', JSON.stringify(event));
+fs.renameSync(ready + '.tmp', ready);
+while (!signal.aborted && !fs.existsSync(release) && !fs.existsSync(path.join(control, 'release-all'))) {
+  await new Promise((resolve) => setTimeout(resolve, 20));
+}
+assert.equal(require(${JSON.stringify(implementationPath)}).sum(2, 3), 5);
+fs.writeFileSync(path.join(control, event.nonce + '.finished'), '');
+`;
+  const program = sessionTestProgram(Object.fromEntries(runIds.map((runId) => [runId, controlled])), groups);
+  // Keep the shared fixture lifecycle and change only the deliberate wire-level faults.
+  return program
+    .replace("  const runs = new Map();", String.raw`  const runs = new Map();
+  const traceWire = (entry) => trace('session-wire.jsonl', { ...entry, pid: process.pid, file: testFile });
+  traceWire({ type: 'open' });`)
+    .replace("      const { type, id, file, select } = JSON.parse(line);", String.raw`      const request = JSON.parse(line);
+      const { type, id, file, select } = request;
+      traceWire(request);`)
+    .replace("        emit({ type: 'result', id, select, ...result });", String.raw`        const control = fs.readFileSync(path.join(cwd, 'schedule-control'), 'utf8');
+        const ready = JSON.parse(fs.readFileSync(path.join(control, id + '.ready'), 'utf8'));
+        if (fs.existsSync(path.join(control, ready.nonce + '.fail'))) {
+          result = { status: 'failed', exitCode: 7, signal: null, count: result.count, reason: 'Process exited with 7' };
+        }
+        const faultFile = path.join(cwd, 'session-fault-' + id);
+        const fault = fs.existsSync(faultFile) ? fs.readFileSync(faultFile, 'utf8') : null;
+        const message = { type: 'result', id, select, ...result };
+        if (fault === 'wrong-group') {
+          emit({ ...message, select: { group: '其他组' } });
+        } else if (fault === 'duplicate') {
+          const report = JSON.stringify(message) + '\n';
+          writeProtocol(report + report);
+        } else if (fault === 'exit') {
+          process.exit(31);
+        } else if (fault !== 'omit') {
+          emit(message);
+        }`);
 }
 
 interface ScheduleControl {
@@ -721,8 +819,8 @@ function assertChildCompletions(fixture: Fixture, started: Event[]): void {
     expect(event.pid).toBeGreaterThan(0);
     const { releasedAt, finishedAt } = finished[0]!;
     // The child's ready and exit records are independent of the parent's spawn callback.
-    expect(releasedAt).toBeGreaterThanOrEqual(event.startedAt!);
-    expect(finishedAt).toBeGreaterThanOrEqual(releasedAt);
+    if (releasedAt !== undefined) expect(releasedAt).toBeGreaterThanOrEqual(event.startedAt!);
+    expect(finishedAt).toBeGreaterThanOrEqual(releasedAt ?? event.startedAt!);
   }
 }
 
@@ -1346,8 +1444,10 @@ describe("unit_acceptance_engine", () => {
     await withSandbox(async (sandbox) => {
       const fixture = await makeDirectFixture(sandbox, moduleRuns, {
         configuration: { protocol: "ait-test-runner/1", file: ["node", "{file}", "{runId}", "{}", "--schedule-control"],
+          session: ["node", "{file}", "--session"],
           prepare: { [preparation]: ["node", ...preparationArgs] }, timeoutMs: 60_000 },
-        preparationsByRun: Object.fromEntries(consumers.map((runId) => [runId, [preparation]])),
+        executionsByRun: Object.fromEntries(consumers.map((runId) => [runId, { select: "file", prepare: [preparation] }])),
+        programsByOwner: { [moduleDefinitions(1, moduleRuns)[0]!.test]: controlledSessionProgram(moduleRuns) },
       });
       const { project } = fixture;
       writeFile(project.cwd, preparationScript, TEST_PROGRAM);
@@ -1464,6 +1564,201 @@ describe("unit_acceptance_engine", () => {
         for (const record of secondLedger.records) expect(finalLedger.records).toContainEqual(record);
         expect(storedResult(finalLedger, final, failsThenPasses)).toMatchObject({ roundBinding, preparations: [reference(passedPreparation.record)] });
         assertAcceptanceWrites(finalWrites, finalLedger.index.path, [retried.id]);
+      } finally {
+        processorTopology.cores = undefined;
+      }
+    });
+  });
+
+  it("retains independently published session results through invalid reports, cancellation and runner exit", { timeout: 240_000 }, async () => {
+    const [keep, timeout, wrong, duplicate, fail, missing, exit, blocked] = [
+      "root_a_keep", "root_b_timeout", "root_c_wrong", "root_d_duplicate", "root_e_fail", "root_f_missing", "root_g_exit", "root_h_blocked",
+    ] as const;
+    const moduleRuns = [keep, timeout, wrong, duplicate, fail, missing, exit, blocked];
+    const root = moduleDefinitions(1, moduleRuns)[0]!;
+    const groups = Object.fromEntries(moduleRuns.map((runId) => [runId, "group_" + runId]));
+    await withSandbox(async (sandbox) => {
+      const fixture = await makeDirectFixture(sandbox, moduleRuns, {
+        configuration: { protocol: "ait-test-runner/1", file: ["node", "{file}", "{runId}", "{}", "--schedule-control"],
+          group: ["node", "{file}", "{runId}", "{group}"], list: ["node", "{file}", "--list-groups"],
+          session: ["node", "{file}", "--session"], timeoutMs: 60_000 },
+        executionsByRun: Object.fromEntries(moduleRuns.map((runId) => [runId, { select: { group: groups[runId]! },
+          ...(runId === timeout ? { timeoutMs: 12_000 } : {}),
+          ...(runId === blocked ? { after: [{ test: root.test, run: fail }] } : {}),
+        }])),
+        programsByOwner: { [root.test]: controlledSessionProgram(moduleRuns, groups) },
+      });
+      const { project } = fixture;
+      const { plan, check } = data(await Acceptance.readAcceptanceConfiguration({ project }), "read session protocol plan");
+      if (plan === null || !check.passed) throw new Error("Session plan failed: " + JSON.stringify(check.issues));
+      const faultFor = { [wrong]: "wrong-group", [duplicate]: "duplicate", [missing]: "omit", [exit]: "exit" };
+      for (const [runId, fault] of Object.entries(faultFor)) writeFile(project.cwd, "session-fault-" + runId, fault);
+      const readLedger = async () => data(await Registry.readRecords({ project, version: VERSION, kind: "acceptance" }), "read session results");
+      const execute = () => Acceptance.executeAcceptance({ project, plan, purpose: "version.confirm" });
+      const find = (outcome: Acceptance.Outcome, runId: string) => outcome.evidence.find((entry) => entry.runId === runId)!;
+      processorTopology.cores = 2;
+      try {
+        const first = await withSchedule(fixture, execute, async ({ ready, complete }) => {
+          await complete("unit_engine");
+          const [kept, failed] = await Promise.all([ready(keep), ready(fail)]);
+          expect(kept.pid).toBe(failed.pid);
+          await complete(keep);
+          const waiting = await ready(timeout);
+          expect(waiting.pid).toBe(kept.pid);
+          await expect.poll(async () => (await readLedger()).records.filter(({ id }) => id.startsWith("ar-"))
+            .map((record) => resultPayload(record).evidence.runId), { timeout: 25_000 }).toEqual(["unit_engine", keep]);
+          await complete(fail, "fail");
+          await complete(wrong);
+          await complete(duplicate);
+          const unfinished = await ready(missing);
+          expect(unfinished.pid).toBe(waiting.pid);
+          await expect.poll(() => sessionTrace(fixture).filter(({ type }) => type === "cancel").map(({ id }) => id),
+            { timeout: 25_000 }).toEqual([timeout]);
+          expect(readTrace<ChildFinish>(path.join(project.cwd, "run-finishes.jsonl")).some(({ nonce }) => nonce === unfinished.nonce)).toBe(false);
+          await complete(missing);
+          expect((await ready(exit)).pid).toBe(kept.pid);
+          expect(sessionTrace(fixture).some(({ id }) => id === blocked)).toBe(false);
+          await complete(exit);
+        });
+        const unsuccessful = data(first, "execute the failing session round");
+        expect(unsuccessful).toMatchObject({ ran: true, passed: false, exitCode: 7 });
+        expect(unsuccessful.evidence.map(({ runId }) => runId)).toEqual(plan.runs.map(({ id }) => id));
+        expect(find(unsuccessful, keep)).toMatchObject({ status: "passed", exitCode: 0, signal: null, reason: null });
+        expect(find(unsuccessful, fail)).toMatchObject({ status: "failed", exitCode: 7 });
+        for (const [runId, reason] of [[timeout, /configured timeout/], [wrong, /different file or group/],
+          [duplicate, /duplicate or conflicting/], [missing, /without a complete item report/], [exit, /without a complete item report/]] as const) {
+          expect(find(unsuccessful, runId)).toMatchObject({ status: "failed", exitCode: null, signal: null,
+            startedAt: expect.any(String), finishedAt: expect.any(String), reason: expect.stringMatching(reason) });
+        }
+        expect(find(unsuccessful, blocked)).toMatchObject({ status: "not-run", startedAt: null, finishedAt: null,
+          exitCode: null, signal: null, reason: expect.stringMatching(/prerequisite/) });
+        const saved = await readLedger();
+        const previousPasses = unsuccessful.evidence.filter(({ status }) => status === "passed");
+        const before = events(fixture);
+        const sent = sessionTrace(fixture);
+        expect(sent.filter(({ type }) => type === "open")).toHaveLength(1);
+        expect(sent.findIndex(({ type, id }) => type === "run" && id === missing)).toBeLessThan(
+          sent.findIndex(({ type, id }) => type === "cancel" && id === timeout));
+        const firstPid = sent.find(({ type }) => type === "open")!.pid;
+        for (const runId of moduleRuns.filter((id) => id !== blocked)) {
+          expect(sent.filter(({ type, id }) => type === "run" && id === runId)).toEqual([expect.objectContaining({
+            file: root.artifact, testChunkId: root.test, select: { group: groups[runId] }, pid: firstPid,
+            timeoutMs: runId === timeout ? 12_000 : 60_000,
+          })]);
+        }
+        for (const runId of Object.keys(faultFor)) fs.unlinkSync(path.join(project.cwd, "session-fault-" + runId));
+        const remaining = plan.runs.map(({ id }) => id).filter((id) => !previousPasses.some(({ runId }) => runId === id));
+        const continued = await withSchedule(fixture, execute, async ({ complete }) => {
+          // The failure has a dependent and receives priority. Release it first while the short-budget item is ready.
+          await complete(fail);
+          for (const runId of remaining.filter((id) => id !== fail)) await complete(runId);
+        });
+        const successful = data(continued, "retry only the session gaps");
+        assertRealEvidence(successful, plan, previousPasses);
+        assertRunEvents(fixture, plan, before, remaining, "parallel");
+        const retry = sessionTrace(fixture).slice(sent.length);
+        expect(retry.filter(({ type }) => type === "open")).toHaveLength(1);
+        expect(retry.flatMap(({ type, id }) => type === "run" ? [id] : []).sort()).toEqual([...remaining].sort());
+        expect(retry.some(({ type }) => type === "cancel")).toBe(false);
+        const after = await readLedger();
+        for (const record of saved.records) expect(after.records).toContainEqual(record);
+        const dependentRecord = after.records.find(({ id }) => id === find(successful, blocked).id)!;
+        const prerequisite = after.records.find(({ id }) => id === find(successful, fail).id)!;
+        expect(resultPayload(dependentRecord).prerequisites).toContainEqual({ runId: fail, recordId: prerequisite.id,
+          payloadHash: digest(prerequisite.payload) });
+      } finally {
+        processorTopology.cores = undefined;
+      }
+    });
+  });
+
+  it("releases one core across interleaved test owners and their separate preparations", { timeout: 240_000 }, async () => {
+    const [primaryStart, primaryEnd] = ["unit_engine", "unit_engine_finish"] as const;
+    const [peerStart, peerEnd] = ["unit_peer", "unit_peer_finish"] as const;
+    const moduleRun = "root_contract";
+    const [primaryPrep, peerPrep] = ["primary_fixture", "peer_fixture"] as const;
+    const preparationScript = "tests/prepare-session.cjs";
+    const groups = { [primaryStart]: "initial", [primaryEnd]: "finish", [peerStart]: "initial", [peerEnd]: "finish" };
+    await withSandbox(async (sandbox) => {
+      const fixture = await makeDirectFixture(sandbox, [moduleRun], {
+        configuration: { protocol: "ait-test-runner/1", file: ["node", "{file}", "{runId}", "{}", "--schedule-control"],
+          group: ["node", "{file}", "{runId}", "{group}"], list: ["node", "{file}", "--list-groups"],
+          session: ["node", "{file}", "--session"], timeoutMs: 60_000,
+          prepare: Object.fromEntries([primaryPrep, peerPrep].map((name) => [name, ["node", preparationScript, name, "{}", "--schedule-control"]])) },
+        interleavedUnits: { primary: [primaryStart, primaryEnd], peer: [peerStart, peerEnd] },
+        executionsByRun: {
+          [primaryStart]: { select: { group: groups[primaryStart] }, prepare: [primaryPrep] },
+          [peerStart]: { select: { group: groups[peerStart] }, prepare: [peerPrep], after: [{ test: IMPL_TEST, run: primaryStart }] },
+          [primaryEnd]: { select: { group: groups[primaryEnd] }, prepare: [primaryPrep],
+            after: [{ test: IMPL_TEST, run: primaryStart }, { test: PEER_TEST, run: peerStart }] },
+          [peerEnd]: { select: { group: groups[peerEnd] }, prepare: [peerPrep], after: [{ test: IMPL_TEST, run: primaryEnd }] },
+        },
+        programsByOwner: {
+          [IMPL_TEST]: controlledSessionProgram([primaryStart, primaryEnd], groups),
+          [PEER_TEST]: controlledSessionProgram([peerStart, peerEnd], groups, "../src/peer-engine.cjs"),
+        },
+      });
+      const { project } = fixture;
+      writeFile(project.cwd, preparationScript, TEST_PROGRAM);
+      const { plan, check } = data(await Acceptance.readAcceptanceConfiguration({ project }), "read interleaved session plan");
+      if (plan === null || !check.passed) throw new Error("Interleaved session plan failed: " + JSON.stringify(check.issues));
+      expect(plan.runs.map(({ id }) => id)).toEqual([primaryStart, peerStart, primaryEnd, peerEnd, moduleRun]);
+      const executionOrder = [primaryPrep, primaryStart, peerPrep, peerStart, primaryEnd, peerEnd, moduleRun];
+      processorTopology.cores = 1;
+      try {
+        const publication = await observeAcceptanceWrites(fixture, "interleaved owners at one core", (writes) => withSchedule(fixture,
+          () => Acceptance.executeAcceptance({ project, plan, purpose: "version.confirm" }), async ({ complete, expectStartedRuns }) => {
+            for (const [index, runId] of executionOrder.entries()) {
+              await expectStartedRuns(executionOrder.slice(0, index + 1));
+              // Every previous preparation or run was successfully published before this item was dispatched.
+              expect(writes.filter(({ indexIds, published }) => indexIds !== null && published).length).toBeGreaterThanOrEqual(index + 1);
+              await complete(runId);
+            }
+          }));
+        const outcome = data(publication.result, "execute interleaved owners with one core");
+        assertRealEvidence(outcome, plan);
+        assertRunEvents(fixture, plan, [], executionOrder);
+        assertChildCompletions(fixture, events(fixture));
+        const wire = sessionTrace(fixture);
+        const opens = wire.filter(({ type }) => type === "open");
+        expect(opens).toHaveLength(2);
+        const dispatches = wire.filter(({ type }) => type === "run");
+        expect(dispatches.map(({ id, testChunkId }) => [id, testChunkId])).toEqual([
+          [primaryStart, IMPL_TEST], [peerStart, PEER_TEST], [primaryEnd, IMPL_TEST], [peerEnd, PEER_TEST],
+        ]);
+        expect(opens.map(({ pid }) => pid)).toEqual([dispatches[0]!.pid, dispatches[1]!.pid]);
+        expect(dispatches.map(({ pid }) => pid)).toEqual([opens[0]!.pid, opens[1]!.pid, opens[0]!.pid, opens[1]!.pid]);
+        expect(opens[0]!.pid).not.toBe(opens[1]!.pid);
+        expect(opens.map(({ file }) => file)).toEqual(["tests/engine.unit.test.cjs", PEER_TEST_ARTIFACT]);
+
+        const ledger = data(await Registry.readRecords({ project, version: VERSION, kind: "acceptance" }), "interleaved results");
+        const byId = new Map(ledger.records.map((record) => [record.id, record]));
+        const resultsByRun = new Map(outcome.evidence.map(({ runId, id }) => [runId, byId.get(id)!]));
+        const recordForPreparation = new Map<string, Registry.Record>();
+        for (const record of ledger.records) {
+          const payload = JSON.parse(Buffer.from(record.payload).toString("utf8")) as Acceptance.AcceptancePreparationResult;
+          if (payload.schema === "ait-acceptance-preparation/1") {
+            expect(payload).toMatchObject({ status: "passed", exitCode: 0, reason: null });
+            expect(recordForPreparation.has(payload.name)).toBe(false);
+            recordForPreparation.set(payload.name, record);
+          }
+        }
+        expect([...recordForPreparation.keys()].sort()).toEqual([primaryPrep, peerPrep].sort());
+        for (const [name, consumers] of [[primaryPrep, [primaryStart, primaryEnd]], [peerPrep, [peerStart, peerEnd]]] as const) {
+          const record = recordForPreparation.get(name)!;
+          for (const runId of consumers) expect(resultPayload(resultsByRun.get(runId)!).preparations).toEqual([{
+            name, recordId: record.id, payloadHash: digest(record.payload),
+          }]);
+        }
+        for (const { run: runId, prerequisites } of plan.after) {
+          expect(resultPayload(resultsByRun.get(runId)!).prerequisites).toEqual(prerequisites.map((runId) => {
+            const record = resultsByRun.get(runId)!;
+            return { runId, recordId: record.id, payloadHash: digest(record.payload) };
+          }));
+        }
+        const bindingId = resultPayload(resultsByRun.get(primaryStart)!).roundBinding.recordId;
+        assertAcceptanceWrites(publication, ledger.index.path, [bindingId, ...executionOrder.map((id) =>
+          (recordForPreparation.get(id) ?? resultsByRun.get(id))!.id)]);
       } finally {
         processorTopology.cores = undefined;
       }

@@ -7540,7 +7540,8 @@ const historicalRelation={src:roleRequirement,dst:roleResponsibility,rel:'derive
 const historicalTestLink={src:roleModule,dst:oldTest,rel:'details'};
 const roleEdges=[{src:rolePrd,dst:roleFsd,rel:'derives'},{src:roleResponsibility,dst:roleTdd,rel:'details'},
   ...(legacy?[historicalRelation,historicalTestLink]:[])];
-const roleRunIds=['role_module','role_quality','role_unit'];
+const roleModuleRuns=['role_module','role_quality'];
+const roleRunIds=[...roleModuleRuns,'role_unit'];
 const originalUnit='// Existing tracked unit test, pending managed adoption. 雪\n';
 const migrationSources={
   prd:[rolePrd,roleRequirement],
@@ -7563,7 +7564,7 @@ function roleBinding(test,kind,subject,unitTargets,runs,useOldTest=legacy){
       ...(graphAcceptance?{execution:{select:kind==='unit'?'file':{group:id}}}:{})}))};
 }
 function moduleBindingForRoles(units){
-  return roleBinding(roleModule,'module',roleResponsibility,units,legacy?['role_module']:['role_module','role_quality']);
+  return roleBinding(roleModule,'module',roleResponsibility,units,legacy?['role_module']:roleModuleRuns);
 }
 async function roleAnalyze(method,intent,params={}){
   const before=projectFiles();
@@ -7643,29 +7644,71 @@ function graphFactsDirect(value){
 function roleProgram(target){
   if(target===roleImplementation)return (legacy?'// Original Node implementation\n':'// Direct graph implementation\n')+
     'export function greet(name) { if (typeof name !== "string") throw Object.assign(new TypeError("string required"), { code: "USAGE_ERROR" }); return "Hello, " + name + "!"; }\n';
-  const runs=legacy?roleRunIds:target===roleModuleFile?['role_module','role_quality']:['role_unit'];
+  const runs=legacy?roleRunIds:target===roleModuleFile?roleModuleRuns:['role_unit'];
   const checks={
     role_module:'assert.equal(greet("雪"), "Hello, 雪!");',
     role_unit:'assert.equal(greet("Ada"), "Hello, Ada!");',
     role_quality:'assert.equal(greet(""), "Hello, !");',
   };
+  const digest='const digest = file => createHash("sha256").update(fs.readFileSync(new URL(file, import.meta.url))).digest("hex");';
+  const sharedChecks=[
+    'assert.throws(() => greet(42), { code: "USAGE_ERROR" });',
+    'assert.equal(greet("Ada"), "Hello, Ada!");',
+  ];
+  if(graphAcceptance&&target===roleModuleFile){
+    return [
+      'import assert from "node:assert/strict";', 'import fs from "node:fs";',
+      'import { createHash } from "node:crypto";', 'import { createInterface } from "node:readline";',
+      'import { greet } from "../src/roles_greet.mjs";', digest,
+      'const checks = {',
+      ...runs.map(id=>'  '+JSON.stringify(id)+': () => { '+checks[id]+' },'),
+      '};',
+      'const mode = process.argv[2];',
+      'if (mode === "--list") {',
+      '  console.log(JSON.stringify({ groups: Object.keys(checks).map(id => ({ id, cases: [id] })) }));',
+      '} else {',
+      '  assert.equal(mode, "--session");',
+      '  const emit = message => process.stdout.write(JSON.stringify(message) + "\\n");',
+      '  const log = (run, state, select) => fs.appendFileSync(process.env.AIT_DOGFOOD_RUN_LOG,',
+      '    JSON.stringify({run,state,select,pid:process.pid,test:digest(import.meta.url),implementation:digest("../src/roles_greet.mjs")}) + "\\n");',
+      '  log(null, "session-started");',
+      '  const dispatched = new Set();',
+      '  const input = createInterface({ input: process.stdin, crlfDelay: Infinity });',
+      '  input.on("line", line => {',
+      '    const { type, id, testChunkId, file, select } = JSON.parse(line);',
+      '    assert.equal(type, "run");',
+      '    assert.equal(testChunkId, '+JSON.stringify(roleModule)+');',
+      '    assert.equal(file, '+JSON.stringify(roleModuleFile)+');',
+      '    assert.ok(Object.hasOwn(checks, id) && !dispatched.has(id), "Expected one request per declared group");',
+      '    assert.deepEqual(select, { group: id });',
+      '    dispatched.add(id);',
+      '    log(id, "started", select);',
+      '    emit({ type: "started", id, select });',
+      '    let status = "passed", exitCode = 0, reason = null;',
+      '    try {',
+      '      checks[id]();',
+      ...sharedChecks.map(check=>'      '+check),
+      '    } catch (error) {',
+      '      status = "failed";',
+      '      exitCode = 1;',
+      '      reason = String(error);',
+      '    }',
+      '    log(id, status, select);',
+      '    emit({ type: "result", id, select, status, exitCode, signal: null, count: 1, reason });',
+      '  });',
+      '}',
+    ].join('\n')+'\n';
+  }
   const lines=[
     'import assert from "node:assert/strict";', 'import nodeTest from "node:test";', 'import fs from "node:fs";',
     'import { createHash } from "node:crypto";', 'import { greet } from "../src/roles_greet.mjs";',
     'const run = process.argv[2];',
-    ...(graphAcceptance&&target===roleModuleFile?[
-      'if (run === "--list") {',
-      '  console.log(JSON.stringify({ groups: '+JSON.stringify(runs)+'.map(id => ({ id, cases: [id] })) }));',
-      '} else {',
-    ]:[]),
     'assert.ok('+JSON.stringify(runs)+'.includes(run), "Invalid declared run");',
-    'const digest = file => createHash("sha256").update(fs.readFileSync(new URL(file, import.meta.url))).digest("hex");',
+    digest,
     'const log = state => fs.appendFileSync(process.env.AIT_DOGFOOD_RUN_LOG, JSON.stringify({run,state,pid:process.pid,test:digest(import.meta.url),implementation:digest("../src/roles_greet.mjs")}) + "\\n");',
     'nodeTest(run, () => {', '  log("started");',
     ...runs.map(id=>'  if (run === '+JSON.stringify(id)+') '+checks[id]),
-    '  assert.throws(() => greet(42), { code: "USAGE_ERROR" });',
-    '  assert.equal(greet("Ada"), "Hello, Ada!");', '  log("passed");', '});',
-    ...(graphAcceptance&&target===roleModuleFile?['}']:[]),
+    ...sharedChecks.map(check=>'  '+check), '  log("passed");', '});',
   ];
   return lines.join('\n')+'\n';
 }
@@ -7803,7 +7846,7 @@ async function confirmRoleRuns(){
       assert.deepEqual(row.execution.select,row.id==='role_unit'?'file':{group:row.id});
     }
     assert.deepEqual(layered.plan.runs.map(({id,testChunkId,argv})=>[id,testChunkId,argv]).sort(),
-      ids.map(id=>[id,runOwner(id),['node',runTarget(id),id]]));
+      ids.map(id=>[id,runOwner(id),['node',runTarget(id),id==='role_unit'?id:'--session']]));
     assert.deepEqual(projectFiles(),before);
     assert.equal(fs.existsSync(planFile),false);
   }else{
@@ -7819,7 +7862,11 @@ async function confirmRoleRuns(){
   assert.equal(layered.complete,true);
   const log=fs.readFileSync(runLog,'utf8');
   const events=log.trim().split('\n').map(line=>JSON.parse(line));
-  assert.equal(events.length,ids.length*2);
+  const launches=events.filter(event=>event.state==='session-started');
+  assert.equal(launches.length,graphAcceptance?1:0,'The module groups share one runner launch');
+  assert.equal(events.length,ids.length*2+launches.length);
+  assert.deepEqual(layered.evidence.map(entry=>entry.run_id).sort(),ids);
+  assert.equal(new Set(layered.evidence.map(entry=>entry.evidence_id)).size,ids.length);
   for(const id of ids){
     const evidence=layered.evidence.find(entry=>entry.run_id===id);
     assert.equal(evidence.test_chunk,runOwner(id));
@@ -7828,11 +7875,17 @@ async function confirmRoleRuns(){
     const runEvents=events.filter(event=>event.run===id);
     assert.deepEqual(runEvents.map(event=>event.state),['started','passed']);
     assert.equal(runEvents[0].pid,runEvents[1].pid);
+    if(graphAcceptance&&id!=='role_unit'){
+      assert.ok(events.indexOf(launches[0])<events.indexOf(runEvents[0]));
+      assert.equal(runEvents[0].pid,launches[0].pid);
+      assert.deepEqual(runEvents.map(event=>event.select),[{group:id},{group:id}]);
+    }
     for(const event of runEvents)assert.deepEqual([event.test,event.implementation],[runTarget(id),roleImplementation].map(file=>hash(fs.readFileSync(file))));
   }
-  assert.equal(new Set(events.map(entry=>entry.pid)).size,ids.length,'Each test scenario uses its own process');
+  assert.equal(new Set(events.map(entry=>entry.pid)).size,graphAcceptance?2:ids.length,
+    'The unit runs separately and explicit plans retain separate processes for every item');
   const position=(id,state)=>events.findIndex(event=>event.run===id&&event.state===state);
-  for(const id of legacy?['role_module']:['role_module','role_quality']){
+  for(const id of legacy?['role_module']:roleModuleRuns){
     assert.ok(position('role_unit','passed')<position(id,'started'),id+' starts after its actual file unit prerequisite passes');
   }
   if(legacy)assert.ok(position('role_quality','passed')<position('role_module','started'));
@@ -7937,7 +7990,7 @@ const opened=await run('version.create',{version,...(migration===undefined?{}:{m
 assert.deepEqual([opened.based_on,opened.graph_schema],[configuration.basedOn,legacy?legacySchema:directSchema]);
 if(graphAcceptance){
   const registered=await run('acceptance.set',{runner:{protocol:'ait-test-runner/1',file:['node','{file}','{runId}'],
-    group:['node','{file}','{group}'],list:['node','{file}','--list'],timeoutMs:20000}});
+    session:['node','{file}','--session'],list:['node','{file}','--list'],timeoutMs:20000}});
   assert.equal(registered.layered.version,version);
   assert.equal(fs.existsSync(runLog),false);
 }

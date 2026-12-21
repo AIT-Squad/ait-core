@@ -25,7 +25,7 @@ import {
   type VersionMeta,
 } from "../doc-model/schemas.js";
 import type { AcceptanceRoundBinding } from "../evidence/acceptance.js";
-import { HASH, evidenceCheck, graphSources, runTestSource, sha, sorted, strictJson } from "../evidence/acceptance-planning.js";
+import { acceptanceRunGraphFingerprint, GRAPH_RUNNER_SOURCE, HASH, evidenceCheck, graphSources, runTestSource, sha, sorted, strictJson } from "../evidence/acceptance-planning.js";
 import { roundIdentityForRecord, type LedgerPayload } from "../evidence/acceptance-results.js";
 import * as Evidence from "../evidence/registry.js";
 import { readConfiguration } from "../foundation/config.js";
@@ -2144,7 +2144,7 @@ Protocol.AsyncResult<{ writes: Foundation.WriteSet; revision: Specs.MutationRevi
   ] }, revision: next.data.mutationRevision });
 }
 
-function recordedRunGraph(snapshot: Specs.Snapshot, payload: LedgerPayload): {
+function recordedRunGraph(snapshot: Specs.Snapshot, payload: LedgerPayload, graphRunner = false): {
   fingerprint: Protocol.Sha256;
   artifacts: Specs.ArtifactBinding[];
 } | null {
@@ -2167,8 +2167,8 @@ function recordedRunGraph(snapshot: Specs.Snapshot, payload: LedgerPayload): {
     id: runId, target: id, ...runTestSource(target, run), scenario: run.scenario, command: payload.command, after: [],
   });
   const chunks = closure.chunks.map(({ id, file, role, layer }) => ({ id, file, role, layer }));
-  return { artifacts: closure.artifacts, fingerprint: sha(canonical({ target, ...closure, chunks,
-    prerequisites: payload.prerequisites.map(({ runId }) => runId) })) };
+  return { artifacts: closure.artifacts, fingerprint: acceptanceRunGraphFingerprint(target, closure,
+    payload.prerequisites.map(({ runId }) => runId), graphRunner ? runId : undefined) };
 }
 
 async function migrationAcceptanceIds(source: GenerationSource, ledger: Evidence.LedgerSnapshot<Protocol.VersionId>,
@@ -2238,7 +2238,9 @@ async function migrationAcceptanceIds(source: GenerationSource, ledger: Evidence
       if (!active.has(id) || !active.has(roundId) || artifact === undefined || artifact.sha256 === sha256) continue;
       const graphHash = record.manifest.sources.find((entry) =>
         entry.kind === "graph" && entry.id === "acceptance-closure:" + payload.evidence.runId)?.sha256;
-      let graph = recordedRunGraph(current, payload);
+      const graphRunner = record.manifest.sources.some((entry) => entry.kind === "policy" &&
+        entry.id === GRAPH_RUNNER_SOURCE && entry.sha256 === sha("ait-test-runner/1"));
+      let graph = recordedRunGraph(current, payload, graphRunner);
       if (graph?.fingerprint !== graphHash) {
         if (historical === undefined) {
           const observed = await readVersionChangeSource({ project: source.project, version: ledger.version,
@@ -2248,7 +2250,7 @@ async function migrationAcceptanceIds(source: GenerationSource, ledger: Evidence
           historical = { ...current, ...observed.data, revision: round.sourceRevision, documents: [],
             chunks: observed.data.chunks.map((chunk) => ({ ...chunk, content: "" })) };
         }
-        graph = recordedRunGraph(historical, payload);
+        graph = recordedRunGraph(historical, payload, graphRunner);
       }
       if (graph === null || graph.fingerprint !== graphHash) return invalid(id);
       if (graph.artifacts.some((binding) => binding.target === target)) ids.add(id);

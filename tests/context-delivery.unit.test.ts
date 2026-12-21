@@ -824,11 +824,13 @@ async function initializeGenerationRepositories(
 }
 
 const directUnitGroup = "direct_value_contract";
+const directUnitSecondaryGroup = "direct_value_contract_secondary";
 const directDeliveryRunner = {
   protocol: "ait-test-runner/1" as const,
   file: ["node", "--test", "{file}"],
   group: ["node", "--test", "--test-name-pattern", "{groupPattern}", "{file}"],
   list: ["node", "{file}", "--list"],
+  session: ["node", "{file}", "--session"],
   timeoutMs: 12_345,
 };
 
@@ -864,9 +866,13 @@ async function confirmedDeliveryFixture({ spec, beforeTddConfirm, includeRepeate
     before: "// 单测原件 🧪  \r\n", result: "require('node:assert/strict').equal(require('../src/direct-value.cjs')(21), 42);\r\n" };
   if (withRunner) {
     const testName = `${directUnitGroup} uses the current implementation`;
-    const inventory = { groups: [{ id: directUnitGroup, cases: [testName] }] };
+    const secondaryTestName = `${directUnitSecondaryGroup} preserves the current implementation`;
+    const inventory = { groups: [
+      { id: directUnitGroup, cases: [testName] },
+      { id: directUnitSecondaryGroup, cases: [secondaryTestName] },
+    ] };
     unit.before += `if (process.argv[2] === "--list") console.log(${JSON.stringify(JSON.stringify(inventory))});\r\n` +
-      `else require("node:test")(${JSON.stringify(testName)}, () => require("node:assert/strict").equal(require("../src/direct-value.cjs")(21), 21));\r\n`;
+      `else { const test = require("node:test"); test(${JSON.stringify(testName)}, () => require("node:assert/strict").equal(require("../src/direct-value.cjs")(21), 21)); test(${JSON.stringify(secondaryTestName)}, () => require("node:assert/strict").equal(require("../src/direct-value.cjs")(21), 21)); }\r\n`;
   }
   const moduleTest = { owner: `${fsd}:TEST`, ownerFile: fsdFile, ownerKind: "fsd-test", target: "tests/direct-module.test.cjs",
     before: "// 模块验收原件 雪  \r\n", result: "require('node:assert/strict').deepEqual([0, -1].map(require('../src/direct-value.cjs')), [0, -2]);\r\n" };
@@ -1000,7 +1006,10 @@ async function confirmedDeliveryFixture({ spec, beforeTddConfirm, includeRepeate
   design.graph.artifactBindings.set = [implementation, unit].map(({ owner, target }) => ({ owner, target }));
   design.graph.testCoverage.set = [
     { test: unit.owner, kind: "unit", subjects: [root], testTdds: [], childTests: [], unitTargets: [],
-      requiredRuns: [requiredRun("direct_unit", { group: directUnitGroup })] },
+      requiredRuns: withRunner
+        ? [requiredRun("direct_unit", { group: directUnitGroup }),
+          requiredRun("direct_unit_secondary", { group: directUnitSecondaryGroup })]
+        : [requiredRun("direct_unit", { group: directUnitGroup })] },
     { ...moduleCoverage, unitTargets: [...unitTargets, unit.owner] },
   ];
   await apply("tdd", tddScope, design);
@@ -1205,10 +1214,13 @@ describe("unit_context_delivery | direct TEST generation", () => {
 
     const executionTitle = "Current TEST execution";
     const runnerTitle = "Current TEST runner selection";
-    const { protocol, file: fileRule, group, list, timeoutMs } = directDeliveryRunner;
+    const { protocol, file: fileRule, group, list, session, timeoutMs } = directDeliveryRunner;
     const scope = { owner: unit.owner, target_file: unit.target, childTests: [], unitTargets: [],
-      selections: [{ select: { group: directUnitGroup }, requiredRuns: [{ id: "direct_unit", scenario: null }] }] };
-    const runnerSelection = { protocol, group, list, timeoutMs };
+      selections: [
+        { select: { group: directUnitGroup }, requiredRuns: [{ id: "direct_unit", scenario: null }] },
+        { select: { group: directUnitSecondaryGroup }, requiredRuns: [{ id: "direct_unit_secondary", scenario: null }] },
+      ] };
+    const runnerSelection = { protocol, session, list, timeoutMs };
     const section = (contents: string, title: string) => {
       const blocks = contents.split(`\n\n## ${title}\n\n`);
       expect(blocks).toHaveLength(2);

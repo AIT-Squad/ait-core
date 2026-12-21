@@ -13,7 +13,7 @@ import type {
   GenerationItemStatus, GenerationReceipt, GenerationVerification, GraphChanges, MemoryDelivery, ModelInput,
   ModelInterfaceReviewContext, TestBinding, VersionConfirmResult, VersionMergeResult,
 } from "../src/index.js";
-import { ordinaryProjectRoot } from "./fixtures/lifecycle.js";
+import { ordinaryProjectRoot, readTrace, sessionTestProgram } from "./fixtures/lifecycle.js";
 
 // Documentation is an independently governed artifact. Only temporary fixtures
 // below are isolated from the repository.
@@ -84,10 +84,10 @@ function unwrap<T extends object>(result: ApiResult<T>): T {
   return result.data;
 }
 
-function client(cwd: string): CoreApi {
+function client(cwd: string, createClient = createCoreApi): CoreApi {
   const previous = process.cwd();
   process.chdir(cwd);
-  try { return createCoreApi(); } finally { process.chdir(previous); }
+  try { return createClient(); } finally { process.chdir(previous); }
 }
 
 function initializeGitFixture(cwd: string, home: string): void {
@@ -453,23 +453,11 @@ const exampleModuleInventory = [
 ] as const;
 const fixtureArgument = "示例 数据/输入 & 输出.json";
 
-function exampleModuleProgram(inventory: readonly { file: string; name: string }[]): string {
-  return [
-    "const assert = require('node:assert/strict');",
-    "const greet = require('../src/greeting.cjs');",
-    "const entry = process.argv[2];",
-    "if (entry === '--list') {",
-    "  console.log(JSON.stringify(" + JSON.stringify(inventory) + "));",
-    "} else {",
-    "  const pattern = new RegExp(entry);",
-    "  const groups = { 'greeting-text': () => assert.equal(greet('访问者'), '你好，访问者'),",
-    "    'greeting-invalid': () => assert.throws(() => greet(1), TypeError) };",
-    "  const selected = Object.keys(groups).filter(name => pattern.test(name));",
-    "  assert.equal(selected.length, 1);",
-    "  groups[selected[0]]();",
-    "}",
-    "",
-  ].join("\n");
+function exampleModuleProgram(): string {
+  return sessionTestProgram({
+    "greeting-module": "assert.equal(require('../src/greeting.cjs')('访问者'), '你好，访问者');",
+    "greeting-module-invalid": "assert.throws(() => require('../src/greeting.cjs')(1), TypeError);",
+  }, Object.fromEntries(exampleGroupRuns.map(({ id, execution }) => [id, execution.select.group])));
 }
 
 async function writeExampleDesign(core: CoreApi, examples: ReturnType<typeof generationExamples>): Promise<string> {
@@ -653,7 +641,8 @@ describe("unit_api_docs", () => {
         /多条路径[^。]*合并原因[^。]*不同确认[^。]*分别保留/u]) expect(row, method).toMatch(requirement);
     }
     const schedule = documentedMethodRow(file, "core.version.confirm", "TEST 调度");
-    expect(schedule).toMatch(/物理 CPU 核心总数[^。]*同时运行[^。]*上限/u);
+    expect(schedule).toMatch(/物理 CPU 核心总数[^。]*准备任务与实际运行项共享的并发上限/u);
+    expect(schedule).toMatch(/等待依赖的会话入口不占执行名额/u);
     expect(schedule).toMatch(/after[^。]*直接前置实际成功[^。]*结果[^。]*可靠保存/u);
     expect(schedule).toMatch(/直接后继[^。]*通过结果成功保存后才可启动/u);
     expect(schedule).toMatch(/失败或超时[^。]*阻断依赖分支[^。]*not_run[^。]*reason[^。]*started_at[^。]*finished_at[^。]*exit_code 为 null/u);
@@ -846,9 +835,26 @@ describe("unit_api_docs", () => {
     expect(setInput).toMatch(/\{runner\}[^。]*。[^。]*\{command,plan\?\}[^。]*。两个分支互斥/u);
     expect(setInput).toMatch(/plan\.version.*"current".*唯一活动版本/u);
     expect(documentedMethodRow(NODE_REFERENCE, acceptanceSet, "项目配置")).toMatch(/共享配置[^。]*后续版本/u);
-    expect(documentedMethodRow(NODE_REFERENCE, acceptanceSet, "runner.file")).toMatch(/\{file\}[^。]*完整参数/u);
+    expect(documentedMethodRow(NODE_REFERENCE, acceptanceSet, "runner.file"))
+      .toMatch(/只有一项且选择整文件[^。]*file[^。]*独立参数传入\s*\{file\}/u);
+    const session = documentedMethodRow(NODE_REFERENCE, acceptanceSet, "runner.session");
+    expect(session).toMatch(/可选。[^。]*多个必需项时必须配置[^。]*分组[^。]*list/u);
+    expect(session).toMatch(/属主及绑定文件启动一次共享进程[^。]*。[^。]*补验只剩一项[^。]*session/u);
+    expect(session).toMatch(/独立参数传入\s*\{file\}[^。]*禁止[^。]*\{group\}[^。]*\{groupPattern\}[^。]*\{runId\}/u);
     expect(documentedMethodRow(NODE_REFERENCE, acceptanceSet, "runner.group / runner.list"))
-      .toMatch(/group[^。]*\{file\}[^。]*\{group\}[^。]*\{groupPattern\}[^。]*。list[^。]*绑定文件[^。]*\{file\}/u);
+      .toMatch(/只有一个分组项时用 group[^。]*\{file\}[^。]*\{group\}[^。]*\{groupPattern\}[^。]*。[^。]*list[^。]*绑定文件[^。]*\{file\}/u);
+    expect(documentedMethodRow(NODE_REFERENCE, acceptanceSet, "错误"))
+      .toMatch(/ACCEPTANCE_PLAN_REQUIRED[^。]*details\.issues[^。]*ACCEPTANCE_RUN_NOT_CONFIGURED[^。]*TEST[^。]*绑定文件[^。]*运行项[^。]*所缺入口/u);
+    expect(text).toMatch(/省略 `session` 的旧项目运行器配置仍可读取和登记[^。]*单项整文件或单项分组/u);
+    const protocol = text.split("#### 共用入口的逐行协议")[1]?.split(/^#### /mu)[0];
+    expect(protocol).toMatch(/UTF-8 逐行 JSON[^。]*完整对象[^。]*换行符结束/u);
+    expect(protocol).toMatch(/type:"run"[^\n]*id:string[^\n]*testChunkId:string[^\n]*file:string[^\n]*select:[^\n]*timeoutMs:number/u);
+    expect(protocol).toMatch(/type:"started"[^\n]*id:string[^\n]*select:/u);
+    expect(protocol).toMatch(/type:"result"[^\n]*id:string[^\n]*select:[^\n]*status:[^\n]*exitCode:[^\n]*signal:[^\n]*count:[^\n]*reason:/u);
+    expect(protocol).toMatch(/type:"cancel"[^\n]*id:string[^\n]*只中止这个 ID 对应的执行/u);
+    expect(protocol).toMatch(/所有选中用例和钩子均已完成[^。]*count > 0[^。]*exitCode:0[^。]*signal:null[^。]*reason:null/u);
+    expect(protocol).toMatch(/共享进程的退出码不能代替分项状态。[^。]*关闭标准输入/u);
+    expect(protocol).toMatch(/前置实际通过且已保存后才能放行/u);
     expect(documentedMethodRow(NODE_REFERENCE, acceptanceSet, "runner.prepare")).toMatch(/Record<string,string\[\]>.*execution\.prepare/u);
     expect(documentedMethodRow(NODE_REFERENCE, acceptanceSet, "runner.timeoutMs")).toMatch(/600000.*1\.\.2147483647/u);
     expect(documentedMethodRow(NODE_REFERENCE, "core.generation.registerReceipt", "图模式 TEST 入口核验"))
@@ -879,6 +885,7 @@ describe("unit_api_docs", () => {
       file: ["node", "node_modules/vitest/vitest.mjs", "run", "{file}"],
       group: ["node", "node_modules/vitest/vitest.mjs", "run", "{file}", "-t", "{groupPattern}"],
       list: ["node", "node_modules/vitest/vitest.mjs", "list", "{file}", "--json"],
+      session: ["node", "node_modules/vite-node/vite-node.mjs", "--script", "vitest.config.ts", "--ait-session", "{file}"],
       prepare: { fixtures: ["node", "scripts/prepare test fixtures.mjs", fixtureArgument] },
       timeoutMs: 120_000,
     } satisfies ProjectRunner);
@@ -973,7 +980,8 @@ describe("unit_api_docs", () => {
     expect(prerequisites).toMatch(/同一未完成轮[^。]*保留已保存且仍有效的通过项[^。]*只补失败、超时、未启动、未完成、未成功保存的项/u);
     expect(prerequisites).toMatch(/末项已保存[^。]*正式确认未完成[^。]*再次确认核验整轮[^。]*code_result[^。]*所有通过仍有效[^。]*不启动新的 TEST 进程/u);
     const acceptance = documentedMethodRow(NODE_REFERENCE, confirmation, "acceptance");
-    expect(acceptance).toMatch(/ran 表示本次调用实际启动过 TEST/u);
+    expect(acceptance).toMatch(/ran 表示本次调用有 TEST 实际开始。[^。]*session[^。]*有效 started[^。]*每个实际开始的项/u);
+    expect(acceptance).toMatch(/按计划顺序[^。]*首个非零分项退出码[^。]*最后一个实际启动项的退出码/u);
     expect(acceptance).toMatch(/未启动 TEST[^。]*ran:false[^。]*exitCode:null/u);
     expect(acceptance).toMatch(/acceptance\.passed:true[^。]*layered\.complete:true[^。]*每个必需项[^。]*已保存且经核验的真实通过/u);
     expect(acceptance).toMatch(/全部结果已保存后继续完成正式确认[^。]*仍可通过[^。]*本次未启动 TEST/u);
@@ -984,6 +992,15 @@ describe("unit_api_docs", () => {
   });
 
   it("runs the documented generation consumer for all three active owners and reads merged evidence", async () => {
+    const sessionSection = document(NODE_REFERENCE).split("#### 用仓库适配器执行两项真实测试")[1];
+    expect(sessionSection).toBeDefined();
+    const sessionExamples = fences(sessionSection!.split(/^#### |^### /mu)[0]!).filter(({ language }) => language === "js");
+    expect(sessionExamples).toHaveLength(1);
+    // Execute the documented client verbatim against the shipped test adapter and its two real groups.
+    execFileSync(process.execPath, ["--input-type=module", "-"], {
+      cwd: ROOT, input: sessionExamples[0]!.text, encoding: "utf8", timeout: 60_000, windowsHide: true,
+    });
+
     // Use the checked-in baseline for the historical part of the public example.
     {
       const cwd = ordinaryProjectRoot();
@@ -1016,8 +1033,9 @@ describe("unit_api_docs", () => {
       }
     };
     try {
+      const { createCoreApi: createBuiltCore } = await import("ait-core");
       initializeGitFixture(cwd, home);
-      const core = client(cwd);
+      const core = client(cwd, createBuiltCore);
       unwrap(await core.project.init({ name: "documentation-greeting" }));
       const baselineBefore = unwrap(await core.graph.export({ version: "baseline" }));
       const formalBefore = metadataBytes(cwd);
@@ -1043,24 +1061,28 @@ describe("unit_api_docs", () => {
       const generated: MemoryDelivery[] = [];
       const bodyByKind = {
         "tdd-root": "module.exports = name => {\n  if (typeof name !== 'string') throw new TypeError('expected a name');\n  return '你好，' + name;\n};\n",
-        "tdd-test": "const assert = require('node:assert/strict');\nconst greet = require('../src/greeting.cjs');\nassert.equal(greet('世界'), '你好，世界');\nassert.throws(() => greet(null), TypeError);\n",
-        "fsd-test": exampleModuleProgram(exampleModuleInventory),
+        "tdd-test": sessionTestProgram({
+          [exampleUnitRun.id]: "const greet = require('../src/greeting.cjs');\nassert.equal(greet('世界'), '你好，世界');\nassert.throws(() => greet(null), TypeError);",
+        }),
+        "fsd-test": exampleModuleProgram(),
       };
+      const singleRunRunner: ProjectRunner = {
+        protocol: "ait-test-runner/1",
+        file: ["node", "{file}", "{runId}"],
+        group: ["node", "{file}", "{runId}", "{group}"],
+        list: ["node", "{file}", "--list-groups"],
+        prepare: { fixtures: ["node", "-e",
+          "require('node:assert/strict').deepEqual(process.argv.slice(1), " + JSON.stringify([fixtureArgument]) + ")",
+          fixtureArgument] },
+        timeoutMs: documentedRunner(document(NODE_REFERENCE)).timeoutMs!,
+      };
+      const sessionCommand = ["node", "{file}", "--session"];
+      const runner: ProjectRunner = { ...singleRunRunner, session: sessionCommand };
       const verification = await generateFileAndTests(core, version, async (openedCore, activeVersion) => {
         expect(activeVersion).toBe(version);
         const { capabilities } = unwrap(await openedCore.governance.getPolicy());
         if (capabilities === undefined) throw new Error("The documented runner requires the policy capabilities");
         expect(capabilities.graph_test_execution).toBe(1);
-        // The isolated project uses Node scripts for the same four runner entries as the JSON example.
-        const runner: ProjectRunner = {
-          ...documentedRunner(document(NODE_REFERENCE)),
-          file: ["node", "{file}"],
-          group: ["node", "{file}", "{groupPattern}"],
-          list: ["node", "{file}", "--list"],
-          prepare: { fixtures: ["node", "-e",
-            "require('node:assert/strict').deepEqual(process.argv.slice(1), " + JSON.stringify([fixtureArgument]) + ")",
-            fixtureArgument] },
-        };
         const configured = await configureProjectRunner(openedCore, runner);
         expect(configured).toMatchObject({ command: null, layered: { version, plan: null, evidence: [], complete: false } });
         const root = await writeExampleDesign(openedCore, examples);
@@ -1100,7 +1122,7 @@ describe("unit_api_docs", () => {
               reason: "different file" },
             { inventory: [firstCase], reason: "missing or empty: greeting-invalid" },
           ]) {
-            fs.writeFileSync(file, exampleModuleProgram(inventory), "utf8");
+            fs.writeFileSync(file, `console.log(${JSON.stringify(JSON.stringify(inventory))});\n`, "utf8");
             expect(await core.generation.registerReceipt({ generationToken: delivery.generation_token }))
               .toMatchObject({ ok: false, code: "GENERATION_INVALID", details: { issues: expect.arrayContaining([
                 expect.objectContaining({ file: target, chunk_id: exampleModule, message: expect.stringContaining(reason) }),
@@ -1194,6 +1216,23 @@ describe("unit_api_docs", () => {
         target_file: unitTarget, bundle_sha256: hash(expectedBytes), artifact_sha256: hash(replacement) });
       expect(unwrap(await core.generation.verifyReceipts({ version }))).toMatchObject({ passed: true, findings: [] });
 
+      // The old project shape remains valid for single runs. Its group command cannot stand in for a missing session.
+      const missingSession = await configureProjectRunner(core, singleRunRunner);
+      expect(missingSession).toMatchObject({ command: null, layered: { version, plan: null, evidence: [], complete: false } });
+      const moduleTarget = exampleTargets["fsd-test"];
+      const rejectedRun = await core.acceptance.run();
+      expect(rejectedRun).toMatchObject({ ok: false, code: "ACCEPTANCE_PLAN_REQUIRED" });
+      if (rejectedRun.ok) throw new Error("A multi-run TEST requires the shared session entry");
+      const moduleOwnerFile = generated.find(delivery => delivery.owner_chunk_id === exampleModule)?.owner_file;
+      expect(moduleOwnerFile).toBeDefined();
+      expect(rejectedRun.details?.issues).toEqual(exampleGroupRuns.map(({ id }) => expect.objectContaining({
+        code: "ACCEPTANCE_RUN_NOT_CONFIGURED", chunk_id: exampleModule, file: moduleOwnerFile,
+        message: expect.stringContaining(`run ${id} (${moduleTarget}): requires acceptance_runner.session`),
+      })));
+      const traceFile = path.join(cwd, "run-events.jsonl");
+      expect(fs.existsSync(traceFile)).toBe(false);
+      await configureProjectRunner(core, runner);
+
       const shown = unwrap(await core.acceptance.show());
       expect(shown).toMatchObject({ command: null, layered: { version, evidence: [], complete: false } });
       const layered = shown.layered;
@@ -1206,11 +1245,32 @@ describe("unit_api_docs", () => {
         ...exampleGroupRuns.map((run) => expect.objectContaining({ ...run, file: exampleTargets["fsd-test"], test_chunk: exampleModule })),
       ]));
       expect(plan.runs).toEqual(expect.arrayContaining([
-        expect.objectContaining({ id: "greeting-unit", argv: ["node", unitTarget] }),
-        expect.objectContaining({ id: "greeting-module", after: ["greeting-unit"] }),
-        expect.objectContaining({ id: "greeting-module-invalid", timeoutMs: 90_000,
+        expect.objectContaining({ id: "greeting-unit", argv: ["node", unitTarget, exampleUnitRun.id] }),
+        expect.objectContaining({ id: "greeting-module", argv: ["node", moduleTarget, "--session"], after: ["greeting-unit"] }),
+        expect.objectContaining({ id: "greeting-module-invalid", argv: ["node", moduleTarget, "--session"], timeoutMs: 90_000,
           after: expect.arrayContaining(["greeting-unit", "greeting-module"]) }),
       ]));
+
+      const failureSwitch = path.join(cwd, "fail-greeting-module-invalid");
+      fs.writeFileSync(failureSwitch, "");
+      try {
+        const tested = unwrap(await core.acceptance.run());
+        expect(tested).toMatchObject({ ran: true, passed: false, exitCode: 23, layered: { complete: false } });
+        const byRun = new Map(tested.layered!.evidence.map(entry => [entry.run_id, entry]));
+        expect(byRun.size).toBe(3);
+        expect(byRun.get("greeting-module")).toMatchObject({ test_chunk: exampleModule,
+          status: "passed", exit_code: 0, signal: null, reason: null });
+        expect(byRun.get("greeting-module-invalid")).toMatchObject({ test_chunk: exampleModule,
+          status: "failed", exit_code: 23, signal: null, reason: "controlled direct module failure" });
+        const trace = readTrace<{ runId: string; testFile: string; pid: number }>(traceFile);
+        const moduleRuns = trace.filter(entry => entry.testFile === moduleTarget);
+        expect(trace.map(entry => entry.runId)).toEqual([exampleUnitRun.id, ...exampleGroupRuns.map(run => run.id)]);
+        expect(new Set(moduleRuns.map(entry => entry.pid)).size).toBe(1);
+        expect(trace[0]?.testFile).toBe(unitTarget);
+      } finally {
+        fs.unlinkSync(failureSwitch);
+      }
+
       const result = await confirmConfiguredVersion(version);
       expect(result.stage).toBe("merged");
       if (result.stage !== "merged") throw new Error("The documented workflow did not merge the configured version");
@@ -1220,8 +1280,9 @@ describe("unit_api_docs", () => {
       const evidence = result.confirmed.acceptance.layered!.evidence;
       expect(evidence.map(({ run_id, test_chunk }) => ({ id: run_id, testChunkId: test_chunk })))
         .toEqual(plan.runs.map(({ id, testChunkId }) => ({ id, testChunkId })));
-      for (const entry of evidence) expect(entry).toMatchObject({ status: "passed", exit_code: 0, log_ref: null,
-        started_at: expect.any(String), finished_at: expect.any(String) });
+      expect(new Set(evidence.map(entry => entry.evidence_id)).size).toBe(plan.runs.length);
+      for (const entry of evidence) expect(entry).toMatchObject({ status: "passed", exit_code: 0, signal: null, reason: null,
+        log_ref: null, started_at: expect.any(String), finished_at: expect.any(String) });
       expect(result.merged).toMatchObject({ version, git: "committed", tag_created: true,
         generation_receipts: { passed: true, findings: [] } });
       expect(unwrap(await core.version.inspect({ version }))).toMatchObject({ phase: "merged",

@@ -121,7 +121,7 @@ type R<T extends object> = Promise<ApiResult<T>>;
 | 调用 | 仍须检查的业务字段 |
 | --- | --- |
 | `project.init({ check: true })` | 用 `data.ok` 判断项目是否就绪，读取 `data.missing` 和可选的 `data.wrapper_issue` 了解原因。 |
-| `acceptance.run()` | 新格式用 `data.passed`、`data.layered.complete` 和逐项证据判断独立验收整轮结果。`data.ran`、`data.exitCode` 描述本次调用的实际进程。 |
+| `acceptance.run()` | 新格式用 `data.passed`、`data.layered.complete` 和逐项证据判断独立验收整轮结果。`data.ran` 表示本次调用是否有 TEST 实际开始，`data.exitCode` 是按计划顺序汇总的分项退出码。 |
 | `graph.validateNewModel()` | 现行规格项目无阻断项时 `data.passed` 为 `true`，旧项目无结构违规时为 `true`。查看 `data.violations`、`data.policy_violations`、`data.warnings`、`data.target_file_missing` 和 `data.derives_residue`。 |
 | `generation.verifyReceipts(...)` | `data.passed`、`data.enforcement`、`data.findings`；`report` 策略可带发现通过 |
 | `publish.push(...)` | 分别检查 `data.host.status` 与 `data.docs.status`。有 `data.publication` 时，用 `publication.complete` 及逐仓、逐引用结果判断实际发布是否完成。 |
@@ -559,8 +559,8 @@ export async function migrateLegacy(host:Host,version:string,userRequest:string)
 | 调用签名 | `core.version.confirm(input: VersionMutationInput): R<VersionConfirmResult>`；`VersionMutationInput=VersionInput`。 |
 | 参数与默认 | `version:string` 必填，格式 `vMAJOR.MINOR`；无默认，不接受其他字段。 |
 | 返回分支 | 成功为 `VersionConfirmResult`。顶层 `passed:true` 表示最终门禁已完成，`acceptance` 同时报告本次调用实际启动的 TEST 和整个终审轮次的核验结果。 |
-| 前置与副作用 | 当前版本已到 `tdd-confirm`，须核验规格、图、来源、接口审阅和逐文件生成、复用或既有退役义务。共享运行器模式从本版有效图和项目定义取得执行清单，旧显式模式使用本版已有计划。终审单独计轮，新版本、产品或测试代码变化、成功后主动再确认均全量运行。产品和测试代码未变时，同一未完成轮保留已保存且仍有效的通过项，只补失败、超时、未启动、未完成、未成功保存的项及由此解锁的后继。即使此前没有失败项，也按此规则补齐。末项已保存而正式确认未完成时，再次确认核验整轮，完成尚未成功的确认及 `code_result` 绑定，所有通过仍有效时可以不启动新的 TEST 进程。 |
-| TEST 调度 | 启动 TEST 前读取执行机器的物理 CPU 核心总数，以该值为同时运行的 TEST 数量上限。每项等待所需准备、显式 `after` 和图推导的直接前置实际成功且结果已可靠保存。每个模块等待全部直属普通 TDD 的必需单测及全部直接子模块的必需验收，再运行自己的脚本。每项结束后立即保存实际结果，直接后继等通过结果成功保存后才可启动。空闲位置立即启动已就绪项。可并发时优先选择后继依赖链更长的项，同长及单核运行按原计划顺序。失败或超时只阻断依赖分支，受阻项记录 `status:"not_run"`、`reason`，`started_at`、`finished_at` 和 `exit_code` 为 `null`。其他就绪分支继续执行。无法取得有效物理核心数时返回 `READ_FAILED`。 |
+| 前置与副作用 | 当前版本已到 `tdd-confirm`，须核验规格、图、来源、接口审阅和逐文件生成、复用或既有退役义务。共享运行器模式从本版有效图和项目定义取得执行清单。单项按选择使用 `file` 或 `group`，同一 TEST 的多个必需项使用 `session`，分组还需要 `list`。旧显式模式使用本版已有计划。终审单独计轮，新版本、产品或测试代码变化、成功后主动再确认均全量运行。产品和测试代码未变时，同一未完成轮保留已保存且仍有效的通过项，只补失败、超时、未启动、未完成、未成功保存的项及由此解锁的后继。即使此前没有失败项，也按此规则补齐。末项已保存而正式确认未完成时，再次确认核验整轮，完成尚未成功的确认及 `code_result` 绑定，所有通过仍有效时可以不启动新的 TEST 进程。 |
+| TEST 调度 | 调度开始前读取执行机器的物理 CPU 核心总数，作为准备任务与实际运行项共享的并发上限。只等待依赖的会话入口不占执行名额。每项等待所需准备、显式 `after` 和图推导的直接前置实际成功且结果已可靠保存。每个模块等待全部直属普通 TDD 的必需单测及全部直接子模块的必需验收，再运行自己的脚本。每项结束后立即保存实际结果，直接后继等通过结果成功保存后才可启动。空闲位置立即启动已就绪项。可并发时优先选择后继依赖链更长的项，同长及单核运行按原计划顺序。失败或超时只阻断依赖分支，受阻项记录 `status:"not_run"`、`reason`，`started_at`、`finished_at` 和 `exit_code` 为 `null`。其他就绪分支继续执行。无法取得有效物理核心数时返回 `READ_FAILED`。 |
 | 命名准备 | 每轮按实际需求共享同名准备，完成时保存结果，只有消费者等待。补验时核实已保存的准备及实际产物，两者仍有效时继续使用。缺失或无法核实时，仅在仍需执行的消费项需要时重新准备。准备失败时记录所阻断运行的 `reason`，相关后继保持未运行，独立分支继续。 |
 | 错误 | `CONFIRMATION_REQUIRED`、`IMPACT_UNRESOLVED`、`INVARIANT_VIOLATION`、`SPEC_CONTENT_MISMATCH`、`GENERATION_RECEIPTS_FAILED`、`ACCEPTANCE_PLAN_REQUIRED`、`ACCEPTANCE_FAILED`、`MIGRATION_INCOMPLETE`、实际来源/配置/Git/存储错误；进入最终验收后，本次失败、缺项、跳过、未启动或过期结果阻止有效确认，先前的成功确认也不能继续授权合入。 |
 | Node 用法 | `const confirmed = await core.version.confirm({version:"v0.2"});`，先检查 ok 再读 data。 |
@@ -571,7 +571,7 @@ export async function migrateLegacy(host:Host,version:string,userRequest:string)
 | version / passed | `string / true` | 实际确认版本与核验结论。 |
 | plan_fingerprint / planned_operations | `string / number` | 普通确认内容指纹及限定制品数量；由 core 记录，宿主不构造通用执行计划。 |
 | conflict_policy | `string` | 该确认实际采用的策略，不是自由输入。 |
-| acceptance | `AcceptanceResult` | `layered.evidence` 按计划顺序返回本轮证据，以 `run_id` 对应实际运行项。同轮保留的通过项使用原 `run_id`、`evidence_id`、`started_at`、`finished_at` 及原执行结果，本次重跑的项取得自己的新证据。`ran` 表示本次调用实际启动过 TEST。`exitCode` 取本次实际启动项中按计划顺序的首个非零进程码，无非零进程码时取按计划顺序的最后一个实际启动项的退出码。若本次未启动 TEST，则为 `ran:false`、`exitCode:null`。`acceptance.passed:true`、`layered.complete:true` 表示终审轮次每个必需项都有已保存且经核验的真实通过。全部结果已保存后继续完成正式确认时，该轮仍可通过，即使本次未启动 TEST。 |
+| acceptance | `AcceptanceResult` | `layered.evidence` 按计划顺序返回本轮证据，以 `run_id` 对应实际运行项。同轮保留的通过项使用原 `run_id`、`evidence_id`、`started_at`、`finished_at` 及原执行结果，本次重跑的项取得自己的新证据。`ran` 表示本次调用有 TEST 实际开始。在 `session` 模式以有效 `started` 识别每个实际开始的项。`exitCode` 按计划顺序取本次实际启动项中的首个非零分项退出码，没有非零码时取最后一个实际启动项的退出码。若本次未启动 TEST，则为 `ran:false`、`exitCode:null`。`acceptance.passed:true`、`layered.complete:true` 表示终审轮次每个必需项都有已保存且经核验的真实通过。全部结果已保存后继续完成正式确认时，该轮仍可通过，即使本次未启动 TEST。 |
 | generation_receipts | `GenerationVerification` | 同一确认核验的逐制品发现及策略。 |
 | generation_receipts.findings | `GenerationVerification["findings"]` | 各项使用所选工作图的真实属主。新图两类 TEST 通过 `owner_chunk_id`、`owner_file`、`owner_kind` 定位。普通根另有 `tdd_root`，历史旧图仍返回该版原 `tdd_root`。 |
 | warnings | `GovernanceFinding[]` | 未阻断发现，不等于测试通过。 |
@@ -2064,19 +2064,22 @@ export async function generateFileAndTests(
 | 调用签名 | `core.acceptance.set(input:AcceptanceSetInput):R<AcceptanceConfigResult>`。 |
 | 参数与默认 | 按图执行传 `{runner}`。旧显式模式传 `{command,plan?}`。两个分支互斥。`runner.protocol` 必须为 `"ait-test-runner/1"`。显式模式的 `command` 是非空默认 shell 命令，`plan` 包含 `protocol:"spec-evolution/1"`、`version:string` 和非空 `runs:AcceptanceRun[]`。`plan.version` 可用 `"current"` 绑定唯一活动版本，或传该活动版本的实际 ID。 |
 | 项目配置 | 当前活动版本使用 `ait-specgraph/2` 时，可用 `runner` 分支。项目运行定义保存在共享配置的 `acceptance_runner`，作用于后续版本。可在首次开版后、绑定尚未齐全时先设置运行器，结果仍报告当前缺项。保存后，活动版本的运行清单从有效图及配置派生。`set` 不执行 TEST、生成通过记录或写入逐版计划文件。启用共享运行器的当前 /2 图会拒绝另行登记显式计划。 |
-| `runner.file` | `string[]`，必填，至少一项工具名。须将 `{file}` 作为完整参数传入工具。 |
-| `runner.group` / `runner.list` | `string[]`，省略表示未配置该入口。存在分组运行项时需两者。`group` 传 `{file}` 以及 `{group}` 或 `{groupPattern}`。`list` 按绑定文件枚举用例，传 `{file}`，省略组或运行 ID。 |
+| `runner.file` | `string[]`，项目配置必填，首项为工具名。一个 TEST 只有一项且选择整文件时，使用 `file`，以独立参数传入 `{file}`。单个分组使用 `group`。 |
+| `runner.session` | `string[]`，可选。有效图给同一 TEST 属主定义了多个必需项时必须配置，包含分组还须配置 `list`。每次调用有需执行的项时，为该属主及绑定文件启动一次共享进程。即使补验只剩一项，仍用 `session`。启动命令以独立参数传入 `{file}`，禁止 `{group}`、`{groupPattern}` 和 `{runId}`。 |
+| `runner.group` / `runner.list` | 均为可选 `string[]`。一个 TEST 只有一个分组项时用 `group` 执行，传独立的 `{file}` 和 `{group}` 或 `{groupPattern}`。只要存在分组项，签收均通过 `list` 按绑定文件枚举用例，传独立的 `{file}`，禁用组和运行项占位。多项 TEST 的分组执行走 `session`，无需 `group`。 |
 | `runner.prepare` | `Record<string,string[]>`，省略时没有准备项。每个名称对应独立工具参数数组。名称以字母或数字开头，其后只用字母、数字、下划线或连字符。图中的 `execution.prepare` 引用名称。多个消费者引用同一准备时，其展开后的命令须一致。 |
 | `runner.timeoutMs` | 可省略，默认 `600000` 毫秒，取 `1..2147483647` 的整数。作为运行项缺省超时，也是组枚举与准备命令的超时。 |
 | 旧计划版本及 run | `plan.version` 用 `"current"` 在登记时绑定唯一活动版本，也可传该活动版本的实际版本号。`id` 取 `required_runs[].id`，1 至 128 个字母、数字、下划线或连字符。`testChunkId` 取同项 `test_chunk`。`after?:string[]` 缺省 `[]`，追加合法前置。`timeoutMs?:number` 默认 `600000`，取上述整数范围。 |
 | run.command | `string`，旧显式模式可省略。提供时以 shell 执行，与 `argv` 互斥。两者均省略时使用顶层 `command`。 |
 | run.argv | `string[]`，旧显式模式可省略，提供时非空。首项本机可解析的工具名，其余字符串逐项原样传递，工作目录固定为项目根。与 `command` 互斥。旧图保留 `test_tdd_root`，直接 TEST 图按 `test_chunk` 的制品绑定识别测试文件。 |
 | 返回分支 | `AcceptanceConfigResult`。`command` 为有效旧式命令或 `null`。活动受管版有 `layered`，其 `version` 为真实版本。清单可取得时，`plan` 返回当版运行命令与计划前置，`layered.plan.version` 为实际版本号。缺项可使 `plan` 和 `plan_fingerprint` 为 `null`，`required_runs` 仍列实际运行项。历史显式计划保留已登记的格式、参数和版本。 |
-| 错误 | 输入分支混用、非法形状及同一旧运行项同时传 `command` 和 `argv` 为 `USAGE_ERROR`。项目运行器分支需要唯一活动的直接 TEST 版本。无活动版本为 `NO_ACTIVE_VERSION`，多活动为 `ACTIVE_VERSION_CONFLICT`。不适用的图、工具无法解析、模板不可用、旧计划版本不符或依赖错误按 `ACCEPTANCE_PLAN_INVALID` 等实际诊断报告。图尚未定义的运行入口或准备项由当前 `layered` 的覆盖缺项显示，调用运行或最终确认时以 `ACCEPTANCE_PLAN_REQUIRED` 及具体诊断拒绝。另有 `CONFIG_UNREADABLE`、`ACCEPTANCE_PLAN_STALE` 及实际读取或写入错误。 |
+| 错误 | 输入分支混用、非法形状及同一旧运行项同时传 `command` 和 `argv` 为 `USAGE_ERROR`。项目运行器分支需要唯一活动的直接 TEST 版本。无活动版本为 `NO_ACTIVE_VERSION`，多活动为 `ACTIVE_VERSION_CONFLICT`。模板非法、工具无法解析、旧计划版本不符或依赖错误按 `ACCEPTANCE_PLAN_INVALID` 等实际诊断报告。缺运行入口、列举或命名准备时，`layered` 显示当前覆盖缺项。`acceptance.run` 或最终确认返回 `ACCEPTANCE_PLAN_REQUIRED` 时，从 `details.issues` 中的 `ACCEPTANCE_RUN_NOT_CONFIGURED` 定位 TEST、绑定文件、运行项与所缺入口。另有 `CONFIG_UNREADABLE`、`ACCEPTANCE_PLAN_STALE` 及实际读取或写入错误。 |
 | Node 用法 | `await core.acceptance.set({runner})` 或 `await core.acceptance.set({command,plan})`。先读取 `ok`，成功后用 `data.layered` 核对当前图入口及清单。 |
 | CLI 调用 | `ait acceptance set --runner-file <UTF-8 JSON>`，JSON 是 `runner` 对象本身。旧显式用法为 `ait acceptance set <command> [--plan-file <UTF-8 JSON>]`。两种用法互斥。 |
 
 项目运行器与旧 `argv` 均以非空数组表示工具及逐项参数。拒绝作为首项的绝对或相对程序路径。旧显式 shell 命令以另一平台的绝对程序路径开头时也会被拒绝。首项必须为本机可解析、无路径、无空白和无前导 `-` 的工具名，例如 `node`。参数按原样传入。相对路径以 client 绑定的宿主项目根为准。含空格、Unicode 或 shell 特殊字符的单项参数保留原边界。项目运行器只替换完整参数 `{file}`、`{group}`、`{groupPattern}` 和 `{runId}`。`{groupPattern}` 生成对组名转义并按空白边界匹配的正则。选择的命令须能取得其占位参数的实际值。`argv` 及项目运行器都直接启动工具。
+
+省略 `session` 的旧项目运行器配置仍可读取和登记，并继续执行单项整文件或单项分组。新增多项 TEST 时须提供 `session`，缺少能力会阻止该清单的执行。`acceptance.show()` 的 `layered.required_runs`、`uncovered_runs` 和 `plan` 可核对对象和覆盖。`{command,plan?}` 是旧显式配置分支，按其原命令和计划运行。启用按图执行的当前 /2 版本拒绝另行登记显式计划，已合入版仍按其原模式查询。
 
 #### 绑定整文件与分组运行项
 
@@ -2111,9 +2114,9 @@ const moduleTest: TestBinding = {
 };
 ~~~
 
-同一 TEST 的两个分组各有运行 ID 和实际结果。`after` 与 `prepare` 可省略，缺省 `[]`。`after` 每条同时给真实已登记 TEST 属主和运行 ID，禁止错误归属、重复、自指或成环。这样的图提案在写入前整批拒绝。`timeoutMs` 省略取 `runner.timeoutMs`（未配置默认 600000 毫秒），显式接受 1..2147483647 毫秒。AIT 合并图推导的直属单测、直接子模块前置和显式前置，待前置实际通过后启动自己的测试脚本。启用项目运行器时，缺少的执行定义可按实际 TEST 和运行项定位。运行项身份来自当版图记录。
+同一 TEST 的两个分组各有运行 ID、选择、前置、超时和实际结果。图有多个必需项时，每次调用按 TEST 属主及绑定文件只启动一次 `session`，相同命令的其他属主仍各自启动。共享入口须复用同一个测试工具，不能为每个 `run` 重新启动一次测试工具。两个分组的列举使用 `list`，仅在使用单项分组的 TEST 时才需要 `group`。`after` 与 `prepare` 可省略，缺省 `[]`。`after` 每条同时给真实已登记 TEST 属主和运行 ID，禁止错误归属、重复、自指或成环。这样的图提案在写入前整批拒绝。`timeoutMs` 省略取 `runner.timeoutMs`（未配置默认 600000 毫秒），显式接受 1..2147483647 毫秒。AIT 合并图推导的直属单测、直接子模块前置和显式前置。必需准备及前置项实际通过且保存后才可调度本项。
 
-以下 JSON 使用项目已安装的 Vitest 和宿主提供的准备脚本。测试文件中的 `describe` 分别使用 `orders-read` 和 `orders-write` 作为实际组名并包含测试用例。`示例 数据/输入 & 输出.json` 作为一个字面参数到达准备脚本。通过 `core.acceptance.set({runner})` 传入同形对象。使用 CLI 时，将对象另存为 `test-runner.json`，运行 `ait acceptance set --runner-file test-runner.json`。
+以下 JSON 以本仓库的 Vitest 适配器为例。需要从仓库根运行，并具有仓库的 `vitest.config.ts` 和锁定的开发依赖（Vitest 与 vite-node 均为 2.1.9）。`--ait-session` 由本仓库的 `vitest.config.ts` 脚本处理，Vitest CLI 的 `run` 和 `list` 仍用于一次性执行和列举。其他项目需提供具备下述协议的适配入口，并把 `session` 指向该入口。上面的 orders 绑定还需要项目提供对应的两个测试文件、实际组以及准备脚本，`示例 数据/输入 & 输出.json` 作为一个字面参数传给该脚本。通过 `core.acceptance.set({runner})` 传入同形对象，或另存为 `test-runner.json` 后运行 `ait acceptance set --runner-file test-runner.json`。
 
 ~~~json
 {
@@ -2121,12 +2124,71 @@ const moduleTest: TestBinding = {
   "file": ["node", "node_modules/vitest/vitest.mjs", "run", "{file}"],
   "group": ["node", "node_modules/vitest/vitest.mjs", "run", "{file}", "-t", "{groupPattern}"],
   "list": ["node", "node_modules/vitest/vitest.mjs", "list", "{file}", "--json"],
+  "session": ["node", "node_modules/vite-node/vite-node.mjs", "--script", "vitest.config.ts", "--ait-session", "{file}"],
   "prepare": { "fixtures": ["node", "scripts/prepare test fixtures.mjs", "示例 数据/输入 & 输出.json"] },
   "timeoutMs": 120000
 }
 ~~~
 
-签收一个分组 TEST 时，`list` 可用 Vitest 的 JSON 用例列表，其中每条包含 `name` 与 `file`。也可用项目脚本标准输出一个对象，如 `{"groups":[{"id":"orders-read","cases":["returns existing orders"]}]}`。实际列表须覆盖该文件上的全部已声明组，组身份唯一，每组至少有一个实际用例。已声明的组和组内用例应按稳定身份可重复定位，列表失败、空组、歧义与错绑由签收拒绝。整文件运行使用 `file`。分组的列举与签收在生成阶段完成。
+签收分组 TEST 时，`list` 可使用 Vitest 的 `list <file> --json`，其用例包含 `name` 和 `file`。项目脚本也可在标准输出返回 `{"groups":[{"id":"orders-read","cases":["returns existing orders"]},{"id":"orders-write","cases":["stores a new order"]}]}`。返回应覆盖全部声明的组，各组身份唯一且至少有一个实际用例。只有整文件选择同时覆盖该文件时，才允许列表中有未分配给已声明组的用例。列举结果须能稳定重建。错绑、空组、歧义、列举失败或缺少入口会使签收返回 `GENERATION_INVALID`，定位 TEST、制品和相关运行项。
+
+#### 共用入口的逐行协议
+
+`session` 使用 UTF-8 逐行 JSON，每一行是一个完整对象，以换行符结束。AIT 向工具的标准输入发送 `run` 和 `cancel`。工具通过标准输出返回 `started` 和 `result`。各类消息只使用表中的字段。普通日志和诊断写标准错误。
+
+| 消息 | 必填字段与校验 |
+| --- | --- |
+| AIT → 工具 `run` | `type:"run"`、`id:string`、`testChunkId:string`、`file:string`、`select:"file" \| {group:string}`、`timeoutMs:number`。`id` 是本轮运行项 ID，`testChunkId` 是实际 TEST 属主，`file` 是从项目根定位的绑定路径，与启动参数对应。`select` 指明整文件或准确的非空组名，`timeoutMs` 是本项的毫秒超时，取 1..2147483647 的整数。AIT 仅发送满足前置且已取得名额的就绪项。 |
+| 工具 → AIT `started` | `type:"started"`、`id:string`、`select:"file" \| {group:string}`。工具实际开始本项时发送一次，回传请求中的 `id` 和 `select`。 |
+| 工具 → AIT `result` | `type:"result"`、`id:string`、`select:"file" \| {group:string}`、`status:"passed" \| "failed" \| "skipped"`、`exitCode:number \| null`、`signal:string \| null`、`count:number`、`reason:string \| null`。`id` 和 `select` 与请求相同，`exitCode` 是本项真实的安全整数状态或 `null`，`signal` 是非空信号名或 `null`，`count` 是实际执行用例数，取非负安全整数，`reason` 是本项原因或 `null`。 |
+| AIT → 工具 `cancel` | `type:"cancel"`、`id:string`。只中止这个 ID 对应的执行，完成该项的资源收尾后将终态报告给 AIT。 |
+
+同项先发一次 `started`，再发唯一的 `result`。不同项的消息可交错。`result` 在该项实际收尾后发送，通过要求所有选中用例和钩子均已完成、`status:"passed"`、`count > 0`、`exitCode:0`、`signal:null`、`reason:null`。首次开始有独立的等待期限，从各项实际 `started` 分别计运行超时。超时或无效开始会触发 `cancel`，其他已受理项可继续。若工具未完成取消并收尾，该会话停止接收新项，待其他正在执行的项收尾后回收。
+
+缺失、损坏、未按行结束、未开始即返回、重复或冲突的报告，以及错 ID、错选组、零用例、跳过和非零状态，均无法为对应项证明通过。已开始但无可靠终态的项记录为 `failed`，未能实际开始的项记录为 `not_run`。合法的跳过终态可记为 `skipped`。进程意外退出时，已独立核实并保存的结果仍按其各自证据解释。共享进程的退出码不能代替分项状态。AIT 收齐本次所属项或判明受阻后关闭标准输入，工具释放资源并退出。每项取得可靠结论后立即保存，依赖项只有在前置实际通过且已保存后才能放行。同轮重启后，仅向该属主的共享入口派发缺失或需要补验的项。
+
+#### 用仓库适配器执行两项真实测试
+
+在本仓库根保存下例为 `verify-ait-session.mjs` 并运行 `node verify-ait-session.mjs`。它向同一个适配器进程发送两条真实运行指令，分别选中 `tests/baseline-summary.unit.test.ts` 现有的 `baseline_summary` 和 `baseline_stats`。两项彼此独立，输入用测试程序的实际分组。这里直接演示协议，`testChunkId` 用示例身份。由 AIT 调用时以当前图的真实 TEST 属主和运行 ID 为准。
+
+~~~js
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+
+const file = "tests/baseline-summary.unit.test.ts";
+const requests = ["baseline_summary", "baseline_stats"].map(group => ({
+  type: "run",
+  id: group,
+  testChunkId: "[TDD]-baseline_summary:TEST",
+  file,
+  select: { group },
+  timeoutMs: 120_000,
+}));
+const tool = spawnSync(process.execPath, [
+  "node_modules/vite-node/vite-node.mjs", "--script", "vitest.config.ts", "--ait-session", file,
+], {
+  input: requests.map(message => JSON.stringify(message) + "\n").join(""),
+  encoding: "utf8",
+  stdio: ["pipe", "pipe", "inherit"],
+  timeout: 180_000,
+});
+if (tool.error) throw tool.error;
+assert.equal(tool.status, 0);
+const reports = tool.stdout.trim().split("\n").map(line => JSON.parse(line));
+assert.equal(reports.length, requests.length * 2);
+for (const request of requests) {
+  const [started, result, extra] = reports.filter(report => report.id === request.id);
+  assert.deepEqual(started, { type: "started", id: request.id, select: request.select });
+  assert.equal(extra, undefined);
+  assert.equal(result?.type, "result");
+  assert.deepEqual(result.select, request.select);
+  assert.equal(result.status, "passed", result.reason ?? request.id);
+  assert.ok(Number.isSafeInteger(result.count) && result.count > 0);
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.signal, null);
+  assert.equal(result.reason, null);
+}
+~~~
 
 完成各层确认、各制品生成及签收后，先用 `acceptance.show()` 读取当前图运行项，再用 `version.confirm({version})` 进入首次最终确认。检查 `acceptance.layered.evidence` 每项真实执行、全项通过及 `complete`，随后 `version.merge({version})`。接手已发布项目时，从目标宿主项目根调用 `project.clone({docsUrl})`，其中 `docsUrl` 取实际网络地址或相对于该宿主根的路径。用返回的 `directory` 与 `wrapper` 在同一宿主根开下一版并逐层推进。共享项目运行定义可继续使用，本机须提供定义引用的工具和项目输入。历史结果用 `version.inspect({version:previousVersion})` 查询。
 
@@ -2207,19 +2269,19 @@ export async function confirmConfiguredVersion(version: string) {
 | 项目 | 规约 |
 | --- | --- |
 | 调用签名 | `core.acceptance.run():R<AcceptanceResult>`。 |
-| 参数与默认 | 无参数。项目运行器模式从当版有效图与共享配置组成清单，兼容模式使用已登记的显式计划或旧式命令。工作目录固定为 client 绑定的项目根。 |
+| 参数与默认 | 无参数。项目运行器模式从当版有效图与共享配置组成清单。只有一个整文件项时用 `file`，只有一个分组项时用 `group`，一个 TEST 有多个必需项时用 `session`。分组均需 `list`。兼容模式使用已登记的显式计划或旧式命令。工作目录固定为 client 绑定的项目根。 |
 | 返回分支 | `ran:boolean;passed:boolean;exitCode:number\|null;layered?:AcceptanceStatus`。legacy 未配置保留 `{ran:false,passed:true,exitCode:null}`，不能当已测试；新格式未配置/缺run/skip/失败不能 complete=true。 |
 | 前置与副作用 | 新格式须有活动版本、有效计划及实际实现与测试制品。独立验收的新轮覆盖整份计划，按计划顺序调度已满足依赖的项。模块等待本轮全部直属普通 TDD 必需单测和全部直接子模块必需验收均已通过并保存后，运行自己的脚本。有前置失败时，父模块为 `not_run` 并记录原因。产品和测试代码未变时，从同一入口继续未完成的一轮，保留仍有效且已保存的通过项，补验失败、超时、未启动、未完成和未成功保存的项，再运行由此解锁的后继。TEST 和准备命令可能改文件。 |
 | 准备与保存 | 按实际需要共享同名准备，只有消费者等待准备成功并保存。续验核对原准备记录和实际产物，只为仍需运行的消费者重做无法核实的准备。准备失败会阻断这些消费者和依赖后继，独立分支继续。每个 TEST 取得可靠结论后立即逐项保存，直接后继必须等前置的通过结果成功保存。 |
-| 错误 | 新格式无活动版本报 `NO_ACTIVE_VERSION`，有活动版本但清单不可构成报 `ACCEPTANCE_PLAN_REQUIRED`，通过 `details.issues` 核对缺少的 TEST 运行入口、准备名称或本机命令。另有 `ACCEPTANCE_PLAN_STALE`、`ACCEPTANCE_PLAN_INVALID`、`CONFIG_UNREADABLE` 及启动/存储错误；进程非零/超时通常为成功信封中的 failed 证据。 |
-| Node 用法 | `const tested=await core.acceptance.run();`。外层成功后用 `data.passed`、`data.layered?.complete` 与本轮逐项证据判断新格式独立验收，用 `data.ran` 和 `data.exitCode` 识别本次调用的实际进程。 |
+| 错误 | 新格式无活动版本报 `NO_ACTIVE_VERSION`，有活动版本但清单不可构成报 `ACCEPTANCE_PLAN_REQUIRED`，通过 `details.issues` 核对 TEST、绑定文件、运行项和缺少的入口或准备名称。另有 `ACCEPTANCE_PLAN_STALE`、`ACCEPTANCE_PLAN_INVALID`、`CONFIG_UNREADABLE` 及启动/存储错误。超时、缺失或无效分项报告、进程非零等执行问题通常见于成功信封中的逐项证据，核对该项 `status`、`reason`、退出码和信号。 |
+| Node 用法 | `const tested=await core.acceptance.run();`。外层成功后用 `data.passed`、`data.layered?.complete` 与本轮逐项证据判断新格式独立验收，用 `data.ran` 判断本次调用是否有 TEST 实际开始，用 `data.exitCode` 读取按计划顺序汇总的分项退出码。 |
 | CLI 调用 | `ait acceptance run`。 |
 
 | 结果判定 | 规约 |
 | --- | --- |
 | 逐项证据 | `TestEvidence` 包含 `evidence_id`、`plan_id`、`test_chunk`、`run_id`、状态、指纹、退出码、信号、原因、起止时间及 `log_ref:string\|null`。`layered.evidence` 按计划顺序返回。同轮补验保留仍有效的通过项及其原 `run_id`、`evidence_id`、`started_at`、`finished_at` 和执行结果，新执行项取得自己的新证据。新证据的 `log_ref` 为 `null`。标准输出和标准错误仅供当次观察。历史证据保留原日志引用，读取记录无需访问旧机器的日志。 |
 | 不完整 | 前置失败使后继 `not_run` 并说明原因。未取得或未保存可靠结论的项仍待补验。来源或制品变化可使证据 `stale`。`failed`、`skipped`、`not_run`、`stale` 及缺失记录均不能计为通过。 |
-| 总体 | `ran` 表示本次调用实际启动过 TEST。`exitCode` 按计划顺序取本次实际启动项中的首个非零进程码。没有非零进程码时，取按计划顺序的最后一个实际启动项的退出码。未启动 TEST 时为 `ran:false`、`exitCode:null`。整轮通过须以 `passed:true`、`layered.complete:true` 和每个必需项已保存且仍有效的实际通过为依据。 |
+| 总体 | `ran` 表示本次调用有 TEST 实际开始。在 `session` 模式以有效 `started` 识别每个实际开始的项。`exitCode` 按计划顺序取本次实际启动项中的首个非零码，否则取按计划顺序的最后一个实际启动项的退出码。共享进程内使用各项自己的退出码。未启动 TEST 时为 `ran:false`、`exitCode:null`。整轮通过须以 `passed:true`、`layered.complete:true` 和每个必需项已保存且仍有效的实际通过为依据。 |
 | 后续 | 独立验收成功后主动重验、产品或测试代码改变、新开版本均进入全量新轮。重启后用同一入口继续未完成的独立验收轮次。响应丢失时先等待已启动工作结束，再用 `acceptance.show()` 或 `version.inspect({version})` 看实际证据。`version.confirm` 使用独立的终审轮次，`acceptance.run()` 的通过记录不计入终审。 |
 
 ### `core.generation.registerReceipt`
@@ -2261,7 +2323,7 @@ export async function confirmConfiguredVersion(version: string) {
 | write | `GenerationReceipt` 含交付的真实属主分支及 target_file、version、bundle_sha256、artifact_sha256、generated_at。后两项取自实际写入。 |
 | delete | `DeletionReceipt` 含来源版本实际属主分支及 `target_file`、`version`、`bundle_sha256`、`before_artifact_sha256`、`deleted_at`。`artifact_action` 为 `"delete"`，`artifact_state` 为 `"absent"`。测试输入纠正的回执定位外层 `tdd-test`，使用 `owner_chunk_id`、`owner_file`、`owner_kind`，省略 `tdd_root`。 |
 | 副作用/失败 | 只登记实际结果，不替宿主生成或删除；动作不匹配、文件仍在、前态或 token 失效均拒绝。 |
-| 图模式 TEST 入口核验 | TEST 写入回执核对实际绑定文件和该文件全部必需运行项。整文件项以绑定的文件为入口，分组项用项目运行器的 `list` 验证绑定文件中的唯一非空组及实际用例。错文件、空组、歧义或枚举失败时返回 `GENERATION_INVALID`，诊断定位 TEST、运行项及文件。此枚举只核对入口。 |
+| 图模式 TEST 入口核验 | TEST 写入回执核对实际绑定文件和该文件全部必需运行项。一个整文件项用 `file`，一个组用 `group`，多项用 `session`。分组项均用项目运行器的 `list` 验证绑定文件中的唯一非空组及实际用例。错文件、空组、歧义、枚举失败或缺入口返回 `GENERATION_INVALID`，诊断定位 TEST、运行项及文件。此枚举只核对入口。 |
 
 ### `core.generation.verifyReceipts`
 
@@ -3439,11 +3501,13 @@ export interface StateSaveInput extends OptionalVersionInput {
 }
 
 // The runner shape is available as NonNullable<AcceptanceSetInput["runner"]>.
+// Single file: file. Single group: group + list. Multiple runs for one TEST: session, with list for any group.
 interface ProjectTestRunner {
   protocol: "ait-test-runner/1";
   file: string[];
   group?: string[];
   list?: string[];
+  session?: string[];
   prepare?: Record<string, string[]>;
   timeoutMs?: number;
 }
@@ -4855,7 +4919,7 @@ export async function twoGraphRounds(host:Host,runner:NonNullable<T.AcceptanceSe
 }
 ~~~
 
-`twoGraphRounds` 演示带实际运行器的首版确认与下一版继承。采用 `core.acceptance.set` 中的整文件和分组绑定形状，由 `host.propose` 提交各自 FSD/TDD 的运行定义。首轮成功保存项目运行器后，第二轮只调用 `acceptance.show()` 和最终确认，无需再次登记运行清单。`twoRounds` 保留使用 `host.acceptance` 的旧显式模式。两种调用都需要宿主提供真实设计、生成和审阅。
+`twoGraphRounds` 演示带实际运行器的首版确认与下一版继承。由 `host.propose` 提交各自 FSD/TDD 的运行定义，`runner` 依 `core.acceptance.set` 提供单项整文件的 `file`、单项分组的 `group` 或同一 TEST 多项的 `session`。有分组时还须提供 `list`。首轮保存项目运行器后，第二轮沿用运行定义，仅由当前图得出清单并完成实际确认。`twoRounds` 通过 `host.acceptance` 使用旧显式模式。两种调用都需要宿主提供真实设计、生成和审阅。
 
 `Host` 根据 `modules`、`tdds` 和公开待办逐文件处理影响。示例中的三次规格确认分别提供 `confirmed_batches`；每次 `host.propose(c)` 消费对应方法返回的完整讨论。普通 FSD 或 TDD 讨论使用 `c.evolution.upstream_changes` 中该文件的来源、前后修订和正文作设计判断。若同文件有被阻塞的目标，按 `core.fsd.create` 的受理示例先处理就绪提供方，刷新讨论后仅提交本次可受理的目标。以 `change` 表示数组中的一项，可用 `prdConfirmation.confirmed_batches?.includes(change.batch_id)` 对照本次 PRD 已确认来源，用 `fsdConfirmation.confirmed_batches?.includes(change.batch_id)` 对照本次 FSD 已确认来源。递归分解中的未冻结父模块变化随讨论一并交付。/2 的普通 TDD 由 FSD 本层直接实现的具体职责细化，FSD TEST 在本层直接绑定模块验收文件，TDD TEST 绑定自己的单测文件。/1 的测试 TDD 按原图和原来源消费。选中的旧来源通过公开 `originId` 处置。最终确认失败后按 `core.version.confirm` 的结果表判断是同轮补验还是开启新轮，保留适用的本轮通过证据。
 

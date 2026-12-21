@@ -80,8 +80,17 @@ describe("unit_package_readme", () => {
     const [workflow = "", compatibility = ""] = acceptance.split("**旧显式验收入口。**");
     expect(workflow).toMatch(/首次开版后[\s\S]*ait acceptance set --runner-file test-runner\.json/u);
     expect(workflow).toContain("core.acceptance.set({runner})");
+    expect(workflow).toMatch(/适用于每个 TEST 均只有一个必需运行项的项目/u);
     expect(workflow).toMatch(/后续版本沿用该配置[^\n]*当版有效图推导运行清单/u);
+    expect(workflow).toMatch(/保存为项目共享的 `acceptance_runner`[\s\S]*后续版本沿用该配置[\s\S]*当版有效图推导运行清单/u);
+    expect(workflow).toMatch(/`set` 和 `acceptance show` 的 `layered\.required_runs` 列出已知运行项[\s\S]*`layered\.uncovered_runs` 显示缺少当前有效通过证据的项[\s\S]*`layered\.plan` 可为 `null`[\s\S]*`set` 只配置，`show` 只读/u);
     expect(workflow).not.toMatch(/--plan-file|core\.acceptance\.set\(\{\s*command/u);
+
+    expect(workflow).toMatch(/同一 TEST 属主只有一个必需运行项时[\s\S]*整文件继续用 `file`[\s\S]*单组继续用 `group`/u);
+    expect(workflow).toMatch(/同一属主有多个必需运行项时[\s\S]*同一个 `ait-test-runner\/1` 对象中配置 `session`[\s\S]*把 `\{file\}` 作为独立参数传入/u);
+    expect(workflow).toMatch(/只要测试选择中包含分组，就还需配置 `list`[\s\S]*列举绑定文件里的实际用例/u);
+    expect(workflow).toContain("[Node API 共用入口](docs/node-api.md#共用入口的逐行协议)");
+    expect(workflow).toContain("[CLI 运行器配置](docs/cli.md#配置项目运行器并绑定-test)");
 
     const runnerJson = workflow.match(/```json\r?\n([\s\S]*?)\r?\n```/u)?.[1] ?? "";
     expect(JSON.parse(runnerJson)).toMatchObject({
@@ -109,8 +118,12 @@ describe("unit_package_readme", () => {
     expect(workflow).toMatch(/用原入口继续未结束的一轮[^\n]*代码未变时[^\n]*保留已保存且仍适用的通过项[^\n]*只补失败、超时、未启动、未完成、未成功保存及随后解锁的项/u);
     expect(workflow).toMatch(/无法核实的准备只为仍需运行的项重做[^\n]*证据 ID 与起止时间沿用/u);
     expect(workflow).toMatch(/产品或测试代码变化、新版本、成功后主动重验[^\n]*全量新轮次/u);
+    expect(workflow).toMatch(/多项 TEST 每次调用只为有可执行项的属主及其绑定文件启动一次 `session`[\s\S]*即使同轮补验只剩一项也沿用该入口/u);
+    expect(workflow).toMatch(/入口内的各项共用同一次测试工具启动[\s\S]*逐行 JSON 报告各项的实际开始和终态[\s\S]*各项超时从自己的实际启动计时/u);
     expect(workflow).toMatch(/整轮通过须有 `passed:true`、`layered\.complete:true`[^\n]*每个必需 run 都有本轮真实有效的通过证据/u);
-    expect(workflow).toMatch(/`ran` 与 `exitCode`[^\n]*本次是否启动 TEST 及实际退出状态[^\n]*`not_run`、`skipped`、`stale`、缺配置和非零退出都不能记为通过/u);
+    expect(workflow).toMatch(/`ran` 表示本次调用是否启动过 TEST[\s\S]*`exitCode` 汇总实际启动项的退出状态/u);
+    expect(workflow).toMatch(/按 `layered\.evidence` 的 `test_chunk` 与 `run_id` 查看每项状态、退出码、原因与时间[\s\S]*共用进程的启动次数和退出码不能代替逐项结果/u);
+    expect(workflow).toMatch(/只有与实际选择匹配且可核实的结果才计入通过[\s\S]*未运行、跳过、过期、缺配置、非零退出以及缺失或冲突的报告均不能计入通过/u);
     expect(workflow).toMatch(/只调整失败项的超时[^\n]*承接其他通过项/u);
     expect(workflow).toMatch(/独立验收的通过结果不抵扣最终确认[^\n]*确认未完成时[^\n]*再次执行同一版本的 `version confirm`/u);
     expect(workflow).toMatch(/末项结果已保存且整轮证据仍有效[^\n]*核验整轮并完成正式确认[^\n]*无须启动新的 TEST 进程/u);

@@ -86,9 +86,11 @@ import {
 } from "../specgraph/queries.js";
 import { readMutationSnapshot, withGenerationSourceReads } from "../specgraph/snapshot.js";
 import {
+  acceptanceRunGraphFingerprint,
   canonical as acceptanceCanonical,
   commandSchema,
   evidenceCheck,
+  GRAPH_RUNNER_SOURCE,
   graphSources,
   hashSchema,
   idSchema,
@@ -2984,7 +2986,7 @@ function acceptanceRecordSource(record: EvidenceRecord, kind: EvidenceRecord["ma
 }
 
 function reopenedAcceptanceRunSource(snapshot: Specs.Snapshot, evidence: AcceptanceEvidence, command: AcceptanceCommand,
-  prerequisites: string[]) {
+  prerequisites: string[], graphRunner: boolean) {
   const owner = snapshot.chunks.find(({ id, role }) => id === evidence.target && role === "test");
   const coverage = snapshot.testCoverage.find(({ test }) => test === evidence.target);
   const run = coverage?.requiredRuns.find(({ id }) => id === evidence.runId);
@@ -2998,8 +3000,7 @@ function reopenedAcceptanceRunSource(snapshot: Specs.Snapshot, evidence: Accepta
     requiredRuns: [...coverage.requiredRuns].sort((left, right) => compareLifecycleText(left.id, right.id)) };
   const closure = graphSources(snapshot, target, { id: run.id, target: target.id,
     ...runTestSource(target, run), scenario: run.scenario, command, after: [] });
-  const chunks = closure.chunks.map(({ id, file, role, layer }) => ({ id, file, role, layer }));
-  return { closure, fingerprint: sha256Bytes(acceptanceCanonical({ target, ...closure, chunks, prerequisites })) };
+  return { closure, fingerprint: acceptanceRunGraphFingerprint(target, closure, prerequisites, graphRunner ? run.id : undefined) };
 }
 
 async function selectReopenedAcceptance(ledger: EvidenceLedgerSnapshot, current: Specs.MutationSnapshot,
@@ -3105,7 +3106,8 @@ async function selectReopenedAcceptance(ledger: EvidenceLedgerSnapshot, current:
       if (!active.has(id)) continue;
       const graphHash = acceptanceRecordSource(record, "graph", "acceptance-closure:" + evidence.runId);
       const prerequisiteIds = prerequisites.map(({ runId }) => runId);
-      let source = reopenedAcceptanceRunSource(current.semantic, evidence, command, prerequisiteIds);
+      const graphRunner = acceptanceRecordSource(record, "policy", GRAPH_RUNNER_SOURCE) === sha256Bytes("ait-test-runner/1");
+      let source = reopenedAcceptanceRunSource(current.semantic, evidence, command, prerequisiteIds, graphRunner);
       if (graphHash !== null && source?.fingerprint !== graphHash && current.semantic.revision !== round.sourceRevision) {
         if (historical === undefined) {
           const graph = await readVersionChangeSource({ project: ledger.project, version: ledger.version,
@@ -3114,7 +3116,7 @@ async function selectReopenedAcceptance(ledger: EvidenceLedgerSnapshot, current:
           historical = { ...current.semantic, ...graph.data, revision: round.sourceRevision, documents: [],
             chunks: graph.data.chunks.map((chunk) => ({ ...chunk, content: "" })) };
         }
-        source = reopenedAcceptanceRunSource(historical, evidence, command, prerequisiteIds);
+        source = reopenedAcceptanceRunSource(historical, evidence, command, prerequisiteIds, graphRunner);
       }
       if (source === null || source.fingerprint !== graphHash || source.closure.artifacts.some(({ target }) => !artifactPaths.has(target))) {
         return invalid(id);

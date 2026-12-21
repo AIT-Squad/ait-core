@@ -43,7 +43,7 @@ import { completeGeneration, prepareGeneration } from "../src/versioning/generat
 import { readGenerationRecords, readIndexedAcceptanceGeneration } from "../src/orchestration/generation-receipts.js";
 import {
   createLifecycleWorkspace, directModuleCoverage, directTestProgram, git, graph,
-  managedRunnerCommand, node, ordinaryProjectRoot, readTrace, writeFile,
+  managedRunnerCommand, node, ordinaryProjectRoot, readTrace, sessionTestProgram, writeFile,
 } from "./fixtures/lifecycle.js";
 
 const processorTopology = vi.hoisted(() => ({ cores: undefined as number | undefined }));
@@ -529,18 +529,19 @@ async function makeFixture(sandbox: Sandbox, depth: 1 | 3 = 3,
 async function makeDirectFixture(sandbox: Sandbox, withChild = false, options: {
   executions?: FixtureExecutions;
   rootProgram?: string;
+  unitProgram?: string;
   beforeArtifacts?: (fixture: Fixture) => Promise<void>;
 } = {}): Promise<Fixture> {
-  const { executions = {}, rootProgram, beforeArtifacts } = options;
+  const { executions = {}, rootProgram, unitProgram, beforeArtifacts } = options;
   const fixture = await openFixtureDesign(sandbox, withChild ? 2 : 1,
     withChild ? ["root_dogfood"] : ["root_dogfood", "root_system_contract", "root_release"], "ait-specgraph/2", executions);
   const [root, child] = fixture.modules;
   if (root === undefined) throw new Error("Direct fixture has no root module");
   const implementations = [{ owner: IMPL_ROOT, file: IMPL_FILE, target: IMPL_ARTIFACT, testFile: UNIT_ARTIFACT,
     run: "unit_engine", module: root, parent: root.localResponsibility ?? root.responsibility,
-    testContent: child === undefined ? TEST_PROGRAM : directTestProgram({
+    testContent: unitProgram ?? (child === undefined ? TEST_PROGRAM : directTestProgram({
       unit_engine: "const { sum } = require('../src/engine.cjs'); assert.throws(() => sum('2', 3), TypeError);",
-    }) }];
+    })) }];
   if (child !== undefined) {
     implementations.push({ owner: CHILD_IMPL_ROOT, file: `tdd/${CHILD_IMPL_ROOT}.md`, target: "src/child-engine.cjs",
       testFile: CHILD_UNIT_ARTIFACT, run: "unit_child_engine", module: child, parent: child.responsibility,
@@ -985,39 +986,59 @@ describe("unit_acceptance_planning | unit_acceptance_engine", () => {
       const rootTest = "[FSD]-acceptance_fixture:TEST";
       const after = (run: string) => ({ test: rootTest, run });
       const group = "root_dogfood[core]+";
+      const literal = "路径 带空格 & $|<>";
+      const preparationTrace = "planning-preparation.jsonl";
+      const sessionTrace = "planning-sessions.jsonl";
+      const discoveryTrace = "planning-discovery.jsonl";
+      const checkPreparation = "assert.ok(fs.existsSync(path.join(cwd, " + JSON.stringify(preparationTrace) + ")));";
       const caseBodies = {
         module_leaf_contract: "assert.equal(require('../src/engine.cjs').sum(-1, 1), 0);",
-        root_dogfood: "assert.equal(require('../src/engine.cjs').sum(2, 3), 5);",
+        root_dogfood: checkPreparation + " assert.equal(require('../src/engine.cjs').sum(2, 3), 5);",
         root_system_contract: "assert.throws(() => require('../src/engine.cjs').sum('2', 3), TypeError);",
         root_release: "assert.equal(await require('../src/engine.cjs').layer0('input'), 'ok');",
       };
       const groupNames = { module_leaf_contract: "module_leaf_contract", root_dogfood: group,
         root_system_contract: "root_system_contract", root_release: "root_release" };
-      const groups = (Object.keys(caseBodies) as (keyof typeof caseBodies)[]).map(id => ({ id: groupNames[id], cases: [id] }));
       const rootProgram = [
-        'if (process.argv[2] === "--list") {',
-        '  console.log(' + JSON.stringify(JSON.stringify({ groups })) + ');',
-        '  process.exit(0);',
+        'if (["--session", "--list-groups"].includes(process.argv[2])) {',
+        '  const [,, mode, ...args] = process.argv;',
+        '  require("node:assert/strict").deepEqual(args, mode === "--session" ? [' + JSON.stringify(literal) + '] : []);',
+        '  const trace = mode === "--session" ? ' + JSON.stringify(sessionTrace) + ' : ' + JSON.stringify(discoveryTrace) + ';',
+        '  require("node:fs").appendFileSync(trace, JSON.stringify({ pid: process.pid, cwd: process.cwd() }) + "\\n");',
         '}',
-        'const [,, pattern, run] = process.argv;',
-        'const groupsByRun = ' + JSON.stringify(groupNames) + ';',
-        'if (!Object.hasOwn(groupsByRun, run) || !new RegExp(pattern).test(groupsByRun[run])) process.exit(1);',
-        'process.argv[2] = run;',
-        directTestProgram(caseBodies),
+        sessionTestProgram(caseBodies, groupNames),
       ].join("\n");
+      const unitProgram = directTestProgram({ unit_engine: checkPreparation +
+        " assert.deepEqual(process.argv.slice(3), [" + JSON.stringify(literal) + "]);" +
+        " assert.throws(() => require('../src/engine.cjs').sum('2', 3), TypeError);" });
       const { project } = sandbox;
       const version = { kind: "version", id: VERSION } as const;
       const planPath = path.join(project.metaRoot, "acceptance", VERSION, "plan.local.json");
       const configPath = path.join(project.metaRoot, "config.yaml");
       const readSharedConfig = () => fs.existsSync(configPath) ? fs.readFileSync(configPath) : null;
-      const literal = "路径 带空格 & $|<>";
       const fileRunner = { protocol: "ait-test-runner/1" as const, file: ["node", "{file}", "{runId}", literal], timeoutMs: 60_000 };
-      const runner = { ...fileRunner,
-        group: ["node", "{file}", "{groupPattern}", "{runId}", literal], list: ["node", "{file}", "--list"],
+      const tools = { list: ["node", "{file}", "--list-groups"],
         prepare: { build: ["node", "scripts/准备 工作.cjs", literal] } };
-      const setRunner = (input: typeof fileRunner) => withoutSpecBodyReads(project, () => configureAcceptance({ project, runner: input }));
+      const runner = { ...fileRunner, ...tools, session: ["node", "{file}", "--session", literal] };
+      const setRunner = (input: NonNullable<Parameters<typeof configureAcceptance>[0]["runner"]>) =>
+        withoutSpecBodyReads(project, () => configureAcceptance({ project, runner: input }));
+      writeFile(project.cwd, tools.prepare.build[1]!, [
+        'require("node:assert/strict").deepEqual(process.argv.slice(2), [' + JSON.stringify(literal) + ']);',
+        'require("node:fs").appendFileSync(' + JSON.stringify(preparationTrace) +
+          ', JSON.stringify({ cwd: process.cwd(), finishedAt: Date.now() }) + "\\n");',
+      ].join("\n"));
+      const observe = () => withoutSpecBodyReads(project, async () => {
+        const observation = data(await readPlanningGraph(project, version, true), "read the accepted metadata graph");
+        if (!("view" in observation)) throw new Error("Expected an indexed TEST observation");
+        const { view } = observation;
+        const configuration = data(await readPlanningConfiguration(observation), "read the registered runner");
+        const generation = data(await readIndexedAcceptanceGeneration(view), "read bound test artifacts");
+        const scope = data(IndexedQueries.readIndexedTestScope(view), "read the TEST run selection");
+        return { view, generation, existing: [], saved: null, configuration, scope };
+      });
       const fixture = await makeDirectFixture(sandbox, false, {
         rootProgram,
+        unitProgram,
         executions: {
           unit_engine: { select: "file", prepare: ["build"] },
           module_leaf_contract: { select: { group: groupNames.module_leaf_contract } },
@@ -1042,27 +1063,44 @@ describe("unit_acceptance_planning | unit_acceptance_engine", () => {
           expect(pending.plan).toBeNull();
           expect(pending.check).toMatchObject({ passed: false, issues: expect.arrayContaining([
             expect.objectContaining({ code: "ACCEPTANCE_RUN_NOT_CONFIGURED", chunk: rootTest, file: root!.file,
-              field: "runs.root_dogfood", message: expect.stringContaining(root!.artifact + "): requires acceptance_runner.group and acceptance_runner.list") }),
+              field: "runs.root_dogfood", message: expect.stringContaining(root!.artifact + "): requires acceptance_runner.list") }),
             expect.objectContaining({ code: "ACCEPTANCE_RUN_NOT_CONFIGURED", chunk: IMPL_TEST, file: IMPL_FILE,
               field: "runs.unit_engine", message: expect.stringContaining(UNIT_ARTIFACT + "): requires undefined preparation build") }),
           ]) });
+          const missingSession = data(await setRunner({ ...fileRunner, ...tools,
+            group: ["node", "{file}", "{groupPattern}", "{runId}", literal] }), "record a group runner without shared execution");
+          expect(missingSession.plan).toBeNull();
+          expect(missingSession.check).toMatchObject({ passed: false, issues: [...root!.runs].sort().map(id => expect.objectContaining({
+            code: "ACCEPTANCE_RUN_NOT_CONFIGURED", chunk: rootTest, file: root!.file, field: "runs." + id,
+            message: "TEST " + rootTest + ", run " + id + " (" + root!.artifact + "): requires acceptance_runner.session",
+          })) });
+          // Project the same observation as one grouped run and one ordinary file run.
+          const single = await observe();
+          const { view } = single;
+          const singleView = { ...view, graph: { ...view.graph, testCoverage: view.graph.testCoverage.map(coverage =>
+            coverage.test !== rootTest ? coverage : { ...coverage, requiredRuns: coverage.requiredRuns
+              .filter(run => run.id === "root_dogfood").map(run => ({ ...run, execution: { select: { group }, timeoutMs: 30_000 } })) },
+          ) } };
+          const scope = data(IndexedQueries.readIndexedTestScope(singleView), "read the single-run TEST scope");
+          const singlePlan = data(await withoutSpecBodyReads(project, () => planFromIndexedObservation({ ...single, view: singleView, scope })),
+            "plan each single TEST without session");
+          expect(singlePlan.issues).toEqual([]);
+          expect(singlePlan.publicPlan?.runs).toEqual([
+            { id: "unit_engine", testChunkId: IMPL_TEST, argv: ["node", UNIT_ARTIFACT, "unit_engine", literal], after: [], timeoutMs: 60_000 },
+            { id: "root_dogfood", testChunkId: rootTest, after: ["unit_engine"], timeoutMs: 30_000,
+              argv: ["node", root!.artifact, "(?:^|\\s)root_dogfood\\[core\\]\\+(?=\\s|$)", "root_dogfood", literal] },
+          ]);
           expect(readSharedConfig()?.toString("utf8")).toContain("acceptance_runner:");
           expect(fs.existsSync(planPath)).toBe(false);
-          data(await setRunner(runner), "save the full runner before generating TEST entrypoint evidence");
+          data(await setRunner(runner), "save shared execution and discovery without a group command");
+          for (const trace of [preparationTrace, sessionTrace, discoveryTrace]) {
+            expect(fs.existsSync(path.join(project.cwd, trace))).toBe(false);
+          }
         },
       });
       const root = fixture.modules[0]!;
       const configured = data(await withoutSpecBodyReads(project, () => Acceptance.readAcceptanceConfiguration({ project })), "read the first complete graph configuration");
       expect(configured.check).toMatchObject({ passed: true, issues: [] });
-      const observe = () => withoutSpecBodyReads(project, async () => {
-        const observation = data(await readPlanningGraph(project, version, true), "read the accepted metadata graph");
-        if (!("view" in observation)) throw new Error("Expected an indexed TEST observation");
-        const { view } = observation;
-        const configuration = data(await readPlanningConfiguration(observation), "read the registered runner");
-        const generation = data(await readIndexedAcceptanceGeneration(view), "read bound test artifacts");
-        const scope = data(IndexedQueries.readIndexedTestScope(view), "read the TEST run selection");
-        return { view, generation, existing: [], saved: null, configuration, scope };
-      });
       const input = await observe();
       const build = (candidate: typeof input = input) => withoutSpecBodyReads(project, () => planFromIndexedObservation(candidate));
       const planned = data(await build(), "materialize the plan from TEST metadata");
@@ -1075,16 +1113,19 @@ describe("unit_acceptance_planning | unit_acceptance_engine", () => {
         { run: "root_system_contract", prerequisites: ["module_leaf_contract", "unit_engine"] },
         { run: "root_release", prerequisites: ["root_dogfood", "root_system_contract", "unit_engine"] },
       ];
-      const dogfoodArgs = [root.artifact, "(?:^|\\s)root_dogfood\\[core\\]\\+(?=\\s|$)", "root_dogfood", literal];
+      const sessionArgs = [root.artifact, "--session", literal];
+      const unitArgs = [UNIT_ARTIFACT, "unit_engine", literal];
       expect(plan).toMatchObject({ version: VERSION, fingerprint: configured.plan?.fingerprint, issues: [], after: expectedAfter });
       expect(plan.runs.map(({ id, target, targetFile }) => ({ id, target, targetFile }))).toEqual(expectedAfter.map(({ run: id }) =>
         id === "unit_engine" ? { id, target: IMPL_TEST, targetFile: UNIT_ARTIFACT } : { id, target: rootTest, targetFile: root.artifact }));
-      expect(plan.runs.find(({ id }) => id === "root_dogfood")?.command).toMatchObject({
-        executable: process.execPath, args: dogfoodArgs, cwd: project.cwd, timeoutMs: 30_000,
-      });
-      expect(planned.publicPlan).toMatchObject({ version: VERSION });
-      expect(planned.publicPlan?.runs).toContainEqual({ id: "root_dogfood", testChunkId: rootTest,
-        argv: ["node", ...dogfoodArgs], after: ["module_leaf_contract", "unit_engine"], timeoutMs: 30_000 });
+      const timeoutFor = (id: string) => id === "root_dogfood" ? 30_000 : 60_000;
+      const argsFor = (id: string) => id === "unit_engine" ? unitArgs : sessionArgs;
+      for (const { id, command } of plan.runs) {
+        expect(command).toMatchObject({ executable: process.execPath, args: argsFor(id), cwd: project.cwd, timeoutMs: timeoutFor(id) });
+      }
+      expect(planned.publicPlan).toEqual({ protocol: "spec-evolution/1", version: VERSION,
+        runs: expectedAfter.map(({ run: id, prerequisites }) => ({ id, testChunkId: id === "unit_engine" ? IMPL_TEST : rootTest,
+          argv: ["node", ...argsFor(id)], after: prerequisites, timeoutMs: timeoutFor(id) })) });
       expect(planned.preparations).toEqual([{ name: "build", runIds: ["root_dogfood", "unit_engine"],
         command: { executable: process.execPath, args: runner.prepare.build.slice(1), cwd: project.cwd, timeoutMs: 60_000 } }]);
       expect(new Set(plan.runFingerprints.map(({ fingerprint }) => fingerprint)).size).toBe(expectedAfter.length);
@@ -1107,17 +1148,52 @@ describe("unit_acceptance_planning | unit_acceptance_engine", () => {
           field: "requiredRuns.execution.after", message: expect.stringContaining(reference.run) })]);
       }
 
-      const view = withExecution("root_dogfood", { select: { group: "renamed group" }, after: [after("module_leaf_contract")],
-        prepare: ["build"], timeoutMs: 30_000 });
-      const scope = data(IndexedQueries.readIndexedTestScope(view), "project a changed selector in the same TEST");
-      const changed = data(await build({ ...input, view, scope }), "rebuild after changing a single group command");
-      const fingerprints = new Map(changed.currentPlan?.runFingerprints.map(({ runId, fingerprint }) => [runId, fingerprint]));
-      const materials = new Map(changed.runSources.map(({ runId, materialFingerprint }) => [runId, materialFingerprint]));
-      expect(plan.runFingerprints.filter(({ runId, fingerprint }) => fingerprints.get(runId) !== fingerprint).map(({ runId }) => runId).sort())
-        .toEqual(["root_dogfood", "root_release"]);
-      expect(planned.runSources.filter(({ runId, materialFingerprint }) => materials.get(runId) !== materialFingerprint).map(({ runId }) => runId).sort())
-        .toEqual(["root_dogfood", "root_release"]);
+      for (const [selection, timeout] of [[{ group: "renamed group" }, 30_000], [{ group }, 45_000]] as const) {
+        const view = withExecution("root_dogfood", { select: selection, after: [after("module_leaf_contract")],
+          prepare: ["build"], timeoutMs: timeout });
+        const scope = data(IndexedQueries.readIndexedTestScope(view), "project one changed run in the same TEST");
+        const changed = data(await build({ ...input, view, scope }), "rebuild after changing a single selector or timeout");
+        expect(changed.publicPlan?.runs.find(({ id }) => id === "root_dogfood")).toMatchObject({
+          argv: ["node", ...sessionArgs], timeoutMs: timeout,
+        });
+        const fingerprints = new Map(changed.currentPlan?.runFingerprints.map(({ runId, fingerprint }) => [runId, fingerprint]));
+        const materials = new Map(changed.runSources.map(({ runId, materialFingerprint }) => [runId, materialFingerprint]));
+        expect(plan.runFingerprints.filter(({ runId, fingerprint }) => fingerprints.get(runId) !== fingerprint).map(({ runId }) => runId).sort())
+          .toEqual(["root_dogfood", "root_release"]);
+        expect(planned.runSources.filter(({ runId, materialFingerprint }) => materials.get(runId) !== materialFingerprint).map(({ runId }) => runId).sort())
+          .toEqual(["root_dogfood", "root_release"]);
+      }
+
       expect(events(fixture)).toEqual([]);
+      expect(fs.existsSync(path.join(project.cwd, preparationTrace))).toBe(false);
+      expect(fs.existsSync(path.join(project.cwd, sessionTrace))).toBe(false);
+      const discovery = readTrace<{ pid: number; cwd: string }>(path.join(project.cwd, discoveryTrace));
+      expect(discovery).toEqual([{ pid: expect.any(Number), cwd: project.cwd }]);
+      const outcome = data(await Acceptance.executeAcceptance({ project, plan, purpose: "version.confirm" }), "execute the first graph plan");
+      expect(outcome).toMatchObject({ ran: true, passed: true, exitCode: 0, issues: [] });
+      expect(outcome.evidence.map(({ runId, target, status, exitCode }) => ({ runId, target, status, exitCode })))
+        .toEqual(expectedAfter.map(({ run: runId }) => ({ runId, target: runId === "unit_engine" ? IMPL_TEST : rootTest,
+          status: "passed", exitCode: 0 })));
+      const started = events(fixture);
+      expect(started.map(({ runId }) => runId).sort()).toEqual(expectedAfter.map(({ run }) => run).sort());
+      const sessions = readTrace<{ pid: number; cwd: string }>(path.join(project.cwd, sessionTrace));
+      expect(sessions).toEqual([{ pid: expect.any(Number), cwd: project.cwd }]);
+      for (const entry of started.filter(({ runId }) => runId !== "unit_engine")) {
+        expect(entry).toMatchObject({ pid: sessions[0]!.pid, testFile: root.artifact });
+      }
+      expect(readTrace(path.join(project.cwd, discoveryTrace))).toEqual(discovery);
+      const preparations = readTrace<{ cwd: string; finishedAt: number }>(path.join(project.cwd, preparationTrace));
+      expect(preparations).toEqual([{ cwd: project.cwd, finishedAt: expect.any(Number) }]);
+      const byRun = new Map(started.map(entry => [entry.runId, entry]));
+      for (const id of ["unit_engine", "root_dogfood"]) {
+        expect(byRun.get(id)?.startedAt).toBeGreaterThanOrEqual(preparations[0]!.finishedAt);
+      }
+      const finished = readTrace<{ runId: string; finishedAt: number }>(path.join(project.cwd, "run-finishes.jsonl"));
+      const finishByRun = new Map(finished.map(entry => [entry.runId, entry.finishedAt]));
+      for (const { run, prerequisites } of expectedAfter) for (const prerequisite of prerequisites) {
+        expect(byRun.get(run)?.startedAt).toBeGreaterThanOrEqual(finishByRun.get(prerequisite)!);
+      }
+      expect(fs.existsSync(planPath)).toBe(false);
     });
   });
 

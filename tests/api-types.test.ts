@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import path from "node:path";
 import ts from "typescript";
 import { createCoreApi } from "ait-core";
-import type { ApiResult, Decision, DocLayer, GraphChanges, NodeInput, ReferencedContext, ReferencedDiscussion, TextRef } from "ait-core";
+import type { AcceptanceSetInput, ApiResult, Decision, DocLayer, GraphChanges, NodeInput, ReferencedContext, ReferencedDiscussion, TextRef } from "ait-core";
 import { withLifecycleWorkspace, writeFile } from "./fixtures/lifecycle.js";
 import {
   isDeclarationFile,
@@ -99,10 +99,18 @@ ${layer === "fsd" ? "### 对外接口\n" : ""}`,
     }
     expect(publicData(await api.version.create({ version })).graph_schema).toBe(historical ? "ait-specgraph/1" : "ait-specgraph/2");
     if (!historical) {
-      publicData(await api.acceptance.set({ runner: { protocol: "ait-test-runner/1", file: ["node", "--test", "{file}"],
-        group: ["node", "--test", "--test-name-pattern", "{groupPattern}", "{file}"],
-        list: ["node", "{file}", "--list-groups"],
-      } }));
+      const singleRunConfiguration = {
+        runner: {
+          protocol: "ait-test-runner/1",
+          file: ["node", "--test", "{file}"],
+          group: ["node", "--test", "--test-name-pattern", "{groupPattern}", "{file}"],
+          list: ["node", "{file}", "--list-groups"],
+        },
+      } satisfies AcceptanceSetInput;
+      const sessionConfiguration = {
+        runner: { ...singleRunConfiguration.runner, session: ["node", "{file}", "--session"] },
+      } satisfies AcceptanceSetInput;
+      publicData(await api.acceptance.set(sessionConfiguration));
     }
     await writeDesign("prd", prd, undefined, versionedTestGraph(), [
       [prd, "root", "Plain-text value", userRequest],
@@ -171,9 +179,20 @@ ${layer === "fsd" ? "### 对外接口\n" : ""}`,
     expect(layered?.required_runs.filter(({ test_chunk }) => test_chunk === moduleTest)).toStrictEqual(historical
       ? [{ ...originalRun, test_chunk: moduleTest }]
       : [currentRun, qualityRun].map((run) => ({ ...run, test_chunk: moduleTest, file: moduleFile })));
-    if (!historical) expect(layered?.required_runs.find(({ id }) => id === unitRunId)).toStrictEqual({
-      id: unitRunId, test_chunk: unitTest, scenario_chunk: null, file: unitFile, execution: { select: "file" },
-    });
+    if (!historical) {
+      expect(layered?.required_runs.find(({ id }) => id === unitRunId)).toStrictEqual({
+        id: unitRunId, test_chunk: unitTest, scenario_chunk: null, file: unitFile, execution: { select: "file" },
+      });
+      expect(layered?.plan).toStrictEqual({
+        protocol,
+        version,
+        runs: [
+          { id: unitRunId, testChunkId: unitTest, argv: ["node", "--test", unitFile], after: [], timeoutMs: 600_000 },
+          { id: qualityRunId, testChunkId: moduleTest, argv: ["node", moduleFile, "--session"], after: [unitRunId], timeoutMs: 600_000 },
+          { id: moduleRunId, testChunkId: moduleTest, argv: ["node", moduleFile, "--session"], after: [qualityRunId, unitRunId], timeoutMs: 12_000 },
+        ],
+      });
+    }
   }, { prefix: "ait-api-run-contracts-" });
 }
 

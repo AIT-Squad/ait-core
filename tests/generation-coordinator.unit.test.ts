@@ -39,6 +39,8 @@ import {
   initializeRepository as initRepo,
   isolatedGitEnvironment,
   node as e3Node,
+  readTrace,
+  sessionTestProgram,
   writeFile,
   type LifecycleWorkspace,
 } from "./fixtures/lifecycle.js";
@@ -1752,7 +1754,19 @@ const e48Runner = {
   file: ["node", "{file}", e4IMPL_ARTIFACT, "{runId}"],
   group: ["node", "{file}", e4IMPL_ARTIFACT, "{runId}", "{group}"],
   list: ["node", "{file}", "--list-groups"],
+  session: ["node", "{file}", "--session"],
 };
+
+const e48ModuleChecks = String.raw`
+const implementation = require(path.join(cwd, ${JSON.stringify(e4IMPL_ARTIFACT)}));
+assert.equal(implementation.sum(2, 3), 5);
+assert.throws(() => implementation.sum('2', 3), TypeError);
+`;
+
+const e48ModuleProgram = sessionTestProgram({
+  module_generation: e48ModuleChecks + "assert.deepEqual([implementation.sum(1, 2), implementation.sum(-3, 3)], [3, 0]);",
+  quality_generation_test: e48ModuleChecks + "assert.equal(typeof implementation.sum, 'function');",
+});
 
 const e48Owners = [
   { owner: e3IMPL_ROOT, ownerFile: e3IMPL_FILE, target: e4IMPL_ARTIFACT },
@@ -1940,14 +1954,9 @@ async function e48WriteArtifacts(project: Protocol.ProjectContext, version: stri
       expect(readSpecFiles(read.reads)).not.toContain(e3IMPL_FILE);
     }
     if (identity.owner !== e3IMPL_ROOT) expect(delivery.record.tdd).toBeUndefined();
-    const runs = identity.owner === e3IMPL_TEST ? ["unit_generation_impl"] : ["module_generation", "quality_generation_test"];
-    const testProgram = e4TestProgram.replace("const runId = process.argv[3];",
-      `const runId = process.argv[3];\nassert.ok(${JSON.stringify(runs)}.includes(runId), 'run belongs to this TEST');`);
-    const moduleProgram = testProgram
-      .replace(/const implementation = \{\};\nnew Function[^\n]+\n[^\n]+;/,
-        "const implementation = require(path.join(process.cwd(), process.argv[2]));")
-      .replace("assert.equal(implementation.value, 42);\n", "");
-    const unitProgram = testProgram.replace("const implementation = {};", String.raw`
+    const unitProgram = e4TestProgram
+      .replace("const runId = process.argv[3];", "const runId = process.argv[3];\nassert.equal(runId, 'unit_generation_impl');")
+      .replace("const implementation = {};", String.raw`
 const group = ${JSON.stringify(e48UnitGroup)};
 if (process.argv[2] === '--list-groups') {
   const file = path.relative(process.cwd(), __filename).split(path.sep).join('/');
@@ -1958,7 +1967,7 @@ if (process.argv[2] === '--list-groups') {
 assert.match(group, new RegExp(process.argv[4], 'u'));
 const implementation = {};`);
     const program = identity.owner === e3IMPL_ROOT ? e4Implementation + "// /2 managed implementation\n"
-      : identity.owner === e3FSD_TEST ? moduleProgram : unitProgram;
+      : identity.owner === e3FSD_TEST ? e48ModuleProgram : unitProgram;
     const { receipt, token, deliveryId } = identity.owner === e3IMPL_ROOT
       ? await e48WriteModelArtifact(project, version, implementation.content, program)
       : {
@@ -3252,6 +3261,28 @@ describe("unit_generation_coordinator | direct TEST owner lifecycle", () => {
       expect(originalCases).toMatch(/^[a-f0-9]{64}$/);
       expect(sourceHash(renewedSources, "generation-test-cases")).toBe(originalCases);
 
+      const moduleEvents = path.join(project.cwd, "run-events.jsonl");
+      expect(fs.existsSync(moduleEvents)).toBe(false);
+      const { currentPlan } = e4Data(await E4Acceptance.readCurrentAcceptanceFacts({ project, version: version.id }, "acceptance.run"),
+        "derive the actual TEST plan from the confirmed graph");
+      if (currentPlan === null) throw new Error("Expected the current graph's TEST runs");
+      expect(currentPlan.runs.map(({ id, target, targetFile }) => ({ id, target, targetFile })).sort((a, b) => a.id.localeCompare(b.id)))
+        .toEqual([
+          { id: "module_generation", target: e3FSD_TEST, targetFile: e4TEST_ARTIFACT },
+          { id: "quality_generation_test", target: e3FSD_TEST, targetFile: e4TEST_ARTIFACT },
+          { id: "unit_generation_impl", target: e3IMPL_TEST, targetFile: e48UnitArtifact },
+        ]);
+      const outcome = e4Data(await E4Acceptance.runAcceptance({ project, plan: currentPlan }), "execute the confirmed TEST runs");
+      e4ExpectFullPass(currentPlan, outcome);
+      const fromModule = readTrace<E4ProcessEvent & { testFile: string }>(moduleEvents);
+      expect(fromModule.map(({ runId }) => runId).sort()).toEqual(["module_generation", "quality_generation_test"]);
+      expect(fromModule.every(({ pid, cwd, testFile }) => pid !== process.pid && cwd === project.cwd && testFile === e4TEST_ARTIFACT)).toBe(true);
+      expect(new Set(fromModule.map(({ pid }) => pid)).size).toBe(1);
+      expect(new Set(fromModule.map(({ nonce }) => nonce)).size).toBe(2);
+      expect(readTrace<E4ProcessEvent>(path.join(project.cwd, "e4-process-events.jsonl"))).toEqual([
+        { runId: "unit_generation_impl", pid: expect.any(Number), nonce: expect.any(String), cwd: project.cwd },
+      ]);
+
       await withGenerationWorkspace(async (otherBase) => {
         const { context: otherProject } = e4Data(await initializeProject({ cwd: otherBase, name: "other_generation",
           entrypoint: versioningEntrypoint() }), "initialize the other project");
@@ -3332,7 +3363,7 @@ describe("unit_generation_coordinator | direct TEST owner lifecycle", () => {
       expect(delivery.content).toContain(e48ModuleSignature);
       expect(delivery.bytes).toBe(Buffer.byteLength(delivery.content));
       expect(delivery.sha256).toBe(e3Sha256(delivery.content));
-      const receipt = await e4WriteReceipt(project, delivery, e4TestProgram);
+      const receipt = await e4WriteReceipt(project, delivery, e48ModuleProgram);
       expect(receipt).toMatchObject({ version, owner: e3FSD_TEST, ownerFile: e3FSD_FILE,
         target: e4TEST_ARTIFACT, deliveryId: delivery.record.id });
     });
