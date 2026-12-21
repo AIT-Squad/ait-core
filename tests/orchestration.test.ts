@@ -73,6 +73,7 @@ import {
 } from "../src/doc-model/schemas.js";
 import { createCoreApi, type ApiResult, type DocumentInput } from "../src/index.js";
 import { writeLocalConfig } from "../src/foundation/config.js";
+import { ensureWithin } from "../src/foundation/io.js";
 
 import type { ProjectRoot } from "../src/foundation/root.js";
 import type * as Foundation from "../src/foundation/types.js";
@@ -216,18 +217,20 @@ afterEach((context) => {
   boundary.createdBundles.length = 0;
 });
 
-function makeRoot(): ProjectRoot {
+function allocateRoot(): ProjectRoot {
   const cwd = fs.mkdtempSync(path.join(temporaryRoot, "ait-orchestration-"));
   trackDirectory(cwd);
   const root = path.join(cwd, "project-docs");
-  const docs = path.join(root, "docs");
-  const meta = path.join(root, ".meta");
-  for (const directory of ["prd", "fsd", "tdd"]) fs.mkdirSync(path.join(docs, directory), { recursive: true });
-  fs.mkdirSync(path.join(meta, "versions"), { recursive: true });
-  const result = { cwd, root, docs, meta };
-  new IndexManager(result).rebuildBaseline();
-  new SpecGraphStore(result).sync();
-  return result;
+  return { cwd, root, docs: path.join(root, "docs"), meta: path.join(root, ".meta") };
+}
+
+function makeRoot(): ProjectRoot {
+  const root = allocateRoot();
+  for (const directory of ["prd", "fsd", "tdd"]) fs.mkdirSync(path.join(root.docs, directory), { recursive: true });
+  fs.mkdirSync(path.join(root.meta, "versions"), { recursive: true });
+  new IndexManager(root).rebuildBaseline();
+  new SpecGraphStore(root).sync();
+  return root;
 }
 
 function treeSnapshot(root: ProjectRoot): Record<string, string> {
@@ -320,6 +323,24 @@ async function fixture(opts: Parameters<typeof writeTree>[1] = {}): Promise<{ ro
 
 function metadata(root: ProjectRoot, version = VERSION) {
   return loadModel(path.join(root.meta, "versions", `${version}.yaml`), VersionMetaSchema);
+}
+
+// Share only relative paths and original bytes within the module acceptance group.
+// Delivery fingerprints resolve source paths in each case's own writable project.
+let confirmedLegacyImage: Promise<Readonly<Record<string, string>>> | undefined;
+
+async function confirmedLegacyGenerationRoot(): Promise<ProjectRoot> {
+  const image = await (confirmedLegacyImage ??= fixture().then(({ root }) => {
+    expect(metadata(root)).toMatchObject({ phase: "tdd-confirm", generation: null });
+    return Object.freeze(treeSnapshot(root));
+  }));
+  const root = allocateRoot();
+  for (const [relative, entry] of Object.entries(image)) {
+    const destination = ensureWithin(root.cwd, relative);
+    if (entry === "directory") fs.mkdirSync(destination);
+    else fs.writeFileSync(destination, Buffer.from(entry, "base64"), { flag: "wx" });
+  }
+  return root;
 }
 
 function deliver(root: ProjectRoot, version?: string | null): DeliveryPointer {
@@ -2623,7 +2644,7 @@ describe("facts for host orchestration | context delivery", () => {
 
 describe("module_generation_orchestration_tests | generation receipts", () => {
   it("records actual artifact bytes after generation and makes unchanged registration idempotent", async () => {
-    const { root } = await fixture();
+    const root = await confirmedLegacyGenerationRoot();
     const before = artifact(root, "// before\r\n");
     const pointer = deliver(root);
     expect(metadata(root).generation?.deliveries[0]?.before_artifact).toEqual({ state: "loaded", sha256: sha256(before) });
@@ -2640,7 +2661,7 @@ describe("module_generation_orchestration_tests | generation receipts", () => {
   });
 
   it("rejects a forged token and a valid token from another project without any partial record", async () => {
-    const { root } = await fixture();
+    const root = await confirmedLegacyGenerationRoot();
     const other = makeRoot();
     new VersionManager(other).versionCreate(VERSION);
     const pointer = deliver(root);
@@ -2653,7 +2674,7 @@ describe("module_generation_orchestration_tests | generation receipts", () => {
   });
 
   it("invalidates an old token and receipt even when redelivery has the identical bundle hash", async () => {
-    const { root } = await fixture();
+    const root = await confirmedLegacyGenerationRoot();
     artifact(root);
     const first = deliver(root);
     registerGenerationReceipt(root, { generation_token: first.generation_token });
@@ -2672,7 +2693,7 @@ describe("module_generation_orchestration_tests | generation receipts", () => {
   });
 
   it("rejects changed specifications, then invalidates the old identity on different-content redelivery", async () => {
-    const { root } = await fixture();
+    const root = await confirmedLegacyGenerationRoot();
     const first = deliver(root);
     artifact(root);
     registerGenerationReceipt(root, { generation_token: first.generation_token });
@@ -2713,7 +2734,7 @@ describe("module_generation_orchestration_tests | generation receipts", () => {
   });
 
   it("rejects a changed target declaration without registering against either path", async () => {
-    const { root } = await fixture();
+    const root = await confirmedLegacyGenerationRoot();
     const pointer = deliver(root);
     artifact(root);
     artifact(root, "// other target\n", "src/other.ts");
@@ -2726,7 +2747,7 @@ describe("module_generation_orchestration_tests | generation receipts", () => {
     ["absent", "GENERATION_ARTIFACT_MISSING"],
     ["unreadable", "GENERATION_ARTIFACT_UNREADABLE"],
   ])("rejects an %s artifact without creating a receipt", async (state, code) => {
-    const { root } = await fixture();
+    const root = await confirmedLegacyGenerationRoot();
     const pointer = deliver(root);
     if (state === "unreadable") fs.mkdirSync(path.join(root.cwd, TARGET), { recursive: true });
     rejectWithoutWrites(root, () => registerGenerationReceipt(root, { generation_token: pointer.generation_token }), code!);
@@ -2738,7 +2759,7 @@ describe("module_generation_orchestration_tests | generation receipts", () => {
     ["missing", "GENERATION_ARTIFACT_MISSING"],
     ["unreadable", "GENERATION_ARTIFACT_UNREADABLE"],
   ])("detects a registered artifact becoming %s and cannot wash the change through registration", async (state, code) => {
-    const { root } = await fixture();
+    const root = await confirmedLegacyGenerationRoot();
     const pointer = deliver(root);
     artifact(root);
     const receipt = registerGenerationReceipt(root, { generation_token: pointer.generation_token });
@@ -2757,7 +2778,7 @@ describe("module_generation_orchestration_tests | generation receipts", () => {
   });
 
   it("preserves a pending delivery when atomic receipt persistence fails", async () => {
-    const { root } = await fixture();
+    const root = await confirmedLegacyGenerationRoot();
     const pointer = deliver(root);
     artifact(root);
     boundary.renameTarget = path.join(root.meta, "versions", `${VERSION}.yaml`);
@@ -2768,7 +2789,7 @@ describe("module_generation_orchestration_tests | generation receipts", () => {
   });
 
   it.each(["bytes", "hash", "target", "version", "inside-project", "relative-path"] as const)("validates %s before issuing any replacement token", async (field) => {
-    const { root } = await fixture();
+    const root = await confirmedLegacyGenerationRoot();
     const pointer = deliver(root);
     const input = deliveryInput(pointer);
     if (field === "bytes") input.bytes += 1;
@@ -2785,7 +2806,7 @@ describe("module_generation_orchestration_tests | generation receipts", () => {
   });
 
   it.each(["bytes", "hash", "target", "version", "body", "source"] as const)("validates actual memory %s before replacing a valid delivery", async (field) => {
-    const { root } = await fixture();
+    const root = await confirmedLegacyGenerationRoot();
     const delivery = prepareDelivery(root, { tddRoot: TDD });
     const input = { version: delivery.version, tdd_root: delivery.tdd_root, target_file: delivery.target_file,
       content: delivery.content, bundle_sha256: delivery.sha256, bytes: delivery.bytes };
@@ -2804,7 +2825,7 @@ describe("module_generation_orchestration_tests | generation receipts", () => {
   });
 
   it("rejects incomplete or malformed delivery identities for both carriers without writing", async () => {
-    const { root } = await fixture();
+    const root = await confirmedLegacyGenerationRoot();
     const pointer = deliver(root);
     const fileInput = deliveryInput(pointer);
     const { bundle_path: _bundlePath, ...identity } = fileInput;
@@ -3037,7 +3058,7 @@ describe("module_generation_orchestration_tests | read-only receipt verification
   }, 30_000);
 
   it.each(["report", "block"] as const)("includes a declared TDD never prepared under %s policy", async (policy) => {
-    const { root } = await fixture();
+    const root = await confirmedLegacyGenerationRoot();
     artifact(root);
     if (policy === "block") writeLocalConfig(root.meta, { generation_receipts: { enforcement: policy } });
     const before = treeSnapshot(root);
@@ -3082,7 +3103,7 @@ describe("module_generation_orchestration_tests | read-only receipt verification
     ["invalid version YAML", "YAML_PARSE_ERROR"],
     ["invalid index", "INDEX_UNREADABLE"],
   ])("fails closed on %s without writing", async (failure, code) => {
-    const { root } = await fixture();
+    const root = await confirmedLegacyGenerationRoot();
     if (failure === "invalid policy") writeLocalConfig(root.meta, { generation_receipts: { enforcement: "ignore" } });
     if (failure === "invalid config YAML") fs.writeFileSync(path.join(root.meta, "config.yaml"), "[broken");
     if (failure === "invalid generation storage") saveModel(path.join(root.meta, "versions", `${VERSION}.yaml`), { ...metadata(root), generation: { epoch: 7, deliveries: [] } });
@@ -3092,7 +3113,7 @@ describe("module_generation_orchestration_tests | read-only receipt verification
   });
 
   it("shares report/block semantics with version confirm and still runs independent acceptance", async () => {
-    const { root } = await fixture();
+    const root = await confirmedLegacyGenerationRoot();
     const versions = new VersionManager(root);
     expect((await versions.versionConfirm(VERSION)).generation_receipts).toMatchObject({ enforcement: "report", passed: true, findings: [expect.objectContaining({ code: "GENERATION_RECEIPT_MISSING" })] });
     writeLocalConfig(root.meta, { generation_receipts: { enforcement: "block" } });

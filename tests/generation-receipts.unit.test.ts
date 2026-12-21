@@ -160,8 +160,6 @@ const ownedDirectories = new Set<string>();
 
 const retainedOrchestrationDirectories = new Set<string>();
 
-const sharedOrchestrationDirectories = new Set<string>();
-
 const governedEnvironmentRestores: Array<Record<string, string | undefined>> = [];
 
 let governedTimedOut = false;
@@ -247,7 +245,7 @@ afterEach((context) => {
     console.error(JSON.stringify({ orchestrationFixtures: [...ownedDirectories], retained: true }));
   }
   for (const directory of ownedDirectories) {
-    if (!retainedOrchestrationDirectories.has(directory) && !sharedOrchestrationDirectories.has(directory)) {
+    if (!retainedOrchestrationDirectories.has(directory)) {
       removeOrchestrationDirectory(directory);
     }
   }
@@ -356,6 +354,40 @@ async function e3Apply(fileSets: Foundation.WriteSet[], label: string): Promise<
 }
 
 interface E3Workspace { root: string; project: Protocol.ProjectContext }
+
+function generationFixture<Seed extends E3Workspace>() {
+  let saved: { directory: string; seed: Seed } | undefined;
+  const copyOptions = { recursive: true, verbatimSymlinks: true } as const;
+
+  afterAll(() => {
+    if (saved !== undefined && !governedTimedOut) removeOrchestrationDirectory(saved.directory);
+  });
+
+  return {
+    restore(): Seed | undefined {
+      // A failed case retains its working directory. Any later case builds a fresh fixture.
+      if (saved === undefined || fs.existsSync(saved.seed.root)) return undefined;
+      // Restore the exact original path used by the version metadata and generation tokens.
+      // The current case already has a fresh HOME and owns only its working copy.
+      trackDirectory(saved.seed.root);
+      fs.cpSync(saved.directory, saved.seed.root, copyOptions);
+      return structuredClone(saved.seed);
+    },
+    save(seed: Seed): Seed {
+      const directory = fs.mkdtempSync(path.join(temporaryRoot, "ait-orchestration-template-"));
+      try {
+        const copy = structuredClone(seed);
+        fs.cpSync(seed.root, directory, copyOptions);
+        if (saved !== undefined) removeOrchestrationDirectory(saved.directory);
+        saved = { directory, seed: copy };
+        return seed;
+      } catch (error) {
+        removeOrchestrationDirectory(directory);
+        throw error;
+      }
+    },
+  };
+}
 
 function e3Image(workspace: E3Workspace): Record<string, string> {
   return treeSnapshot({ cwd: workspace.root, root: path.dirname(workspace.project.docsRoot),
@@ -634,8 +666,14 @@ function captureGenerationBootstrap(cwd: string, created: readonly string[]): re
   return [...files].flatMap(file => read(file));
 }
 
+const historicalOpening = generationFixture<E3Workspace>();
+const directOpening = generationFixture<E3Workspace>();
+
 async function initializeManagedGeneration(graph: "historical" | "direct",
   configure?: (workspace: E3Workspace) => void): Promise<E3Workspace> {
+  const fixture = configure !== undefined ? undefined : graph === "historical" ? historicalOpening : directOpening;
+  const restored = fixture?.restore();
+  if (restored !== undefined) return restored;
   const cwd = fs.mkdtempSync(path.join(temporaryRoot, "ait-orchestration-managed-generation-"));
   trackDirectory(cwd);
   const docs = path.join(cwd, "project-docs");
@@ -669,7 +707,8 @@ async function initializeManagedGeneration(graph: "historical" | "direct",
     }
   }
   e3Data(await openVersion({ project, version: E3_VERSION }), "open the unique managed generation version");
-  return { root: cwd, project };
+  const workspace = { root: cwd, project };
+  return fixture?.save(workspace) ?? workspace;
 }
 
 const generationRequest = "保留生成制品的真实字节，并分别确认实际实现、单测和模块验收。";
@@ -733,7 +772,7 @@ async function confirmGenerationLayer(project: Protocol.ProjectContext, layer: P
     .toBe(layer + "-confirm");
 }
 
-async function e3InitializeWorking(specs: readonly E3TddSpec[], dependencies: Specs.Edge[] = []) {
+async function prepareHistoricalGeneration(specs: readonly E3TddSpec[], dependencies: Specs.Edge[]) {
   const workspace = await initializeManagedGeneration("historical");
   const { project } = workspace;
   const design = e3Semantic(project, E3_WORKING, specs);
@@ -786,6 +825,17 @@ async function e3InitializeWorking(specs: readonly E3TddSpec[], dependencies: Sp
     await applyGenerationDesign(project, "tdd", { kind: "tdd", file: spec.file, parent }, changes);
   }
   await applyGenerationDesign(project, "tdd", { kind: "tdd", file: quality.file, parent: moduleTest }, emptyGenerationChanges());
+  return workspace;
+}
+
+const ordinaryUnconfirmed = generationFixture<E3Workspace>();
+
+async function e3InitializeWorking(specs: readonly E3TddSpec[], dependencies: Specs.Edge[] = []) {
+  const fixture = specs.length === 1 && specs[0] === ordinarySpec && dependencies.length === 0 ? ordinaryUnconfirmed : undefined;
+  const restored = fixture?.restore();
+  const workspace = restored ?? await prepareHistoricalGeneration(specs, dependencies);
+  if (restored === undefined) fixture?.save(workspace);
+  const { project } = workspace;
   const { semantic: unconfirmed } = e3Data(await readMutationSnapshot({ project, version: E3_WORKING }), "unconfirmed receipt design");
   expect(unconfirmed.graphSchema).toBeUndefined();
   const unconfirmedContext = await e3BuildContext(unconfirmed, specs[0]!);
@@ -1240,7 +1290,7 @@ describe("unit_generation_receipts | v043_shared_generation_sources", () => {
     return rehash(snapshot);
   }
 
-  async function recordedSources() {
+  async function prepareRecordedSources() {
     const workspace = await e3InitializeWorking(specs, [
       { src: consumer, dst: provider, rel: "depends_on" },
       { src: E3_FSD + ":artifact_2", dst: provider, rel: "depends_on" },
@@ -1257,30 +1307,18 @@ describe("unit_generation_receipts | v043_shared_generation_sources", () => {
     }
     const snapshot = e3Data(await readMutationSnapshot({ project: workspace.project,
       version: E3_WORKING }), "observed actual source").semantic;
-    return { workspace, snapshot, receiptIds: receiptIds.sort() };
+    return { ...workspace, snapshot, receiptIds: receiptIds.sort(), baselineImage: e3Image(workspace) };
   }
 
-  let sharedSources: Awaited<ReturnType<typeof recordedSources>> | undefined;
+  const recordedSourceFixture = generationFixture<Awaited<ReturnType<typeof prepareRecordedSources>>>();
 
-  async function readOnlyRecordedSources() {
-    // The receipt project stays fixed. Each case can change its own observation independently.
-    sharedSources ??= await recordedSources();
-    const { workspace, snapshot, receiptIds } = sharedSources;
-    trackDirectory(workspace.root);
-    sharedOrchestrationDirectories.add(path.resolve(workspace.root));
-    return { workspace, snapshot: structuredClone(snapshot), receiptIds };
+  async function recordedSources() {
+    const { root, project, ...inputs } = recordedSourceFixture.restore() ?? recordedSourceFixture.save(await prepareRecordedSources());
+    return { workspace: { root, project }, ...inputs };
   }
-
-  afterAll(() => {
-    if (sharedSources === undefined || governedTimedOut) return;
-    const directory = path.resolve(sharedSources.workspace.root);
-    sharedOrchestrationDirectories.delete(directory);
-    if (!retainedOrchestrationDirectories.has(directory)) removeOrchestrationDirectory(directory);
-  });
 
   it("shares one real resolver, chunk reader and configuration across unchanged artifacts without rebuilding bundles", { timeout: 90_000 }, async () => {
-    const { workspace, snapshot, receiptIds } = await readOnlyRecordedSources();
-    const before = e3Image(workspace);
+    const { workspace, snapshot, receiptIds, baselineImage: before } = await recordedSources();
     const resolver = vi.spyOn(SourceSelection, "createSourceResolver");
     const reader = vi.spyOn(ChunkParsing, "createChunkReader");
     const parser = vi.spyOn(ChunkParsing, "parseSpecDocument");
@@ -1345,7 +1383,7 @@ describe("unit_generation_receipts | v043_shared_generation_sources", () => {
     ["duplicate target owner", "SOURCE_INVALID", "snapshot.artifacts",
       `snapshot.artifacts contains duplicate identity ["${specs[1]!.file}","${specs[1]!.id}"]`],
   ] as const)("rejects %s in a malformed observed snapshot without writing", { timeout: 90_000 }, async (failure, code, field, message) => {
-    const { workspace, snapshot } = await readOnlyRecordedSources();
+    const { workspace, snapshot, baselineImage: before } = await recordedSources();
     const changed = snapshot;
     const first = specs[0]!;
     if (failure === "missing document") changed.documents = changed.documents.filter((document) => document.file !== first.file);
@@ -1354,7 +1392,6 @@ describe("unit_generation_receipts | v043_shared_generation_sources", () => {
     if (failure === "duplicate target owner") changed.artifacts.push({ tdd: specs[1]!.file, owner: specs[1]!.id, target: first.target });
     // Intentionally malformed observations must reach the provider's validation
     // boundary directly; hashSnapshot would reject them while building the fixture.
-    const before = e3Image(workspace);
     const label = snapshot.projection === "indexed/1" ? (field === "snapshot.artifacts" ? "graph" : "index") : "snapshot";
     const diagnostic = { message: label + message.slice("snapshot".length), field: label + field.slice("snapshot".length) };
     expect(await readGenerationRecords({ project: workspace.project,
@@ -1367,7 +1404,7 @@ describe("unit_generation_receipts | v043_shared_generation_sources", () => {
 
   it.each(["changed provider interface", "added dependency", "removed dependency"] as const)(
     "still rejects %s with a supplied complete observation", { timeout: 90_000 }, async (failure) => {
-      const { workspace, snapshot } = await readOnlyRecordedSources();
+      const { workspace, snapshot, baselineImage: before } = await recordedSources();
       let changed = snapshot;
       const first = specs[0]!;
       if (failure === "changed provider interface") {
@@ -1393,7 +1430,6 @@ describe("unit_generation_receipts | v043_shared_generation_sources", () => {
           from !== consumer || to !== provider);
       }
       changed = rehash(changed);
-      const before = e3Image(workspace);
       const current = e3Data(await readGenerationRecords({ project: workspace.project,
         version: snapshot.version, observed: { snapshot: changed } }), failure);
       expect(current.check.passed).toBe(false);
@@ -1404,9 +1440,8 @@ describe("unit_generation_receipts | v043_shared_generation_sources", () => {
     });
 
   it("checks observed scope and full identity while historical reads preserve their original sources", { timeout: 90_000 }, async () => {
-    const { workspace, snapshot, receiptIds } = await readOnlyRecordedSources();
+    const { workspace, snapshot, receiptIds, baselineImage: before } = await recordedSources();
     const input = { project: workspace.project, version: snapshot.version };
-    const before = e3Image(workspace);
     expect(await readGenerationRecords({ ...input, observed: { snapshot: { ...snapshot, revision: "0".repeat(64) } } }))
       .toMatchObject({ ok: false, code: "SOURCE_INVALID" });
     const foreign = { ...snapshot, project: { ...snapshot.project, cwd: path.join(workspace.root, "another-project") } };
@@ -1649,6 +1684,11 @@ describe("unit_generation_receipts | indexed migration retirement", () => {
 });
 
 describe("unit_generation_receipts | direct module TEST reuse", () => {
+  const ordinaryDesign = generationFixture<E3Workspace>();
+  const ordinaryParentDesign = generationFixture<E3Workspace>();
+  const unitExecutionParentDesign = generationFixture<E3Workspace>();
+  const ordinaryPrd = generationFixture<E3Workspace>();
+
   const checkDirectModuleReuse = async (scenario: "reviewed-sources" | "leaf-interface" | "named-clause" | "projection-generation" | "root-publication" | "root-contract-format" | "retained-reconfirmation" | "tdd-reopen" | "same-version-tdd-reopen" | "checkout-handoff" | "unit-execution" | "legacy-group-coverage" | "fsd-reopen", historicalOwned = false) => {
     const verifyLeafInterface = scenario === "leaf-interface";
     const projectionGeneration = scenario === "projection-generation";
@@ -1681,7 +1721,17 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       ...(unitExecution ? { prepare: { check_fixture: ["node", "--check", "{file}"] } } : {}),
     };
     const { session: _session, ...runnerWithoutSession } = runner;
-    const workspace = await initializeManagedGeneration("direct", rootContractFormat ? ({ project }) => {
+    // These three scenarios start from the same graph, then sign their own artifacts.
+    const designFixture = scenario === "reviewed-sources" || scenario === "retained-reconfirmation" || scenario === "tdd-reopen"
+      ? ordinaryDesign : undefined;
+    // The two unit-execution cases share the parent design, then bind different provider graphs.
+    const parentFixture = namedClause || grouped || checkoutHandoff ? undefined
+      : unitExecution ? unitExecutionParentDesign : ordinaryParentDesign;
+    const prdFixture = rootContractFormat || grouped || unitExecution || checkoutHandoff ? undefined : ordinaryPrd;
+    const confirmedDesign = designFixture?.restore();
+    const parentPrepared = confirmedDesign ?? parentFixture?.restore();
+    const prdPrepared = parentPrepared ?? prdFixture?.restore();
+    const workspace = prdPrepared ?? await initializeManagedGeneration("direct", rootContractFormat ? ({ project }) => {
       writeLocalConfig(project.metaRoot, { generation_receipts: { enforcement: "block" } });
     } : grouped || unitExecution ? ({ root, project }) => {
       const initialRunner = lateDiscovery ? runnerWithoutSession : runner;
@@ -1957,117 +2007,126 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
     const ancestorFormat = "Exposes `format` to callers and preserves their input.";
     const ancestorInterface = ancestorCommon + "\n\n" + ancestorSibling +
       "#### `Display.format`\n" + ancestorFormat + "\n";
-    await applyGenerationDesign(project, "prd", prdScope, design("prd", prdFile, prd, [
-      { id: prd, role: "root", title: "Receipt reuse", body: "验证制品按独立属主保留。" },
-      { id: requirementId, role: "responsibility", title: "Observe actual bytes",
-        body: "**用户故事:** 作为维护者，我希望保留相同文件的真实字节。\n\n### 验收标准\n1. WHEN 使用版本前缀 THEN 系统 SHALL 返回完整值。" },
-    ]));
-    await confirmGenerationLayer(project, "prd");
-    const parentDesign = design("fsd", parentFile, parent, [
-      { id: parent, role: "root", title: "Receipt module",
-        body: "组合展示。" + fsdInterface + "export function format(value: string): string;" },
-      { id: parentDuty, role: "responsibility", title: "Display results",
-        body: "子模块提供显示值。" + fsdInterface + (scopedAncestor ? ancestorInterface : namedClause ? "Exposes `format` to callers." +
-          (typedContract ? " It returns `FormatResult`." : "") +
-          (projectionGeneration ? " Its output uses `FormatLabel`." : "") +
-          (rootContractFormat ? " It also exposes `siblingOnly` to callers." : "") : formatDeclaration) },
-      { id: parentTest, role: "test", title: "TEST root module",
-        body: "1. WHEN 显示两个值 THEN 验收 SHALL 核对值与顺序。" +
-          (rootContractFormat ? "\n2. WHEN 回显 Unicode 文本 THEN 验收 SHALL 核对文本不变。" : "") + fsdInterface },
-    ]);
-    parentDesign.graph.add = [{ src: prd, dst: parent, rel: "derives" }];
-    parentDesign.graph.artifactBindings.set = [{ owner: parentTest, target: parentTarget }];
-    parentDesign.graph.testCoverage.set = [parentCoverage];
-    await applyGenerationDesign(project, "fsd", parentScope, parentDesign);
-    const leafDesign = design("fsd", leafFile, leaf, [
-      { id: leaf, role: "root", title: "Display leaf", body: "生成显示值。" + fsdInterface +
-        (projectionGeneration ? issuedProviderClause : historicalOwned ? "Publishes `siblingOnly` from the formatting responsibility." : "") },
-      { id: leafDuty, role: "responsibility", title: "Format value",
-        body: "拼接阶段前缀。" + fsdInterface + (namedClause
-          ? (rootContractFormat ? unusedContract + "\n\n" : "") + formatContract + (typedContract ? resultClause : "") + siblingContract
-          : unitExecution ? widthDependency : "") },
-      ...(hasWidth ? [{ id: widthDuty, role: "responsibility" as const, title: "Measure width", body: "测量输入宽度。" + fsdInterface +
-        (scopedAncestor ? ancestorSibling : verifyLeafInterface ? widthDeclaration : "") }] : []),
-      { id: leafTest, role: "test", title: "TEST leaf module",
-        body: "1. WHEN 传入 leaf THEN 验收 SHALL 核对 stage:leaf。" + fsdInterface },
-    ]);
-    leafDesign.graph.add = [{ src: parentDuty, dst: leaf, rel: "decomposes" }];
-    if (verifyLeafInterface) {
-      leafDesign.graph.add.push({ src: leafDuty, dst: widthDuty, rel: "depends_on" });
-      leafDesign.graph.interfaceExports.set = [{ boundary: widthDuty, symbol: "width", definition: widthDuty, implementation: widthDuty }];
-      leafDesign.graph.dependencyUses.set = [{ consumer: leafDuty, provider: widthDuty,
-        boundaryConsumer: leafDuty, boundaryProvider: widthDuty, symbols: ["width"] }];
-    }
-    if (unitExecution) {
-      leafDesign.graph.add.push({ src: widthDuty, dst: leafDuty, rel: "depends_on" });
-      leafDesign.graph.interfaceExports.set = ["format", "WidthInput", "siblingOnly"].map(symbol => ({
-        boundary: historicalOwned && symbol === "siblingOnly" ? leaf : leafDuty,
-        symbol, definition: leafDuty, implementation: leafDuty,
-      }));
-      leafDesign.graph.dependencyUses.set = [{ consumer: widthDuty, provider: leafDuty,
-        boundaryConsumer: widthDuty, boundaryProvider: leafDuty, symbols: ["format"] }];
-    }
-    leafDesign.graph.artifactBindings.set = [{ owner: leafTest, target: leafTarget }];
-    leafDesign.graph.testCoverage.set = [leafCoverage, { ...parentCoverage, childTests: [leafTest] }];
-    await applyGenerationDesign(project, "fsd", leafScope, leafDesign);
-    if (namedClause) {
-      e3Data(await reopenLayer({ project, layer: "prd" }), "reopen the format requirement");
-      await changeChunk(E3_WORKING, "prd", prdScope, requirementId, "系统 SHALL 返回完整值。",
-        "系统 SHALL 返回完整值。\n2. WHEN 输入为 null THEN 系统 SHALL 抛出 TypeError。");
+    if (prdPrepared === undefined) {
+      await applyGenerationDesign(project, "prd", prdScope, design("prd", prdFile, prd, [
+        { id: prd, role: "root", title: "Receipt reuse", body: "验证制品按独立属主保留。" },
+        { id: requirementId, role: "responsibility", title: "Observe actual bytes",
+          body: "**用户故事:** 作为维护者，我希望保留相同文件的真实字节。\n\n### 验收标准\n1. WHEN 使用版本前缀 THEN 系统 SHALL 返回完整值。" },
+      ]));
       await confirmGenerationLayer(project, "prd");
-      const exposure = emptyGenerationChanges();
-      const symbols = rootContractFormat ? ["format", "siblingOnly", "FormatResult"] : typedContract ? ["format", "FormatResult"] : ["format"];
-      exposure.graph.interfaceExports.set = symbols.map(symbol => ({ boundary: parentDuty, symbol, definition: leafDuty,
-        implementation: leafDuty, ...(rootContractFormat && symbol !== "FormatResult" || projectionGeneration && symbol === "format"
-          ? { projectPublic: true } : {}) }));
-      if (projectionGeneration) exposure.graph.interfaceExports.set.push({ boundary: parentDuty, symbol: "FormatLabel",
-        definition: leaf, implementation: leafDuty });
-      if (scopedAncestor) exposure.graph.interfaceExports.set.push({ boundary: parentDuty, symbol: "width",
-        definition: widthDuty, implementation: widthDuty });
-      await changeChunk(E3_WORKING, "fsd", parentScope, parentDuty, "子模块提供显示值。", "子模块提供显示值并拒绝 null 输入。", exposure);
-      const leafChanges = emptyGenerationChanges();
-      if (projectionGeneration) {
-        leafChanges.graph.interfaceExports.set = ["format", "FormatResult"].map(symbol => ({
-          boundary: leafDuty, symbol, definition: leafDuty, implementation: leafDuty,
-        }));
-      }
-      if (scopedAncestor) {
-        const snapshot = await readDesign(E3_WORKING);
-        const document = snapshot.documents.find(({ file }) => file === leafFile)!;
-        const widthSource = snapshot.chunks.find(({ id }) => id === widthDuty)!;
-        leafChanges.decisions.push({ id: widthDuty, action: "modify",
-          before: { file: leafFile, documentSha256: document.sha256, range: document.chunks.find(({ id }) => id === widthDuty)! },
-          content: widthSource.content.replace("测量输入宽度。", "测量输入宽度并保留原始长度单位。"), reason: generationRequest });
-      }
-      await changeChunk(E3_WORKING, "fsd", leafScope, leafDuty, "Returns the value with the stage prefix.",
-        "Returns the value with the stage prefix.\nThrows TypeError when the value is null.", leafChanges);
+      prdFixture?.save(workspace);
     }
-    await confirmGenerationLayer(project, "fsd");
-    const tddDesign = design("tdd", tddFile, implementation, [
-      { id: implementation, role: "root", title: "Formatting implementation", body: "实现 stage: 前缀。" },
-      { id: unitTest, role: "test", title: "TEST format value", body: tddCriterion },
-    ]);
-    tddDesign.graph.add = [{ src: leafDuty, dst: implementation, rel: "details" }];
-    tddDesign.graph.artifactBindings.set = [{ owner: implementation, target: implementationTarget }, { owner: unitTest, target: unitTarget }];
-    tddDesign.graph.testCoverage.set = [unitCoverage, { ...leafCoverage, unitTargets: [unitTest] }];
-    await applyGenerationDesign(project, "tdd", tddScope, tddDesign);
-    if (hasWidth) {
-      const widthDesign = design("tdd", widthFile, width, [
-        { id: width, role: "root", title: "Width implementation", body: widthDesignBody },
-        { id: widthTest, role: "test", title: "TEST measure width", body: "1. WHEN 输入空字符串 THEN 单测 SHALL 核对宽度为零。" },
+    if (parentPrepared === undefined) {
+      const parentDesign = design("fsd", parentFile, parent, [
+        { id: parent, role: "root", title: "Receipt module",
+          body: "组合展示。" + fsdInterface + "export function format(value: string): string;" },
+        { id: parentDuty, role: "responsibility", title: "Display results",
+          body: "子模块提供显示值。" + fsdInterface + (scopedAncestor ? ancestorInterface : namedClause ? "Exposes `format` to callers." +
+            (typedContract ? " It returns `FormatResult`." : "") +
+            (projectionGeneration ? " Its output uses `FormatLabel`." : "") +
+            (rootContractFormat ? " It also exposes `siblingOnly` to callers." : "") : formatDeclaration) },
+        { id: parentTest, role: "test", title: "TEST root module",
+          body: "1. WHEN 显示两个值 THEN 验收 SHALL 核对值与顺序。" +
+            (rootContractFormat ? "\n2. WHEN 回显 Unicode 文本 THEN 验收 SHALL 核对文本不变。" : "") + fsdInterface },
       ]);
-      widthDesign.graph.add = [{ src: widthDuty, dst: width, rel: "details" }];
-      widthDesign.graph.artifactBindings.set = [{ owner: width, target: widthTarget }, { owner: widthTest, target: widthTestTarget }];
-      widthDesign.graph.testCoverage.set = [widthCoverage, { ...leafCoverage, unitTargets: leafUnitTargets }];
-      await applyGenerationDesign(project, "tdd", widthScope, widthDesign);
+      parentDesign.graph.add = [{ src: prd, dst: parent, rel: "derives" }];
+      parentDesign.graph.artifactBindings.set = [{ owner: parentTest, target: parentTarget }];
+      parentDesign.graph.testCoverage.set = [parentCoverage];
+      await applyGenerationDesign(project, "fsd", parentScope, parentDesign);
+      parentFixture?.save(workspace);
     }
-    e3Data(await reopenLayer({ project, layer: "fsd" }), "reopen FSD for its new unit prerequisite");
-    await applyGenerationDesign(project, "fsd", parentScope, emptyGenerationChanges());
-    await applyGenerationDesign(project, "fsd", leafScope, emptyGenerationChanges());
-    await confirmGenerationLayer(project, "fsd");
-    await applyGenerationDesign(project, "tdd", tddScope, emptyGenerationChanges());
-    if (hasWidth) await applyGenerationDesign(project, "tdd", widthScope, emptyGenerationChanges());
-    await confirmGenerationLayer(project, "tdd");
+    if (confirmedDesign === undefined) {
+      const leafDesign = design("fsd", leafFile, leaf, [
+        { id: leaf, role: "root", title: "Display leaf", body: "生成显示值。" + fsdInterface +
+          (projectionGeneration ? issuedProviderClause : historicalOwned ? "Publishes `siblingOnly` from the formatting responsibility." : "") },
+        { id: leafDuty, role: "responsibility", title: "Format value",
+          body: "拼接阶段前缀。" + fsdInterface + (namedClause
+            ? (rootContractFormat ? unusedContract + "\n\n" : "") + formatContract + (typedContract ? resultClause : "") + siblingContract
+            : unitExecution ? widthDependency : "") },
+        ...(hasWidth ? [{ id: widthDuty, role: "responsibility" as const, title: "Measure width", body: "测量输入宽度。" + fsdInterface +
+          (scopedAncestor ? ancestorSibling : verifyLeafInterface ? widthDeclaration : "") }] : []),
+        { id: leafTest, role: "test", title: "TEST leaf module",
+          body: "1. WHEN 传入 leaf THEN 验收 SHALL 核对 stage:leaf。" + fsdInterface },
+      ]);
+      leafDesign.graph.add = [{ src: parentDuty, dst: leaf, rel: "decomposes" }];
+      if (verifyLeafInterface) {
+        leafDesign.graph.add.push({ src: leafDuty, dst: widthDuty, rel: "depends_on" });
+        leafDesign.graph.interfaceExports.set = [{ boundary: widthDuty, symbol: "width", definition: widthDuty, implementation: widthDuty }];
+        leafDesign.graph.dependencyUses.set = [{ consumer: leafDuty, provider: widthDuty,
+          boundaryConsumer: leafDuty, boundaryProvider: widthDuty, symbols: ["width"] }];
+      }
+      if (unitExecution) {
+        leafDesign.graph.add.push({ src: widthDuty, dst: leafDuty, rel: "depends_on" });
+        leafDesign.graph.interfaceExports.set = ["format", "WidthInput", "siblingOnly"].map(symbol => ({
+          boundary: historicalOwned && symbol === "siblingOnly" ? leaf : leafDuty,
+          symbol, definition: leafDuty, implementation: leafDuty,
+        }));
+        leafDesign.graph.dependencyUses.set = [{ consumer: widthDuty, provider: leafDuty,
+          boundaryConsumer: widthDuty, boundaryProvider: leafDuty, symbols: ["format"] }];
+      }
+      leafDesign.graph.artifactBindings.set = [{ owner: leafTest, target: leafTarget }];
+      leafDesign.graph.testCoverage.set = [leafCoverage, { ...parentCoverage, childTests: [leafTest] }];
+      await applyGenerationDesign(project, "fsd", leafScope, leafDesign);
+      if (namedClause) {
+        e3Data(await reopenLayer({ project, layer: "prd" }), "reopen the format requirement");
+        await changeChunk(E3_WORKING, "prd", prdScope, requirementId, "系统 SHALL 返回完整值。",
+          "系统 SHALL 返回完整值。\n2. WHEN 输入为 null THEN 系统 SHALL 抛出 TypeError。");
+        await confirmGenerationLayer(project, "prd");
+        const exposure = emptyGenerationChanges();
+        const symbols = rootContractFormat ? ["format", "siblingOnly", "FormatResult"] : typedContract ? ["format", "FormatResult"] : ["format"];
+        exposure.graph.interfaceExports.set = symbols.map(symbol => ({ boundary: parentDuty, symbol, definition: leafDuty,
+          implementation: leafDuty, ...(rootContractFormat && symbol !== "FormatResult" || projectionGeneration && symbol === "format"
+            ? { projectPublic: true } : {}) }));
+        if (projectionGeneration) exposure.graph.interfaceExports.set.push({ boundary: parentDuty, symbol: "FormatLabel",
+          definition: leaf, implementation: leafDuty });
+        if (scopedAncestor) exposure.graph.interfaceExports.set.push({ boundary: parentDuty, symbol: "width",
+          definition: widthDuty, implementation: widthDuty });
+        await changeChunk(E3_WORKING, "fsd", parentScope, parentDuty, "子模块提供显示值。", "子模块提供显示值并拒绝 null 输入。", exposure);
+        const leafChanges = emptyGenerationChanges();
+        if (projectionGeneration) {
+          leafChanges.graph.interfaceExports.set = ["format", "FormatResult"].map(symbol => ({
+            boundary: leafDuty, symbol, definition: leafDuty, implementation: leafDuty,
+          }));
+        }
+        if (scopedAncestor) {
+          const snapshot = await readDesign(E3_WORKING);
+          const document = snapshot.documents.find(({ file }) => file === leafFile)!;
+          const widthSource = snapshot.chunks.find(({ id }) => id === widthDuty)!;
+          leafChanges.decisions.push({ id: widthDuty, action: "modify",
+            before: { file: leafFile, documentSha256: document.sha256, range: document.chunks.find(({ id }) => id === widthDuty)! },
+            content: widthSource.content.replace("测量输入宽度。", "测量输入宽度并保留原始长度单位。"), reason: generationRequest });
+        }
+        await changeChunk(E3_WORKING, "fsd", leafScope, leafDuty, "Returns the value with the stage prefix.",
+          "Returns the value with the stage prefix.\nThrows TypeError when the value is null.", leafChanges);
+      }
+      await confirmGenerationLayer(project, "fsd");
+      const tddDesign = design("tdd", tddFile, implementation, [
+        { id: implementation, role: "root", title: "Formatting implementation", body: "实现 stage: 前缀。" },
+        { id: unitTest, role: "test", title: "TEST format value", body: tddCriterion },
+      ]);
+      tddDesign.graph.add = [{ src: leafDuty, dst: implementation, rel: "details" }];
+      tddDesign.graph.artifactBindings.set = [{ owner: implementation, target: implementationTarget }, { owner: unitTest, target: unitTarget }];
+      tddDesign.graph.testCoverage.set = [unitCoverage, { ...leafCoverage, unitTargets: [unitTest] }];
+      await applyGenerationDesign(project, "tdd", tddScope, tddDesign);
+      if (hasWidth) {
+        const widthDesign = design("tdd", widthFile, width, [
+          { id: width, role: "root", title: "Width implementation", body: widthDesignBody },
+          { id: widthTest, role: "test", title: "TEST measure width", body: "1. WHEN 输入空字符串 THEN 单测 SHALL 核对宽度为零。" },
+        ]);
+        widthDesign.graph.add = [{ src: widthDuty, dst: width, rel: "details" }];
+        widthDesign.graph.artifactBindings.set = [{ owner: width, target: widthTarget }, { owner: widthTest, target: widthTestTarget }];
+        widthDesign.graph.testCoverage.set = [widthCoverage, { ...leafCoverage, unitTargets: leafUnitTargets }];
+        await applyGenerationDesign(project, "tdd", widthScope, widthDesign);
+      }
+      e3Data(await reopenLayer({ project, layer: "fsd" }), "reopen FSD for its new unit prerequisite");
+      await applyGenerationDesign(project, "fsd", parentScope, emptyGenerationChanges());
+      await applyGenerationDesign(project, "fsd", leafScope, emptyGenerationChanges());
+      await confirmGenerationLayer(project, "fsd");
+      await applyGenerationDesign(project, "tdd", tddScope, emptyGenerationChanges());
+      if (hasWidth) await applyGenerationDesign(project, "tdd", widthScope, emptyGenerationChanges());
+      await confirmGenerationLayer(project, "tdd");
+      designFixture?.save(workspace);
+    }
 
     const selectedProvider = async (signatureClosure: boolean, version: Protocol.VersionRef = E3_WORKING,
       observed?: Specs.Snapshot) => {
@@ -2303,10 +2362,10 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
           issuer.mockRestore();
         }
       } else if (projectionGeneration && owner === leafTest) {
-        const design = await readDesign(E3_WORKING);
-        const legacy = (await selectedProvider(false, E3_WORKING, design)).map(({ text }) => text);
+        if (issuedDesign === undefined) throw new Error("Expected the actual original issuance snapshot");
+        const legacy = (await selectedProvider(false, E3_WORKING, issuedDesign)).map(({ text }) => text);
         expect(legacy).toEqual([expect.stringContaining(resultType)]);
-        const precise = await selectedProvider(true, E3_WORKING, design);
+        const precise = await selectedProvider(true, E3_WORKING, issuedDesign);
         expect(precise).toHaveLength(2);
         expect(precise.every(({ ranges }) => ranges !== undefined)).toBe(true);
         const propose = Evidence.proposeTransition;
@@ -3641,7 +3700,7 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       return;
     }
 
-    const designAtDelivery = await readDesign(E3_WORKING);
+    const designAtDelivery = issuedDesign ?? await readDesign(E3_WORKING);
     expect(designAtDelivery.interfaceExports.some(({ boundary }) => boundary === parentDuty)).toBe(false);
     const publicSection = e3Data(ChunkParsing.readChunk({ snapshot: designAtDelivery, chunk: parentDuty, projection: "public-interface" }),
       "read the real public section of the module boundary");
@@ -4049,7 +4108,8 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       const successorListings = [...parentListings, listUnit, listUnit];
       expect(captureListings()).toEqual(successorListings);
 
-      const indexedReuses = e3Data((await readIndexed(next)).result, "verify the ordinary and unit TEST reuses from the current index");
+      const { result: discoveryIndex } = await withoutGenerationSpecReads(project, () => captureIndex(next));
+      const indexedReuses = e3Data((await verifyIndex(discoveryIndex)).result, "verify the ordinary and unit TEST reuses from the current index");
       expect(indexedReuses.check).toMatchObject({ passed: true, issues: [] });
       expect(indexedReuses.deliveries).toEqual([]);
       expect(indexedReuses.receipts).toEqual([]);
@@ -4135,7 +4195,7 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
         if (replacement === null) fs.unlinkSync(file);
         else fs.writeFileSync(file, replacement);
         try {
-          const checked = e3Data((await readIndexed(next)).result, "verify the actual discovery inputs after changing " + path.basename(file));
+          const checked = e3Data((await verifyIndex(discoveryIndex)).result, "verify the actual discovery inputs after changing " + path.basename(file));
           expect(checked.check.passed).toBe(!stale);
           if (stale) {
             expect(checked.check.issues).toEqual(expect.arrayContaining(groupRuns.flatMap(({ owner, file, runs }) =>
@@ -4152,7 +4212,7 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
 
       try {
         fs.appendFileSync(unitPath, "// Changed unit TEST bytes with both groups still available.\r\n");
-        const drifted = e3Data((await readIndexed(next)).result, "reject the changed file with both groups still available");
+        const drifted = e3Data((await verifyIndex(discoveryIndex)).result, "reject the changed file with both groups still available");
         expect(drifted.check).toMatchObject({ passed: false, issues: expect.arrayContaining([
           expect.objectContaining({ code: "GENERATION_ARTIFACT_CHANGED", chunk: unitTest, file: unitTarget }),
         ]) });
@@ -4612,7 +4672,8 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
       check: { passed: true, issues: [] }, receipts: [], reuses: [record],
     });
     expect(e3Data(await Acceptance.readAcceptanceRecords({ project, version: next.id }), "read successor TEST evidence").evidence).toEqual([]);
-    const indexedReuse = e3Data((await readIndexed(next)).result, "verify the module's actual reuse from the TEST index");
+    const { result: scheduledIndex } = await withoutGenerationSpecReads(project, () => captureIndex(next));
+    const indexedReuse = e3Data((await verifyIndex(scheduledIndex)).result, "verify the module's actual reuse from the TEST index");
     expect(indexedReuse.ledger.version).toBe(next.id);
     expect(indexedReuse.reuses).toContainEqual(record);
     expect(indexedReuse.receipts.some(({ owner }) => owner === parentTest)).toBe(false);
@@ -4626,7 +4687,7 @@ describe("unit_generation_receipts | direct module TEST reuse", () => {
     expect(refused.check).toMatchObject({ passed: false,
       issues: expect.arrayContaining([expect.objectContaining({ code: "GENERATION_ARTIFACT_CHANGED", file: parentTarget })]),
     });
-    const indexedDrift = e3Data((await readIndexed(next)).result, "reject changed bytes on the reused module TEST");
+    const indexedDrift = e3Data((await verifyIndex(scheduledIndex)).result, "reject changed bytes on the reused module TEST");
     expect(indexedDrift.check).toMatchObject({ passed: false,
       issues: expect.arrayContaining([expect.objectContaining({ code: "GENERATION_ARTIFACT_CHANGED", file: parentTarget })]),
     });

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, expectTypeOf, it } from "vitest";
+import { afterAll, afterEach, describe, expect, expectTypeOf, it } from "vitest";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -48,18 +48,20 @@ function directory(): string {
   return result;
 }
 
+function cleanupFixture(root: string, retain = false): void {
+  const relative = path.relative(temporaryRoot, root);
+  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)
+      || !path.basename(root).startsWith("ait-public-api-")) {
+    throw new Error(`Unsafe fixture cleanup: ${root}`);
+  }
+  if (retain) console.error(JSON.stringify({ publicApiFixture: root, retained: true }));
+  else fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+}
+
 afterEach((context) => {
   process.chdir(originalCwd);
   for (const [key, value] of originalEnvironment) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
-  for (const root of owned) {
-    const relative = path.relative(temporaryRoot, root);
-    if (!relative || relative.startsWith("..") || path.isAbsolute(relative)
-        || !path.basename(root).startsWith("ait-public-api-")) {
-      throw new Error(`Unsafe fixture cleanup: ${root}`);
-    }
-    if (context.task.result?.state === "fail") console.error(JSON.stringify({ publicApiFixture: root, retained: true }));
-    else fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  }
+  for (const root of owned) cleanupFixture(root, context.task.result?.state === "fail");
   owned.clear();
   fixtureHome = undefined;
 });
@@ -125,12 +127,13 @@ function gitState(cwd: string): unknown[] {
   });
 }
 
-async function unchanged(cwd: string, work: () => Promise<void>): Promise<void> {
+async function unchanged<Result>(cwd: string, work: () => Promise<Result>): Promise<Result> {
   const git = gitState(cwd);
   const before = snapshot(cwd);
-  await work();
+  const result = await work();
   expect(snapshot(cwd)).toEqual(before);
   expect(gitState(cwd)).toEqual(git);
+  return result;
 }
 
 // The historical seed contains the original v1 index, graph and root documents.
@@ -283,6 +286,27 @@ async function node(cwd: string, source: string, timeoutMs = 90_000, environment
 }
 
 describe("module_api_api_tests | legacy compatibility and stable public contracts", () => {
+  let confirmedProject: string | undefined;
+
+  async function confirmedSpecificationFixture(): Promise<Fixture> {
+    if (confirmedProject === undefined) {
+      const seed = await fixture();
+      await specification(seed.core);
+      // Keep the confirmed project as a copy source before any delivery or artifact writes.
+      confirmedProject = seed.cwd;
+      owned.delete(seed.cwd);
+    }
+    const cwd = directory();
+    // Each client gets its own project, including independent Git and version files.
+    fs.cpSync(confirmedProject, cwd, { recursive: true, preserveTimestamps: true });
+    return { cwd, core: client(cwd) };
+  }
+
+  afterAll(() => {
+    if (confirmedProject !== undefined) cleanupFixture(confirmedProject);
+    confirmedProject = undefined;
+  });
+
   it("retains precise public types and overloads", () => {
     const core = client(directory());
     expectTypeOf(core).toEqualTypeOf<T.CoreApi>();
@@ -688,7 +712,7 @@ describe("module_api_api_tests | legacy compatibility and stable public contract
       { rel: "details", target: leaf, src: leaf, dst: TDD },
       { rel: "depends_on", target: leaf, src: leaf, dst: dependency },
     ];
-    await unchanged(cwd, async () => {
+    const graph = await unchanged(cwd, async () => {
       for (const row of cases) {
         for (const direction of ["in", "out", "both"] as const) {
           const result = ok(await core.graph.query({ target: row.target, direction, rels: [row.rel] }));
@@ -696,9 +720,9 @@ describe("module_api_api_tests | legacy compatibility and stable public contract
           expect(result.edges.map(({ src, dst, rel }) => ({ src, dst, rel })))
             .toEqual(direction === "in" ? [] : [{ src: row.src, dst: row.dst, rel: row.rel }]);
           expect(ok(await cli(cwd, ["specgraph", "query", row.target, "--direction", direction, `--${row.rel.replaceAll("_", "-")}`]))).toEqual(result);
-          const incoming = ok(await core.graph.query({ target: row.dst, direction: "in", rels: [row.rel] }));
-          expect(incoming.edges.some((edge) => edge.src === row.src && edge.dst === row.dst)).toBe(true);
         }
+        const incoming = ok(await core.graph.query({ target: row.dst, direction: "in", rels: [row.rel] }));
+        expect(incoming.edges.some((edge) => edge.src === row.src && edge.dst === row.dst)).toBe(true);
       }
       for (const direction of ["in", "out", "both"] as const) {
         const result = ok(await core.graph.query({ target: leaf, direction, rels: ["details", "depends_on"] }));
@@ -725,12 +749,13 @@ describe("module_api_api_tests | legacy compatibility and stable public contract
       }
       for (const direction of ["from", "to"]) error(await cli(cwd, ["deps", FSD, "--direction", direction]), "USAGE_ERROR");
       expect(ok(await core.graph.export()).specs.some((spec) => spec.chunk_id === TDD)).toBe(false);
-      expect(ok(await core.graph.export({ version: VERSION })).specs.some((spec) => spec.chunk_id === TDD)).toBe(true);
+      const versionGraph = ok(await core.graph.export({ version: VERSION }));
+      expect(versionGraph.specs.some((spec) => spec.chunk_id === TDD)).toBe(true);
       expect(ok(await core.graph.impact({ target: `${FSD}:dependency` })).found).toBe(true);
       expect(ok(await core.graph.validateNewModel()).version).toBe(VERSION);
+      return versionGraph;
     });
     // Preserve a historical relation that is deliberately outside EdgeRel.
-    const graph = ok(await core.graph.export({ version: VERSION }));
     const src = graph.specs.find((spec) => spec.chunk_id === leaf)!.uri;
     const dst = graph.specs.find((spec) => spec.chunk_id === dependency)!.uri;
     graph.edges.push({ src, dst, rel: "related", weight: 1, metadata: { source: "manual" } });
@@ -761,10 +786,13 @@ describe("module_api_api_tests | legacy compatibility and stable public contract
       expect(ok(await core.search.baselineSummary())).toEqual({ scope: "all", items: expected });
       for (const scope of ["prd", "fsd", "tdd"] as const) {
         const items = expected.filter((entry) => entry.id.startsWith(`[${scope.toUpperCase()}]-`));
-        expect(ok(await core.search.baselineSummary({ scope }))).toEqual({ scope, items });
+        const summary = ok(await core.search.baselineSummary({ scope }));
+        expect(summary).toEqual({ scope, items });
+        if (scope === "prd") {
+          const argvResult = await cli(cwd, ["baseline-summary", "--scope", "prd", "--format", "json"]);
+          expect(ok(argvResult)).toEqual(summary);
+        }
       }
-      const argvResult = await cli(cwd, ["baseline-summary", "--scope", "prd", "--format", "json"]);
-      expect(ok(argvResult)).toEqual(ok(await core.search.baselineSummary({ scope: "prd" })));
       const bin = path.join(path.dirname(packageEntry()), "bin.js");
       for (const argv of [[], ["--scope", "all"], ["--format", "yaml"], ["--format", "json"], ["--scope", "prd", "--format", "json"]]) {
         const result = await command(cwd, [bin, "baseline-summary", ...argv]);
@@ -801,8 +829,7 @@ describe("module_api_api_tests | legacy compatibility and stable public contract
   }, 60_000);
 
   it("reports receipt existence separately from current artifacts without repairing on read", async () => {
-    const f = await fixture();
-    await specification(f.core);
+    const f = await confirmedSpecificationFixture();
     const input = { version: VERSION, tddRootId: TDD };
     await unchanged(f.cwd, async () => {
       expect(ok(await f.core.generation.status(input)).items).toMatchObject([{
@@ -947,8 +974,7 @@ describe("module_api_api_tests | legacy compatibility and stable public contract
   }, 90_000);
 
   it("uses identical memory/file contexts and retains the last delivery when file output fails", async () => {
-    const f = await fixture();
-    await specification(f.core);
+    const f = await confirmedSpecificationFixture();
     const bundleDirectory = directory();
     expect(await node(f.cwd, `
       const { createCoreApi } = await import(entry);
@@ -981,8 +1007,7 @@ describe("module_api_api_tests | legacy compatibility and stable public contract
   }, 60_000);
 
   it("preserves specification read errors instead of inventing an absent generation target", async () => {
-    const { cwd, core } = await fixture();
-    await specification(core);
+    const { cwd, core } = await confirmedSpecificationFixture();
     const folder = path.join(cwd, "project-docs/versions", VERSION, "tdd");
     const source = fs.readdirSync(folder).find((file) => file.includes(TDD));
     expect(source).toBeDefined();
@@ -998,8 +1023,7 @@ describe("module_api_api_tests | legacy compatibility and stable public contract
   }, 30_000);
 
   it("computes missing, valid, stale and historical confirmation states from current facts", async () => {
-    const f = await fixture();
-    await specification(f.core);
+    const f = await confirmedSpecificationFixture();
     await delivered(f);
     await unchanged(f.cwd, async () => {
       expect(ok(await f.core.version.inspect({ version: VERSION })).confirmation).toEqual({
@@ -1106,8 +1130,7 @@ describe("module_api_api_tests | legacy compatibility and stable public contract
   }, 60_000);
 
   it("keeps real acceptance and embedded confirm nonblocking, orders actual progress, and isolates callback failures", async () => {
-    const f = await fixture();
-    await specification(f.core);
+    const f = await confirmedSpecificationFixture();
     await delivered(f);
     const result = await node(f.cwd, `
       const { createCoreApi } = await import(entry);

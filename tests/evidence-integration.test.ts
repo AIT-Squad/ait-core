@@ -1,5 +1,5 @@
 // [FSD]-ait_core-evidence:TEST — real cross-domain evidence, exact invalidation and immutable history.
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -26,10 +26,11 @@ import { planDeliveryFromArtifact, prepareDelivery } from "../src/orchestration/
 import { inspectArtifact, readGenerationRecords, resolveGenerationToken, verifyGeneration } from "../src/orchestration/generation-receipts.js";
 
 import {
-  createLifecycleWorkspace, git, gitBuffer, graph, managedRunnerCommand, node, readTrace, writeFile, type LifecycleWorkspace,
+  createLifecycleWorkspace, git, gitBuffer, graph, isolatedGitEnvironment, managedRunnerCommand, node, readTrace, writeFile,
 } from "./fixtures/lifecycle.js";
 
 const ORIGINAL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const WORKSPACE_PREFIX = "ait-evidence-integration-test-";
 const VERSION = "v1.0";
 const NEXT_VERSION = "v1.1";
 const PRD_ROOT = "[PRD]-evidence_fixture";
@@ -88,22 +89,34 @@ interface Module {
 }
 interface Sandbox { base: string; home: string; project: Protocol.ProjectContext; }
 interface Fixture extends Sandbox { modules: Module[]; }
+type FixtureLocation = Pick<Sandbox, "base" | "project">;
+let fixtureTemplate: (FixtureLocation & { directory: string; modules: Module[] }) | undefined;
+
+afterAll(() => {
+  if (fixtureTemplate !== undefined) removeOwnedDirectory(fixtureTemplate.directory);
+});
 interface Event { runId: string; pid: number; nonce: string; cwd: string; marker: string | null; }
 type Behavior = { mode?: "normal" | "controlled" | "exit"; exitCode?: number; timeoutMs?: number };
 
-function cleanupWorkspace(workspace: LifecycleWorkspace): void {
-  const resolved = path.resolve(workspace.base);
+function removeOwnedDirectory(directory: string): void {
+  const resolved = path.resolve(directory);
   const tempRoot = path.resolve(os.tmpdir());
   expect(path.dirname(resolved).toLowerCase()).toBe(tempRoot.toLowerCase());
-  expect(path.basename(resolved)).toMatch(/^ait-evidence-integration-test-/);
+  expect(path.basename(resolved).startsWith(WORKSPACE_PREFIX)).toBe(true);
   const relative = path.relative(ORIGINAL_ROOT, resolved);
   expect(path.isAbsolute(relative) || relative === ".." || relative.startsWith(`..${path.sep}`)).toBe(true);
-  workspace.cleanup();
+  fs.rmSync(resolved, { recursive: true, force: true });
 }
-async function withSandbox<T>(work: (sandbox: Sandbox) => Promise<T>): Promise<T> {
+function createEvidenceWorkspace(location?: FixtureLocation): Sandbox & { env: NodeJS.ProcessEnv } {
+  if (location === undefined) return createLifecycleWorkspace({ prefix: WORKSPACE_PREFIX, initializeGit: false });
+  const { base, project } = location;
+  fs.mkdirSync(base);
+  const home = fs.mkdtempSync(path.join(base, "home-"));
+  return { base, home, project: { ...project }, env: isolatedGitEnvironment(home) };
+}
+async function withSandbox<T>(work: (sandbox: Sandbox) => Promise<T>, location?: FixtureLocation): Promise<T> {
   if (fixtureInProgress || evidenceTestTimedOut) throw new Error("A previous timed-out fixture is still active; its environment must be preserved");
-  const workspace = createLifecycleWorkspace({ prefix: "ait-evidence-integration-test-", initializeGit: false });
-  const { base, home, project, env } = workspace;
+  const { base, home, project, env } = createEvidenceWorkspace(location);
   const { cwd } = project;
   fixtureInProgress = true;
   currentEvidenceSandboxes.push({ base, home, cwd });
@@ -133,7 +146,7 @@ async function withSandbox<T>(work: (sandbox: Sandbox) => Promise<T>): Promise<T
       try {
         homeSpy.mockRestore(); syncBuiltinESMExports();
         for (const [key, value] of previous) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
-        if (complete && !retainedEvidenceFixtures.has(base)) cleanupWorkspace(workspace);
+        if (complete && !retainedEvidenceFixtures.has(base)) removeOwnedDirectory(base);
       } finally { fixtureInProgress = false; }
     }
   }
@@ -462,7 +475,36 @@ async function makeFixture(sandbox: Sandbox, depth: 1 | 3 = 3, withReferenceRece
   return fixture;
 }
 async function withFixture<T>(work: (fixture: Fixture) => Promise<T>, depth: 1 | 3 = 1, withReferenceReceipt = false): Promise<T> {
-  return withSandbox(async (sandbox) => work(await makeFixture(sandbox, depth, withReferenceReceipt)));
+  if (depth !== 1 || withReferenceReceipt) {
+    return withSandbox(async (sandbox) => work(await makeFixture(sandbox, depth, withReferenceReceipt)));
+  }
+
+  // A retained failure owns its original path, so a later case needs a new preparation.
+  if (fixtureTemplate !== undefined && retainedEvidenceFixtures.has(fixtureTemplate.base)) {
+    removeOwnedDirectory(fixtureTemplate.directory);
+    fixtureTemplate = undefined;
+  }
+  const template = fixtureTemplate;
+  return withSandbox(async (sandbox) => {
+    if (template !== undefined) {
+      // Generation receipts bind to the original project path. Copy both repositories and all evidence into a fresh sandbox there.
+      fs.cpSync(template.directory, sandbox.project.cwd, { recursive: true, verbatimSymlinks: true });
+      return work({ ...sandbox, modules: structuredClone(template.modules) });
+    }
+
+    const fixture = await makeFixture(sandbox, depth);
+    if (evidenceTestTimedOut) throw new Error("The evidence fixture preparation timed out");
+    // Capture the real prepared project before any scenario configures or executes acceptance.
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), WORKSPACE_PREFIX + "template-"));
+    try {
+      fs.cpSync(fixture.project.cwd, directory, { recursive: true, verbatimSymlinks: true });
+    } catch (error) {
+      removeOwnedDirectory(directory);
+      throw error;
+    }
+    fixtureTemplate = { directory, base: sandbox.base, project: { ...sandbox.project }, modules: structuredClone(fixture.modules) };
+    return work(fixture);
+  }, template);
 }
 function events(fixture: Sandbox): Event[] {
   const file = path.join(fixture.project.cwd, "run-events.jsonl");

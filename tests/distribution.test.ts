@@ -396,7 +396,12 @@ function availableRoundPackage(): { directory: string; record: RoundPackage } | 
   return { directory, record };
 }
 
-function roundPackage(): RoundPackage | undefined {
+const DOCS = ["docs/node-api.md", "docs/cli.md"] as const;
+type DocumentationFile = typeof DOCS[number];
+interface Fence { language: string; text: string }
+interface ReferenceDocument { bytes: Buffer; text?: string; fences?: readonly Fence[] }
+
+function roundPackage(): { record: RoundPackage; references: Map<DocumentationFile, ReferenceDocument> } | undefined {
   const release = availableRoundPackage();
   if (release === undefined) return undefined;
   const { directory, record } = release;
@@ -425,29 +430,40 @@ function roundPackage(): RoundPackage | undefined {
   }
   expect(installedFingerprint.digest("hex")).toBe(record.buildFingerprint);
   expect(buildFingerprint.digest("hex")).toBe(record.buildFingerprint);
-  for (const artifact of ["package.json", "README.md", "docs/node-api.md", "docs/cli.md"]) {
+  const references = new Map<DocumentationFile, ReferenceDocument>();
+  for (const artifact of ["package.json", "README.md", ...DOCS] as const) {
     expect(packaged.has(artifact), artifact).toBe(true);
     const file = path.join(record.packageRoot, artifact);
-    expect(hash(fs.readFileSync(file)), artifact).toBe(hash(fs.readFileSync(path.join(ROOT, artifact))));
+    const bytes = fs.readFileSync(file);
+    expect(hash(bytes), artifact).toBe(hash(fs.readFileSync(path.join(ROOT, artifact))));
     expect(fs.statSync(file).mode & 0o222, file).toBe(0);
+    if (artifact === DOCS[0] || artifact === DOCS[1]) references.set(artifact, { bytes });
   }
   for (const file of [record.tarball, path.join(record.packageRoot, "dist/src/index.js"), path.join(record.packageRoot, "dist/src/bin.js")]) {
     expect(fs.statSync(file).mode & 0o222, file).toBe(0);
   }
-  return record;
+  return { record, references };
 }
 
 function registerDocumentationSuites(): void {
 let installed = ROOT;
 let BIN = path.join(ROOT, "dist/src/bin.js");
 let createCoreApi = createSourceCoreApi;
+let references = new Map<DocumentationFile, ReferenceDocument>();
+let executableNodeExamples: readonly string[] | undefined;
 
 async function prepareDocumentationPackage(): Promise<void> {
-  const release = roundPackage();
-  if (release === undefined) {
+  const prepared = roundPackage();
+  references = prepared?.references ?? new Map();
+  executableNodeExamples = undefined;
+  if (prepared === undefined) {
+    installed = ROOT;
+    BIN = path.join(ROOT, "dist/src/bin.js");
+    createCoreApi = createSourceCoreApi;
     console.info(JSON.stringify({ documentationPackage: { version: manifest.version, packageRoot: ROOT, mode: "standalone-build" } }));
     return;
   }
+  const release = prepared.record;
   installed = fs.realpathSync(release.packageRoot);
   const entry = fs.realpathSync(path.join(installed, manifest.main!));
   BIN = fs.realpathSync(path.join(installed, manifest.bin!.ait!));
@@ -458,8 +474,6 @@ async function prepareDocumentationPackage(): Promise<void> {
     buildFingerprint: release.buildFingerprint, packageRoot: installed, nodeEntry: entry, cliEntry: BIN,
     tarball: release.tarball, integrity: release.pack.integrity, node: process.version } }));
 }
-
-const DOCS = ["docs/node-api.md", "docs/cli.md"] as const;
 
 const temporary = new Set<string>();
 
@@ -479,13 +493,23 @@ const hash = (value: string | Buffer): string => createHash("sha256").update(val
 
 const source = (file: string): string => fs.readFileSync(path.join(ROOT, file), "utf8");
 
-function document(file: typeof DOCS[number]): string {
-  const bytes = fs.readFileSync(path.join(installed, file));
-  expect(bytes.length, `${file} must contain the reference document`).toBeGreaterThan(0);
-  return new TextDecoder("utf-8", { fatal: true }).decode(bytes).replace(/\r\n/g, "\n");
+function referenceDocument(file: DocumentationFile): ReferenceDocument {
+  let reference = references.get(file);
+  if (reference === undefined) {
+    reference = { bytes: fs.readFileSync(path.join(installed, file)) };
+    references.set(file, reference);
+  }
+  return reference;
 }
 
-interface Fence { language: string; text: string }
+function document(file: DocumentationFile): string {
+  const reference = referenceDocument(file);
+  if (reference.text === undefined) {
+    expect(reference.bytes.length, `${file} must contain the reference document`).toBeGreaterThan(0);
+    reference.text = new TextDecoder("utf-8", { fatal: true }).decode(reference.bytes).replace(/\r\n/g, "\n");
+  }
+  return reference.text;
+}
 
 function fences(markdown: string): Fence[] {
   const result: Fence[] = [];
@@ -505,15 +529,20 @@ function fences(markdown: string): Fence[] {
   return result;
 }
 
-function nodeExamples(): string[] {
-  return fences(document(DOCS[0]))
+function documentFences(file: DocumentationFile): readonly Fence[] {
+  const reference = referenceDocument(file);
+  return reference.fences ??= fences(document(file));
+}
+
+function nodeExamples(): readonly string[] {
+  return executableNodeExamples ??= documentFences(DOCS[0])
     .filter((fence) => fence.language === "ts" && (/from ["']ait-core["']/.test(fence.text) || /^export async function /m.test(fence.text)))
     .map((fence) => fence.text);
 }
 
-function referenceTypes(file: typeof DOCS[number]): string {
+function referenceTypes(file: DocumentationFile): string {
   const name = file === DOCS[0] ? "CoreApi" : "EvolutionContext";
-  const declarations = fences(document(file)).filter((fence) => {
+  const declarations = documentFences(file).filter((fence) => {
     if (fence.language !== "ts") return false;
     const tree = ts.createSourceFile(file, fence.text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
     return tree.statements.some((node) => (ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)) && node.name.text === name);
@@ -1477,7 +1506,7 @@ describe("independently governed public documentation", () => {
     if (declaration?.initializer === undefined || !ts.isObjectLiteralExpression(declaration.initializer)) throw new Error("Actual command registry is missing");
     const expected = ["--version", ...declaration.initializer.properties.map((item) => { if (!ts.isPropertyAssignment(item)) throw new Error("Unnamed command"); return propertyName(item.name); })];
     expect(expected).toHaveLength(39);
-    const declared = fences(document(DOCS[1])).filter((fence) => fence.language === "text").flatMap((fence) => fence.text.split("\n").filter((line) => line.startsWith("ait ")));
+    const declared = documentFences(DOCS[1]).filter((fence) => fence.language === "text").flatMap((fence) => fence.text.split("\n").filter((line) => line.startsWith("ait ")));
     const found = new Set<string>();
     for (const line of declared) { const name = [...expected].sort((a, b) => b.length - a.length).find((item) => line === `ait ${item}` || line.startsWith(`ait ${item} `)); expect(name, line).toBeDefined(); found.add(name!); }
     expect([...found].sort()).toEqual(expected.sort());
@@ -1682,7 +1711,7 @@ console.log('DOC_RESULT='+JSON.stringify({reverted,deliveries:delivered.map(({ve
       exampleContaining("export async function generationRepairCandidates("),
       exampleContaining("export async function configureProjectRunner("),
     );
-    const runnerExamples = fences(document(DOCS[0])).filter(({ language, text }) =>
+    const runnerExamples = documentFences(DOCS[0]).filter(({ language, text }) =>
       language === "json" && text.includes('"ait-test-runner/1"') && text.includes("node_modules/vitest/vitest.mjs"));
     expect(runnerExamples, "The shipped guide supplies the file, group, list and session commands").toHaveLength(1);
     const { protocol, file, group, list, session, timeoutMs } = JSON.parse(runnerExamples[0]!.text) as NonNullable<AcceptanceSetInput["runner"]>;
@@ -1694,7 +1723,7 @@ console.log('DOC_RESULT='+JSON.stringify({reverted,deliveries:delivered.map(({ve
     fs.copyFileSync(path.join(ROOT, "vitest.config.ts"), path.join(cwd, "vitest.config.ts"));
     fs.symlinkSync(path.join(ROOT, "node_modules/vitest"), path.join(cwd, "node_modules/vitest"), process.platform === "win32" ? "junction" : "dir");
     fs.symlinkSync(path.join(ROOT, "node_modules/vite-node"), path.join(cwd, "node_modules/vite-node"), process.platform === "win32" ? "junction" : "dir");
-    const cliExamples = fences(document(DOCS[1])).filter(({ language, text }) =>
+    const cliExamples = documentFences(DOCS[1]).filter(({ language, text }) =>
       language === "powershell" && text.includes(".capabilities.direct_test_artifacts") &&
       /Invoke-Ait\s+@\('codegen',\s*'prepare',[^\r\n]*'--content-mode',\s*'references'\)/u.test(text) &&
       text.includes("Get-AitTestedFile") && text.includes("Read-AitGenerationBundle"));

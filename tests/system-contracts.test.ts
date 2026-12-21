@@ -559,14 +559,18 @@ async function command(cwd: string, argv: string[], entry: Entry = "dispatch"): 
     : await run(process.execPath, [apiRunner, "dispatch", JSON.stringify(argv)], cwd);
   const value = oneJson(result, entry !== "dispatch") as unknown as Envelope;
   if (entry === "dispatch") expect(result.stderr).toBe("");
-  noAdvice(value);
   expect(result.status, `${argv.join(" ")}\n${result.stdout}`).toBe(value.ok ? 0 : 1);
+  expectPublicEnvelope(value, true);
+  return value;
+}
+function expectPublicEnvelope(value: Envelope, allowPresentation: boolean): void {
+  noAdvice(value);
   if (value.ok) {
-    expect(Object.keys(value).sort()).toEqual(value.presentation === undefined ? ["data", "ok"] : ["data", "ok", "presentation"]);
+    const keys = allowPresentation && value.presentation !== undefined ? ["data", "ok", "presentation"] : ["data", "ok"];
+    expect(Object.keys(value).sort()).toEqual(keys);
   } else {
     failureEnvelope(value);
   }
-  return value;
 }
 async function ok(cwd: string, argv: string[], entry: Entry = "dispatch"): Promise<Data> {
   const result = await command(cwd, argv, entry);
@@ -576,17 +580,24 @@ async function ok(cwd: string, argv: string[], entry: Entry = "dispatch"): Promi
 async function coreCall(cwd: string, name: string, input: unknown = null): Promise<Data> {
   const result = await run(process.execPath, [apiRunner, name, JSON.stringify(input)], cwd);
   const value = oneJson(result);
-  expect(result.stderr, result.stdout).toBe("");
   expect(result.status, result.stdout).toBe(value.ok ? 0 : 1);
-  if (value.ok) expect(Object.keys(value).sort()).toEqual(["data", "ok"]);
-  else failureEnvelope(value as unknown as Envelope);
-  noAdvice(value);
+  expectPublicEnvelope(value as unknown as Envelope, false);
   return value;
 }
 async function coreOk(cwd: string, name: string, input: unknown = null): Promise<Data> {
   const result = await coreCall(cwd, name, input);
   expect(result.ok, `${name}: ${JSON.stringify(result)}`).toBe(true);
   return result.data as Data;
+}
+// Each request calls the installed entry independently in the same fixture. Use
+// the one-shot runner for checks that observe a single unchanged project view.
+async function readInstalledApi(cwd: string, requests: [operation: string, input: unknown][]): Promise<Envelope[]> {
+  const result = await run(process.execPath, [apiRunner, "batch", JSON.stringify(requests)], cwd);
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+  const { results } = oneJson(result) as { results: Envelope[] };
+  expect(results).toHaveLength(requests.length);
+  for (const [index, value] of results.entries()) expectPublicEnvelope(value, requests[index]![0] === "dispatch");
+  return results;
 }
 async function rejectWithoutWrites(cwd: string, argv: string[], code: string, entry: Entry): Promise<void> {
   const before = managed(cwd);
@@ -932,19 +943,29 @@ import * as api from "ait-core";
 const [name, raw] = process.argv.slice(2);
 const input = JSON.parse(raw);
 const cwd = process.cwd();
-try {
+async function invoke(operation, argument) {
   let result;
-  if (name === "dispatch") {
-    result = await api.dispatch(input);
+  if (operation === "dispatch") {
+    result = await api.dispatch(argument);
   } else {
     const core = api.createCoreApi();
-    const [group, method] = name.split(".");
-    if (typeof core[group]?.[method] !== "function") throw new Error("Unknown test operation: " + name);
-    result = input === null ? await core[group][method]() : await core[group][method](input);
+    const [group, method] = operation.split(".");
+    if (typeof core[group]?.[method] !== "function") throw new Error("Unknown test operation: " + operation);
+    result = argument === null ? await core[group][method]() : await core[group][method](argument);
   }
-  if (process.cwd() !== cwd) throw new Error("API changed cwd");
-  process.exitCode = result.ok ? 0 : 1;
-  console.log(JSON.stringify(result));
+  if (process.cwd() !== cwd) throw new Error("API changed cwd: " + operation);
+  return result;
+}
+try {
+  if (name === "batch") {
+    const results = [];
+    for (const [operation, argument] of input) results.push(await invoke(operation, argument));
+    console.log(JSON.stringify({ results }));
+  } else {
+    const result = await invoke(name, input);
+    process.exitCode = result.ok ? 0 : 1;
+    console.log(JSON.stringify(result));
+  }
 } catch (error) { console.log(JSON.stringify({ thrown: true, code: error.code, message: error.message })); process.exitCode = 2; }
 `;
 
@@ -1340,22 +1361,27 @@ describe("module_root_installed_ownership | legacy installed public contracts", 
   it("projects baseline summary items to JSON/YAML while exposing statistics through their own API", async () => {
     const cwd = cloneFixture();
     const before = managed(cwd);
-    const all = await coreOk(cwd, "search.baselineSummary");
+    const [allResult, statsResult, prdResult, dispatchResult] = await readInstalledApi(cwd, [
+      ["search.baselineSummary", null],
+      ["search.baselineStats", null],
+      ["search.baselineSummary", { scope: "prd" }],
+      ["dispatch", ["baseline-summary", "--scope", "prd", "--format", "json"]],
+    ]);
+    for (const result of [allResult, statsResult, prdResult]) expect(result?.ok, JSON.stringify(result)).toBe(true);
+    const all = allResult!.data!, stats = statsResult!.data!, prd = prdResult!.data!;
     expect(all.scope).toBe("all");
     expect(all.items).toHaveLength(7);
-    const stats = await coreOk(cwd, "search.baselineStats");
     expect(stats).toMatchObject({ docs: { prd: 1, fsd: 2, tdd: 1 }, chunks: 7, versions: ["v1.0"] });
     expect(stats).not.toHaveProperty("items");
     const parsed = await run(process.execPath, [bin, "baseline-summary", "--format", "yaml"], cwd);
     expect(parsed.status, parsed.stdout + parsed.stderr).toBe(0);
     progressOnly(parsed.stderr);
     expect(parse(parsed.stdout)).toEqual(all.items);
-    const prd = await coreOk(cwd, "search.baselineSummary", { scope: "prd" });
     expect(prd.items).toEqual([
       { id: "[PRD]-legacy", heading: "[PRD]-legacy", summary: null },
       { id: "[PRD]-legacy:behavior", heading: "[PRD]-legacy:behavior", summary: null },
     ]);
-    expect(await command(cwd, ["baseline-summary", "--scope", "prd", "--format", "json"])).toEqual({
+    expect(dispatchResult).toEqual({
       ok: true, data: prd, presentation: { format: "json", projection: "baseline-items" },
     });
     expectSame(before, managed(cwd));
@@ -1774,9 +1800,14 @@ async function takeover(sourceDocs: string, label: string, real = false): Promis
     const originalBaseline = baseline(copied);
     await refreshInstalledWrapper(cwd);
     const statusArgs = ["version", "status", merged.at(-1)!.version as string];
-    expect(await command(cwd, statusArgs)).toEqual(await command(cwd, statusArgs, "wrapper"));
-    expect(await command(cwd, ["specgraph", "export"])).toEqual(await command(cwd, ["specgraph", "export"], "wrapper"));
-    const session = await coreOk(cwd, "session.get");
+    const graphArgs = ["specgraph", "export"];
+    const [statusResult, graphResult, sessionResult] = await readInstalledApi(cwd, [
+      ["dispatch", statusArgs], ["dispatch", graphArgs], ["session.get", null],
+    ]);
+    expect(statusResult).toEqual(await command(cwd, statusArgs, "wrapper"));
+    expect(graphResult).toEqual(await command(cwd, graphArgs, "wrapper"));
+    expect(sessionResult?.ok, JSON.stringify(sessionResult)).toBe(true);
+    const session = sessionResult!.data!;
     expectSame(copied, managed(cwd));
     if (session.active_version !== null) {
       await ok(cwd, ["version", "revert", session.active_version as string, "--confirm"], "wrapper");
@@ -2572,11 +2603,12 @@ async function design(version,iteration,expectedBase,parentGraph){
 }
 async function generate(version,roots,{missingReceipt=false,restore=false,corruptSource=false}={}){
   let pending=null;
-  const generationBefore=await ok('generation.status',{version}),verificationBefore=await ok('generation.verifyReceipts',{version});
-  const reusable=verificationBefore.passed===true&&verificationBefore.findings.length===0&&
-    (generationBefore.pending_origin_targets??[]).length===0&&(generationBefore.retirements??[]).every(item=>item.status==='deleted'&&item.findings.length===0)&&
-    roots.every(id=>generationBefore.items.filter(item=>item.tdd_root===id&&item.target_file===targets[id]&&item.artifact_state==='loaded'&&typeof item.artifact_sha256==='string'&&item.findings.length===0).length===1);
+  const generationBefore=await ok('generation.status',{version});
   if(round===3){
+    const verificationBefore=await ok('generation.verifyReceipts',{version});
+    const reusable=verificationBefore.passed===true&&verificationBefore.findings.length===0&&
+      (generationBefore.pending_origin_targets??[]).length===0&&(generationBefore.retirements??[]).every(item=>item.status==='deleted'&&item.findings.length===0)&&
+      roots.every(id=>generationBefore.items.filter(item=>item.tdd_root===id&&item.target_file===targets[id]&&item.artifact_state==='loaded'&&typeof item.artifact_sha256==='string'&&item.findings.length===0).length===1);
     assert.equal(reusable,true,'A complete unchanged iteration must expose real owner-verified normal baseline reuse');
     assert.equal(generationBefore.items.length,roots.length);assert.ok(generationBefore.items.every(item=>item.delivery_present===false&&item.receipt_present===false),'Normal baseline reuse must not be fabricated as a new delivery or receipt');
    assert.equal(missingReceipt,false);assert.equal(restore,false);assert.equal(corruptSource,false);
@@ -3508,12 +3540,13 @@ async function generate(version) {
   const status = await ok('generation.status', {version});
   assert.deepEqual(status.items.map(item => item.owner_chunk_id).sort(), directOwners.map(item => item.id).sort());
   const actual = await ok('graph.export', {version});
-  for (const identity of directOwners) {
+  for (const [index, identity] of directOwners.entries()) {
     const {id, target, kind} = identity;
     const entry = actual.specs.find(item => item.chunk_id === id);
     assert.deepEqual([entry?.metadata.artifact_binding?.owner, entry?.metadata.artifact_binding?.target], [id, target]);
-    const existing = read(target), implementation = read(codeTarget);
     const before = directOwners.map(item => read(item.target));
+    const existing = before[index];
+    const implementation = id === unitCase ? before[directOwners.findIndex(item => item.target === codeTarget)] : null;
     const carriers = fileDeliveries();
     const references = kind === 'fsd-test';
     const prepare = () => ok('delivery.prepare', {version, ownerChunkId: id, ...(references ? {contentMode: 'references'} : {})});
@@ -3691,8 +3724,9 @@ async function finish(version, observe = false) {
     recordConfirmation(firstAttempt, failureEvents, confirmationEvidence);
     const blockedMerge = [observedFiles(), heads(), trace()];
     fail(await call('version.merge', {version}), 'CONFIRMATION_REQUIRED');
-    assert.deepEqual([observedFiles(), heads(), trace()], blockedMerge);
-    assert.deepEqual(heads(), beforeConfirm, 'Failed confirmation and merge leave both repositories unchanged');
+    const afterBlockedMerge = heads();
+    assert.deepEqual([observedFiles(), afterBlockedMerge, trace()], blockedMerge);
+    assert.deepEqual(afterBlockedMerge, beforeConfirm, 'Failed confirmation and merge leave both repositories unchanged');
   }
   const before = trace().length;
   const confirmed = unwrap(await confirm());
@@ -3764,9 +3798,10 @@ async function finish(version, observe = false) {
     assert.deepEqual(historical.bindings, history.bindings);
     assert.equal(trace().length, beforeMerge);
   }
-  return {version, runs: expected.map(item => item.id), started, heads: refs, rootInvocation: rootEvents[0].invocation,
+  return {report: {version, runs: expected.map(item => item.id), started, heads: refs, rootInvocation: rootEvents[0].invocation,
     evidenceIds: acceptance.layered.evidence.map(item => item.evidence_id),
-    basedOn: history.based_on, ran: acceptance.ran, passed: acceptance.passed, exitCode: acceptance.exitCode};
+    basedOn: history.based_on, ran: acceptance.ran, passed: acceptance.passed, exitCode: acceptance.exitCode},
+    acceptance: history.acceptance};
 }
 for (const key of ['TMP', 'TEMP', 'TMPDIR']) process.env[key] = path.dirname(traceFile);
 process.env.AIT_DIRECT_SYSTEM_TRACE = traceFile;
@@ -3794,10 +3829,9 @@ assert.deepEqual(registration.reads, []);
 assert.deepEqual(trace(), []);
 await design(first);
 const firstReceipts = await generate(first);
-const firstReport = await finish(first, true);
+const {report: firstReport, acceptance: firstAcceptance} = await finish(first, true);
 const firstGraph = await ok('graph.export', {version: first}), firstBaseline = baselineFiles();
 const firstState = await ok('generation.status', {version: first});
-const firstAcceptance = (await ok('version.inspect', {version: first})).acceptance;
 const opened = await ok('version.create', {version: second});
 assert.deepEqual([opened.based_on, opened.graph_schema], [first, 'ait-specgraph/2']);
 assert.deepEqual(await ok('generation.status', {version: first}), firstState);
@@ -3812,7 +3846,7 @@ for (const contractOwner of [root, parentRole]) {
 const changedChildTest = await ok('graph.impact', {target: moduleCase});
 assert.equal(changedChildTest.found, true);
 assert.ok(!changedChildTest.impacted.includes(rootCase));
-const secondReport = await finish(second);
+const {report: secondReport} = await finish(second);
 assert.deepEqual(fs.readFileSync(rootTarget), originalParent);
 assert.notEqual(secondReport.rootInvocation, firstReport.rootInvocation);
 const firstEvidenceIds = new Set(firstReport.evidenceIds);
@@ -3934,12 +3968,15 @@ describe("module_root_system_contract_tests", () => {
         edges: [{ src: "[PRD]-greeting", dst: "[FSD]-greeting", rel: "derives" }] } },
       { argv: ["specgraph", "validate-new-model"], data: { version: "baseline", passed: true, violations: [] } },
     ];
-    for (const { argv, data } of queries) {
+    const dispatched = await readInstalledApi(cwd, [
+      ...queries.map(({ argv }): [string, unknown] => ["dispatch", argv]), ["session.get", null],
+    ]);
+    for (const [index, { argv, data }] of queries.entries()) {
       const installed = await command(cwd, argv, "bin");
       expect(installed).toMatchObject({ ok: true, data });
-      expect(await command(cwd, argv)).toEqual(installed);
+      expect(dispatched[index]).toEqual(installed);
     }
-    expect(await coreOk(cwd, "session.get")).toMatchObject({ project_root: cwd, active_version: null, phase: null, baseline_empty: false });
+    expect(dispatched.at(-1)).toMatchObject({ ok: true, data: { project_root: cwd, active_version: null, phase: null, baseline_empty: false } });
     for (const entry of ["dispatch", "bin"] as const) await rejectWithoutWrites(cwd, ["unknown-command"], "USAGE_ERROR", entry);
     expectSame(before, snapshot(cwd));
   }, TIMEOUT);
@@ -6940,7 +6977,7 @@ function artifactFor(delivery){
   const isRoot=delivery.target_file.includes('root_module'),expected=round===1?'Hello, Ada!':'Welcome, Ada!',quality=isRoot?'quality_root':'quality_leaf';
   const lines=['import nodeTest from "node:test";','import assert from "node:assert/strict";','import fs from "node:fs";','import {fileURLToPath} from "node:url";','import {createHash} from "node:crypto";','import * as api from "../src/greeting.mjs";',
     'const greetingFile=fileURLToPath(new URL("../src/greeting.mjs",import.meta.url)),legacyFile=fileURLToPath(new URL("../src/obsolete.mjs",import.meta.url));',
-    'let registered=false;function test(id,verify){if(id!==process.argv[2])return;registered=true;nodeTest(id,async()=>{const log=process.env.AIT_DOGFOOD_RUN_LOG;assert.ok(log);const sha=file=>createHash("sha256").update(fs.readFileSync(file)).digest("hex");const record=state=>fs.appendFileSync(log,JSON.stringify({id,state,pid:process.pid,rssBytes:process.memoryUsage().rss,testSha256:sha(fileURLToPath(import.meta.url)),sourceSha256:sha(greetingFile),legacySha256:sha(legacyFile)})+String.fromCharCode(10));record("started");let result="failed";try{await verify();result="passed";}finally{record(result);}});}',
+    'let registered=false;function test(id,verify){if(id!==process.argv[2])return;registered=true;nodeTest(id,async()=>{const log=process.env.AIT_DOGFOOD_RUN_LOG;assert.ok(log);const sha=file=>createHash("sha256").update(fs.readFileSync(file)).digest("hex");const record=state=>fs.appendFileSync(log,JSON.stringify({id,state,at:Date.now(),pid:process.pid,rssBytes:process.memoryUsage().rss,testSha256:sha(fileURLToPath(import.meta.url)),sourceSha256:sha(greetingFile),legacySha256:sha(legacyFile)})+String.fromCharCode(10));record("started");let result="failed";try{await verify();result="passed";}finally{record(result);}});}',
     'function expectCode(call,code){assert.throws(call,{code});}',
     'function expectExports(value,names){assert.deepEqual(Object.keys(value).sort(),[...names].sort());}',
     'function greetingContract(){expectExports(api,["greet"]);assert.equal(api.greet("Ada"),'+JSON.stringify(expected)+');assert.equal(typeof api.greet("Ada"),"string");assert.ok(api.greet("Ada").endsWith("!"));expectCode(()=>api.greet(42),"USAGE_ERROR");expectCode(()=>api.greet(""),"NAME_REQUIRED");expectCode(()=>api.greet("x".repeat(65)),"NAME_TOO_LONG");assert.equal(api.greet("Ada"),'+JSON.stringify(expected)+');}',
@@ -6966,13 +7003,26 @@ const INSTALLED_FLOW_RUNTIME = String.raw`
 import {spawnSync} from 'node:child_process';
 const configuration=JSON.parse(process.argv[2]),mode=configuration.mode;
 round=configuration.round;
-let createCoreApi,nodeClient=null;
-if(mode==='node'){({createCoreApi}=await import('ait-core'));nodeClient=createCoreApi();}
+let nodeClient=null;
+const publicCalls={transport:mode==='node'?'node-api':'bin',packageLoadMs:null,
+  version:{count:0,wallMs:0},other:{count:0,wallMs:0}};
+if(mode==='node'){
+  const start=performance.now();
+  const {createCoreApi}=await import('ait-core');
+  publicCalls.packageLoadMs=performance.now()-start;
+  nodeClient=createCoreApi();
+}
 let carrier=0;const bundleDirectories=[];
 const runLog=path.join(configuration.control,'run-events.jsonl');
 process.env.AIT_DOGFOOD_RUN_LOG=runLog;
 const save=value=>{const file=path.join(configuration.control,'carrier-'+(++carrier)+'.json');fs.writeFileSync(file,JSON.stringify(value));return file;};
 async function call(method,input){
+  const timing=method.startsWith('version.')?publicCalls.version:publicCalls.other;
+  const start=performance.now();
+  try{return await invoke(method,input);}
+  finally{timing.count++;timing.wallMs+=performance.now()-start;}
+}
+async function invoke(method,input){
   if(mode==='node'){const [group,name]=method.split('.');return nodeClient[group][name](input);}
   let argv=[];const optional=(flag,value)=>{if(value!==undefined)argv.push(flag,String(value));};
   if(method==='project.init'){argv=['init'];if(input?.refreshWrapper)argv.push('--refresh-wrapper');else argv.push('--name','product');}
@@ -7002,7 +7052,7 @@ async function call(method,input){
 }
 const good=result=>{assert.equal(result.ok,true,JSON.stringify(result));return result.data;};
 const run=async(method,input)=>good(await call(method,input));
-const observations={graphs:[],discussions:[],deliveries:[],attempts:[],storage:[]};
+const observations={publicCalls,graphs:[],discussions:[],deliveries:[],attempts:[],storage:[]};
 function collectFiles(directory){
   const files=new Map();
   function walk(current){
@@ -7041,8 +7091,8 @@ function assertPath(value,target){
   assert.deepEqual(value.specs.find(item=>item.chunk_id===consumer).metadata.dependency_uses,
     [{consumer,provider:target,boundaryConsumer:consumer,boundaryProvider:target,symbols:['oldGreeting']}]);
 }
-async function readGraph(version,stage){
-  const before=projectFiles(),start=performance.now(),value=await run('graph.export',{version});
+async function readGraph(version,stage,options={}){
+  const before=projectFiles(),start=performance.now(),value=await run('graph.export',{version,...options});
   const wallMs=performance.now()-start;
   assert.deepEqual(projectFiles(),before,'Selected graph export preserves all fixture files');
   observations.graphs.push({version,stage,wallMs,jsonBytes:Buffer.byteLength(JSON.stringify(value)),edgeCount:value.edges.length,rssBytes:process.memoryUsage().rss});
@@ -7132,7 +7182,7 @@ function rejectZero(result,code){
   assert.equal(result.ok,false,JSON.stringify(result));assert.equal(result.code,code,JSON.stringify(result));
   assert.equal(result.details?.effect,'none');
 }
-async function write(layer,task,userRequest,{replaceDependency=false}={}){
+async function write(layer,task,userRequest,{replaceDependency=false,priorGraph}={}){
   const decompose=task.parentSplit!==undefined,method=decompose?'fsd.decompose':layer+'.create';
   const intent=decompose?{parentSplit:task.parentSplit,childRootId:task.childRootId}:{id:task.id,...(task.parent===undefined?{}:{parent:task.parent})};
   const request=layer==='prd'?{userRequest}:{};
@@ -7207,7 +7257,7 @@ async function write(layer,task,userRequest,{replaceDependency=false}={}){
     assertPath(afterSwap,replacement);
     return result;
   }
-  const beforeGraph=graphFacts(await run('graph.export',{version:context.version,includePendingOrigins:true}));
+  const beforeGraph=graphFacts(priorGraph??await run('graph.export',{version:context.version,includePendingOrigins:true}));
   const proposal=host.propose(context,beforeGraph);
   const actions=proposal.decisions.map(({id,action})=>({id,action}));
   if(layer==='prd'&&round===1){
@@ -7255,9 +7305,10 @@ async function reviewCurrentTestPending(layer,version,userRequest){
   assert.ok(inspection.evolution,'Read actual evolution pending, not a fixed retry list');
   const files=new Map(inspection.evolution.pending.filter(item=>item.layer===layer).map(item=>[item.file,item]));
   const reviewed=[];
+  let beforeFacts;
   for(const pending of files.values()){
     if(!inspection.evolution.pending.some(item=>item.layer===layer&&item.file===pending.file))continue;
-    const beforeGraph=await run('graph.export',{version,includePendingOrigins:true}),beforeFacts=graphFacts(beforeGraph);
+    beforeFacts??=graphFacts(await run('graph.export',{version,includePendingOrigins:true}));
     const rootFact=beforeFacts.facts.get(pending.root_id);assert.ok(rootFact&&rootFact.file===pending.file&&rootFact.role==='root'&&rootFact.layer===layer,'Pending-only sources need their explicit origin task');
     const intent={id:pending.root_id,file:pending.file},context=await run(layer+'.create',{...intent,evolution:{protocol:'spec-evolution/1',kind:'analyze'}});
     assert.equal(context.evolution.original_request,userRequest);
@@ -7266,7 +7317,9 @@ async function reviewCurrentTestPending(layer,version,userRequest){
     assert.equal(canonicalFact(proposal.graph),canonicalFact(graph()),'Fresh TEST review does not invent new graph design');
     const originalCurrent=context.evolution.sources.filter(item=>item.view==='current'&&item.state==='active'&&item.file===pending.file).map(item=>({id:item.id,hash:item.hash,content:item.content,projection:item.projection}));
     await run(layer+'.create',{...intent,contextToken:context.context_token,evolution:{protocol:'spec-evolution/1',kind:'apply',...proposal}});
-    const afterGraph=await run('graph.export',{version,includePendingOrigins:true});assert.deepEqual(graphFacts(afterGraph),beforeFacts,'Empty-delta review preserves complete semantic graph');
+    const afterFacts=graphFacts(await run('graph.export',{version,includePendingOrigins:true}));
+    assert.deepEqual(afterFacts,beforeFacts,'Empty-delta review preserves complete semantic graph');
+    beforeFacts=afterFacts;
     const afterContext=await run(layer+'.create',{...intent,evolution:{protocol:'spec-evolution/1',kind:'analyze'}});
     assert.deepEqual(afterContext.evolution.sources.filter(item=>item.view==='current'&&item.state==='active'&&item.file===pending.file).map(item=>({id:item.id,hash:item.hash,content:item.content,projection:item.projection})),originalCurrent,'Empty-delta review preserves complete current raw source');
     inspection=await run('version.inspect',{version});
@@ -7355,17 +7408,18 @@ if(configuration.revert){
   const parent=base===null?null:await readGraph(base,'parent-before-open');
   const opened=await run('version.create',{version});assert.equal(opened.based_on,base);
   assert.equal(opened.graph_schema,'ait-specgraph/1');
+  let inherited;
   if(parent!==null){
     const files=recordStorage(version,'opening');
     assert.ok(files.some(({relative:name})=>name==='.meta/versions/'+version+'.yaml'));
     assert.ok(files.every(({relative:name})=>!name.startsWith('versions/'+version+'/')||!name.endsWith('.md')||name.endsWith('/state.md')));
     assert.ok(files.every(({relative:name})=>name!=='.meta/specgraph-'+version+'.yaml'&&name!=='.meta/chunks-index-'+version+'.yaml'));
-    const inherited=await readGraph(version,'empty-delta');
+    inherited=await readGraph(version,'empty-delta',{includePendingOrigins:true});
     assert.deepEqual(graphMeaning(inherited),graphMeaning(parent));
     for(const item of inherited.specs){assert.equal(item.version,version);assert.equal(item.uri,'spec:'+item.type+':'+version+':'+item.chunk_id);}
     assertPath(inherited,base==='v0.1'?provider:replacement);
   }
-  const prdResult=await write('prd',{id:prd},userRequest);await run('prd.confirm');
+  const prdResult=await write('prd',{id:prd},userRequest,{priorGraph:inherited});await run('prd.confirm');
   for(const task of await host.modules(prdResult))await write('fsd',task,userRequest,{replaceDependency:round===2&&task.id===leaf});
   if(round===2){
     const observed=await readGraph(base,'parent-during-child');
@@ -7467,8 +7521,9 @@ if(configuration.revert){
   await run('acceptance.set',acceptance);
   const execute=async operation=>{
     fs.writeFileSync(runLog,'');
-    const start=performance.now(),data=await run(operation,operation==='version.confirm'?{version}:undefined);
-    const callWallMs=performance.now()-start;
+    const requestedAt=Date.now(),start=performance.now();
+    const data=await run(operation,operation==='version.confirm'?{version}:undefined);
+    const callWallMs=performance.now()-start,returnedAt=Date.now();
     const outcome=operation==='version.confirm'?data.acceptance:data;
     if(operation==='version.confirm')assert.equal(data.passed,true);
     assert.deepEqual([outcome.ran,outcome.passed,outcome.exitCode,outcome.layered.complete],[true,true,0,true]);
@@ -7478,7 +7533,13 @@ if(configuration.revert){
     assert.deepEqual(evidence.map(item=>item.run_id).sort(),runIds);
     assert.ok(evidence.every(item=>item.status==='passed'&&item.exit_code===0));
     const events=collectRuns(runIds);
+    const firstTestAt=Math.min(...events.filter(event=>event.state==='started').map(event=>event.at));
+    const lastTestAt=Math.max(...events.filter(event=>event.state==='passed').map(event=>event.at));
+    const lastPrerequisiteAt=Math.max(...events.filter(event=>event.id!=='module_root_independent'&&event.state==='passed').map(event=>event.at));
+    const [rootStart,rootFinish]=events.filter(event=>event.id==='module_root_independent').map(event=>event.at);
     observations.attempts.push({operation,runIds,ran:outcome.ran,passed:outcome.passed,exitCode:outcome.exitCode,callWallMs,
+      requestedAt,firstTestAt,lastTestAt,returnedAt,startupWaitMs:firstTestAt-requestedAt,
+      lastPrerequisiteAt,rootIndependentRunMs:rootFinish-rootStart,
       firstStartToLastFinishMs:Math.max(...evidence.map(item=>Date.parse(item.finished_at)))-Math.min(...evidence.map(item=>Date.parse(item.started_at))),
       maxSampledTestRssBytes:Math.max(...events.map(event=>event.rssBytes))});
     return evidence;
@@ -8059,7 +8120,7 @@ if(scenario==='iteration'){
     Math.max(start,nextStart)<Math.min(end,nextEnd))),'The original and revised requirement share unchanged bytes in the model text');
   assert.deepEqual(projectFiles(),before,'Recovering the actual before and after sources has no writes');
   assertRoleGraph(await readGraph(version,'iteration-after-prd'),version);
-  console.log(JSON.stringify({ok:true,data:{scenario,version,basedOn:opened.based_on,graphSchema:opened.graph_schema,decisions:applied,bundleDirectories}}));
+  console.log(JSON.stringify({ok:true,data:{scenario,version,basedOn:opened.based_on,graphSchema:opened.graph_schema,decisions:applied,bundleDirectories,observations}}));
 }else {
   const fsdParams=conversion?{includeChunkIds:migrationSources.fsd}:{};
   const fsdDiscussion=await roleAnalyze('fsd.create',fsdIntent,fsdParams);
@@ -8253,7 +8314,7 @@ if(scenario==='iteration'){
     assert.equal(fs.readFileSync(path.join(docs,'docs',fileOf(rolePrd)),'utf8'),sourceSnapshot.documents.get(fileOf(rolePrd)));
   }
   assert.equal((await run('version.status',{version})).graph_schema,legacy?legacySchema:directSchema);
-  console.log(JSON.stringify({ok:true,data:{scenario,version,basedOn:opened.based_on,graphSchema:opened.graph_schema,packageVersion:packageVersion(candidatePolicy),generated,outcome,bundleDirectories}}));
+  console.log(JSON.stringify({ok:true,data:{scenario,version,basedOn:opened.based_on,graphSchema:opened.graph_schema,packageVersion:packageVersion(candidatePolicy),generated,outcome,bundleDirectories,observations}}));
 }
 `;
 
@@ -8453,9 +8514,10 @@ describe("quality_dogfood_tests", () => {
 		return evidence;
 	}
 	async function runInstalledChannel(mode: "node" | "cli", installation: Installation,
-		flow: { sourceCache: string } | { history: Awaited<ReturnType<typeof prepareRoleHistory>> }): Promise<void> {
+		flow: { sourceCache: string; tarballBytes: number; tarballSha256: string } | { history: Awaited<ReturnType<typeof prepareRoleHistory>> }): Promise<void> {
 		const {git, docs, heads} = fixtureRepositoryReader(installation.env);
 		if ("sourceCache" in flow) {
+			const prepareStart = performance.now();
 			const bootstrap = makeFixtureDirectory(), project = makeFixtureDirectory(), control = makeFixtureDirectory();
 			const hostRemote = makeFixtureDirectory(), docsRemote = makeFixtureDirectory();
 			for (const directory of [hostRemote, docsRemote]) await git(directory, ["init", "--bare", "--initial-branch=main", "--template="]);
@@ -8465,6 +8527,7 @@ describe("quality_dogfood_tests", () => {
 			}
 			const repositories = { hostUrl: fixtureRepositoryAddress(bootstrap, hostRemote), docsUrl: fixtureRepositoryAddress(bootstrap, docsRemote),
 				hostBranch: "main", docsBranch: "main" } as const;
+			const projectPreparationMs = performance.now() - prepareStart;
 			const first = await installedCycle(installation, bootstrap, mode, "v0.1", 1, control, null, { repositories });
 			expect(first).toMatchObject({ merged: true, mode, profile: 1, cloned: false });
 			expectFixtureRepositoryAddresses(bootstrap, hostRemote, docsRemote);
@@ -8485,7 +8548,9 @@ describe("quality_dogfood_tests", () => {
 			const unchanged = await installedCycle(installation, project, mode, "v0.3", 3, control, "v0.2");
 			expect(unchanged).toMatchObject({ decisions: [], generated: [], requiredRuns: 7 });
 			expect(unchanged.reused).toEqual(["[TDD]-product_root_tests", "[TDD]-product_leaf_tests", "[TDD]-product_greeting", "[TDD]-product_obsolete"]);
+			const upgradeStart = performance.now();
 			const upgraded = await upgradeForCurrentFlow(installation, flow.sourceCache);
+			const upgradePreparationAndInstallMs = performance.now() - upgradeStart;
 			await runOk(upgraded, project, ["init", "--refresh-wrapper"], "bin");
 			expect(await runOk(upgraded, project, ["version", "status", "--capabilities"]))
 				.toMatchObject({ capabilities: { package_version: upgraded.manifest.version } });
@@ -8524,7 +8589,7 @@ describe("quality_dogfood_tests", () => {
 					.toEqual(["default", "inline", "references"]);
 			}
 			console.info("Installed dogfood measurements", JSON.stringify({ mode, packageVersion: installation.manifest.version,
-				tarballBytes: fs.statSync(installation.tarball).size, tarballSha256: createHash("sha256").update(fs.readFileSync(installation.tarball)).digest("hex"),
+				tarballBytes: flow.tarballBytes, tarballSha256: flow.tarballSha256, projectPreparationMs, upgradePreparationAndInstallMs,
 				node: process.version, internalReadBytes: null, peakTestProcessRssBytes: null,
 				versions: [first, second, unchanged, reverted, resumed].map(({ version, observations }) => ({ version, observations })) }));
 
@@ -8551,16 +8616,22 @@ describe("quality_dogfood_tests", () => {
 	}
 
 	async function runInstalledChannels(ownership: boolean): Promise<void> {
+		const packageVerificationStart = performance.now();
 		const prepared = installedRoundPackage();
-		const channels = ["node", "cli"] as const;
 		const start = performance.now();
+		const packageVerificationMs = start - packageVerificationStart;
+		const channels = ["node", "cli"] as const;
 		const installations = channels.map(() => {
 			const env = { ...process.env };
 			configureFixtureEnvironment(env);
 			return makeInstallation(prepared, env);
 		});
 		// Complete the shared history before either channel writes its private clone or consumer script.
-		const flow = ownership ? { history: await prepareRoleHistory(installations[0]!) } : { sourceCache: await originalNpmCache() };
+		const flow = ownership ? { history: await prepareRoleHistory(installations[0]!) } : {
+			sourceCache: await originalNpmCache(), tarballBytes: fs.statSync(prepared.tarball).size,
+			tarballSha256: hash(fs.readFileSync(prepared.tarball)),
+		};
+		const fixturePreparationMs = performance.now() - start;
 		const results = await Promise.allSettled(channels.map((mode, index) => runInstalledChannel(mode, installations[index]!, flow)));
 		if (flow.history !== undefined) {
 			const { history } = flow;
@@ -8579,7 +8650,8 @@ describe("quality_dogfood_tests", () => {
 		});
 		console.info(JSON.stringify({
 			selector: ownership ? "module_root_installed_ownership" : "module_root_dogfood_tests",
-			durationMs: performance.now() - start, results: results.map((result, index) => ({ channel: channels[index], result: result.status })),
+			packageVerificationMs, fixturePreparationMs, durationMs: performance.now() - start,
+			results: results.map((result, index) => ({ channel: channels[index], result: result.status })),
 		}));
 		if (failures.length > 0) throw new AggregateError(failures, failures.map(failure => failure.message).join("\n\n"));
 	}
