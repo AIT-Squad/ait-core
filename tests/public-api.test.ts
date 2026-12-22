@@ -271,6 +271,13 @@ function command(cwd: string, args: string[], timeoutMs = 90_000, environment: N
   });
 }
 
+const cliJsonLine = /^[^\r\n]+\r?\n$/u;
+
+function parseCliJson(stdout: string): unknown {
+  expect(stdout).toMatch(cliJsonLine);
+  return JSON.parse(stdout);
+}
+
 async function node(cwd: string, source: string, timeoutMs = 90_000, environment: NodeJS.ProcessEnv = process.env): Promise<unknown> {
   const script = path.join(cwd, `driver-${createHash("sha256").update(source).digest("hex").slice(0, 12)}.mjs`);
   fs.writeFileSync(script, [
@@ -798,7 +805,7 @@ describe("module_api_api_tests | legacy compatibility and stable public contract
         const result = await command(cwd, [bin, "baseline-summary", ...argv]);
         expect(result.status, result.stderr).toBe(0);
         const items = argv.includes("prd") ? expected.slice(0, 2) : expected;
-        if (argv.includes("json")) expect(JSON.parse(result.stdout)).toEqual({ ok: true, data: items });
+        if (argv.includes("json")) expect(parseCliJson(result.stdout)).toEqual({ ok: true, data: items });
         else expect(parse(result.stdout)).toEqual(items);
       }
       const stats = ok(await core.search.baselineStats());
@@ -824,7 +831,7 @@ describe("module_api_api_tests | legacy compatibility and stable public contract
       error(await core.search.baselineSummary(), "INDEX_UNREADABLE");
       const result = await command(cwd, [path.join(path.dirname(packageEntry()), "bin.js"), "baseline-summary"]);
       expect(result.status).toBe(1);
-      error(JSON.parse(result.stdout), "INDEX_UNREADABLE");
+      error(parseCliJson(result.stdout) as T.CoreResult, "INDEX_UNREADABLE");
     });
   }, 60_000);
 
@@ -1333,9 +1340,8 @@ function cliProcess(args,expectedStatus=0){
     env:{...process.env,TMP:temp,TEMP:temp,TMPDIR:temp}});
   assert.ifError(result.error);
   assert.equal(result.status,expectedStatus,result.stdout+result.stderr);
-  const lines=result.stdout.trimEnd().split(/\r?\n/u);
-  assert.equal(lines.length,1,result.stdout);
-  return JSON.parse(lines[0]);
+  assert.match(result.stdout, ${cliJsonLine});
+  return JSON.parse(result.stdout);
 }
 function downstreamArgs(layer,id,parent,evolution,token){
   const source=path.join(path.dirname(traceFile),'downstream-evolution.json');
@@ -1731,9 +1737,8 @@ function cli(args, expectedStatus = 0) {
   const result = spawnSync(process.execPath, [bin, ...args], { encoding: 'utf8', windowsHide: true, timeout: 20_000 });
   assert.ifError(result.error);
   assert.equal(result.status, expectedStatus, result.stderr + result.stdout);
-  const lines = result.stdout.trimEnd().split(/\r?\n/u);
-  assert.equal(lines.length, 1, result.stdout);
-  return JSON.parse(lines[0]);
+  assert.match(result.stdout, ${cliJsonLine});
+  return JSON.parse(result.stdout);
 }
 const core = createCoreApi();
 const value = result => { assert.equal(result.ok, true, JSON.stringify(result)); return result.data; };
@@ -2363,9 +2368,12 @@ describe("quality_api_tests | settled legacy acceptance rejection", () => {
         const bin = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../dist/src/bin.js");
         const processResult = await command(f.cwd, [bin, "version", "confirm", VERSION], 20_000);
         cliStatus = processResult.status ?? -1;
-        const lines = processResult.stdout.split(/\r?\n/u).filter(Boolean); expect(lines).toHaveLength(1);
         expect(processResult.stdout).not.toContain("captured acceptance"); expect(processResult.stderr).not.toContain("captured acceptance");
-        result = JSON.parse(lines[0]!) as T.CoreResult;
+        result = parseCliJson(processResult.stdout) as T.CoreResult;
+        const acceptanceProgress = processResult.stderr.split(/\r?\n/u).filter(Boolean)
+          .map((line) => JSON.parse(line) as T.CoreProgressEvent)
+          .filter(({ operation, stage }) => operation === "version.confirm" && stage === "acceptance");
+        expect(acceptanceProgress.map(({ status }) => status)).toEqual(["started", exitCode === 0 ? "completed" : "failed"]);
       }
       actualAcceptanceChild(f, exitCode);
       const controlAfter = snapshot(f.control); delete controlAfter["actual-child.jsonl"]; expect(controlAfter).toEqual(controlBefore);

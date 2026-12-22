@@ -1405,6 +1405,9 @@ describe("unit_api_operations", () => {
     const unitStatus = publicData(await client.generation.status({ version, ownerChunkId: unitTest }), "status of the individual TEST");
     expect(unitStatus.items).toEqual(status.items.filter(({ owner_chunk_id }) => owner_chunk_id === unitTest));
     expect(unitStatus.items[0]).not.toHaveProperty("tdd_root");
+    const moduleStatus = publicData(await client.generation.status({ version, ownerChunkId: moduleTest }), "status of the individual FSD TEST");
+    expect(moduleStatus.items).toEqual(status.items.filter(({ owner_chunk_id }) => owner_chunk_id === moduleTest));
+    expect(moduleStatus.items[0]).not.toHaveProperty("tdd_root");
     expect(bytes(root)).toEqual(beforeStatus);
 
     const rollback: T.RollbackScope = { kind: "artifacts", ownerChunkIds: [unitTest] };

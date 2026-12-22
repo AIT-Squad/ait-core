@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 
 import { initializeProject, inspectProject, refreshProjectWrapper, type Entrypoint } from "../src/init/init-manager.js";
-import { writeRepositories } from "../src/init/repository-config.js";
+import { readRepositories, writeRepositories } from "../src/init/repository-config.js";
 import { dumpModel, loadYaml } from "../src/foundation/yaml.js";
 import { encodeIndexedGraph } from "../src/doc-model/schemas.js";
 import type * as Protocol from "../src/protocol/types.js";
@@ -348,6 +348,22 @@ describe("unit_init_manager", () => {
         git.mockRestore();
         gitSync.mockRestore();
       }
+      expect(snapshotTree(cwd)).toEqual(before);
+    });
+  });
+
+  it("returns the repository read failure for malformed shared configuration without writing files", { timeout: 120_000 }, async () => {
+    await withNativeInit(async ({ cwd, project, entrypoint }) => {
+      initData(await initializeProject({ cwd, entrypoint }), "initialize before checking malformed repository configuration");
+      const file = path.join(project.metaRoot, "repositories.yaml");
+      const malformed = Buffer.from("schema_version: 1\r\nhost: [broken\r\n", "utf8");
+      fs.writeFileSync(file, malformed);
+
+      const failure = await readRepositories({ project });
+      expect(failure).toMatchObject({ ok: false, code: "REPOSITORIES_INVALID", error: expect.stringContaining(file) });
+      const before = snapshotTree(cwd);
+      expect(await inspectProject({ cwd, entrypoint })).toStrictEqual(failure);
+      expect(fs.readFileSync(file)).toEqual(malformed);
       expect(snapshotTree(cwd)).toEqual(before);
     });
   });

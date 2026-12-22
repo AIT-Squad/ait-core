@@ -814,6 +814,43 @@ describe("unit_interface_review", () => {
     });
   });
 
+  it("rejects empty items when the context has required review targets", () => {
+    const context = buildContext();
+    const submission = makeSubmission(context);
+    submission.items = [];
+
+    const failure = expectFailure(
+      evaluateInterfaceReview({ context, existing: [], submission }),
+      "INTERFACE_REVIEW_INVALID",
+    );
+    expect(failure.details?.issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        code: "INTERFACE_REVIEW_TARGET_MISSING",
+        field: "input.submission.items",
+        chunk: CONSUMER,
+      }),
+    ]));
+    expect(failure).not.toHaveProperty("data");
+  });
+
+  it("rejects a boolean passed claim in place of a required target's D19 checks", () => {
+    const context = buildContext();
+    const submission = makeSubmission(context);
+    findItem(submission, CONSUMER).checks = { passed: true } as unknown as InterfaceReviewCheck[];
+
+    const failure = expectFailure(
+      evaluateInterfaceReview({ context, existing: [], submission }),
+      "INTERFACE_REVIEW_INVALID",
+    );
+    expect(failure.details?.issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        code: "INTERFACE_REVIEW_INVALID",
+        field: "input.submission.items[0].checks",
+      }),
+    ]));
+    expect(failure).not.toHaveProperty("data");
+  });
+
   it("accepts a module with only empty public-interface sections without creating review records", () => {
     const snapshot = makeReviewSnapshot();
     const document = snapshot.documents.find((entry) => entry.file === FSD_FILE);

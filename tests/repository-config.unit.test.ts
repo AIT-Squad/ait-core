@@ -43,6 +43,7 @@ const REJECTED_PROJECT_ADDRESSES = [
   "remotes\\docs.git",
   "~/repositories/docs.git",
   "http://example.invalid/repo.git",
+  "ftp://example.invalid/repository.git",
   "ext::unknown-command",
   "https:example.invalid/repo.git",
   "https:/example.invalid/repo.git",

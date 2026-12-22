@@ -174,11 +174,21 @@ function successData(result: CoreResult): Extract<CoreResult, { ok: true }>["dat
 	return result.data;
 }
 
-/** stdout 必须恰为单行 JSON（“成功输出信封后无第二段输出”由单段性覆盖）。 */
+/** 原始 stdout 只允许一处末尾换行，任何多余行都会保留供断言。 */
+function jsonOutputLines(stdout: string, count: number): string[] {
+	const lines = stdout.split(/\r?\n/u);
+	if (lines.at(-1) === "") lines.pop();
+	expect(lines, stdout).toHaveLength(count);
+	expect(lines.every((line) => line.length > 0 && !line.includes("\r")), stdout).toBe(true);
+	return lines;
+}
+
+function parseSingleJsonRecord(stdout: string): unknown {
+	return JSON.parse(jsonOutputLines(stdout, 1)[0]!);
+}
+
 function parseSingleJson(stdout: string): CoreResult {
-	const lines = stdout.split(/\r?\n/).filter((l) => l.trim().length > 0);
-	expect(lines.length).toBe(1);
-	const result: unknown = JSON.parse(lines[0] as string);
+	const result = parseSingleJsonRecord(stdout);
 	expectEnvelope(result);
 	return result;
 }
@@ -592,6 +602,18 @@ function makeSearchSkeleton(): string {
 
 // 此组没有编译或打包前置，只执行源码入口的参数检查与信封断言。
 describe("quality_cli_tests", () => {
+	it("严格校验原始 stdout 的单行 JSON 边界", () => {
+		const envelope = { ok: false, code: "USAGE_ERROR", error: "fixture\nmessage" };
+		const record = JSON.stringify(envelope);
+		for (const ending of ["", "\n", "\r\n"]) {
+			expect(parseSingleJson(record + ending)).toEqual(envelope);
+		}
+		for (const stdout of ["", "\n" + record, record + "\n\n", record + "\r\n\r\n", record + "\n \t\n",
+			record + "\r", record + "\n" + record, JSON.stringify(envelope, null, 2)]) {
+			expect(() => parseSingleJson(stdout)).toThrow();
+		}
+	});
+
 	it("validates complete public failure details without projecting away fields", () => {
 		const issue = { code: "SOURCE_INVALID", message: "保留安全定位", chunk_id: "[PRD]-demo", file: "prd/demo.md" };
 		const results: unknown[] = [
@@ -839,7 +861,7 @@ describe("module_api_cli_cli_tests", () => {
 			expect(dispatchResult.ok && dispatchResult.presentation).toEqual({ format: "json", projection: "baseline-items" });
 			const viaBin = await runBin(dir, prdArgv);
 			expect(viaBin.status, viaBin.stderr).toBe(0);
-			expect(JSON.parse(viaBin.stdout)).toEqual({ ok: true, data: prd.items });
+			expect(parseSingleJsonRecord(viaBin.stdout)).toEqual({ ok: true, data: prd.items });
 			expect(prd.items.every((item) => item.id.startsWith("[PRD]-"))).toBe(true);
 			expect(prd.items).toEqual(apiAll.items.filter((item) => item.id.startsWith("[PRD]-")));
 			const bad = await readOnlyBoth(dir, ["baseline-summary", "--format", "csv"], 1);
@@ -847,12 +869,15 @@ describe("module_api_cli_cli_tests", () => {
 			expect(digestTree(dir)).toEqual(before);
 		}, 20_000);
 
-		it("空摘要正常输出空列表，损坏索引仍输出单 JSON 错误且 exit 1", async () => {
+		it("缺省空摘要在真实进程输出 YAML 空列表", async () => {
 			const dir = makeSkeleton();
 			const child = await runBin(dir, ["baseline-summary"]);
 			expect(child.status, child.stderr).toBe(0);
 			expect(parseYaml(child.stdout)).toEqual([]);
+		}, 10_000);
 
+		it("旧格式基线索引 YAML 损坏仍返回单行 INDEX_UNREADABLE 且 exit 1", async () => {
+			const dir = makeBaselineSkeleton();
 			fs.writeFileSync(path.join(dir, "project-docs/.meta/chunks-index.yaml"), "chunks: [\n");
 			for (const argv of [["baseline-summary"], ["baseline-summary", "--format", "json"]]) {
 				const result = await readOnlyBoth(dir, argv, 1);
@@ -860,6 +885,39 @@ describe("module_api_cli_cli_tests", () => {
 				expect(result).not.toHaveProperty("presentation");
 			}
 		}, 10_000);
+
+		it("现行格式基线索引损坏时定位文件，缺省和显式 JSON 均 exit 1 且零写入", async () => {
+			ensureCompiledInputs();
+			const dir = mkTmp();
+			const env = cliBasicEnvironment(mkTmp());
+			const deadline = performance.now() + 30_000;
+			const cli = async (argv: string[], status: number): Promise<CoreResult> => {
+				const operation = argv.join(" ");
+				const child = await runCliBasicProcess(operation, NODE_EXE, [BIN_PATH, ...argv], dir, env, deadline);
+				expect(child.signal, cliBasicExitDiagnostic(operation, child)).toBeNull();
+				expect(child.status, cliBasicExitDiagnostic(operation, child)).toBe(status);
+				return parseSingleJson(child.stdout);
+			};
+			expect(await cli(["init", "--name", "baseline_cli"], 0)).toMatchObject({
+				ok: true, data: { project_model: "spec-evolution/1", specification_state: "empty" },
+			});
+			const indexPath = "project-docs/.meta/chunks-index.yaml";
+			const indexFile = path.join(dir, indexPath);
+			expect(JSON.parse(fs.readFileSync(indexFile, "utf8"))).toMatchObject({ schema: "ait-spec-index/1" });
+			fs.writeFileSync(indexFile, '{"schema":"ait-spec-index/1",\n');
+			const before = digestTree(dir);
+			const indexMtime = fs.statSync(indexFile).mtimeMs;
+			for (const argv of [["baseline-summary"], ["baseline-summary", "--format", "json"]]) {
+				expect(await cli(argv, 1)).toMatchObject({
+					ok: false, code: "SOURCE_INVALID",
+					details: { effect: "none", issues: expect.arrayContaining([
+						expect.objectContaining({ code: "SOURCE_INVALID", file: indexPath }),
+					]) },
+				});
+				expect(digestTree(dir)).toEqual(before);
+				expect(fs.statSync(indexFile).mtimeMs).toBe(indexMtime);
+			}
+		}, 35_000);
 	});
 
 	describe("讨论事实与写入意图", () => {
@@ -1578,8 +1636,7 @@ describe("module_api_cli_cli_tests", () => {
 			const child = await runNode(dir, ["--input-type=module", "--eval", script]);
 			expect(child.status, child.stderr).toBe(0);
 			expect(child.stderr).toBe("");
-			expect(child.stdout.trim().split(/\r?\n/)).toHaveLength(1);
-			const result = JSON.parse(child.stdout) as { first: CoreResult; second: CoreResult; continued: boolean; sameCwd: boolean };
+			const result = parseSingleJsonRecord(child.stdout) as { first: CoreResult; second: CoreResult; continued: boolean; sameCwd: boolean };
 			expect(result.first).toEqual({ ok: true, data: { version: "unversioned" } });
 			expectEnvelope(result.second);
 			expect(result.second).toMatchObject({ ok: false, code: "USAGE_ERROR" });
@@ -1601,8 +1658,7 @@ describe("module_api_cli_cli_tests", () => {
 				const events = parseProgress(child.stderr);
 				if (expectedCode === 0) expect(events).toEqual(expect.arrayContaining([expect.objectContaining({ operation: "project.documentVersion", stage: "validate", status: "completed" })]));
 				else expect(events).toEqual([]);
-				const lines = child.stdout.trim().split(/\r?\n/);
-				expect(lines).toHaveLength(2);
+				const lines = jsonOutputLines(child.stdout, 2);
 				const envelope = parseSingleJson(lines[0]!);
 				expect(envelope.ok).toBe(expectedCode === 0);
 				expect(JSON.parse(lines[1]!)).toEqual({ code: expectedCode, continued: true });
@@ -2466,8 +2522,10 @@ async function call(method,input){
   const executed=spawnSync(process.execPath,[configuration.bin,...argv],{cwd:process.cwd(),env:process.env,encoding:'utf8',windowsHide:true,timeout:120000,maxBuffer:16*1024*1024,stdio:['ignore','pipe','pipe']});
   fs.writeFileSync(path.join(control,number+'-process.json'),JSON.stringify({status:executed.status,signal:executed.signal,error:executed.error===undefined?null:{name:executed.error.name,message:executed.error.message},stdout:executed.stdout,stderr:executed.stderr},null,2)+'\n',{flag:'wx',mode:0o600});
   assert.equal(executed.error,undefined,executed.stderr);assert.equal(executed.signal,null,executed.stderr);
-  const rows=executed.stdout.split(/\r?\n/).filter(line=>line.trim().length>0);
+  const rows=executed.stdout.split(/\r?\n/u);
+  if(rows.at(-1)==='')rows.pop();
   assert.equal(rows.length,1,executed.stdout+'\n'+executed.stderr);
+  assert.ok(rows[0].length>0&&!rows[0].includes('\r'),executed.stdout+'\n'+executed.stderr);
   const result=JSON.parse(rows[0]);
   assert.equal(typeof result.ok,'boolean');assert.equal(executed.status,result.ok?0:1,executed.stderr);
   assert.deepEqual(Object.keys(result).sort(),result.ok?['data','ok']:Object.hasOwn(result,'details')?['code','details','error','ok']:['code','error','ok']);
