@@ -85,6 +85,14 @@ function context(items: Item[]): GenerationSourceContext {
   return { owner: OWNER, ownerFile: TDD, tdd: TDD, target: TARGET, items };
 }
 
+function listedTestCasesPlan(runs: TestPlan["runs"], listed: unknown): TestPlan {
+  const output = JSON.stringify(listed) ?? "null";
+  return {
+    owner: OWNER, target: TARGET, runs, discoveryRoutes: [], timeoutMs: 5000, selectionSha256: HASH,
+    list: [process.execPath, "-e", `process.stdout.write(${JSON.stringify(output)})`],
+  };
+}
+
 function exportsIn(snapshot: Specs.Snapshot, sourceContext: GenerationSourceContext): unknown {
   const projection = ok(generationClosureProjection({ snapshot, context: sourceContext, scoped: true, validatedSnapshot: true }));
   if (projection === null || typeof projection !== "object" || Array.isArray(projection)) {
@@ -228,15 +236,49 @@ describe("unit_generation_sources", () => {
       .toMatchObject({ runs: [{ id: "catalog", select: { group: "catalog" } }, { id: "supplier", select: { group: "supplier" } }] });
   });
 
+  it("reports all Vitest group ambiguities once and preserves duplicate parameter instances across same-group runs", async () => {
+    const ambiguousRuns = [
+      { id: "alpha-run", select: { group: "alpha" } },
+      { id: "beta-run", select: { group: "beta" } },
+    ];
+    const firstConflict = "TEST list case matches multiple groups (alpha, beta): \"alpha beta > first\"";
+    const secondConflict = "TEST list case matches multiple groups (alpha, beta): \"alpha beta > second\"";
+    const conflictReport = `${firstConflict}; ${secondConflict}`;
+    const ambiguous = await listTestCases(PROJECT, listedTestCasesPlan(ambiguousRuns, [
+      { file: TARGET, name: "alpha beta > first" },
+      { file: TARGET, name: "alpha beta > second" },
+    ]));
+    expect(ambiguous).toMatchObject({ ok: false, code: "GENERATION_INVALID", error: conflictReport });
+    if (ambiguous.ok) throw new Error("Expected the Vitest list ambiguity to fail");
+    const issues = ambiguous.details?.issues ?? [];
+    expect(issues).toHaveLength(2);
+    expect(issues.map(issue => issue.field)).toEqual(["alpha-run", "beta-run"]);
+    expect(new Set(issues.map(issue => issue.field)).size).toBe(2);
+    expect(issues).toEqual([
+      expect.objectContaining({ code: "GENERATION_INVALID", file: TARGET, chunk: OWNER, field: "alpha-run", message: conflictReport }),
+      expect.objectContaining({ code: "GENERATION_INVALID", file: TARGET, chunk: OWNER, field: "beta-run", message: conflictReport }),
+    ]);
+
+    const duplicateName = "parameterized > same instance";
+    const sameGroup = await listTestCases(PROJECT, listedTestCasesPlan([
+      { id: "phase-one", select: { group: "parameterized" } },
+      { id: "phase-two", select: { group: "parameterized" } },
+      { id: "whole-file", select: "file" },
+    ], [
+      { file: TARGET, name: duplicateName },
+      { file: TARGET, name: duplicateName },
+    ]));
+    expect(sameGroup).toEqual({
+      ok: true,
+      data: createHash("sha256").update(
+        `[{"cases":[${JSON.stringify(duplicateName)},${JSON.stringify(duplicateName)}],"id":"parameterized"}]`,
+      ).digest("hex"),
+    });
+  });
+
   it("fails closed when a file inventory omits the declared group or leaves regular cases unassigned", async () => {
     function list(groups: { id: string; cases: string[] }[]): Promise<Protocol.Result<Protocol.Sha256>> {
-      const output = JSON.stringify({ groups });
-      const plan: TestPlan = {
-        owner: OWNER, target: TARGET, runs: [{ id: "catalog", select: { group: "catalog" } }],
-        discoveryRoutes: [], timeoutMs: 5000, selectionSha256: HASH,
-        list: [process.execPath, "-e", `process.stdout.write(${JSON.stringify(output)})`],
-      };
-      return listTestCases(PROJECT, plan);
+      return listTestCases(PROJECT, listedTestCasesPlan([{ id: "catalog", select: { group: "catalog" } }], { groups }));
     }
 
     const complete = [{ id: "catalog", cases: ["case A"] }];

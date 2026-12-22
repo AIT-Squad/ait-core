@@ -1439,15 +1439,19 @@ describe("unit_acceptance_engine", () => {
     const consumers = [failsThenPasses, secondConsumer];
     const independents = [firstIndependent, secondIndependent];
     const moduleRuns = [...consumers, ...independents];
+    const groups = Object.fromEntries(moduleRuns.map((runId) => [runId, "group_" + runId]));
     const preparationScript = "tests/prepare-fixture.cjs";
     const preparationArgs = [preparationScript, preparation, "{}", "--schedule-control"];
     await withSandbox(async (sandbox) => {
       const fixture = await makeDirectFixture(sandbox, moduleRuns, {
         configuration: { protocol: "ait-test-runner/1", file: ["node", "{file}", "{runId}", "{}", "--schedule-control"],
+          group: ["node", "{file}", "{runId}", "{group}"], list: ["node", "{file}", "--list-groups"],
           session: ["node", "{file}", "--session"],
           prepare: { [preparation]: ["node", ...preparationArgs] }, timeoutMs: 60_000 },
-        executionsByRun: Object.fromEntries(consumers.map((runId) => [runId, { select: "file", prepare: [preparation] }])),
-        programsByOwner: { [moduleDefinitions(1, moduleRuns)[0]!.test]: controlledSessionProgram(moduleRuns) },
+        executionsByRun: Object.fromEntries(moduleRuns.map((runId) => [runId, { select: { group: groups[runId]! },
+          ...(consumers.some((consumer) => consumer === runId) ? { prepare: [preparation] } : {}),
+        }])),
+        programsByOwner: { [moduleDefinitions(1, moduleRuns)[0]!.test]: controlledSessionProgram(moduleRuns, groups) },
       });
       const { project } = fixture;
       writeFile(project.cwd, preparationScript, TEST_PROGRAM);

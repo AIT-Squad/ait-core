@@ -1788,7 +1788,7 @@ const e48ChildClause = (result: number) => `This file implements sum(2, 3) as ${
 function e48ModuleCoverage(unitTargets: string[]): Specs.TestCoverage {
   return { test: e3FSD_TEST, kind: "module", subjects: [e3FSD_RESP], testTdds: [], childTests: [], unitTargets,
     requiredRuns: [
-      { id: "module_generation", scenario: null, execution: { select: "file" } },
+      { id: "module_generation", scenario: e3FSD_RESP, execution: { select: "file" } },
       { id: "quality_generation_test", scenario: null, execution: { select: "file" } },
     ] };
 }

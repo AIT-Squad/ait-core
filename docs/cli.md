@@ -596,6 +596,14 @@ if ($excerpt -cne '需求😀') { throw 'UTF-8 半开区间解码不符' }
 
 显式写入 `contentMode:"inline"` 与省略的响应形状一致。引用只在同次返回的 `texts` 内有效。`before_ref` 或 `after_ref` 为 `null` 时表示缺少该态，`start_byte == end_byte` 的引用还原为空字符串。普通测试 TDD 的背景与迁移原来源也可从完整引用正文读取。迁移的 `evolution.migration.sources` 和 `artifact_sources` 使用 `content_ref`，原制品依照返回的 `encoding` 还原字节并核对长度和摘要。引用讨论继续用自己的 `context_token` 提交，apply JSON 省略 `contentMode`。
 
+#### 对照已有 TEST 再提交变更
+
+在普通 `/2` 的 `fsd create`、`fsd decompose` 和 `tdd create` 讨论中，`data.evolution.required_test_targets` 列出本次可受理的同文件既有 TEST ID。没有此类目标时返回 `[]`。当前及前态的覆盖和绑定还可包含只读依据。上层模块 TEST 供核对父级覆盖。`child_tests`、`unit_targets` 和 `execution.after` 所指的直接前置只用于核对执行条件和顺序。模块验收围绕本模块公共入口的可观察行为，单测围绕所属普通文件的行为。PRD、历史处置、迁移及旧图沿用各自的讨论范围。
+
+有同文件既有 TEST 时，模型载体在 `model_input.text` 中提供 `Current TEST discussion` 来源，汇集可写状态、前后绑定路径、覆盖关系、原件状态及实际运行项的前后入口（`select`、`prepare`、`after`）。内联在 `background` 中提供“TEST 对照说明”，引用模式用 `background_refs` 还原同一正文。已有普通 TDD 单测的模型分支通过 `evolution.test_artifact` 定位同次读取的实际文件，`loaded` 时可按 `content_ref` 还原全文并核对 `sha256`。对照已有判据、现行断言和实际入口，只修改本次可受理且确有变化的判据或运行。替换过时断言，合并重复检查，保留独有场景。
+
+普通 `/2` apply 写入前拒绝同一 TEST 新造成的等价运行，返回 `MUTATION_CONFLICT`，`details.effect` 为 `none`。等价按整文件或组选择、场景、准备集合和合并去重后的直接前置判断。只换运行 ID、超时或集合顺序仍等价。根据 `details.issues` 的 `chunk_id`、`file` 及消息中的选择和双方运行 ID 定位冲突。在该 TEST 原有的 `graph.tests.set[].runs` 条目中按原 `id` 更新实际变化，保留其他有效运行。整文件和分组各有选择语义，同组中确有不同场景、准备或前置的运行可继续独立声明。
+
 #### 先受理同文件提供方，再处理消费者
 
 此例复用 [完整调用模板](#完整-powershell-调用模板) 的 `Invoke-Ait`、`Write-JsonUtf8` 和 `New-EmptyGraphChanges`。`$Version`、`$FsdRoot` 和 `$DraftRoot` 使用上例的当前版本、现行根及草稿目录。选择已有两个受影响责任的普通根 FSD，其中消费者只等待同文件的一个提供方。脚本以当前公开就绪结果选择目标。提交前由宿主阅读本次完整讨论，为两个实际修改准备各自的完整块正文。
@@ -728,7 +736,7 @@ ait tdd create <id> [--parent <chunk>] [--evolution-file <path>] [--context-toke
 | model 成功结果 | `mode:"discussion-context-model"`，保留 `version`、`layer`、`id`、`parent`、`context_token` 和 `evolution`。直接将 `model_input.text` 交给模型。`content_ref` 及非空的 `before_ref`、`after_ref` 指向该次 `model_input.sources` 中从零起算的索引。字段和调用示例见 [模型阅读载体](#模型阅读载体)。 |
 | 目标就绪 | 普通讨论从 `data.evolution.pending[].targets` 读取每个目标的 `id`、`state`、`blocked_by` 和 `sources`。`required_decisions` 列本次可受理的已有目标。完整正文还包含只读依据。越序提交 `blocked` 目标返回 `SPEC_INVALID`，其 `details.effect` 为 `none`。 |
 | /2 文件属主 | 同一 TDD 的普通根绑定普通制品，`role:"test"` 的 TEST 绑定单测文件。分别在 `graph.artifacts.set` 提交自己的 `owner_chunk` 和 `target_file`。兼容 `tdd_root` 仅指实际普通根。单测覆盖通过 `graph.tests.set` 声明。启用共享运行器时，`runs[].execution` 使用整文件或分组选择，见 [acceptance set](#acceptance-set)。 |
-| 同一次讨论修改普通根 | 已有普通 `/2` TDD 的 analyze 可同时取得根设计、同文件直接 TEST 的判据、该 TEST 实际绑定文件的现行原文及两者各自所需的来源。内联正文中的 `现行测试文件` 段保留路径与原文，引用模式从 `background_refs` 还原该段。模型模式的 `evolution.test_artifact` 给出 `target` 和 `state`；`loaded` 分支另有 `sha256` 和 `content_ref`。与现有绑定、覆盖及关系均相同且实际仅改根时，沿用本次令牌提交根的完整新正文，`graph` 的各变更数组为空。AIT 按提交后的设计核对根和单测各自的依据。读 `data.evolution.decisions` 和 `data.evolution.pending`，再查当前待办。判据仍适用且依据已覆盖时一次结清。缺失或新增依据仍须重新讨论。见[仅修改已有普通 TDD 的根](#仅修改已有普通-tdd-的根)。 |
+| 同一次讨论修改普通根 | 已有普通 `/2` TDD 的 analyze 可同时取得根设计、同文件直接 TEST 的判据、该 TEST 实际绑定文件的现行原文及两者各自所需的来源。内联正文中的 `现行测试文件` 段保留路径与原文，引用模式从 `background_refs` 还原该段。模型模式的 `evolution.test_artifact` 给出 `target` 和 `state`；`loaded` 分支另有 `sha256` 和 `content_ref`。与现有绑定、覆盖及关系均相同且实际仅改根时，沿用本次令牌提交根的完整新正文，`graph` 的各变更数组为空。AIT 按提交后的设计核对根和单测各自的依据。读 `data.evolution.decisions` 和 `data.evolution.pending`，再查当前待办。判据仍适用且依据已覆盖时一次结清。缺失或新增依据仍须重新讨论。见[仅修改已有普通 TDD 的根](#仅修改已有普通-tdd-的根)。可写 TEST 和运行冲突见[对照已有 TEST 再提交变更](#对照已有-test-再提交变更)。 |
 | 转换的旧制品处置 | `migration.artifacts` 给出原路径、原摘要和 `old_tdd_root`。`migration.artifact_sources` 提供本次选择的完整旧字节。向 `/2` 转换的处置使用 `target_owner_chunk`；`reuse` 和 `regenerate` 写实际新属主，`retire` 写 `null`。与旧 `target_tdd_root` 互斥。 |
 | 普通 analyze 的上游来源 | `data.evolution.upstream_changes` 必有，字段和空值规则同 [fsd create](#fsd-create)。`/1` 的测试 TDD 沿 `details` 从已确认 FSD 的模块 TEST 取得本文件所需的确认变化；普通 TDD 从已确认的实际实现职责取得。`/2` 按每个具体功能 chunk 分别判断去向。同一个职责不能同时分解子 FSD 并细化普通 TDD。模块 TEST 直接拥有验收文件，无须创建测试 TDD。讨论上溯需求和祖先，并提供完整目标设计、依赖公开接口与类型。原图的测试 TDD 还可取得已绑定测试制品的实际路径和正文。引用分支还原 `background_refs` 后可读同一段。确无相关确认变化为 `[]`。 |
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
@@ -1022,6 +1030,8 @@ ait codegen prepare <ownerChunkId> [--version <v>] [--artifact-action delete] [-
 
 待处置的 `pending-origin` 在决定获批前无法取得写入或删除令牌。批准的旧来源处置、迁移退役和测试输入归属纠正，都以本版有效 TDD 确认为删除交付前提。删除包包含真实旧设计、必要上游和依赖契约、批准决定及唯一目标现状。所需原来源缺失时报 `SOURCE_MISSING`。
 
+已声明执行定义的直接 TEST 写入交付包含 `testReview`。内联和引用模式从还原后 `# AIT source bundle` 开头的 JSON 元数据读取，模型模式从 `Generation context` 来源读取。`kind` 区分模块验收和单测，`boundary` 分别为 `module-public-behavior` 和 `file`，`subjects` 列出覆盖对象，`checks` 提示本次核对事项。结合 `Current TEST execution` 中的真实选择、准备和前置，核对当前测试文件与已确认判据。启用共享运行器时从 `Current TEST runner selection` 取得该 TEST 适用的命令模板。按原判据替换过时断言、合并重复检查并保留独有场景和覆盖。只写本次绑定的 `target_file`。
+
 #### 核验引用交付文件并还原完整正文
 
 复用 [完整调用模板](#完整-powershell-调用模板) 中的 `Invoke-Ait`、`Read-AitTextRef`、`Get-AitSha256`、`Read-AitGenerationBundle` 和 `Get-AitTestedFile`。运行模板到 `tdd confirm` 成功后可改用本节片段，从仍处于活动状态的 `/2` 版本图选出实际文件属主。初建示例依次选 `tdd` 的 `root`、`fsd` 的 `test` 和 `tdd` 的 `test`，分别交付普通文件、模块验收和单测。每次调用只处理自己绑定的文件。
@@ -1121,6 +1131,8 @@ ait codegen receipt --generation-token <token> [--artifact-action delete]
 | 参数/编码 | 只接受本节列出参数；JSON 文件须为可读的严格 UTF-8 对象，未知字段和非法组合返回 `USAGE_ERROR`。 |
 | 退出码 | 外层ok=true退出0，ok=false退出1；业务passed/ran/complete/partial另查。 |
 | 副作用/错误/重试 | 普通回执以实际文件字节计算 SHA-256，删除回执核实该路径不存在。相同有效令牌与相同目标结果可重复登记。令牌无效、范围不匹配或动作不符时查看 `GENERATION_INVALID` 或旧格式的 `GENERATION_TOKEN_INVALID`。交付失效可返回 `STALE_INPUT` 或旧格式的 `GENERATION_TOKEN_STALE`。来源和制品问题保留实际诊断，例如 `GENERATION_SPEC_CHANGED`、`GENERATION_ARTIFACT_MISSING`、`GENERATION_ARTIFACT_UNREADABLE` 或 `GENERATION_ARTIFACT_CHANGED`。仍符合生成条件时，按具体诊断处理，再使用当前版本的交付登记。 |
+
+Vitest 的 `list` 发现用例同时命中多个分组选择器时，本次签收以 `GENERATION_INVALID` 一次报告所发现的冲突用例及各自命中的组。以 `details.issues` 的 `file`、`chunk_id` 和消息定位各组，从 `Current TEST execution` 或同版有效图按组找到对应运行 ID。逐组修正实际用例归属或选择，保留独有场景。缺组、空组或未分配的常规用例依各自的诊断修正。若判据或选择需要变更，在所属规格层按原 TEST 和运行 ID 迭代并完成相应确认。若只需改测试文件，按原属主完成制品修改和登记，再核验回执。
 
 #### 外层 TEST 的删除交付与回执
 

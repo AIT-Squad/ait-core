@@ -1917,7 +1917,8 @@ function parseListedTestCases(project: Protocol.ProjectContext, plan: TestEntryp
   const unassigned: string[] = [];
   if (Array.isArray(listed)) {
     const target = path.resolve(project.cwd, plan.target);
-    const selectors = new Map<string, { pattern: RegExp; runs: TestEntrypointPlan["runs"] }>();
+    const selectors = new Map<string, { pattern: RegExp; runs: TestEntrypointPlan["runs"]; conflicts: string[] }>();
+    const conflicts: string[] = [];
     for (const run of runs) {
       if (run.select === "file") continue;
       const { group } = run.select;
@@ -1930,7 +1931,7 @@ function parseListedTestCases(project: Protocol.ProjectContext, plan: TestEntryp
         file: plan.target, field: run.id,
       });
       if (!expanded.ok) return invalid(expanded.error, [run]);
-      selectors.set(group, { pattern: new RegExp(expanded.data[1]!), runs: [run] });
+      selectors.set(group, { pattern: new RegExp(expanded.data[1]!), runs: [run], conflicts: [] });
     }
     for (const item of listed) {
       const row = plainRecord(item);
@@ -1951,8 +1952,12 @@ function parseListedTestCases(project: Protocol.ProjectContext, plan: TestEntryp
         }
         matched.push(group);
       }
-      if (matched.length > 1) return invalid(`TEST list case matches multiple groups (${matched.join(", ")}): ${JSON.stringify(row.name)}`,
-        matched.flatMap(group => selectors.get(group)!.runs));
+      if (matched.length > 1) {
+        const message = `TEST list case matches multiple groups (${matched.sort(compare).join(", ")}): ${JSON.stringify(row.name)}`;
+        conflicts.push(message);
+        for (const group of matched) selectors.get(group)!.conflicts.push(message);
+        continue;
+      }
       const [group] = matched;
       if (group === undefined) {
         unassigned.push(row.name);
@@ -1961,6 +1966,18 @@ function parseListedTestCases(project: Protocol.ProjectContext, plan: TestEntryp
         members.push(row.name);
         cases.set(group, members);
       }
+    }
+    if (conflicts.length > 0) {
+      const issues: Protocol.Issue[] = [];
+      for (const selector of selectors.values()) {
+        if (selector.conflicts.length === 0) continue;
+        const message = selector.conflicts.sort(compare).join("; ");
+        for (const run of selector.runs) {
+          issues.push(generationIssue("GENERATION_INVALID", message, { file: plan.target, chunk: plan.owner, field: run.id }));
+        }
+      }
+      issues.sort((left, right) => compare(left.field ?? "", right.field ?? ""));
+      return resultFailure("GENERATION_INVALID", conflicts.sort(compare).join("; "), { file: plan.target, chunk: plan.owner, issues });
     }
   } else {
     const data = plainRecord(listed);

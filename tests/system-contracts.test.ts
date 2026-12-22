@@ -3875,7 +3875,13 @@ async function reviseChildTest(version, secondBaseline) {
   const leafCriteria = spec(moduleCase, '模块独立验收', leafTestMarker + '\n' + greetingCriteria('叶模块') + '\n' +
     '3. WHEN unavailable 调用失败后用雪调用 THEN SHALL 返回 Hello, 雪!。 ' + childEditMarker, true);
   await discuss('fsd.decompose', {parentSplit: parentRole, childRootId: leaf},
-    [targetChunk(moduleCase, 'test', leafCriteria)], graph(), {edit: [moduleCase], extra: [moduleCase]});
+    [targetChunk(moduleCase, 'test', leafCriteria)], graph(), {
+      edit: [moduleCase], extra: [moduleCase],
+      verify: ({evolution, background}) => {
+        assert.deepEqual(evolution.required_test_targets, [moduleCase], 'Only the child file TEST is a writable target');
+        assert.ok(background.includes('- 上层模块 TEST（只读）' + rootCase), 'The parent TEST is available as read-only coverage');
+      },
+    });
   assert.deepEqual(sorted(await parentDesign()), sorted(parentBefore));
   const childOnly = await ok('version.inspect', {version});
   assert.ok(childOnly.evolution.pending.every(item => item.root_id !== root && !item.causes.includes(rootCase)));

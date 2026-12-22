@@ -1304,10 +1304,92 @@ function publicInterfaceBinding(value: Specs.Snapshot["interfaceExports"][number
   };
 }
 
+interface DiscussionTestReview {
+  requiredTargets: string[];
+  explanation?: string;
+}
+
+function testRunReview(coverage: Specs.TestCoverage | undefined): string {
+  if (coverage === undefined) return "未取得覆盖记录";
+  return JSON.stringify(coverage.requiredRuns.map(({ id, scenario, testTdd, execution }) => ({
+    id, scenario_chunk: scenario, ...(testTdd === undefined ? {} : { test_tdd: testTdd }),
+    ...(execution === undefined ? {} : publicTestRunExecution(execution)),
+  })));
+}
+
+function testArtifactReview(target: string | undefined, artifact: Layers.Discussion["input"]["testArtifact"]): string {
+  if (target === undefined) return "未绑定";
+  if (artifact?.target !== target) return "本次未读取";
+  if (artifact.state === "absent") return "缺失 (absent)";
+  if (artifact.state === "unreadable") return `不可读 (unreadable, ${artifact.issue.code})`;
+  const bytes = Buffer.byteLength(artifact.content, "utf8");
+  return `${bytes === 0 ? "空文件" : "已读取"} (loaded, bytes=${bytes}, sha256=${artifact.sha256})`;
+}
+
+function discussionTestReview(snapshot: Layers.LayerApplyFacts, context: Layers.Discussion["input"]): DiscussionTestReview {
+  const { scope, bindings, beforeBindings } = context;
+  if (scope.kind === "prd" || scope.originId !== undefined || context.migration !== undefined || snapshot.graphSchema !== "ait-specgraph/2") {
+    return { requiredTargets: bindings.tests.map(({ test }) => test) };
+  }
+
+  const layer = scope.kind === "tdd" ? "tdd" : "fsd";
+  const local = snapshot.chunks.filter(({ file, role, layer: ownerLayer }) =>
+    file === scope.file && ownerLayer === layer && role === "test");
+  if (local.length === 0) return { requiredTargets: [] };
+
+  const coverage = new Map(bindings.tests.map((entry) => [entry.test, entry] as const));
+  const before = new Map(beforeBindings.tests.map((entry) => [entry.test, entry] as const));
+  const required = new Set(context.requiredDecisions);
+  const blocked = new Set((context.targetStates ?? []).filter((target) => target.state === "blocked").map((target) => target.id));
+  const requiredTargets = Layers.sortedUniqueStrings(local.filter(({ id }) =>
+    required.has(id) && coverage.has(id) && !blocked.has(id)).map(({ id }) => id));
+  const writable = new Set(requiredTargets);
+  const nodes = new Map(snapshot.chunks.map((chunk) => [chunk.id, chunk] as const));
+  const currentPaths = new Map(snapshot.artifacts.map(({ owner, target }) => [owner, target] as const));
+  const beforePaths = new Map(beforeBindings.artifacts.map(({ owner, target }) => [owner, target] as const));
+  const parentRelation = layer === "tdd" ? "details" : "decomposes";
+  const rows = local.map(({ id, containingChunk }) => {
+    const current = coverage.get(id), previous = before.get(id);
+    const parentFiles = new Set(snapshot.edges.filter(({ src, dst, rel }) => dst === containingChunk && rel === parentRelation &&
+      nodes.get(src)?.layer === "fsd" && nodes.get(src)?.role === "responsibility").map(({ src }) => nodes.get(src)!.file));
+    const parentTests = snapshot.testCoverage.flatMap((entry) => {
+      const owner = nodes.get(entry.test);
+      const directCoverage = layer === "tdd" ? entry.unitTargets : entry.childTests;
+      if (entry.kind !== "module" || owner?.layer !== "fsd" || owner.role !== "test" || !parentFiles.has(owner.file) ||
+          !directCoverage.includes(id)) return [];
+      const path = currentPaths.get(owner.id);
+      return [`- 上层模块 TEST（只读）${owner.id}，所属=${owner.containingChunk} (${owner.file})${path === undefined ? "" : `，绑定路径=${path}`}`];
+    }).sort();
+    const target = currentPaths.get(id);
+    const status = writable.has(id) ? "可改" : blocked.has(id) ? "受阻，只读" : "只读";
+    const testedFile = layer === "tdd" && containingChunk !== null ? currentPaths.get(containingChunk) : undefined;
+    return [
+      `### ${id}`,
+      `- ${status}，${layer === "tdd" ? "文件" : "模块"}=${containingChunk} (${scope.file})${testedFile === undefined ? "" : `，被测文件=${testedFile}`}`,
+      `- 前态绑定路径=${beforePaths.get(id) ?? "未取得"}，当前绑定路径=${target ?? "未绑定"}，原件现状=${testArtifactReview(target, context.testArtifact)}`,
+      `- 当前覆盖对象=${current === undefined ? "未取得覆盖记录" : JSON.stringify(current.subjects)}`,
+      `- 前态运行入口（select、prepare、after）=${testRunReview(previous)}`,
+      `- 当前运行入口（select、prepare、after）=${testRunReview(current)}`,
+      ...([["前态", previous], ["当前", current]] as const).flatMap(([view, entry]) => entry === undefined ? [] : [
+        `- ${view}直接下级覆盖与验收前置（只读）childTests=${JSON.stringify(entry.childTests)}，unitTargets=${JSON.stringify(entry.unitTargets)}`,
+      ]),
+      ...parentTests,
+    ].join("\n");
+  });
+  const explanation = [
+    "## TEST 对照说明",
+    layer === "tdd" ? "围绕所属文件的行为核对单测判据。" : "围绕所属模块公共入口的可观察行为核对验收判据。",
+    "对照已有判据、前后运行入口和现行断言，只更新可改项。替换已过时的断言，合并重复检查，保留独有场景与覆盖。运行准备与前置只用于理解执行条件和顺序。",
+    ...rows,
+  ].join("\n\n");
+  return { requiredTargets, explanation };
+}
+
 function discussionProjection(command: Layers.LayerApplyCommandContext, discussion: Layers.Discussion, pending: Protocol.Issue[], expectedRoot: string,
-  includeChunkIds: readonly string[], artifactPaths?: readonly string[]): Public.EvolutionContext {
+  includeChunkIds: readonly string[], artifactPaths?: readonly string[]): { evolution: Public.EvolutionContext; testExplanation?: string } {
   const snapshot = Layers.layerApplyFacts(command);
   const context = discussion.input;
+  const { requiredTargets, explanation } = discussionTestReview(snapshot, context);
   const artifactSources = discussionArtifactSources(context, artifactPaths);
   const file = context.scope.file;
   const layer = context.scope.kind === "decompose" ? "fsd" : context.scope.kind;
@@ -1341,7 +1423,7 @@ function discussionProjection(command: Layers.LayerApplyCommandContext, discussi
       before: change.before?.content ?? null,
       after: change.after?.content ?? null,
     })) : undefined;
-  return { protocol: "spec-evolution/1", original_request: context.request, source_revision: context.revision,
+  const evolution: Public.EvolutionContext = { protocol: "spec-evolution/1", original_request: context.request, source_revision: context.revision,
     ...(upstreamChanges === undefined ? {} : { upstream_changes: upstreamChanges }),
     scope: { root_id: root?.id ?? expectedRoot, file, layer },
     required_decisions: required, sources, relations: context.relations.map((edge) => ({ ...edge })), before_relations: context.beforeRelations.map((edge) => ({ ...edge })),
@@ -1351,7 +1433,7 @@ function discussionProjection(command: Layers.LayerApplyCommandContext, discussi
     dependency_uses: context.dependencyUses.map((value) => ({ consumer_chunk: value.consumer, provider_chunk: value.provider, symbols: [...value.symbols], boundary_consumer: value.boundaryConsumer, boundary_provider: value.boundaryProvider })),
     before_interfaces: context.beforeInterfaceExports.map(publicInterfaceBinding),
     before_dependency_uses: context.beforeDependencyUses.map((value) => ({ consumer_chunk: value.consumer, provider_chunk: value.provider, symbols: [...value.symbols], boundary_consumer: value.boundaryConsumer, boundary_provider: value.boundaryProvider })),
-    required_test_targets: context.bindings.tests.map((test) => test.test), allowed_new_root: expectedRoot,
+    required_test_targets: requiredTargets, allowed_new_root: expectedRoot,
     ...("kind" in command ? indexedPendingOrigins(snapshot) : optionalPendingOrigins(command.current.semantic)),
     ...(context.migration === undefined ? {} : { migration: {
       ...migrationVersionProjection(context.migration),
@@ -1362,6 +1444,7 @@ function discussionProjection(command: Layers.LayerApplyCommandContext, discussi
       ...(artifactSources === undefined ? {} : { artifact_sources: artifactSources }),
       auxiliary_files: context.migration.auxiliaryFiles.map((file) => ({ ...file })), dispositions: context.migration.dispositions,
     } }) };
+  return { evolution, ...(explanation === undefined ? {} : { testExplanation: explanation }) };
 }
 
 function referencedDiscussion(identity: Omit<Public.ReferencedDiscussion, "mode" | "texts" | "background_refs" | "evolution">,
@@ -1408,7 +1491,7 @@ function modelCarrier(sources: readonly ModelInputSource[]) {
 }
 
 function modelDiscussion(identity: Omit<Public.ReferencedDiscussion, "mode" | "texts" | "background_refs" | "evolution">,
-  context: Public.EvolutionContext, testArtifact: Layers.Discussion["input"]["testArtifact"]) {
+  context: Public.EvolutionContext, testArtifact: Layers.Discussion["input"]["testArtifact"], testDiscussion?: string) {
   const inputs: ModelInputSource[] = [];
   const add = (source: ModelInputSource): number => inputs.push(source) - 1;
   const { sources, upstream_changes, migration, ...facts } = context;
@@ -1432,6 +1515,9 @@ function modelDiscussion(identity: Omit<Public.ReferencedDiscussion, "mode" | "t
       })) }),
     };
   })();
+  if (testDiscussion !== undefined) {
+    add({ id: "Current TEST discussion", view: "current", roles: ["test"], text: testDiscussion, preserveWhole: true });
+  }
   const test = testArtifact === undefined ? undefined : (() => {
     if (testArtifact.state === "unreadable") return rejected("READ_FAILED", testArtifact.issue.message);
     const { target, state } = testArtifact;
@@ -1690,17 +1776,18 @@ async function runControlledOperation(cwd: string, operation: string, input: unk
       const pending = context.working === null
         ? take(await Layers.readLayerLifecycleView({ project, version: context.header.version })).pending
         : context.working.state.pending.filter((issue) => issue.code === "IMPACT_PENDING");
-      const evolutionContext = discussionProjection(context, discussion, pending, id,
+      const { evolution: evolutionContext, testExplanation } = discussionProjection(context, discussion, pending, id,
         evolving.includeChunkIds ?? [], evolving.includeArtifactPaths);
       const identity = { version: context.header.version, layer, id, parent: "parent" in scope ? scope.parent ?? null : null,
         context_token: discussion.contextToken };
       const testArtifact = discussion.input.testArtifact;
-      if (evolving.contentMode === "model") return modelDiscussion(identity, evolutionContext, testArtifact);
+      if (evolving.contentMode === "model") return modelDiscussion(identity, evolutionContext, testArtifact, testExplanation);
       const background: string[] = [];
       for (const item of discussion.input.items) {
         if (background.length > 0) background.push("\n\n");
         background.push(item.content);
       }
+      if (testExplanation !== undefined) background.push("\n\n", testExplanation);
       if (testArtifact?.state === "loaded") {
         background.push("\n\n## 现行测试文件\n\n", testArtifact.target, "\n\n", testArtifact.content);
       }

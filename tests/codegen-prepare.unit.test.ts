@@ -1702,6 +1702,12 @@ describe("unit_codegen_prepare | continuation discussion and selected generation
     expect(context.bytes).toBe(Buffer.byteLength(context.content, "utf8"));
     expect(context.sha256).toBe(sha256(context.content));
     expect(expectOk(buildGenerationContext(request), "repeat selected carrier")).toEqual(context);
+    const referenced = expectOk(buildGenerationContentReferences(request), "reference carrier for the same approved deletion");
+    const restored = expectDirectReferenceCarrier(context, referenced).toString("utf8");
+    for (const text of [context.content, restored]) {
+      expect(generationSourceHeader(text)).not.toHaveProperty("testReview");
+      expect(text).not.toContain("## Current TEST execution");
+    }
     const model = expectOk(buildGenerationModelInput(request), "model carrier for the same approved deletion");
     expect(model.retirementSource).toEqual(sources.retirementSource);
     expectModelEncoding(model);
@@ -2521,7 +2527,7 @@ function selectDirectGeneration(snapshot: Specs.Snapshot, target: Protocol.SpecF
 
 type ContextItem = GenerationContext["items"][number];
 
-function expectDirectReferenceCarrier(inline: GenerationContext, referenced: ReferencedGenerationContext): void {
+function expectDirectReferenceCarrier(inline: GenerationContext, referenced: ReferencedGenerationContext): Buffer {
   const { content: text, bytes, sha256: digest, ...expectedMetadata } = inline;
   const { content, bytes: referenceBytes, sha256: referenceDigest, ...referenceMetadata } = referenced;
   expect(referenceMetadata).toEqual(expectedMetadata);
@@ -2545,6 +2551,14 @@ function expectDirectReferenceCarrier(inline: GenerationContext, referenced: Ref
     return range;
   }));
   expect(reconstructed).toEqual(inlineBytes);
+  return reconstructed;
+}
+
+function generationSourceHeader(content: string): unknown {
+  const [title, separator, header] = content.split("\n", 3);
+  expect(title).toBe("# AIT source bundle");
+  expect(separator).toBe("");
+  return JSON.parse(header!);
 }
 
 function expectDirectPrdChanges(items: ContextItem[], fixture: ReturnType<typeof directContextFixture>): void {
@@ -2597,6 +2611,54 @@ describe("unit_codegen_prepare | effective PRD changes in the direct TEST graph"
       expect(resolved.fingerprint).not.toBe(result.fingerprint);
       expect(expectFailure(buildDiscussionInput({ before, current, scope, request: input.request }),
         "missing active version PRD change records").code).toBe("SOURCE_MISSING");
+    }
+  });
+
+  it("keeps current and original TEST coverage focused on the local file and its read-only sources", () => {
+    const fixture = directContextFixture();
+    const providerTest = fixture.provider.chunks[1]!;
+    const middleTest = `${DIRECT_MIDDLE}:TEST`;
+    const withExecution = (snapshot: Specs.Snapshot, timeoutMs: number) => rehashSnapshot({ ...snapshot,
+      testCoverage: snapshot.testCoverage.map((coverage): Specs.TestCoverage => ({
+        ...coverage,
+        requiredRuns: [
+          ...coverage.requiredRuns.map(({ id }) => ({ id, scenario: null, execution: { select: "file" as const, timeoutMs } })),
+          ...(coverage.test === DIRECT_UNIT_TEST ? [{ id: "consumer-follow-up", scenario: null,
+            execution: { select: "file" as const, after: [{ test: providerTest.id, run: providerTest.id + "_run" }] } }] : []),
+        ],
+      })),
+    });
+    const before = withExecution(fixture.before, 2_000);
+    const current = withExecution(fixture.current, 3_000);
+    const coverageFor = (snapshot: Specs.Snapshot, owners: readonly string[]) =>
+      [...owners].sort().map((owner) => snapshot.testCoverage.find(({ test }) => test === owner)!);
+    const cases = [
+      { scope: { kind: "decompose", file: fixture.leaf.document.file, childRoot: DIRECT_LEAF, parent: DIRECT_MIDDLE_PARENT },
+        local: DIRECT_MODULE_TEST, parent: middleTest },
+      { scope: { kind: "tdd", file: CONSUMER_TDD_FILE, parent: DIRECT_WORK }, local: DIRECT_UNIT_TEST, parent: DIRECT_MODULE_TEST },
+    ] as const;
+    for (const { scope, local, parent } of cases) {
+      const input = { before, current, scope, prdChanges: fixture.prdChanges, request: "Review the TEST coverage for this file." };
+      const ordinary = expectOk(buildDiscussionInput(input), `focused discussion for ${local}`);
+      const explicitInput = { ...input, includeChunks: [providerTest.id] };
+      const explicit = expectOk(buildDiscussionInput(explicitInput), `explicit read-only source for ${local}`);
+      for (const [result, owners] of [[ordinary, [local, parent]], [explicit, [local, parent, providerTest.id]]] as const) {
+        expect(result.bindings.tests).toEqual(coverageFor(current, owners));
+        expect(result.beforeBindings.tests).toEqual(coverageFor(before, owners));
+        expect(result.bindings.tests).not.toEqual(result.beforeBindings.tests);
+        expect(result.requiredDecisions).toEqual(current.chunks.filter(({ file }) => file === scope.file).map(({ id }) => id).sort());
+      }
+      expectNoDirectNavigationBody(ordinary.items, [providerTest.id]);
+      expect(explicit.items).toContainEqual(expect.objectContaining({ source: providerTest.source, content: providerTest.content,
+        view: "current", roles: expect.arrayContaining(["ancestor"]) }));
+      expectOk(buildDiscussionInput({ ...input, decisions: [modifyFixtureChunk(current, local, "Refine the local TEST.")] }),
+        "the local TEST remains writable");
+      for (const id of [parent, providerTest.id]) {
+        const decisions = [modifyFixtureChunk(current, id, "This TEST belongs to another file.")];
+        const failure = expectFailure(buildDiscussionInput({ ...explicitInput, decisions }), "read-only TEST coverage grants no edit");
+        expect(failure.code).toBe("SPEC_INVALID");
+        expect(failure.error).toContain(`Decision ${id} is outside discussion target ${scope.file}`);
+      }
     }
   });
 
@@ -2826,10 +2888,17 @@ function orderedModelJson(value: unknown): string {
       : field);
 }
 
+type ExpectedTestReview = {
+  kind: Specs.TestCoverage["kind"];
+  boundary: "file" | "module-public-behavior";
+  subjects: Protocol.ChunkId[];
+  checks: string[];
+};
+
 function expectExactModelSources(
   model: ModelGenerationContext,
   bundle: discussionSources.Bundle,
-  options: { action?: "write" | "delete"; execution?: string } = {},
+  options: { action?: "write" | "delete"; execution?: string; testReview?: ExpectedTestReview } = {},
 ): GenerationModelSource[] {
   const { version, revision, owner, ownerFile, tdd, target, artifact, testedArtifact, content } = model;
   const { fingerprint, edges, pendingOrigins, retirementSource } = bundle;
@@ -2860,7 +2929,7 @@ function expectExactModelSources(
   });
   expected.unshift({ id: "Generation context", view: "current", roles: ["context"], preserveWhole: true,
     text: orderedModelJson({ artifactAction: action, artifacts, edges, fingerprint, items,
-      owner, ownerFile, pendingOrigins, retirementSource, revision, target, tdd, version }) });
+      owner, ownerFile, pendingOrigins, retirementSource, revision, target, tdd, testReview: options.testReview, version }) });
 
   expect(content.sources.map(({ id, view, roles }) => ({ id, view, roles }))).toEqual(
     expected.map(({ id, view, roles }) => ({ id, view, roles })),
@@ -3071,7 +3140,7 @@ describe("unit_codegen_prepare | model generation carrier", () => {
       const inline = expectOk(buildGenerationContext(request), `inline generation for ${owner}`);
       const references = expectOk(buildGenerationContentReferences(request), `references generation for ${owner}`);
       const model = expectOk(buildGenerationModelInput(request), `model generation for ${owner}`);
-      expectDirectReferenceCarrier(inline, references);
+      const restored = expectDirectReferenceCarrier(inline, references).toString("utf8");
       expectModelEncoding(model);
       expect(expectOk(buildGenerationModelInput(request), `repeat model generation for ${owner}`)).toEqual(model);
       const { content, bytes: _modelBytes, sha256: _modelDigest, ...modelFacts } = model;
@@ -3088,38 +3157,66 @@ describe("unit_codegen_prepare | model generation carrier", () => {
       const executionHeading = "\n\n## " + executionTitle + "\n\n";
       let firstArtifact = selectedSources.items.length + 1;
       let testExecution: string | undefined;
+      let testReview: ExpectedTestReview | undefined;
       if (owner === CONSUMER_TDD) {
         expect(inline.content).not.toContain(executionHeading);
       } else {
         expect(inline.content.split(executionHeading)).toHaveLength(2);
         expect(content.sources[firstArtifact]).toMatchObject({ id: executionTitle, view: "current", roles: ["test"] });
         const execution = modelSourceBytes(content, firstArtifact).toString("utf8");
-        testExecution = execution;
         expect(inline.content).toContain(executionHeading + execution + "\n\n## Current ");
         const unitTestOwner = owner === DIRECT_UNIT_TEST;
-        expect(JSON.parse(execution)).toEqual({
+        const expectedExecution = {
           owner, target_file: artifact.target, childTests: [],
           unitTargets: unitTestOwner ? [] : [DIRECT_UNIT_TEST, providerCriterion.id],
           selections: unitTestOwner
             ? [{ select: unitGroup, requiredRuns: unitRuns }]
             : [{ select: "file", requiredRuns: [{ id: DIRECT_MODULE_TEST + "_run", scenario: null }] }],
-        });
+        };
+        expect(JSON.parse(execution)).toEqual(expectedExecution);
+        testExecution = orderedModelJson(expectedExecution);
+        expect(execution).toBe(testExecution);
+        testReview = {
+          kind: unitTestOwner ? "unit" : "module",
+          boundary: unitTestOwner ? "file" : "module-public-behavior",
+          subjects: unitTestOwner ? [CONSUMER_TDD] : [DIRECT_PROVIDER, DIRECT_WORK],
+          checks: [
+            unitTestOwner ? "Verify behavior specific to the tested file."
+              : "Verify the module's externally observable behavior through its public entry points.",
+            "Compare the existing criteria, run entry points, and current test file.",
+            "Replace obsolete assertions, consolidate duplicate checks, and preserve distinct scenarios.",
+            "Treat prerequisites as execution order only.",
+          ],
+        };
         firstArtifact += 1;
       }
-      for (const text of [inline.content, content.text]) {
+      for (const text of [inline.content, restored, content.text]) {
         expect(text).not.toContain(providerTarget);
         expect(text).not.toContain(providerCriterionBody);
         expect(text).not.toContain(providerCriterion.id + "_run");
       }
 
+      expect(restored.endsWith("\n### Exact current target content\n\n" + artifact.content)).toBe(true);
       const artifacts = [];
       if (testedArtifact !== undefined) {
+        const [, testedSection] = restored.split("\n### Exact current tested content\n\n");
+        expect(testedSection?.split("\n\n## Current target artifact\n\n")[0]).toBe(testedArtifact.content);
         artifacts.push(expectModelArtifact(content, firstArtifact, "tested", testedArtifact));
       }
       artifacts.push(expectModelArtifact(content, firstArtifact + artifacts.length, "target", artifact));
       expect(content.sources).toHaveLength(firstArtifact + artifacts.length);
-      expectExactModelSources(model, selectedSources, testExecution === undefined ? {} : { execution: testExecution });
+      expectExactModelSources(model, selectedSources, {
+        ...(testExecution === undefined ? {} : { execution: testExecution }),
+        ...(testReview === undefined ? {} : { testReview }),
+      });
       const metadata = JSON.parse(modelSourceBytes(content, 0).toString("utf8"));
+      for (const header of [generationSourceHeader(inline.content), generationSourceHeader(restored), metadata]) {
+        if (testReview === undefined) {
+          expect(header).not.toHaveProperty("testReview");
+        } else {
+          expect(header).toHaveProperty("testReview", testReview);
+        }
+      }
       expect(metadata).toMatchObject({ version: current.version, revision: selected.view.revision, owner, ownerFile,
         target: artifact.target, artifactAction: "write", fingerprint: selectedSources.fingerprint, edges: selectedSources.edges });
       expect(metadata.artifacts).toEqual(artifacts);
@@ -3212,7 +3309,11 @@ describe("unit_codegen_prepare | model generation carrier", () => {
       const request = { ...selection, ...observations };
       const model = expectOk(buildGenerationModelInput(request), "model generation with empty or absent file observations");
       const inline = expectOk(buildGenerationContext(request), "inline generation with the same file observations");
-      expectDirectReferenceCarrier(inline, expectOk(buildGenerationContentReferences(request), "references with the same file observations"));
+      const restored = expectDirectReferenceCarrier(inline,
+        expectOk(buildGenerationContentReferences(request), "references with the same file observations")).toString("utf8");
+      for (const text of [inline.content, restored]) {
+        expect(generationSourceHeader(text)).not.toHaveProperty("testReview");
+      }
       expectModelEncoding(model);
       const originalSources = expectExactModelSources(model, selection.selectedSources);
       const { content } = model;

@@ -1356,6 +1356,15 @@ describe("module_context_context_tests | direct TEST graph generation and discus
     const input = { selected, selectedSources, owner, prdChanges: request.prdChanges, artifact };
     const delivery = expectOk(buildGenerationContext(input), "assemble the persisted module TEST delivery");
     expect(delivery).toMatchObject({ version, owner, ownerFile: request.target, target, artifact, complete: true });
+    const testReview = {
+      kind: "module",
+      boundary: "module-public-behavior",
+      subjects: [DIRECT_PROVIDER, DIRECT_WORK],
+      checks: expect.arrayContaining(["Treat prerequisites as execution order only."]),
+    };
+    const [inlineTitle, , inlineHeader] = delivery.content.split("\n", 3);
+    expect(inlineTitle).toBe("# AIT source bundle");
+    expect(JSON.parse(inlineHeader ?? "")).toMatchObject({ testReview });
 
     for (const [id, roles] of [[DIRECT_LEAF, ["test"]], [owner, ["target", "test"]]] as const) {
       const section = selected.sections.find(({ source }) => source.chunk === id);
@@ -1387,9 +1396,13 @@ describe("module_context_context_tests | direct TEST graph generation and discus
     expect(reconstructed).toEqual(deliveredBytes);
 
     const model = expectOk(buildGenerationModelInput(input), "deliver the module TEST to the model");
+    const contextIndex = model.content.sources.findIndex(({ id }) => id === "Generation context");
+    expect(model.content.sources[contextIndex]).toMatchObject({ view: "current", roles: ["context"] });
+    expect(JSON.parse(modelSourceBytes(model.content, contextIndex).toString("utf8"))).toMatchObject({ testReview });
     const executionIndex = model.content.sources.findIndex(({ id }) => id === "Current TEST execution");
     expect(model.content.sources[executionIndex]).toMatchObject({ view: "current", roles: ["test"] });
     const execution = modelSourceBytes(model.content, executionIndex);
+    expect(delivery.content).toContain(`\n\n## Current TEST execution\n\n${execution.toString("utf8")}`);
     expect(JSON.parse(execution.toString("utf8"))).toEqual({
       owner,
       target_file: target,

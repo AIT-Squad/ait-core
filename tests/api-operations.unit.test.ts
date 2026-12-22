@@ -957,6 +957,14 @@ describe("unit_api_operations", () => {
       expect(input.sources[ref]).toMatchObject(facts);
       return bytes;
     };
+    const referenceBackground = ({ texts, background_refs }: T.ReferencedDiscussion) => Buffer.concat(
+      background_refs.map(({ text_index, start_byte, end_byte }) => Buffer.from(texts[text_index]!, "utf8").subarray(start_byte, end_byte)),
+    );
+    const readTestExplanation = (input: T.ModelInput) => {
+      const index = input.sources.findIndex(({ id }) => id === "Current TEST discussion");
+      const content = readModelSource(input, index, { view: "current", roles: ["test"] }).toString("utf8");
+      return { content, ranges: input.sources[index]!.ranges };
+    };
     const assertDiscussion = (actual: T.ModelDiscussion, inline: T.EvolutionDiscussionResult) => {
       const { sources, upstream_changes, ...facts } = inline.evolution;
       const { background: _background, mode: _mode, evolution: _evolution, ...identity } = inline;
@@ -993,10 +1001,9 @@ describe("unit_api_operations", () => {
     const referenced = publicData(await client.fsd.create({ ...fsdIntent,
       evolution: { ...analyze, contentMode: "references" },
     }), "read explicit referenced FSD");
-    const reconstructed = Buffer.concat(referenced.background_refs.map(({ text_index, start_byte, end_byte }) =>
-      Buffer.from(referenced.texts[text_index]!, "utf8").subarray(start_byte, end_byte)));
     expect(referenced.mode).toBe("discussion-context-references");
-    expect(reconstructed).toEqual(Buffer.from(inline.background));
+    expect(referenceBackground(referenced)).toEqual(Buffer.from(inline.background));
+    expect(inline.evolution.required_test_targets).toEqual([]);
     const discussed = publicData(await client.fsd.create({ ...fsdIntent, evolution: model }), "read model FSD discussion");
     assertDiscussion(discussed, inline);
     expect(discussed.evolution.upstream_changes).toContainEqual(expect.objectContaining({ source_id: requirement, before_ref: null,
@@ -1072,19 +1079,53 @@ describe("unit_api_operations", () => {
     writeFile(root, testedPath, tested);
     const beforeAbsent = bytes(root);
     const absent = publicData(await client.tdd.create({ ...tddIntent, evolution: model }), "read the missing TEST in a model discussion");
+    expect(absent.evolution.required_test_targets).toEqual([unitTest]);
     expect(absent.evolution.test_artifact).toEqual({ target: unitPath, state: "absent" });
     expect(absent.model_input.sources).toContainEqual(expect.objectContaining({ id: unitPath, view: "current",
       roles: ["current-test-artifact"], ranges: [] }));
+    expect(readTestExplanation(absent.model_input).content).toContain("原件现状=缺失 (absent)");
     expect(bytes(root)).toEqual(beforeAbsent);
+
+    const unit = 'import assert from "node:assert/strict";\nimport { readValue } from "../src/consumer_value.mjs";\n' +
+      'assert.equal(readValue("weather"), "雪🌨️");\n';
+    writeFile(root, unitPath, unit.replaceAll("\n", "\r\n"));
+    const originalTest = fs.readFileSync(path.join(root, unitPath));
+    const beforeLoaded = bytes(root);
+    const testInline = publicDiscussion(publicData(await client.tdd.create({ ...tddIntent, evolution: analyze }),
+      "read the current TEST inline"));
+    const testReferenced = publicData(await client.tdd.create({ ...tddIntent, evolution: { ...analyze, contentMode: "references" } }),
+      "read the current TEST as references");
+    const testModel = publicData(await client.tdd.create({ ...tddIntent, evolution: model }), "read the current TEST as model input");
+    for (const result of [testInline, testReferenced, testModel]) {
+      expect(result.evolution.required_test_targets).toEqual([unitTest]);
+      expect(result.context_token).toBe(testInline.context_token);
+    }
+    const explanation = readTestExplanation(testModel.model_input);
+    expect(explanation.content).toContain(`原件现状=已读取 (loaded, bytes=${originalTest.length}, sha256=${sha256(originalTest)})`);
+    expect(explanation.content).toContain(`上层模块 TEST（只读）${moduleTest}`);
+    expect(testInline.background.endsWith(`\n\n${explanation.content}\n\n## 现行测试文件\n\n${unitPath}\n\n${originalTest.toString("utf8")}`))
+      .toBe(true);
+    expect(referenceBackground(testReferenced)).toEqual(Buffer.from(testInline.background));
+    const loadedArtifact = testModel.evolution.test_artifact;
+    if (loadedArtifact?.state !== "loaded") throw new Error("Expected the current TEST file");
+    expect(loadedArtifact).toMatchObject({ target: unitPath, sha256: sha256(originalTest) });
+    expect(readModelSource(testModel.model_input, loadedArtifact.content_ref, { id: unitPath, view: "current", roles: ["current-test-artifact"] }))
+      .toEqual(originalTest);
+    expect(explanation.ranges).toHaveLength(1);
+    expect(explanation.ranges[0]![1]).toBeLessThan(testModel.model_input.sources[loadedArtifact.content_ref]!.ranges[0]![0]);
+    expect(bytes(root)).toEqual(beforeLoaded);
+
     writeFile(root, unitPath, "");
     const beforeExisting = bytes(root);
     const existing = publicData(await client.tdd.create({ ...tddIntent, evolution: model }), "read the empty existing TEST in a model discussion");
+    expect(existing.evolution.required_test_targets).toEqual([unitTest]);
     const artifact = existing.evolution.test_artifact;
     expect(artifact).toMatchObject({ target: unitPath, state: "loaded", sha256: sha256("") });
     if (artifact?.state !== "loaded") throw new Error("Expected the existing empty TEST file");
     expect(readModelSource(existing.model_input, artifact.content_ref, { id: unitPath, view: "current", roles: ["current-test-artifact"] }))
       .toEqual(Buffer.alloc(0));
     expect(existing.model_input.sources[artifact.content_ref]?.ranges).toHaveLength(1);
+    expect(readTestExplanation(existing.model_input).content).toContain(`原件现状=空文件 (loaded, bytes=0, sha256=${sha256("")})`);
     expect(bytes(root)).toEqual(beforeExisting);
     publicData(await client.tdd.confirm(), "confirm the ordinary file and its TEST");
 
@@ -1116,8 +1157,6 @@ describe("unit_api_operations", () => {
       expect(delivery.sha256).toBe(sha256(material));
       expect(memory).toMatchObject({ bytes: delivery.bytes, sha256: delivery.sha256 });
       expect(delivery.generation_token).not.toBe(memory.generation_token);
-      const unit = 'import assert from "node:assert/strict";\nimport { readValue } from "../src/consumer_value.mjs";\n' +
-        'assert.equal(readValue("weather"), "雪🌨️");\n';
       writeFile(root, unitPath, unit);
       const receipt = publicData(await client.generation.registerReceipt({ generationToken: delivery.generation_token }), "register the model delivery result");
       expect(receipt).toMatchObject({ version, owner_chunk_id: unitTest, target_file: unitPath,
@@ -1195,6 +1234,14 @@ describe("unit_api_operations", () => {
       evolution: { protocol: "spec-evolution/1", kind: "analyze" },
     }), "read the applied module TEST definition"));
     expect(moduleDiscussion.evolution.bindings.tests.find(({ test_chunk }) => test_chunk === moduleTest)).toEqual(moduleCoverage);
+    expect(moduleDiscussion.evolution.required_test_targets).toEqual([moduleTest]);
+    expect(moduleDiscussion.background).toContain(`### ${moduleTest}\n- 可改，模块=${fsd} (${fsdFile})`);
+    expect(moduleDiscussion.background).toContain(`当前绑定路径=${moduleTarget}，原件现状=缺失 (absent)`);
+    expect(moduleDiscussion.background).toContain(`当前覆盖对象=${JSON.stringify([responsibility])}`);
+    expect(moduleDiscussion.background).toContain(`当前运行入口（select、prepare、after）=${JSON.stringify([
+      { id: moduleRun, scenario_chunk: null, ...moduleExecution },
+    ])}`);
+    expect(moduleDiscussion.background).toContain("当前直接下级覆盖与验收前置（只读）childTests=[]，unitTargets=[]");
     const inspection = publicData(await client.version.inspect({ version }), "inspect without review material");
     expect(inspection).toMatchObject({ version, phase: "fsd-creating" });
     expect(inspection).not.toHaveProperty("review_context");
@@ -1246,14 +1293,33 @@ describe("unit_api_operations", () => {
     writeFile(root, testFile, testBytes);
     const intent = { id: fixtureOwner, parent: responsibility, file: fixtureFile };
     const analyze = { protocol: "spec-evolution/1", kind: "analyze" } as const;
+    const beforeTestDiscussion = bytes(root);
     const discussion = publicDiscussion(publicData(await client.tdd.create({ ...intent, evolution: analyze }), "discuss the original input and TEST"));
     expect(discussion.evolution.scope).toEqual({ layer: "tdd", root_id: fixtureOwner, file: fixtureFile });
+    expect(discussion.evolution.required_test_targets).toEqual([fixtureTest]);
+    const parentCoverage = discussion.evolution.bindings.tests.find(({ test_chunk }) => test_chunk === moduleTest);
+    expect(parentCoverage?.unit_targets.slice().sort()).toEqual([fixtureTest, unitTest].sort());
+    expect(discussion.background).toContain(`### ${fixtureTest}\n- 可改，文件=${fixtureOwner} (${fixtureFile})，被测文件=${inputFile}`);
+    expect(discussion.background).toContain(`上层模块 TEST（只读）${moduleTest}，所属=${fsd} (${fsdFile})，绑定路径=${moduleTarget}`);
+    expect(discussion.background).toContain("替换已过时的断言，合并重复检查，保留独有场景与覆盖");
     expect(discussion.evolution.bindings.artifacts).toEqual(expect.arrayContaining([
       { owner_chunk: fixtureOwner, target_file: inputFile }, { owner_chunk: fixtureTest, target_file: testFile },
     ]));
     const other = publicDiscussion(publicData(await client.tdd.create({ id: tdd, parent: responsibility, file: tddFile, evolution: analyze }), "discuss the independent implementation"));
+    expect(other.evolution.required_test_targets).toEqual([unitTest]);
     expect(other.evolution.bindings.tests.find(({ test_chunk }) => test_chunk === unitTest)?.runs)
       .toEqual([{ id: unitRun, scenario_chunk: null, execution: unitExecution }]);
+    const priorRuns = other.evolution.before_bindings.tests.find(({ test_chunk }) => test_chunk === unitTest)?.runs;
+    const priorEntry = priorRuns === undefined ? "未取得覆盖记录" : JSON.stringify(priorRuns.map(
+      ({ id, scenario_chunk, execution }) => ({ id, scenario_chunk, ...execution }),
+    ));
+    expect(other.background).toContain(`前态运行入口（select、prepare、after）=${priorEntry}`);
+    expect(other.background).toContain(`当前运行入口（select、prepare、after）=${JSON.stringify([
+      { id: unitRun, scenario_chunk: null, ...unitExecution },
+    ])}`);
+    expect(other.background).toContain("当前直接下级覆盖与验收前置（只读）childTests=[]，unitTargets=[]");
+    expect(recordedRuns()).toEqual([]);
+    expect(bytes(root)).toEqual(beforeTestDiscussion);
     const evolution = {
       protocol: "spec-evolution/1", kind: "apply", decisions: [],
       graph: { nodes: { set: [], remove: [] }, add: [], remove: [], artifacts: { set: [], remove: [] },

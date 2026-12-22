@@ -1384,6 +1384,7 @@ describe("unit_version_recovery | explicit artifacts discard and layer reopen", 
       const withExecution = (changes: Specs.ChangeSet): Specs.ChangeSet => {
         for (const coverage of changes.graph.testCoverage.set) {
           coverage.requiredRuns = coverage.requiredRuns.map((run) => ({ ...run,
+            scenario: run.id === "module_generation" ? e3FSD_RESP : run.scenario,
             execution: { select: "file", prepare: coverage.kind === "unit" ? [preparation] : [] },
           }));
         }

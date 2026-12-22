@@ -1162,6 +1162,75 @@ function applyCoverage(
   return success(sortCoverage([...existing.data.values()]));
 }
 
+function testRunExecutionKeys(
+  coverage: Specs.TestCoverage | undefined,
+  coverageByTest: ReadonlyMap<Protocol.ChunkId, Specs.TestCoverage>,
+) {
+  const structural: string[] = [];
+  if (coverage?.kind === "module") {
+    for (const test of [...coverage.childTests, ...coverage.unitTargets]) {
+      for (const { id } of coverageByTest.get(test)?.requiredRuns ?? []) {
+        structural.push(JSON.stringify([test, id]));
+      }
+    }
+  }
+  const keys = new Map<string, { effective: string; declared: string; select: Specs.TestRunExecution["select"] }>();
+  for (const { id, scenario, execution } of coverage?.requiredRuns ?? []) {
+    if (execution === undefined) continue;
+    const { select } = execution;
+    const selection = [select, scenario, sortedUnique(execution.prepare ?? [])];
+    const explicit = (execution.after ?? []).map(({ test, run }) => JSON.stringify([test, run]));
+    keys.set(id, {
+      select,
+      effective: JSON.stringify([...selection, sortedUnique([...structural, ...explicit])]),
+      declared: JSON.stringify([...selection, sortedUnique(explicit)]),
+    });
+  }
+  return keys;
+}
+
+/** Check a validated candidate before recording a new ordinary direct-TEST proposal. */
+function checkNewEquivalentTestRuns(
+  before: Pick<Specs.Snapshot, "graphSchema" | "testCoverage" | "migration">,
+  after: { chunks: readonly Specs.NodeFact[]; testCoverage: readonly Specs.TestCoverage[] },
+  changes: Specs.ChangeSet,
+): Protocol.Result<null> {
+  if (before.graphSchema !== "ait-specgraph/2" || before.migration !== undefined || changes.migration !== undefined ||
+      changes.continuation !== undefined || changes.testInputCorrection !== undefined ||
+      (changes.graph.testCoverage.set.length === 0 && changes.graph.testCoverage.removeTests.length === 0)) return success(null);
+
+  const beforeByTest = new Map(before.testCoverage.map((coverage) => [coverage.test, coverage]));
+  const afterByTest = new Map(after.testCoverage.map((coverage) => [coverage.test, coverage]));
+  for (const coverage of after.testCoverage) {
+    if (coverage.requiredRuns.length < 2) continue;
+    const firstByExecution = new Map<string, string>();
+    const current = testRunExecutionKeys(coverage, afterByTest);
+    let previous: typeof current | undefined;
+    for (const [id, run] of current) {
+      // applyCoverage orders candidates by TEST and run ID.
+      const peer = firstByExecution.get(run.effective);
+      if (peer === undefined) {
+        firstByExecution.set(run.effective, id);
+        continue;
+      }
+      previous ??= testRunExecutionKeys(beforeByTest.get(coverage.test), beforeByTest);
+      const oldPeer = previous.get(peer);
+      const oldRun = previous.get(id);
+      // Inherited declarations can acquire a new shared structural prerequisite.
+      if (oldRun !== undefined && oldPeer !== undefined && oldPeer.effective === oldRun.effective &&
+          (oldRun.effective === run.effective ||
+            (oldRun.declared === run.declared && oldPeer.declared === current.get(peer)!.declared))) continue;
+
+      const selection = run.select === "file" ? "the whole file" : `group ${JSON.stringify(run.select.group)}`;
+      const file = after.chunks.find(({ id }) => id === coverage.test)?.file;
+      return failure("MUTATION_CONFLICT",
+        `TEST ${coverage.test} has equivalent required runs ${JSON.stringify(peer)} and ${JSON.stringify(id)} for ${selection}.`,
+        { ...(file === undefined ? {} : { file }), chunk: coverage.test, field: "changes.graph.testCoverage.set.requiredRuns" });
+    }
+  }
+  return success(null);
+}
+
 function explainCandidateHashFailure(
   failure: Protocol.Failure,
   graph: Parameters<typeof validateTestRunPrerequisites>[0],
@@ -4839,6 +4908,10 @@ function completeProposal(input: {
       touched: input.candidate.touched,
     });
   }
+  if (input.current === true) {
+    const runs = checkNewEquivalentTestRuns(input.before.semantic, input.candidate.snapshot, input.changes);
+    if (!runs.ok) return runs;
+  }
   if (input.current === true && deepEqual(input.candidate.snapshot, input.before.semantic)) {
     return success({
       before: input.before.revision,
@@ -5847,6 +5920,10 @@ function proposeIndexedSpecChange(input: {
     return success({ ...proposal, writes: { scope: { root: before.project.cwd }, changes: [] }, batch: null });
   }
   const actual = candidate.data.changes;
+  const runs = checkNewEquivalentTestRuns(
+    { ...before.graph, ...before.business }, { ...after.graph, chunks: after.graph.nodes }, actual,
+  );
+  if (!runs.ok) return runs;
   if (actual.decisions.length === 0 && deepEqual(before.graph, after.graph) && deepEqual(before.business, after.business)) {
     return success({ ...proposal, after: before, touched: [], writes: { scope: { root: before.project.cwd }, changes: [] }, batch: null });
   }

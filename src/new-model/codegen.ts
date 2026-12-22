@@ -607,11 +607,47 @@ function artifactCandidates(
   return out;
 }
 
+function directDiscussionTestOwners(
+  snapshot: Specs.Snapshot,
+  file: Protocol.SpecFile,
+  includeChunks: readonly Protocol.ChunkId[],
+): ReadonlySet<Protocol.ChunkId> | undefined {
+  if (snapshot.graphSchema !== "ait-specgraph/2") return undefined;
+  const root = snapshot.chunks.find((chunk) => chunk.file === file && chunk.role === "root");
+  if (root === undefined) return undefined;
+
+  const localTests = new Set(snapshot.chunks.filter((chunk) =>
+    chunk.file === file && chunk.layer === root.layer && chunk.role === "test").map(({ id }) => id));
+  const owners = new Set(localTests);
+  const nodes = new Map(snapshot.chunks.map((chunk) => [chunk.id, chunk]));
+  for (const id of includeChunks) {
+    if (nodes.get(id)?.role === "test") owners.add(id);
+  }
+
+  // Resolve the parent from each view's own structural edge. Public contracts,
+  // subjects, and run prerequisites do not establish parent TEST coverage.
+  const relation = root.layer === "tdd" ? "details" : "decomposes";
+  const parentFiles = new Set<Protocol.SpecFile>();
+  for (const { src, dst, rel } of snapshot.edges) {
+    if (dst !== root.id || rel !== relation) continue;
+    const parent = nodes.get(src);
+    if (parent?.layer === "fsd" && parent.role === "responsibility") parentFiles.add(parent.file);
+  }
+  for (const coverage of snapshot.testCoverage) {
+    const owner = nodes.get(coverage.test);
+    if (coverage.kind !== "module" || owner?.layer !== "fsd" || owner.role !== "test" || !parentFiles.has(owner.file)) continue;
+    const children = root.layer === "tdd" ? coverage.unitTargets : coverage.childTests;
+    if (children.some((id) => localTests.has(id))) owners.add(coverage.test);
+  }
+  return owners;
+}
+
 function projectBindings(
   snapshot: BindingSource,
   bundle: SourcesBundle,
   view: "before" | "current",
   originId?: string | null,
+  testOwners?: ReadonlySet<Protocol.ChunkId>,
 ): { artifacts: Specs.ArtifactBinding[]; tests: Specs.TestCoverage[] } {
   const selected = selectedFacts(bundle, view, originId);
   const artifactKeys = new Set<string>();
@@ -630,12 +666,13 @@ function projectBindings(
       `${right.tdd}\u0000${right.owner}\u0000${right.target}`,
     ));
   const testKeys = new Set<string>();
-  const tests = [
+  const coverageRows = testOwners === undefined ? [
     ...snapshot.testCoverage,
     ...(view === "before" ? (snapshot.migration?.sourceTestCoverage ?? []) : []),
     ...(view === "before" ? (snapshot.retiring ?? []).flatMap((slice) => slice.testCoverage) : []),
-  ]
-    .filter((coverage) =>
+  ] : snapshot.testCoverage;
+  const tests = coverageRows
+    .filter((coverage) => testOwners !== undefined ? testOwners.has(coverage.test) :
       selected.ids.has(coverage.test) ||
       coverage.subjects.some((id) => selected.ids.has(id)) ||
       coverage.childTests.some((id) => selected.ids.has(id)) ||
@@ -1067,9 +1104,14 @@ function prepareDiscussion(
   }
   const relations = relationsFor(sources.data, "current");
   const beforeRelations = relationsFor(sources.data, "before");
-  const bindings = projectBindings(input.current, sources.data, "current");
+  const ordinaryDesign = origin.data === null && input.scope.kind !== "prd" &&
+    input.current.graphSchema === "ait-specgraph/2" && input.current.migration === undefined && input.before.migration === undefined;
+  const testOwners = ordinaryDesign ? directDiscussionTestOwners(input.current, input.scope.file, includeChunks) : undefined;
+  const beforeTestOwners = testOwners === undefined
+    ? undefined : directDiscussionTestOwners(input.before, input.scope.file, includeChunks);
+  const bindings = projectBindings(input.current, sources.data, "current", undefined, testOwners);
   const beforeBindings = origin.data === null
-    ? projectBindings(input.before, sources.data, "before")
+    ? projectBindings(input.before, sources.data, "before", undefined, beforeTestOwners)
     : projectBindings(origin.data.slice, sources.data, "before", origin.data.origin.id);
   if (origin.data !== null) {
     // Explicit additional read-only sources retain their original source facts;
@@ -1232,12 +1274,20 @@ type SelectedGenerationBinding = GenerationBinding & {
 };
 type GenerationVersion = Pick<Specs.Snapshot, "version" | "revision"> & HistoricalSources;
 
+interface TestReview {
+  kind: Specs.TestCoverage["kind"];
+  boundary: "file" | "module-public-behavior";
+  subjects: Protocol.ChunkId[];
+  checks: string[];
+}
+
 interface GenerationSelection {
   sources: SourcesBundle;
   target: GenerationTarget;
   current: GenerationVersion;
   correctedTdd?: Protocol.SpecFile;
   testExecution?: string;
+  testReview?: TestReview;
 }
 
 const TEST_EXECUTION_TITLE = "Current TEST execution";
@@ -1301,7 +1351,21 @@ function selectGenerationSources(input: GenerationContextInput): Protocol.Result
   // Historical direct graphs without execution definitions keep their original carrier.
   if (coverage === undefined || !coverage.requiredRuns.some((run) => run.execution !== undefined)) return selected;
   const execution = formatTestExecution(coverage, target);
-  return execution.ok ? success({ ...selected.data, testExecution: execution.data }) : execution;
+  if (!execution.ok) return execution;
+  const unit = coverage.kind === "unit";
+  const testReview: TestReview = {
+    kind: coverage.kind,
+    boundary: unit ? "file" : "module-public-behavior",
+    subjects: [...coverage.subjects],
+    checks: [
+      unit ? "Verify behavior specific to the tested file."
+        : "Verify the module's externally observable behavior through its public entry points.",
+      "Compare the existing criteria, run entry points, and current test file.",
+      "Replace obsolete assertions, consolidate duplicate checks, and preserve distinct scenarios.",
+      "Treat prerequisites as execution order only.",
+    ],
+  };
+  return success({ ...selected.data, testExecution: execution.data, testReview });
 }
 
 function selectFromSnapshot(
@@ -1582,7 +1646,7 @@ export function buildGenerationContext(input: SnapshotGenerationContextInput): P
 export function buildGenerationContext(input: GenerationContextInput): Protocol.Result<GenerationContext> {
   const selected = selectGenerationSources(input);
   if (!selected.ok) return selected;
-  const { sources, target, current, correctedTdd, testExecution } = selected.data;
+  const { sources, target, current, correctedTdd, testExecution, testReview } = selected.data;
   const materialized = materializeSources({ bundle: sources });
   if (!materialized.ok) return materialized;
   const actualBytes = Buffer.byteLength(materialized.data.content, "utf8");
@@ -1593,8 +1657,13 @@ export function buildGenerationContext(input: GenerationContextInput): Protocol.
       "Materialized source content, UTF-8 byte count, and SHA-256 do not describe one value",
     );
   }
+  let sourceContent = materialized.data.content;
+  if (testReview !== undefined) {
+    const headerEnd = sourceContent.indexOf("\n", SOURCE_BUNDLE_TITLE.length) + 1;
+    sourceContent = SOURCE_BUNDLE_TITLE + sourceContentMetadata(sources, testReview) + sourceContent.slice(headerEnd);
+  }
   const content = [
-    materialized.data.content,
+    sourceContent,
     ...generationContentParts(input.artifact, target.testedArtifact, testExecution),
   ].join("");
   return success({
@@ -1611,11 +1680,17 @@ export function buildGenerationContext(input: GenerationContextInput): Protocol.
   });
 }
 
-/** Format the selected generation sources in the order used by materializeSources. */
-function* sourceContentParts(bundle: SourcesBundle): Iterable<string> {
+const SOURCE_BUNDLE_TITLE = "# AIT source bundle\n\n";
+
+function sourceContentMetadata(bundle: SourcesBundle, testReview: TestReview | undefined): string {
   const { edges, fingerprint, pendingOrigins, retirementSource } = bundle;
-  yield "# AIT source bundle\n\n";
-  yield `${canonicalJson({ edges, fingerprint, pendingOrigins, retirementSource })}\n`;
+  return `${canonicalJson({ edges, fingerprint, pendingOrigins, retirementSource, testReview })}\n`;
+}
+
+/** Format the selected generation sources in the order used by materializeSources. */
+function* sourceContentParts(bundle: SourcesBundle, testReview: TestReview | undefined): Iterable<string> {
+  yield SOURCE_BUNDLE_TITLE;
+  yield sourceContentMetadata(bundle, testReview);
   for (const item of bundle.items) {
     const metadata = {
       view: item.view,
@@ -1647,7 +1722,7 @@ export function buildGenerationContentReferences(input: SnapshotGenerationContex
 export function buildGenerationContentReferences(input: GenerationContextInput): Protocol.Result<ReferencedGenerationContext> {
   const selected = selectGenerationSources(input);
   if (!selected.ok) return selected;
-  const { sources, target, current, correctedTdd, testExecution } = selected.data;
+  const { sources, target, current, correctedTdd, testExecution, testReview } = selected.data;
   const texts: string[] = [];
   const contentRefs: TextRef[] = [];
   const byText = new Map<string, TextRef>();
@@ -1663,7 +1738,7 @@ export function buildGenerationContentReferences(input: GenerationContextInput):
       contentRefs.push(reference);
     }
   };
-  append(sourceContentParts(sources));
+  append(sourceContentParts(sources, testReview));
   append(generationContentParts(input.artifact, target.testedArtifact, testExecution));
   const content: GenerationContentReferences = { mode: "generation-content-references", texts, content_refs: contentRefs };
   const encoded = encodeGenerationContentReferences(content);
@@ -1797,7 +1872,7 @@ export function buildGenerationModelInput(input: SnapshotGenerationContextInput)
 export function buildGenerationModelInput(input: GenerationContextInput): Protocol.Result<ModelGenerationContext> {
   const selected = selectGenerationSources(input);
   if (!selected.ok) return selected;
-  const { sources, target, current, correctedTdd, testExecution } = selected.data;
+  const { sources, target, current, correctedTdd, testExecution, testReview } = selected.data;
   const ownerFile = target.ownerFile ?? target.tdd;
   const modelSources: ModelInputSource<GenerationModelInputRole>[] = [];
   const sourceMetadata = sources.items.map((item) => {
@@ -1873,6 +1948,7 @@ export function buildGenerationModelInput(input: GenerationContextInput): Protoc
     edges: sources.edges,
     pendingOrigins: sources.pendingOrigins,
     retirementSource: sources.retirementSource,
+    testReview,
     items: sourceMetadata,
     artifacts: artifactMetadata,
   });

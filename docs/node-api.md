@@ -959,6 +959,7 @@ export async function applyPrdRevision(
 | discussion-context | `mode:"discussion-context";version:string;layer:DocLayer;id:string;parent:string\|null;background:string;context_token:string;evolution?:EvolutionContext`。完整 background 与 evolution 供模型全文读取；新格式 analyze 必有 evolution，讨论不推进阶段。 |
 | discussion-context-references | `ReferencedDiscussion`。保留 `version`、`layer`、`id`、`parent`、`context_token`。`texts:string[]` 和有序 `background_refs:TextRef[]` 还原完整背景。`evolution` 为 `ReferencedContext`，来源正文读取 `content_ref`，前后完整正文读取可空的 `before_ref` 与 `after_ref`。参见 `core.fsd.create` 的引用还原示例。 |
 | `evolution.pending[].targets` | `targets?: {id:string;state:"ready"\|"blocked";blocked_by:string[];sources:{source_id:string;confirmation_id:string\|null;batch_id:string}[]}[]`。普通讨论列出实际目标及各自来源。`ready` 是当前可受理目标，`blocked` 先处理 `blocked_by` 指明的提供方。`required_decisions` 仅列本次可提交的已有目标；`sources` 还包含只读依据。 |
+| `evolution.required_test_targets` | 普通 `/2` 讨论中，列出本 FSD 文件内本次可受理的既有 TEST ID。父级与直接下级覆盖只作读取依据。见下方“既有 TEST 的讨论与修改”，其中说明模型来源、写前运行冲突和修订方式。 |
 | `evolution.upstream_changes` | 普通 `analyze` 返回影响当前根模块文件的已确认 PRD 来源，无相关变化时为 `[]`。历史兼容、显式迁移及 `originId` 旧来源讨论可省略。每项的 `batch_id:string` 是该来源在本次上层确认中最后生效的变更批次 ID，可与该次确认返回的 `confirmed_batches` 对照。`source_id:string` 为稳定的上层 chunk ID。`source_revision:string`、`revision:string` 分别标识这条来源的前、后修订，外层 `evolution.source_revision` 绑定本次讨论。`target_ids:string[]` 列当前文件被影响的责任 ID，`reasons:string[]` 列去重后的传播原因。`before`、`after` 各为 `string \| null`，分别给完整的前、后 chunk 正文，缺少对应态时为 `null`，例如新增块的 `before`。同一块在一次确认前多次提交时，仍给首次变更前的正文和最终生效后的正文。同一来源沿多条路径到达当前文件时合并原因，不同确认分别保留。 |
 | written | `mode:"written";layer:DocLayer;id:string;file:string;chunks:string[];edges:EdgeRef[];phase:VersionPhase;audit?:SkipContextAudit;evolution?:EvolutionApplied`。新格式 apply 必有 evolution，包含 revision/decisions/pending/staged_deletions、可选 migration/pending_origins。`decisions` 列出本次实际正文增改，`chunks` 列出实际触及的块。只新增一条合法边时 `decisions` 为 `[]`，`chunks` 包含两个端点。正文和图均无差异时两者均为 `[]`。当前普通 `staged_deletions` 为空；written 不含 version，不等于已确认/生成/验收。 |
 
@@ -971,6 +972,16 @@ export async function applyPrdRevision(
 | migration | `MigrationDispositions` 可省略，仅显式迁移版本按当前层来源提供，普通版本禁止。 |
 | 返回分支与副作用 | analyze 完整只读讨论；apply 保存本文件正文、图、决定及语义 revision。普通规格操作不调用 Git。 |
 | 本方法失败补充 | `USAGE_ERROR`、`EVOLUTION_REQUIRED`、`EVOLUTION_INVALID`、`CONTEXT_TOKEN_STALE`、`SPEC_INVALID`、`IMPACT_UNRESOLVED`、`GRAPH_CHANGE_INVALID`、`SOURCE_MISSING`/`SOURCE_INVALID`；实际领域错误以 code 与完整 issues 为准。 |
+
+#### 既有 TEST 的讨论与修改
+
+普通 `ait-specgraph/2` 版本通过 `core.fsd.create`、`core.fsd.decompose` 或 `core.tdd.create` 讨论既有设计时，`evolution.required_test_targets` 是当前同一规格文件中有覆盖记录且本次可受理的 TEST ID，去重后按稳定顺序返回，无符合项时为 `[]`。只读或受阻的 TEST、上层模块 TEST、直属子模块 TEST 和直属单测前置均不在此清单。其他分支沿用各自的范围。
+
+讨论并列呈现已有判据、前态和当前绑定路径与运行入口，以及当前覆盖、父级模块 TEST 和直属验收前置。入口信息包括运行 ID、整文件或分组选择、`prepare` 和 `after`。父级 TEST 和直属前置只提供覆盖边界与执行顺序的参照。绑定路径表示图归属，已绑定测试文件的加载状态及实际正文反映当前工作区，签收用 `list` 核对分组文件中实际可选的用例。模型分支在 `model_input.text` 中以 `Current TEST discussion`（来源 ID，角色 `test`）提供对照说明。按有序 UTF-8 区间可还原该来源。实际文件另见 `evolution.test_artifact` 及加载时的 `content_ref`。
+
+连续修改时，从上一次有效判据、现行文件及已确认入口出发，沿用仍有效的 TEST 和运行 ID。模块 TEST 通过公开入口验证可观察行为，单测验证所属文件的行为。替换过时断言，合并重复检查，保留独有场景。判据和图均适用时，可按待办提交真实空差异。确需改判据时，沿用本次范围及原讨论令牌，对可受理的原 TEST 提交 `modify`。每次受理后按实际结果和当前待办决定是否需要重新讨论。
+
+普通 `/2` apply 在写入前检查同一 TEST 的等价运行。整文件或分组选择、场景锚点、准备名称集合和有效直接前置集合（包括图推导的直属前置）均相同，即属同一入口。另起 ID 或设置不同超时均无法使运行独立。新增等价运行时，AIT 以 `MUTATION_CONFLICT` 拒绝提交，`details.effect` 为 `none`，诊断定位规格文件、TEST、冲突的运行 ID 和选择。旧图及原样沿用的历史等价项按原记录读取。同组可以承担确有独立场景、准备条件或直接前置的不同阶段，各阶段保留自己的运行 ID 和结果。
 
 #### 在 PRD 空差异确认后纠正顶层职责
 
@@ -1322,6 +1333,7 @@ export async function acceptProviderThenConsumer(
 | 调用与缺省语义 | `evolution.kind="analyze"` 的 `contentMode` 默认 `"inline"`。传模式变量时按成功结果的 `data.mode` 缩窄。既有 apply 和旧调用继续使用原参数。 |
 | model 成功分支 | `ModelDiscussion` 的 `mode:"discussion-context-model"`、`version`、`layer`、`id`、`parent`、`context_token`、`model_input:ModelInput` 与 `evolution:ModelContext`。`parent` 为实际父锚点，PRD 为 null。没有 `background` 或 `texts` 字符串副本。`evolution.sources[].content_ref`、可空 `upstream_changes[].before_ref`/`after_ref`、迁移来源和已绑定测试文件的引用均以本次 `model_input.sources` 的零起始索引定位，参见模型阅读示例。原讨论令牌及 apply 规则保持。 |
 | 返回语义 | `analyze` 只读。省略模式或显式 `"inline"` 返回 `discussion-context`，`"references"` 返回 `discussion-context-references`，`"model"` 返回 `discussion-context-model`。提供所选父职责与子模块的实际承接来源。 `apply` 返回 `written`。旧调用按是否提供 `content` 区分讨论与写入。 |
+| 既有子模块 TEST 讨论 | 普通 `/2` 的 `evolution.required_test_targets` 只列当前子 FSD 文件内本次可受理的 TEST。父模块 TEST 与直接验收前置为只读。模型来源及等价运行的写前 `MUTATION_CONFLICT` 见 `core.fsd.create` 的“既有 TEST 的讨论与修改”。 |
 | 定位已有偏差 | 上层条款已经明确时，从同版图的 `decomposes` 读实际父职责与子模块根，在 `parentSplit`、`childRootId` 与 `file` 指定的范围按完整讨论修正第一处偏差。无须改动已充分的上层正文。 |
 | 错误、前置条件与副作用 | 写入原子维护子文档及关系；常见 `MISSING_ENDPOINT`、`FSD_LAYER_NOT_OPEN`、上下文及关系错误。非法正文模式或 apply 携带 `contentMode` 返回 `USAGE_ERROR`。普通 apply 提交仍等待提供方的目标时，写入前返回 `SPEC_INVALID`，`details.effect` 为 `none`。 |
 | Node 用法 | `await core.fsd.decompose({parentSplit:"[FSD]-product:module",childRootId:"[FSD]-product-module",evolution:{protocol:"spec-evolution/1",kind:"analyze"}})`；实际 ID/版本/令牌取本轮公开来源，先判断结果信封。 |
@@ -1588,6 +1600,7 @@ export async function adoptTrackedUnownedFile(
 | `evolution.pending[].targets` | `targets?: {id:string;state:"ready"\|"blocked";blocked_by:string[];sources:{source_id:string;confirmation_id:string\|null;batch_id:string}[]}[]`。普通讨论列出实际目标及各自来源。`ready` 是当前可受理目标，`blocked` 先处理 `blocked_by` 指明的提供方。`required_decisions` 仅列本次可提交的已有目标；`sources` 还包含只读依据。 |
 | `evolution.upstream_changes` | 普通 `analyze` 返回影响当前文件设计的已确认 FSD 来源，无相关变化时为 `[]`。历史兼容、显式迁移及 `originId` 旧来源讨论可省略。每项的 `batch_id:string` 是该来源在本次上层确认中最后生效的变更批次 ID，可与该次确认返回的 `confirmed_batches` 对照。`source_id:string` 为稳定的上层 chunk ID。`source_revision:string`、`revision:string` 分别标识这条来源的前、后修订，外层 `evolution.source_revision` 绑定本次讨论。`target_ids:string[]` 列当前文件被影响的责任 ID，`reasons:string[]` 列去重后的传播原因。`before`、`after` 各为 `string \| null`，分别给完整的前、后 chunk 正文，缺少对应态时为 `null`，例如新增块的 `before`。同一块在一次确认前多次提交时，仍给首次变更前的正文和最终生效后的正文。同一来源沿多条路径到达当前文件时合并原因，不同确认分别保留。 |
 | 普通测试制品现状 | 普通 /2 版本讨论既有 TDD 时，一次 `analyze` 取得根设计、同文件直接单测判据及两者各自必要的来源。已绑定的测试文件由图定位。完整背景的“现行测试文件”段给出实际路径及工作区完整 UTF-8 正文，保留空文件。/1 中已绑定唯一制品的旧测试 TDD 继续按原规则交付。引用分支按 `background_refs` 还原该段。模型分支在 `evolution.test_artifact` 中区分 `loaded` 与 `absent`，用 `target` 取得路径，用 `loaded` 的 `content_ref` 还原同次 `model_input` 中的完整原文。文件不存在时内联及引用背景省略该段，模型分支保留 `absent`。不可读或无法按 UTF-8 解码时返回 `READ_FAILED` 和文件定位。新建且未绑定测试制品时没有该项。`includeArtifactPaths` 仍用于既有迁移接管分支。 |
+| 既有单测讨论 | 普通 `/2` 的 `evolution.required_test_targets` 只列当前 TDD 文件内本次可受理的既有 TEST。上层模块 TEST 与运行前置为只读。`Current TEST discussion` 中的选择、准备和依赖描述图中的入口，`test_artifact` 描述实际单测文件。等价运行在写前以 `MUTATION_CONFLICT` 拒绝，见 `core.fsd.create` 的“既有 TEST 的讨论与修改”。 |
 | /2 仅改既有普通根 | 用同一次讨论的原令牌提交根的 `modify`。根与单测都已进入有效讨论并就绪，现行测试文件已读，候选根对单测的依据已经覆盖，且判据、归属、覆盖、绑定和相关图关系保持有效时，根和单测可在同次受理中结清。`evolution.decisions` 只列实际修改的根。仍缺依据、存在阻塞或实际测试文件缺失时，按返回的待办继续处置。 |
 | written | `mode:"written";layer:DocLayer;id:string;file:string;chunks:string[];edges:EdgeRef[];phase:VersionPhase;audit?:SkipContextAudit;evolution?:EvolutionApplied`。新格式 apply 必有 evolution，包含 revision/decisions/pending/staged_deletions、可选 migration/pending_origins。`decisions` 列出本次实际正文增改，`chunks` 列出实际触及的块。只新增一条合法边时 `decisions` 为 `[]`，`chunks` 包含两个端点。普通提交的正文和图均无差异时，`decisions` 与 `chunks` 均为 `[]`。普通提交的 `evolution.staged_deletions` 为 `[]`。`testInputCorrection` 成功时，`evolution.decisions` 为 `[]`，`evolution.staged_deletions` 只包含待退役的外层 TEST 属主 ID。written 不含 version，不等于已确认/生成/验收。 |
 
@@ -1795,6 +1808,7 @@ TDD 重开会使旧 reuse/交付/回执及相关测试证据失效；重新 anal
 | 读取失败 | loaded可生成，absent按新建，unreadable停止并处理读取问题；不能把已登记交付等同允许覆盖不可读文件。 |
 | 根模块 TEST 的公开调用来源 | FSD 根自己的接口区段可为空。首次生成或重新生成根 TEST 时，AIT 仍按有效图取得顶层普通职责通过 `project_public:true` 登记的项目公开调用。来源包括真实定义处的签名、参数、返回、错误和签名所需的公开类型，并递归包含公开字段与联合分支所实际引用的类型。未标记的模块专用符号仅按原模块边界消费，内部实现、仅出现在示例中的类型、子模块 TEST 正文、测试代码与执行结果均不进入该公开调用来源。缺失、不可读或失效的必需定义按来源错误处理。已保存的旧记录按原图、来源及契约读取。 |
 | 测试输入与写入范围 | TEST 从所选图的 `containingChunk` 定位并读取所属根，重合的根正文只交付一次。模块 TEST 取得所属 FSD 根、自身 TEST 判据、本模块的公开能力与调用契约、必要类型和测试文件现状。若公开契约在上一级 FSD 代表本模块的具体功能 chunk 中，只取对应契约。黑盒场景通过模块公开入口施加输入，验证返回值、错误和对外可观察的状态。仅用于执行前置的子模块 TEST 正文、测试代码、执行结果及内部实现均不作为父模块 TEST 的生成依据。单测取得完整所属 TDD、必要接口和 TEST 文件现状，并通过该 TDD 根绑定读取普通文件。inline/references 还原后的正文 `## Current tested artifact` 提供 `tested_file`、`state`、`sha256` 与 `bytes`，`loaded` 时随附完整当前代码，真实 `absent` 时保留路径，读取错误失败。`## Current target artifact` 及内存的 `target_state` 描述这次实际生成的文件。model 模式将同样的完整被测文件、目标文件及设计来源纳入 `model_input.text`，在 `Generation context` 来源内保存其身份、真实状态、摘要及字节数；按有序区间核对相应来源。仅用于反查父职责的祖先根只取 ID。测试交付同时提供该绑定文件的必需运行 ID 及整文件或分组选择。宿主只写本次 `target_file`。 |
+| TEST 的运行与修订依据 | 写入普通 `/2` 的直接 TEST 且图中已有运行定义时，`Current TEST execution` 提供当前选择、必需运行项、准备和直接前置。生成来源元数据中的 `testReview` 给出测试类别、被测边界、覆盖对象和核对建议。inline/references 在还原后的 `# AIT source bundle` 元数据中读取，model 在 `Generation context` 来源中读取。用同次交付的原判据、现行测试文件和入口比对断言，替换已过时的断言、合并重复检查并保留独有场景。直接前置仅用于理解执行顺序。没有运行定义的历史 TEST 沿用原载体。 |
 
 | 已批准制品退役 | 输入与返回规则 |
 | --- | --- |
@@ -2130,7 +2144,7 @@ const moduleTest: TestBinding = {
 }
 ~~~
 
-签收分组 TEST 时，`list` 可使用 Vitest 的 `list <file> --json`，其用例包含 `name` 和 `file`。项目脚本也可在标准输出返回 `{"groups":[{"id":"orders-read","cases":["returns existing orders"]},{"id":"orders-write","cases":["stores a new order"]}]}`。返回应覆盖全部声明的组，各组身份唯一且至少有一个实际用例。只有整文件选择同时覆盖该文件时，才允许列表中有未分配给已声明组的用例。列举结果须能稳定重建。错绑、空组、歧义、列举失败或缺少入口会使签收返回 `GENERATION_INVALID`，定位 TEST、制品和相关运行项。
+签收分组 TEST 时，`list` 可使用 Vitest 的 `list <file> --json`，其用例包含 `name` 和 `file`。项目脚本也可在标准输出返回 `{"groups":[{"id":"orders-read","cases":["returns existing orders"]},{"id":"orders-write","cases":["stores a new order"]}]}`。返回应覆盖全部声明的组，各组身份唯一且至少有一个实际用例。只有整文件选择同时覆盖该文件时，才允许列表中有未分配给已声明组的用例。列举结果须能稳定重建。错绑、空组、漏选、歧义、列举失败或缺少入口会使签收返回 `GENERATION_INVALID`。诊断读取和修订方式见 `core.generation.registerReceipt`。
 
 #### 共用入口的逐行协议
 
@@ -2323,7 +2337,8 @@ export async function confirmConfiguredVersion(version: string) {
 | write | `GenerationReceipt` 含交付的真实属主分支及 target_file、version、bundle_sha256、artifact_sha256、generated_at。后两项取自实际写入。 |
 | delete | `DeletionReceipt` 含来源版本实际属主分支及 `target_file`、`version`、`bundle_sha256`、`before_artifact_sha256`、`deleted_at`。`artifact_action` 为 `"delete"`，`artifact_state` 为 `"absent"`。测试输入纠正的回执定位外层 `tdd-test`，使用 `owner_chunk_id`、`owner_file`、`owner_kind`，省略 `tdd_root`。 |
 | 副作用/失败 | 只登记实际结果，不替宿主生成或删除；动作不匹配、文件仍在、前态或 token 失效均拒绝。 |
-| 图模式 TEST 入口核验 | TEST 写入回执核对实际绑定文件和该文件全部必需运行项。一个整文件项用 `file`，一个组用 `group`，多项用 `session`。分组项均用项目运行器的 `list` 验证绑定文件中的唯一非空组及实际用例。错文件、空组、歧义、枚举失败或缺入口返回 `GENERATION_INVALID`，诊断定位 TEST、运行项及文件。此枚举只核对入口。 |
+| 图模式 TEST 入口核验 | TEST 写入回执核对实际绑定文件和该文件全部必需运行项。一个整文件项用 `file`，一个组用 `group`，多项用 `session`。分组项均用项目运行器的 `list` 验证绑定文件中的唯一非空组及实际用例。错文件、空组、清单漏选、歧义、枚举失败或缺入口返回 `GENERATION_INVALID`。此枚举只核对入口。 |
+| TEST 入口诊断与修订 | `GENERATION_INVALID` 的 `details.issues` 用 `chunk_id` 和 `file` 定位 TEST 与绑定文件，`message` 说明冲突或缺漏。诊断包含组名时，对照 `core.acceptance.show()` 返回的 `layered.required_runs` 查找该 TEST 的运行 ID。使用 Vitest 清单时，若发现用例匹配多个不同组，签收先汇总并返回这些歧义。修正组名或用例归属后再次签收，核对缺失组、空组或漏选。没有整文件选择时，清单中未被任何组覆盖的常规用例会按实际名称报告。按原判据保留独有覆盖。若修订改变了已确认的选择、覆盖或前置，回到该 TEST 的讨论和受理，再依原有确认及交付流程登记。 |
 
 ### `core.generation.verifyReceipts`
 

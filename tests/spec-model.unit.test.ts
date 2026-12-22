@@ -4567,6 +4567,119 @@ describe("unit_spec_model | direct TEST run prerequisite proposals", () => {
     expect(proposal.after.history).toEqual(before.history);
     expect(proposal.after.physical).toEqual(before.physical);
   });
+
+  type RequiredRun = Specs.TestCoverage["requiredRuns"][number];
+  const modelGroup = { group: "model checks" };
+  const unitPrerequisite = { test: storageTest, run: "unit_storage" };
+  const modulePrerequisite = { test: "[FSD]-product-storage:TEST", run: "module_storage" };
+  const groupedRun = {
+    id: "unit_model", scenario: null,
+    execution: { select: modelGroup, after: [unitPrerequisite, modulePrerequisite], prepare: ["build", "package"], timeoutMs: 2_000 },
+  } satisfies RequiredRun;
+  const fileRun = { id: "unit_model", scenario: null, execution: { select: "file" } } satisfies RequiredRun;
+  const moduleRun = {
+    id: "module_model", scenario: MODEL_MODULE_TEST, execution: { select: "file" },
+  } satisfies RequiredRun;
+
+  function proposeRunCoverage(test: Protocol.ChunkId, previous: RequiredRun[], next: RequiredRun[]) {
+    const seed = makeDirectGraphSnapshot();
+    const coverage = at(seed.testCoverage.filter((entry) => entry.test === test), 0, "direct TEST coverage");
+    const snapshot = rehashSnapshot({ ...seed,
+      testCoverage: seed.testCoverage.map((entry) => entry === coverage ? { ...coverage, requiredRuns: previous } : entry),
+    });
+    const indexed = captureInheritedDelta(snapshot, []);
+    const full = makeMaterializedMutation(snapshot);
+    const updated = { ...coverage, requiredRuns: next };
+    const graph = emptyGraphDelta();
+    graph.testCoverage.set.push(updated);
+    const changes = { decisions: [], graph };
+    const indexedInput = { before: indexed, changes, validation: indexedValidation(indexed) };
+    const fullInput = { before: full, changes, validation: validationFor(snapshot, "final", false, []) };
+    const original = cloneFixture({ indexedInput, fullInput });
+    const indexedResult = proposeSpecChange(indexedInput);
+    const fullResult = proposeSpecChange(fullInput);
+    expect({ indexedInput, fullInput }).toEqual(original);
+    return { indexed, full, indexedResult, fullResult, updated };
+  }
+
+  it.each([
+    {
+      label: "a named group with a different timeout and reordered preparations and prerequisites",
+      test: MODEL_TEST, ownerFile: MODEL_TDD, selection: 'group "model checks"', previous: groupedRun,
+      added: { ...groupedRun, id: "unit_model_copy", execution: { ...groupedRun.execution,
+        after: [modulePrerequisite, unitPrerequisite], prepare: ["package", "build"], timeoutMs: 4_000,
+      } },
+    },
+    {
+      label: "a whole-file selection with empty preparations and prerequisites",
+      test: MODEL_TEST, ownerFile: MODEL_TDD, selection: "the whole file", previous: fileRun,
+      added: { ...fileRun, id: "unit_model_copy", execution: { ...fileRun.execution, after: [], prepare: [] } },
+    },
+    {
+      label: "a module run that explicitly lists its structural prerequisite",
+      test: MODEL_MODULE_TEST, ownerFile: "fsd/[FSD]-product-model.md", selection: "the whole file", previous: moduleRun,
+      added: { ...moduleRun, id: "module_model_copy", execution: { ...moduleRun.execution,
+        after: [{ test: MODEL_TEST, run: "unit_model" }],
+      } },
+    },
+  ])("rejects an equivalent run for $label before either proposal exposes writes", ({ test, ownerFile, selection, previous, added }) => {
+    const { indexedResult, fullResult } = proposeRunCoverage(test, [previous], [previous, added]);
+    const failures = [expectFailure(indexedResult, "reject the equivalent indexed run"),
+      expectFailure(fullResult, "reject the equivalent full run")];
+    for (const failure of failures) {
+      expect(failure).toMatchObject({ code: "MUTATION_CONFLICT", details: { effect: "none", retryable: false, issues: [{
+        code: "MUTATION_CONFLICT", severity: "block", file: ownerFile, chunk: test,
+        field: "changes.graph.testCoverage.set.requiredRuns", message: failure.error,
+      }] } });
+      for (const witness of [test, selection, JSON.stringify(previous.id), JSON.stringify(added.id)]) {
+        expect(failure.error).toContain(witness);
+      }
+      expect(failure).not.toHaveProperty("data");
+    }
+  });
+
+  it("preserves the duplicate run identity diagnostic when an equivalent run is also present", () => {
+    const { indexedResult, fullResult } = proposeRunCoverage(MODEL_TEST,
+      [fileRun], [fileRun, { ...fileRun, id: "unit_model_copy" }, fileRun]);
+    const failures = [expectFailure(indexedResult, "reject the repeated indexed run ID"),
+      expectFailure(fullResult, "reject the repeated full run ID")];
+    for (const failure of failures) {
+      expect(failure).toMatchObject({ code: "MUTATION_CONFLICT", details: { effect: "none", issues: [{
+        chunk: MODEL_TEST, field: "changes.graph.testCoverage.set.requiredRuns",
+      }] } });
+      expect(failure.error).toContain("repeats required run identity unit_model");
+    }
+  });
+
+  it("accepts distinct selections and execution conditions while carrying forward existing equivalents", () => {
+    const prior: RequiredRun[] = [
+      groupedRun,
+      { id: "unit_model_legacy", scenario: null },
+      { ...groupedRun, id: "unit_model_old_copy" },
+    ];
+    const added: RequiredRun[] = [
+      { ...groupedRun, id: "unit_model_other_group", execution: { ...groupedRun.execution, select: { group: "other checks" } } },
+      { ...groupedRun, id: "unit_model_preparation", execution: { ...groupedRun.execution, prepare: ["build"] } },
+      { ...groupedRun, id: "unit_model_prerequisite", execution: { ...groupedRun.execution, after: [unitPrerequisite] } },
+      { ...groupedRun, id: "unit_model_whole_file", execution: { ...groupedRun.execution, select: "file" } },
+    ];
+    const { indexed, full, indexedResult, fullResult, updated } = proposeRunCoverage(MODEL_TEST, prior, [...prior, ...added]);
+    const indexedProposal = expectOk(indexedResult, "accept distinct indexed runs");
+    const fullProposal = expectOk(fullResult, "accept distinct full runs");
+    for (const proposal of [indexedProposal, fullProposal]) {
+      expect(proposal.report).toMatchObject({ passed: true, issues: [] });
+      expect(proposal.writes.changes.some(({ path }) => path.endsWith(".md"))).toBe(false);
+    }
+    for (const [beforeCoverage, afterCoverage] of [
+      [indexed.graph.testCoverage, indexedProposal.after.graph.testCoverage],
+      [full.semantic.testCoverage, fullProposal.after.semantic.testCoverage],
+    ] as const) {
+      expect(afterCoverage).toHaveLength(beforeCoverage.length);
+      expect(afterCoverage).toEqual(expect.arrayContaining(beforeCoverage.map((entry) => entry.test === MODEL_TEST ? updated : entry)));
+    }
+    expect(indexedProposal.batch?.changes.graph.testCoverage.set).toEqual([updated]);
+    expect(fullProposal.history.batches.at(-1)?.changes.graph.testCoverage.set).toEqual([updated]);
+  });
 });
 
 describe("direct graph proposal", () => {
