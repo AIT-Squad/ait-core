@@ -603,34 +603,111 @@ describe("unit_publish", () => {
   it("publishes legacy document tags with the branch in one atomic push", { timeout: 180_000 }, async () => {
     await withPublication(async (fixture) => {
       const docs = path.dirname(fixture.project.docsRoot);
+      const root = resolveProjectRoot(fixture.root);
       const branch = "refs/heads/main";
-      const tag = "ait/v0.1";
+      const oldVersion = "v0.1";
+      const tag = "ait/" + oldVersion;
       const tagRef = "refs/tags/" + tag;
+      const registeredTag = "v0.2";
+      const registeredRef = "refs/tags/" + registeredTag;
+      const activeVersion = "v0.3";
+      const worktreeVersion = "v0.4";
+      const stagedVersion = "v0.5";
+      const versionPath = (version: string) => ".meta/versions/" + version + ".yaml";
+      const writeVersion = (version: string, phase: Protocol.Phase, docsRef: string = version) =>
+        writeFile(docs, versionPath(version), "version: " + version + "\nphase: " + phase +
+          '\ncreated_at: "2026-01-01T00:00:00.000Z"\n' +
+          (phase === "merged" ? 'merged_at: "2026-01-02T00:00:00.000Z"\n' : "") +
+          "revert_anchor:\n  docs_ref: " + docsRef + "\n");
+      writeVersion(oldVersion, "merged", tagRef);
       writeFile(docs, "docs/release-note.txt", "legacy release\n");
-      const docsCommit = commitAll(docs, "legacy release");
-      publicationGit(docs, ["tag", tag]);
-      publicationGit(docs, ["tag", "v0.1"]);
+      const historicalCommit = commitAll(docs, "legacy release");
+      writeVersion(registeredTag, "merged");
+      writeVersion(activeVersion, "tdd-confirm");
+      const docsCommit = commitAll(docs, "record the next release and the active version");
+      writeVersion(worktreeVersion, "merged");
+      writeVersion(stagedVersion, "merged");
+      publicationGit(docs, ["add", "--", versionPath(stagedVersion)]);
+      publicationGit(docs, ["update-ref", "--stdin"], [
+        "create " + tagRef + " " + historicalCommit,
+        "create refs/tags/" + oldVersion + " " + historicalCommit,
+        ...[registeredTag, activeVersion, worktreeVersion, stagedVersion, "v99.0"].map((name) =>
+          "create refs/tags/" + name + " " + docsCommit),
+      ].join("\n") + "\n");
+
       const hostCommit = publicationGit(fixture.root, ["rev-parse", "HEAD"]);
       const hostUrl = publicationGit(fixture.root, ["remote", "get-url", "--push", "origin"]);
       const docsUrl = publicationGit(docs, ["remote", "get-url", "--push", "origin"]);
+      const docsRefs = [
+        { ref: branch, commit: docsCommit },
+        { ref: tagRef, commit: historicalCommit },
+        { ref: registeredRef, commit: docsCommit },
+      ];
+      const expectedPushes = (hostHead: string) => [
+        [fixture.root, "write", hostUrl, ["push", "--porcelain", "--no-follow-tags", "--", "origin", hostHead + ":" + branch]],
+        [docs, "write", docsUrl, ["push", "--atomic", "--porcelain", "--no-follow-tags", "--", "origin",
+          ...docsRefs.map(({ ref, commit }) => commit + ":" + ref)]],
+      ];
+      const remoteRefs = (remote: string) => publicationGit(remote,
+        ["for-each-ref", "--format=%(refname) %(objectname)"]).split(/\r?\n/);
+      const expectRemotes = (hostHead: string, expectedDocs: string[]) => {
+        expect(remoteRefs(fixture.hostRemote)).toEqual([branch + " " + hostHead]);
+        expect(remoteRefs(fixture.docsRemote)).toEqual(expectedDocs);
+      };
+      const docsBefore = remoteRefs(fixture.docsRemote);
+      const publishedDocs = docsRefs.map(({ ref, commit }) => ref + " " + commit);
       const executed = vi.spyOn(gitRunner, "executeGit");
+      const remoteCalls = () => executed.mock.calls.filter(([{ command }]) => command.purpose !== "local")
+        .map(([{ cwd, command }]) => [cwd, command.purpose, command.remote, command.args]);
       try {
-        const result = await push(resolveProjectRoot(fixture.root));
+        const preview = await push(root, { dryRun: true });
+        expect(preview).toMatchObject({ host: { status: "nothing" }, docs: { status: "nothing" } });
+        expect(preview.publication).toBeUndefined();
+        expect(preview.docs.detail.match(/(?:ait\/)?v\d+\.\d+/g)).toEqual([tag, registeredTag]);
+        expect(remoteCalls()).toEqual([]);
+        expectRemotes(hostCommit, docsBefore);
+
+        executed.mockClear();
+        const result = await push(root);
         expect(result).toMatchObject({ host: { status: "nothing" }, docs: { status: "pushed" } });
         expect(result.publication).toBeUndefined();
-        expect(executed.mock.calls.filter(([{ command }]) => command.purpose !== "local")
-          .map(([{ cwd, command }]) => [cwd, command.purpose, command.remote, command.args])).toEqual([
-          [fixture.root, "write", hostUrl, ["push", "--porcelain", "--no-follow-tags", "--", "origin", hostCommit + ":" + branch]],
-          [docs, "write", docsUrl, ["push", "--atomic", "--porcelain", "--no-follow-tags", "--", "origin",
-            docsCommit + ":" + branch, docsCommit + ":" + tagRef]],
-        ]);
+        expect(remoteCalls()).toEqual(expectedPushes(hostCommit));
+        expectRemotes(hostCommit, publishedDocs);
+        expect(publicationGit(docs, ["rev-parse", "refs/remotes/origin/main"])).toBe(docsCommit);
+
+        // Leave the docs branch synchronized with a missing remote tag and an unpublished host change.
+        publicationGit(fixture.docsRemote, ["update-ref", "-d", registeredRef, docsCommit]);
+        const docsWithoutShortTag = publishedDocs.slice(0, -1);
+        writeFile(fixture.root, HOST_PATH, "pending host change\n");
+        const pendingHostCommit = commitAll(fixture.root, "host change pending legacy tag validation");
+        const invalidSources = [
+          { code: "SOURCE_MISSING", args: ["update-ref", "-d", registeredRef, docsCommit] },
+          { code: "SOURCE_INVALID", args: ["tag", "-a", "-m", "annotated instead of direct", registeredTag, docsCommit] },
+        ];
+        for (const { code, args } of invalidSources) {
+          publicationGit(docs, args);
+          executed.mockClear();
+          const rejected = await push(root);
+          expect(rejected.docs.status, code).toBe("failed");
+          expect(rejected.docs.detail).toContain(code);
+          expect(rejected.docs.detail).toContain(registeredRef);
+          expect(remoteCalls()).toEqual([]);
+          expectRemotes(hostCommit, docsWithoutShortTag);
+        }
+
+        publicationGit(docs, ["update-ref", registeredRef, docsCommit]);
+        executed.mockClear();
+        const retry = await push(root);
+        expect(retry).toMatchObject({ host: { status: "pushed" }, docs: { status: "pushed" } });
+        expect(remoteCalls()).toEqual(expectedPushes(pendingHostCommit));
+        expectRemotes(pendingHostCommit, publishedDocs);
+
+        const synchronized = await push(root);
+        expect(synchronized).toMatchObject({ host: { status: "nothing" }, docs: { status: "nothing" } });
+        expectRemotes(pendingHostCommit, publishedDocs);
       } finally {
         executed.mockRestore();
       }
-      expect(publicationGit(fixture.docsRemote, ["rev-parse", branch])).toBe(docsCommit);
-      expect(publicationGit(fixture.docsRemote, ["rev-parse", tagRef])).toBe(docsCommit);
-      expect(publicationGit(fixture.docsRemote, ["tag", "--list"])).toBe(tag);
-      expect(publicationGit(docs, ["rev-parse", "refs/remotes/origin/main"])).toBe(docsCommit);
     }, "legacy");
   });
 });

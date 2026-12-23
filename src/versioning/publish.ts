@@ -1,6 +1,6 @@
-// [TDD]-publish v0.97
+// [TDD]-publish v0.110
 // 兼容验收命令与双仓发布：先宿主仓后文档仓，附带实际版本锚点标签。
-// 只推当前分支及所属格式的版本标签（legacy ait/* 或元数据注册的短标签）；
+// 只推当前分支与登记的版本短标签，旧格式另保留 ait/* 历史标签；
 // 无强制推送、不接受任意引用。
 // 不创建远端、不设置上游、不改写远端历史；推送失败不回滚已成功侧；幂等重跑收敛。
 
@@ -10,12 +10,14 @@ import { lstat } from "node:fs/promises";
 import * as path from "node:path";
 import type { ProjectRoot } from "../foundation/root.js";
 import { reportProgress } from "../foundation/progress.js";
+import { decodeRecord } from "../foundation/yaml.js";
 import { executeGit, runGitSync } from "../git/runner.js";
 import type * as Protocol from "../protocol/types.js";
 import type * as Git from "../git/types.js";
 import { resolveProjectRoot } from "../foundation/root.js";
 import { readRepositories, validateBranchName, validateRepositoryUrl } from "../init/repository-config.js";
 import { readPublicationSnapshot } from "./version-manager.js";
+import { VERSION_ID_PATTERN } from "./version-history.js";
 import { readSpecRoutingFact } from "../specgraph/snapshot.js";
 import {
   loadAcceptanceCommand,
@@ -102,14 +104,17 @@ interface GitOutcome {
   errorCode: string | undefined;
 }
 
-function gitIn(dir: string, args: string[]): GitOutcome {
+function gitIn(dir: string, args: string[], objectRead?: { input?: string; rawOutput?: boolean }): GitOutcome {
   reportProgress("git", "started");
   try {
-    const r = runGitSync(dir, args);
+    const r = objectRead === undefined ? runGitSync(dir, args) : runGitSync(dir, args, {
+      env: { GIT_ALLOW_PROTOCOL: "", GIT_OPTIONAL_LOCKS: "0" },
+      ...(objectRead.input === undefined ? {} : { input: objectRead.input }),
+    });
     const outcome = {
       ok: r.error === undefined && r.status === 0 && r.signal === null,
       exitCode: r.status,
-      stdout: r.stdout.trim(),
+      stdout: objectRead?.rawOutput ? r.stdout : r.stdout.trim(),
       stderr: r.stderr.trim() || r.error?.message || "",
       errorCode: r.error?.code,
     };
@@ -141,8 +146,91 @@ function legacyTags(dir: string): PublicationReferenceResult[] {
     if (!publicationCommit(commit) || !ref?.startsWith("refs/tags/ait/")) {
       throw Object.assign(new Error("旧版发布标签的对象或引用无效"), { code: "SOURCE_INVALID" });
     }
-    return { kind: "tag", source: ref, destination: ref, expectedCommit: commit, status: "not-run",
-      observedCommit: null, code: null, error: null };
+    return legacyTagResult(ref, commit);
+  });
+}
+
+function legacyTagResult(ref: string, commit: string): PublicationReferenceResult {
+  return { kind: "tag", source: ref, destination: ref, expectedCommit: commit, status: "not-run",
+    observedCommit: null, code: null, error: null };
+}
+
+function legacySourceError(code: "SOURCE_MISSING" | "SOURCE_INVALID", message: string): Error {
+  return Object.assign(new Error(message), { code });
+}
+
+function committedLegacyTagRefs(dir: string, commit: string): string[] {
+  const directory = ".meta/versions";
+  const prefix = directory + "/";
+  const tree = legacyGitRead(gitIn(dir, ["--no-replace-objects", "ls-tree", "-r", "-z", commit, "--", directory], {
+    rawOutput: true,
+  }));
+  const members = tree.split("\0");
+  if (members.pop() !== "") throw legacySourceError("SOURCE_INVALID", `文档提交 ${commit} 的版本文件清单不完整`);
+  const records = members.flatMap((member) => {
+    const [, oid, file] = /^(?:100644|100755) blob ([0-9a-f]+)\t([^\0]+)$/.exec(member) ?? [];
+    if (!publicationCommit(oid) || !file?.startsWith(prefix) || !file.endsWith(".yaml")) return [];
+    const version = file.slice(prefix.length, -".yaml".length);
+    return VERSION_ID_PATTERN.test(version) ? [{ oid, file, version }] : [];
+  });
+  if (records.length === 0) return [];
+
+  const batch = Buffer.from(legacyGitRead(gitIn(dir, ["--no-replace-objects", "cat-file", "--batch"], {
+    input: records.map(({ oid }) => oid).join("\n") + "\n",
+    rawOutput: true,
+  })), "utf8");
+  const refs: string[] = [];
+  let offset = 0;
+  for (const { oid, file, version } of records) {
+    const headerEnd = batch.indexOf(10, offset);
+    const header = headerEnd < 0 ? "" : batch.toString("utf8", offset, headerEnd);
+    if (header === `${oid} missing`) throw legacySourceError("SOURCE_MISSING", `文档提交缺少版本文件对象：${file}`);
+    const [, reportedOid, size] = /^([0-9a-f]+) blob ([0-9]+)$/.exec(header) ?? [];
+    const start = headerEnd + 1;
+    const end = start + Number(size);
+    if (reportedOid !== oid || !Number.isSafeInteger(end) || batch[end] !== 10) {
+      throw legacySourceError("SOURCE_INVALID", `文档提交的版本文件对象无效：${file}`);
+    }
+    const bytes = batch.subarray(start, end);
+    const digest = createHash(oid.length === 40 ? "sha1" : "sha256").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+    if (digest !== oid) throw legacySourceError("SOURCE_INVALID", `文档提交的版本文件对象无效：${file}`);
+    offset = end + 1;
+
+    const parsed = decodeRecord({ format: "yaml", bytes });
+    if (!parsed.ok) throw legacySourceError("SOURCE_INVALID", `文档提交的版本登记无法解码：${file}`);
+    const meta = parsed.data.value;
+    if (meta === null || typeof meta !== "object" || Array.isArray(meta)) {
+      throw legacySourceError("SOURCE_INVALID", `文档提交的版本登记无效：${file}`);
+    }
+    const anchor = meta.revert_anchor;
+    // 历史合入记录可以只保存 merged_at，也可以使用 phase: merged。
+    const merged = meta.phase === "merged" || typeof meta.merged_at === "string";
+    if (merged && meta.version === version && anchor !== null && typeof anchor === "object" &&
+        !Array.isArray(anchor) && anchor.docs_ref === version) refs.push("refs/tags/" + version);
+  }
+  if (offset !== batch.length) throw legacySourceError("SOURCE_INVALID", `文档提交 ${commit} 返回了额外的版本文件数据`);
+  return refs;
+}
+
+function legacyRegisteredTags(dir: string, commit: string): PublicationReferenceResult[] {
+  const refs = committedLegacyTagRefs(dir, commit);
+  if (refs.length === 0) return [];
+  const tags = legacyGitRead(gitIn(dir, ["--no-replace-objects", "for-each-ref", "--stdin",
+    "--format=%(refname)%00%(objecttype)%00%(objectname)%00%(symref)"], { input: refs.join("\n") + "\n" }));
+  const selected = new Set(refs);
+  const targets = new Map<string, string[]>();
+  for (const line of tags.split(/\r?\n/)) {
+    const [ref = "", ...target] = line.split("\0");
+    if (selected.has(ref)) targets.set(ref, target);
+  }
+  return refs.map((ref) => {
+    const target = targets.get(ref);
+    if (target === undefined) throw legacySourceError("SOURCE_MISSING", `缺少已登记的发布标签：${ref}`);
+    const [type, oid, symref] = target;
+    if (target.length !== 3 || type !== "commit" || !publicationCommit(oid) || symref !== "") {
+      throw legacySourceError("SOURCE_INVALID", `已登记的发布标签未直接指向提交：${ref}`);
+    }
+    return legacyTagResult(ref, oid);
   });
 }
 
@@ -187,6 +275,24 @@ function failureDetail(result: GitOutcome): string {
 
 // ---------- 双仓一体发布 ----------
 
+interface LegacyPushPlan {
+  destination: PushDestination;
+  pendingNote: string;
+  commits: string[];
+  tags: PublicationReferenceResult[];
+}
+
+function legacyPushFailure(label: string, error: unknown): PushResult {
+  const code = error !== null && typeof error === "object" && "code" in error && typeof error.code === "string"
+    ? error.code : "GIT_FAILED";
+  const message = error instanceof Error ? error.message : "Git 发布失败";
+  return { status: "failed", detail: `${label}：${code} ${message}` };
+}
+
+function legacyPushNotRun(label: string, prerequisite: PushResult): PushResult {
+  return { status: "failed", detail: `${label}：PUSH_PREREQUISITE_FAILED 未运行。${prerequisite.detail}` };
+}
+
 async function legacyPush(
   root: ProjectRoot,
   project: Protocol.ProjectContext,
@@ -194,16 +300,11 @@ async function legacyPush(
 ): Promise<PushReport> {
   const dryRun = opts?.dryRun === true;
 
-  // withAitTags：仅文档仓附带 refs/tags/ait/* 锚点标签。
-  const pushRepo = async (
-    dir: string,
-    label: string,
-    withAitTags: boolean,
-  ): Promise<PushResult> => {
+  const prepareRepo = async (dir: string, label: string, isDocs: boolean): Promise<LegacyPushPlan | PushResult> => {
     try {
       const repository = gitIn(dir, ["rev-parse", "--show-toplevel"]);
       if (!repository.ok) {
-        if (withAitTags || repository.exitCode !== 128 || !/not a git repository/i.test(repository.stderr))
+        if (isDocs || repository.exitCode !== 128 || !/not a git repository/i.test(repository.stderr))
           return { status: "failed", detail: `${label}：${failureDetail(repository)}` };
         const absent = await verifyAbsentPublicationHost(project);
         if (!absent.ok) return { status: "failed", detail: `${label}：${absent.code} ${absent.error}` };
@@ -234,7 +335,17 @@ async function legacyPush(
           ? `；有 ${pending.length} 项未提交改动，不携带`
           : "";
       const commits = unpushedCommits(dir);
-      const tags = withAitTags ? legacyTags(dir) : [];
+      const tags = isDocs ? legacyTags(dir) : [];
+      return { destination, pendingNote, commits, tags };
+    } catch (error) {
+      return legacyPushFailure(label, error);
+    }
+  };
+
+  const pushRepo = async (dir: string, label: string, isDocs: boolean, plan: LegacyPushPlan | PushResult): Promise<PushResult> => {
+    if ("status" in plan) return plan;
+    const { destination, pendingNote, commits, tags } = plan;
+    try {
       if (dryRun) {
         const tagNote = tags.length > 0 ? `；待推标签：${tags.map((tag) => tag.source.slice("refs/tags/".length)).join(", ")}` : "";
         return {
@@ -247,7 +358,7 @@ async function legacyPush(
         kind: "branch", source: destination.source, destination: destination.destination,
         expectedCommit: destination.commit, status: "not-run", observedCommit: null, code: null, error: null,
       }, ...tags];
-      const atomicError = await publishRepository({ name: withAitTags ? "docs" : "host", directory: dir,
+      const atomicError = await publishRepository({ name: isDocs ? "docs" : "host", directory: dir,
         remoteName: destination.remote, remoteUrl: destination.url }, refs);
       if (atomicError !== undefined) return { status: "failed", detail: `${label}：GIT_FAILED ${atomicError}${pendingNote}` };
       const unsuccessful = refs.find((ref) => ref.status !== "pushed" && ref.status !== "nothing");
@@ -261,17 +372,29 @@ async function legacyPush(
         detail: changed ? `${label}：发布完成${tagNote}${pendingNote}` : `${label}：无待推内容${pendingNote}`,
       };
     } catch (error) {
-      const code = error !== null && typeof error === "object" && "code" in error && typeof error.code === "string"
-        ? error.code : "GIT_FAILED";
-      const message = error instanceof Error ? error.message : "Git 发布失败";
-      return { status: "failed", detail: `${label}：${code} ${message}` };
+      return legacyPushFailure(label, error);
     }
   };
 
-  const host = await pushRepo(root.cwd, "宿主仓", false);
-  const docs: PushResult = !dryRun && host.status === "failed"
-    ? { status: "failed", detail: `文档仓：PUSH_PREREQUISITE_FAILED 未运行。${host.detail}` }
-    : await pushRepo(root.root, "文档仓", true);
+  const hostPlan = await prepareRepo(root.cwd, "宿主仓", false);
+  if (!dryRun && "status" in hostPlan && hostPlan.status === "failed") {
+    return { host: hostPlan, docs: legacyPushNotRun("文档仓", hostPlan) };
+  }
+  const docsPlan = await prepareRepo(root.root, "文档仓", true);
+  if (!("status" in docsPlan)) {
+    try {
+      const tags = docsPlan.tags.concat(legacyRegisteredTags(root.root, docsPlan.destination.commit));
+      docsPlan.tags = [...new Map(tags.map((tag) => [tag.destination, tag])).values()];
+    } catch (error) {
+      const docs = legacyPushFailure("文档仓", error);
+      const host = dryRun || "status" in hostPlan ? await pushRepo(root.cwd, "宿主仓", false, hostPlan)
+        : legacyPushNotRun("宿主仓", docs);
+      return { host, docs };
+    }
+  }
+  const host = await pushRepo(root.cwd, "宿主仓", false, hostPlan);
+  const docs = !dryRun && host.status === "failed" ? legacyPushNotRun("文档仓", host)
+    : await pushRepo(root.root, "文档仓", true, docsPlan);
   return { host, docs };
 }
 
