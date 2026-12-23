@@ -1,5 +1,6 @@
 // [TDD]-version_manager:TEST — 版本生命周期、有效来源与最终确认。
 import {
+  afterAll,
   afterEach,
   describe,
   expect,
@@ -2339,28 +2340,50 @@ describe("unit_version_manager | actual TEST and final binding", () => {
 
   ;
 
+  let preparationWorkspace: LifecycleWorkspace | undefined;
+  let preparation: Promise<{ fixture: E4Fixture; snapshot: string }> | undefined;
+
+  afterAll(() => preparationWorkspace?.cleanup());
+
+  async function prepareFailureCases() {
+    preparationWorkspace = createLifecycleWorkspace({ prefix: "ait-versioning-failures-", initializeGit: false });
+    const fixture = await e4OpenFixture(preparationWorkspace.project.cwd);
+    await e4Design(fixture);
+    await e4Generate(fixture);
+    const snapshot = path.join(preparationWorkspace.base, "prepared-project");
+    fs.renameSync(fixture.base, snapshot);
+    return { fixture, snapshot };
+  }
+
   it.each(["skip", "failure", "timeout", "signal"] as const)("records actual %s and blocks final confirmation", { timeout: 240_000 }, async (kind) => {
-    await withVersionWorkspace(async (base) => {
-      const fixture = await e4OpenFixture(base); await e4Design(fixture); await e4Generate(fixture);
-      const plan = await e4Configure(fixture, { module_generation: kind === "failure" ? "controlled" : kind });
-      if (kind === "failure") fs.writeFileSync(path.join(fixture.base, "fail-module_generation"), "fail\n");
-      const head = git(fixture.base, ["rev-parse", "HEAD"]), outcome = await e4Run(fixture, plan);
-      expect(outcome.passed).toBe(false);
-      const item = outcome.evidence.find((entry) => entry.runId === "module_generation")!;
-      expect(item.status).toBe(kind === "skip" ? "skipped" : "failed");
-      if (kind === "failure") expect(item.exitCode).toBe(7);
-      if (kind === "timeout") expect(item.signal).not.toBeNull();
-      if (kind === "signal") {
-        // Windows shell reports a killed child through its own nonzero exit.
-        if (process.platform === "win32" && item.signal === null) {
-          expect(item.exitCode).not.toBeNull();
-          expect(item.exitCode).not.toBe(0);
-        } else expect(item.signal).not.toBeNull();
+    await withVersionWorkspace(async () => {
+      const { fixture, snapshot } = await (preparation ??= prepareFailureCases());
+      // Both Git repositories and the accepted sources are restored at their original bound paths.
+      fs.mkdirSync(fixture.base);
+      try {
+        fs.cpSync(snapshot, fixture.base, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
+        const plan = await e4Configure(fixture, { module_generation: kind === "failure" ? "controlled" : kind });
+        if (kind === "failure") fs.writeFileSync(path.join(fixture.base, "fail-module_generation"), "fail\n");
+        const head = git(fixture.base, ["rev-parse", "HEAD"]), outcome = await e4Run(fixture, plan);
+        expect(outcome.passed).toBe(false);
+        const item = outcome.evidence.find((entry) => entry.runId === "module_generation")!;
+        expect(item.status).toBe(kind === "skip" ? "skipped" : "failed");
+        if (kind === "failure") expect(item.exitCode).toBe(7);
+        if (kind === "timeout") expect(item.signal).not.toBeNull();
+        if (kind === "signal") {
+          // Windows shell reports a killed child through its own nonzero exit.
+          if (process.platform === "win32" && item.signal === null) {
+            expect(item.exitCode).not.toBeNull();
+            expect(item.exitCode).not.toBe(0);
+          } else expect(item.signal).not.toBeNull();
+        }
+        const failure = e4Failure(await confirmVersion({ project: fixture.project, version: e3VERSION, accepted: true }));
+        expect(["ACCEPTANCE_FAILED", "ACCEPTANCE_PLAN_STALE"]).toContain(failure.code);
+        expect(git(fixture.base, ["rev-parse", "HEAD"])).toBe(head);
+        expect(e2ReadMeta(fixture.project).code_result).toBeNull();
+      } finally {
+        fs.rmSync(fixture.base, { recursive: true, force: true });
       }
-      const failure = e4Failure(await confirmVersion({ project: fixture.project, version: e3VERSION, accepted: true }));
-      expect(["ACCEPTANCE_FAILED", "ACCEPTANCE_PLAN_STALE"]).toContain(failure.code);
-      expect(git(fixture.base, ["rev-parse", "HEAD"])).toBe(head);
-      expect(e2ReadMeta(fixture.project).code_result).toBeNull();
     });
   });
 

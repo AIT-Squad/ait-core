@@ -787,8 +787,35 @@ async function e3LegacyMergedHistory(base: string) {
 }
 
 function e3TrackedTree(cwd: string, commit: string): Map<string, Buffer> {
-  const paths = e3GitBytes(cwd, ["ls-tree", "-r", "--name-only", "-z", commit]).toString("utf8").split("\0").filter(Boolean);
-  return new Map(paths.map((relative) => [relative, e3GitBytes(cwd, ["show", `${commit}:${relative}`])]));
+  const records = e3GitBytes(cwd, ["ls-tree", "-r", "-z", commit]).toString("utf8").split("\0");
+  if (records.pop() !== "") throw new Error(`Incomplete ls-tree output for ${commit}`);
+  const entries = records.map((record) => {
+    const tab = record.indexOf("\t");
+    const [, oid] = /^[0-7]{6} blob ([0-9a-f]{40}(?:[0-9a-f]{24})?)$/.exec(record.slice(0, tab)) ?? [];
+    if (tab < 0 || tab === record.length - 1 || oid === undefined) {
+      throw new Error(`Invalid ls-tree blob record for ${commit}: ${record}`);
+    }
+    return { relative: record.slice(tab + 1), oid };
+  });
+  const tree = new Map<string, Buffer>();
+  if (entries.length === 0) return tree;
+
+  const input = entries.map(({ oid }) => oid).join("\n") + "\n";
+  const batch = e3GitBytes(cwd, ["cat-file", "--batch"], input);
+  let offset = 0;
+  for (const { relative, oid } of entries) {
+    const headerEnd = batch.indexOf(0x0a, offset);
+    const header = headerEnd < 0 ? "" : batch.toString("utf8", offset, headerEnd);
+    const [, returnedOid, size] = /^([0-9a-f]+) blob ([0-9]+)$/.exec(header) ?? [];
+    const start = headerEnd + 1, end = start + Number(size);
+    if (returnedOid !== oid || !Number.isSafeInteger(end) || batch[end] !== 0x0a) {
+      throw new Error(`Invalid cat-file blob record for ${commit}:${relative}`);
+    }
+    tree.set(relative, batch.subarray(start, end));
+    offset = end + 1;
+  }
+  if (offset !== batch.length) throw new Error(`Unexpected cat-file output after blobs for ${commit}`);
+  return tree;
 }
 
 function e3ExpectTrackedTree(cwd: string, expected: Map<string, Buffer>): void {
@@ -1003,16 +1030,6 @@ async function e4Configure(fixture: E4Fixture, behaviors: Record<string, E4Behav
   expect(configured.check.passed, JSON.stringify(configured.check.issues)).toBe(true);
   if (configured.plan === null) throw new Error("Actual acceptance plan was not saved");
   return configured.plan;
-}
-
-async function e4Run(fixture: E4Fixture, plan: E4Acceptance.Plan): Promise<E4Acceptance.Outcome> {
-  const outcome = e4Data(await E4Acceptance.executeAcceptance({ project: fixture.project, plan,
-    purpose: "acceptance.run" }), "independent actual runs");
-  expect(outcome.ran).toBe(true);
-  expect(outcome.evidence.map((entry) => entry.runId).sort()).toEqual(plan.runs.map((entry) => entry.id).sort());
-  expect(new Set(outcome.evidence.map((entry) => entry.id)).size).toBe(plan.runs.length);
-  expect(outcome.evidence.every((entry) => entry.logRef === null)).toBe(true);
-  return outcome;
 }
 
 function e4RepositoryState(root: ProjectRoot) {
@@ -1624,9 +1641,14 @@ describe("unit_version_recovery | actual merged A B C target", () => {
         gitCommitAll(side.cwd, "large pathspec original files before actual A merge");
       }
       await e4Design(fixture); await e4Generate(fixture);
-      const acceptance = await e4Configure(fixture);
-      expect((await e4Run(fixture, acceptance)).passed).toBe(true);
+      const plan = await e4Configure(fixture);
       const confirmed = await e4Confirm(fixture);
+      const { ran, passed, evidence } = confirmed.acceptance;
+      expect(ran).toBe(true);
+      expect(passed).toBe(true);
+      expect(evidence.map((entry) => entry.runId).sort()).toEqual(plan.runs.map((entry) => entry.id).sort());
+      expect(new Set(evidence.map((entry) => entry.id)).size).toBe(plan.runs.length);
+      expect(evidence.every((entry) => entry.logRef === null)).toBe(true);
       const merged = e4Data(await mergeVersion({ project, version: e3VERSION, accepted: true,
         confirmationToken: confirmed.confirmationToken }), "large pathspec actual A merge");
       const target = { version: e3VERSION, docsCommit: merged.binding.docsCommit!,

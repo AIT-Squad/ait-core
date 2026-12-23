@@ -1399,7 +1399,7 @@ describe("module_root_installed_ownership | legacy installed public contracts", 
   }, TIMEOUT);
 });
 
-describe("module_root_system_contract_tests | legacy cross-domain write and version gates", () => {
+describe("module_root_installed_ownership | legacy cross-domain write and version gates", () => {
   beforeAll(ensureLegacySuite, TIMEOUT);
   let prdConfirmed: Promise<Feature> | undefined;
   let tddConfirmed: Promise<Feature> | undefined;
@@ -1489,9 +1489,9 @@ describe("module_root_system_contract_tests | legacy cross-domain write and vers
     const delivery = await deliver(feature);
     generate(feature.cwd, delivery);
     await receipt(feature.cwd, delivery);
-    await acceptance(feature.cwd);
+    await acceptance(feature.cwd, undefined, { executeCommand: false });
     const confirmed = await ok(feature.cwd, ["version", "confirm", feature.version], "bin");
-    expect(confirmed).toMatchObject({ passed: true, acceptance: { ran: true, passed: true }, generation_receipts: { passed: true, findings: [] } });
+    expect(confirmed).toMatchObject({ passed: true, acceptance: { ran: true, passed: true, exitCode: 0 }, generation_receipts: { passed: true, findings: [] } });
     if (mutation === "artifact") fs.appendFileSync(path.join(feature.cwd, TARGET), "module.exports.value = 99;\n");
     else if (mutation === "receipt") await receipt(feature.cwd, await deliver(feature, "bin"));
     else policy(feature.cwd, "report");

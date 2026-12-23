@@ -1131,7 +1131,7 @@ describe("module_versioning_versioning_tests | merge 原子性", () => {
 // :TEST 5 — revert 双态
 // ---------------------------------------------------------------------------
 
-describe("module_versioning_migration_reopen_tests | revert 双态", () => {
+describe("module_versioning_new_model_tests | revert 双态", () => {
   /** 历史字段形态必须写入文档锚点本身，不能只改当前工作区的元数据。 */
   function anchorHistoricalMeta(root: ProjectRoot, meta: unknown): string {
     saveModel(metaPathOf(root, V), meta);
@@ -1165,7 +1165,7 @@ describe("module_versioning_migration_reopen_tests | revert 双态", () => {
     "历史宿主绑定为 %s：仅回滚 docs，宿主额外提交、暂存区、工作区与未跟踪字节不变",
     { timeout: T },
     async (shape) => {
-      const { root } = makeEnv("migration_reopen");
+      const { root } = makeEnv("new_model");
       const tracked = path.join(root.cwd, "host-tracked.txt");
       fs.writeFileSync(tracked, "original host\n");
       gitCommitAll(root.cwd, "original host content");
@@ -1205,7 +1205,7 @@ describe("module_versioning_migration_reopen_tests | revert 双态", () => {
     "历史宿主仅 %s 有效：跳过不可解析的优先候选，双仓达到各自锚点且 clean",
     { timeout: T },
     async (field) => {
-      const { root } = makeEnv("migration_reopen");
+      const { root } = makeEnv("new_model");
       const tracked = path.join(root.cwd, "host-tracked.txt");
       fs.writeFileSync(tracked, "historical host\n");
       gitCommitAll(root.cwd, "historical host content");
@@ -1237,7 +1237,7 @@ describe("module_versioning_migration_reopen_tests | revert 双态", () => {
   );
 
   it("历史已声明宿主绑定但宿主 Git 缺失：预检拒绝且 docs/index/工作内容零写入", { timeout: T }, async () => {
-    const { root } = makeEnv("migration_reopen", { hostGit: false });
+    const { root } = makeEnv("new_model", { hostGit: false });
     const { vm } = await advanceToMerged(root);
     const meta = readMeta(root, V);
     meta.code_result = "1".repeat(40);
@@ -1260,7 +1260,7 @@ describe("module_versioning_migration_reopen_tests | revert 双态", () => {
     "未合入版本：confirm:false 拒绝；confirm:true 物理清空工作区、索引/图/元数据与本版本 chg 文件，基线不动",
     { timeout: T },
     async () => {
-      const { root } = makeEnv("migration_reopen");
+      const { root } = makeEnv("new_model");
       const vm = await advanceToCommit(root);
       const changeIds = readMeta(root, V).changes;
       expect(changeIds.length).toBeGreaterThan(0);
@@ -1315,7 +1315,7 @@ describe("module_versioning_migration_reopen_tests | revert 双态", () => {
     "旧格式 merged 历史：旧标签缺失时按保存的 docs_commit SHA 兜底",
     { timeout: T },
     async () => {
-      const { root } = makeEnv("migration_reopen");
+      const { root } = makeEnv("new_model");
       const { vm, merge } = await advanceToMerged(root);
       expect(merge.commit).not.toBeNull();
       const historicalAnchor = seedLegacyMergedBinding(root, V, merge.commit!);
@@ -1344,7 +1344,7 @@ describe("module_versioning_migration_reopen_tests | revert 双态", () => {
     "merged 版本：按短标签和代码绑定回滚双仓，保留原版本记录",
     { timeout: T },
     async () => {
-      const { root } = makeEnv("migration_reopen");
+      const { root } = makeEnv("new_model");
       const { vm, confirm, merge } = await advanceToMerged(root);
       expect(git(root.root, ["rev-parse", `refs/tags/${V}`])).toBe(merge.commit);
       // 宿主侧无 refs/tags/ait/<v>，锚点解析走 revert_anchor.code_result → code_base；
@@ -1378,7 +1378,7 @@ describe("module_versioning_migration_reopen_tests | revert 双态", () => {
     "merged 版本：单仓 reset 失败（宿主 index.lock 占用）→ 双仓恢复操作前状态",
     { timeout: T },
     async () => {
-      const { root } = makeEnv("migration_reopen");
+      const { root } = makeEnv("new_model");
       const { vm, merge } = await advanceToMerged(root);
       // docs 后续提交（确保 docs reset 真实发生后才需要补偿）
       fs.writeFileSync(path.join(root.root, "later.txt"), "later\n");
@@ -1411,7 +1411,7 @@ describe("module_versioning_migration_reopen_tests | revert 双态", () => {
     "merged 版本：docs 锚点不可解析 → REVERT_PRECHECK_FAILED 零写入",
     { timeout: T },
     async () => {
-      const { root } = makeEnv("migration_reopen");
+      const { root } = makeEnv("new_model");
       const { vm } = await advanceToMerged(root);
       // 当前短标签失效，且不存在可解析的历史 SHA 兜底。
       git(root.root, ["tag", "-d", V]);
@@ -1446,7 +1446,7 @@ describe("module_versioning_migration_reopen_tests | revert 双态", () => {
     "merged 版本：绑定但不可解析的宿主锚点 → REVERT_PRECHECK_FAILED 零写入",
     { timeout: T },
     async () => {
-      const { root } = makeEnv("migration_reopen");
+      const { root } = makeEnv("new_model");
       const { vm } = await advanceToMerged(root);
       // docs 锚点保持可解析（tag 在册）；把宿主锚点全改为不存在的 SHA
       const meta = readMeta(root, V);
@@ -4783,7 +4783,7 @@ async function e4SiblingSourceProjection(snapshot: Specs.Snapshot, tdd: string) 
   edges: bundle.edges.map((entry) => ({ view: entry.view, edge: entry.edge }))
     .sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right))) };
 }
-describe("module_versioning_versioning_tests | E4 normal reuse unrelated sibling module", () => {
+describe("module_versioning_new_model_tests | E4 normal reuse unrelated sibling module", () => {
   const stage = e4PreparedEnvironment();
   const boundaries = e4SiblingBoundaries();
   const root = boundaries[0]!, alpha = boundaries[1]!, beta = boundaries[2]!;
@@ -10996,8 +10996,7 @@ async function runReadviewLifecycle(script: string, project: Protocol.ProjectCon
   });
 }
 
-describe("module_versioning_version_readview_tests", () => {
-afterEach(async () => {
+async function cleanupReadviewFixtures(): Promise<void> {
   await Promise.all([...activeChildren].map((child) => new Promise<void>((resolve) => {
     child.once("close", () => resolve()); child.kill();
   })));
@@ -11009,7 +11008,10 @@ afterEach(async () => {
     fs.rmSync(root, { recursive: true, force: true });
   }
   owned.clear();
-});
+}
+
+describe("module_versioning_version_readview_tests", () => {
+  afterEach(cleanupReadviewFixtures);
 
   it("reads all actual layer phases, independent parent failure, merged numeric history and rollback despite a retained later tag", { timeout: 600_000 }, async () => {
     await fixture(async ({ root, home, project }) => {
@@ -11199,6 +11201,11 @@ afterEach(async () => {
       expect(await observe("fsd-creating", "modify", [])).toEqual(secondActions);
     });
   });
+});
+
+describe("module_versioning_new_model_tests | direct file owners and sparse graph changes", () => {
+  afterEach(cleanupReadviewFixtures);
+
   it("reads direct file owners and sparse changes from the selected working and merged graphs", { timeout: 180_000 }, async () => {
     await fixture(async ({ root, home, project }) => {
       const childProcess: typeof import("node:child_process") = createRequire(import.meta.url)("node:child_process");

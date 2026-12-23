@@ -463,7 +463,7 @@ async function confirmGenerationLayer(project: Protocol.ProjectContext, layer: P
 }
 
 describe("unit_generation_reuse", () => {
-  const ordinaryDesign = generationFixture<E3Workspace>();
+  const ordinaryIssuance = generationFixture<E3Workspace & { parentToken: string; leafToken: string }>();
   const ordinaryParentDesign = generationFixture<E3Workspace>();
   const unitExecutionParentDesign = generationFixture<E3Workspace>();
   const ordinaryPrd = generationFixture<E3Workspace>();
@@ -500,15 +500,15 @@ describe("unit_generation_reuse", () => {
       ...(unitExecution ? { prepare: { check_fixture: ["node", "--check", "{file}"] } } : {}),
     };
     const { session: _session, ...runnerWithoutSession } = runner;
-    // These three scenarios start from the same graph, then sign their own artifacts.
-    const designFixture = scenario === "reviewed-sources" || scenario === "retained-reconfirmation" || scenario === "tdd-reopen"
-      ? ordinaryDesign : undefined;
+    // These three scenarios share the signed initial round and then advance independently.
+    const issuanceFixture = scenario === "reviewed-sources" || scenario === "retained-reconfirmation" || scenario === "tdd-reopen"
+      ? ordinaryIssuance : undefined;
     // The two unit-execution cases share the parent design, then bind different provider graphs.
     const parentFixture = namedClause || grouped || checkoutHandoff ? undefined
       : unitExecution ? unitExecutionParentDesign : ordinaryParentDesign;
     const prdFixture = rootContractFormat || grouped || unitExecution || checkoutHandoff ? undefined : ordinaryPrd;
-    const confirmedDesign = designFixture?.restore();
-    const parentPrepared = confirmedDesign ?? parentFixture?.restore();
+    const restoredIssuance = issuanceFixture?.restore();
+    const parentPrepared = restoredIssuance ?? parentFixture?.restore();
     const prdPrepared = parentPrepared ?? prdFixture?.restore();
     const workspace = prdPrepared ?? await initializeManagedGeneration("direct", rootContractFormat ? ({ project }) => {
       writeLocalConfig(project.metaRoot, { generation_receipts: { enforcement: "block" } });
@@ -814,7 +814,7 @@ describe("unit_generation_reuse", () => {
       await applyGenerationDesign(project, "fsd", parentScope, parentDesign);
       parentFixture?.save(workspace);
     }
-    if (confirmedDesign === undefined) {
+    if (restoredIssuance === undefined) {
       const leafDesign = design("fsd", leafFile, leaf, [
         { id: leaf, role: "root", title: "Display leaf", body: "生成显示值。" + fsdInterface +
           (projectionGeneration ? issuedProviderClause : historicalOwned ? "Publishes `siblingOnly` from the formatting responsibility." : "") },
@@ -904,7 +904,6 @@ describe("unit_generation_reuse", () => {
       await applyGenerationDesign(project, "tdd", tddScope, emptyGenerationChanges());
       if (hasWidth) await applyGenerationDesign(project, "tdd", widthScope, emptyGenerationChanges());
       await confirmGenerationLayer(project, "tdd");
-      designFixture?.save(workspace);
     }
 
     const selectedProvider = async (signatureClosure: boolean, version: Protocol.VersionRef = E3_WORKING,
@@ -1003,11 +1002,12 @@ describe("unit_generation_reuse", () => {
     });
     const ownedProviderItems = (items: SourceSelection.Item[]) => items.filter(item =>
       item.source.chunk === leafDuty && item.view === "current" && item.projection === "public-interface");
-    let parentToken = "", leafToken = "";
+    let parentToken = restoredIssuance?.parentToken ?? "";
+    let leafToken = restoredIssuance?.leafToken ?? "";
     let pendingConfig: { request: Parameters<typeof completeGeneration>[0]; absolute: string; bytes: string } | undefined;
     const issueOrder = lateDiscovery ? [...artifacts.filter(({ owner }) => owner !== widthTest),
       ...artifacts.filter(({ owner }) => owner === widthTest)] : artifacts;
-    for (const { owner, ownerFile, target, bytes } of issueOrder) {
+    for (const { owner, ownerFile, target, bytes } of restoredIssuance === undefined ? issueOrder : []) {
       if (fsdReopen && owner !== leafTest) continue;
       if (issuedDesign !== undefined && (earlierDependencyOwner(owner) || projectionGeneration &&
           (owner === parentTest || ownsProviderContract(owner)))) {
@@ -1386,6 +1386,17 @@ describe("unit_generation_reuse", () => {
     const original = e3Data(historicalOwned && issuedDesign !== undefined
       ? await withIssuedGenerationRules(issuedDesign, readOriginal) : await readOriginal(), "read original direct receipts");
     expect(original.check).toMatchObject({ passed: true, issues: [] });
+    if (restoredIssuance === undefined) {
+      issuanceFixture?.save({ ...workspace, parentToken, leafToken });
+    } else {
+      const tokens = [[parentTest, parentTarget, parentToken], [leafTest, leafTarget, leafToken]] as const;
+      for (const [owner, target, generationToken] of tokens) {
+        const receipt = original.receipts.find(item => item.owner === owner && item.target === target);
+        if (receipt?.artifactAction !== "write") throw new Error("Expected the original write receipt for " + owner);
+        const binding = e3Data(await resolveGenerationToken({ project, generationToken }), "resolve the original token for " + owner);
+        expect(binding).toMatchObject({ owner, target, deliveryId: receipt.deliveryId });
+      }
+    }
     const originalListings = lateDiscovery ? [leafListing, leafListing, leafListing] : [leafListing];
     if (grouped) expect(captureListings()).toEqual(originalListings);
     if (fsdReopen) {
