@@ -1820,42 +1820,48 @@ describe("unit_version_final", () => {
     });
   });
 
-  it("preserves unrelated staged and working content while committing only approved artifacts and specifications", { timeout: 300_000 }, async () => {
+  it("requires final confirmation prerequisites and commits only approved artifacts while preserving unrelated host content", { timeout: 300_000 }, async () => {
     await withVersionWorkspace(async (base) => {
+      const user = path.join(base, "user.txt");
+      const original = Buffer.from("original\n");
+      writeFile(base, "user.txt", original);
       const fixture = await e4OpenFixture(base);
-      const user = path.join(fixture.base, "user.txt"); fs.writeFileSync(user, "original\n");
-      git(fixture.base, ["add", "--", "user.txt"]); git(fixture.base, ["commit", "-m", "user original"]);
-      await e4Design(fixture); await e4Generate(fixture);
-      const plan = await e4Configure(fixture); expect((await e4Run(fixture, plan)).passed).toBe(true);
-      fs.writeFileSync(user, "staged\n"); git(fixture.base, ["add", "--", "user.txt"]); fs.writeFileSync(user, "working\n");
-      const staged = e3GitBytes(fixture.base, ["show", ":user.txt"]), confirmed = await e4Confirm(fixture);
-      expect(e3GitBytes(fixture.base, ["show", ":user.txt"])).toEqual(staged);
-      expect(fs.readFileSync(user, "utf8")).toBe("working\n");
-      expect(e3GitBytes(fixture.base, ["show", confirmed.binding.hostCommit! + ":user.txt"]).toString()).toBe("original\n");
-      expect(git(fixture.base, ["diff-tree", "--no-commit-id", "--name-only", "-r", confirmed.binding.hostCommit!]).split("\n").sort())
-        .toEqual([e4IMPL_ARTIFACT, e4TEST_ARTIFACT].sort());
-      const userDocs = path.join(fixture.root.root, "user-doc.txt"); fs.writeFileSync(userDocs, "docs staged\n");
-      git(fixture.root.root, ["add", "--", "user-doc.txt"]); fs.writeFileSync(userDocs, "docs working\n");
-      const docsStage = e3GitBytes(fixture.root.root, ["show", ":user-doc.txt"]);
-      const merged = e4Data(await mergeVersion({ project: fixture.project, version: e3VERSION, accepted: true,
-        confirmationToken: confirmed.confirmationToken }), "selected merge");
-      expect(e3GitBytes(fixture.root.root, ["show", ":user-doc.txt"])).toEqual(docsStage);
-      expect(fs.readFileSync(userDocs, "utf8")).toBe("docs working\n");
-      expect(e3GitBytes(fixture.root.root, ["ls-tree", "-r", "--name-only", merged.binding.docsCommit!]).toString()).not.toContain("user-doc.txt");
-    });
-  });
-
-  it("missing receipt, missing configuration and refused user acceptance cannot become a final confirmation", { timeout: 240_000 }, async () => {
-    await withVersionWorkspace(async (base) => {
-      const fixture = await e4OpenFixture(base); await e4Design(fixture);
+      await e4Design(fixture);
       const request = { project: fixture.project, version: e3VERSION, accepted: true as const };
-      const before = e4RepositoryState(fixture.root), missing = e4Failure(await confirmVersion(request));
+
+      const beforeReceipts = e4RepositoryState(fixture.root);
+      const missing = e4Failure(await confirmVersion(request));
       expect(["GENERATION_INVALID", "ACCEPTANCE_PLAN_REQUIRED"]).toContain(missing.code);
-      e4ExpectRepositoryState(fixture.root, before);
+      e4ExpectRepositoryState(fixture.root, beforeReceipts);
+
       await e4Generate(fixture);
+      const beforeConfiguration = e4RepositoryState(fixture.root);
       e4Failure(await confirmVersion(request), "ACCEPTANCE_PLAN_REQUIRED");
+      e4ExpectRepositoryState(fixture.root, beforeConfiguration);
+
+      const plan = await e4Configure(fixture);
+      const staged = Buffer.from("staged\n");
+      const working = Buffer.from("working\n");
+      fs.writeFileSync(user, staged);
+      git(base, ["add", "--", "user.txt"]);
+      fs.writeFileSync(user, working);
+      const beforeRefusal = e4RepositoryState(fixture.root);
       e4Failure(await confirmVersion({ ...request, accepted: false } as unknown as Parameters<typeof confirmVersion>[0]), "USAGE_ERROR");
+      e4ExpectRepositoryState(fixture.root, beforeRefusal);
       expect(e2ReadMeta(fixture.project).code_result).toBeNull();
+
+      const confirmed = e4Data(await confirmVersion(request), "confirm configured acceptance and bind approved artifacts");
+      e4ExpectFullPass(plan, confirmed.acceptance);
+      e4ExpectProcesses(fixture, [], plan);
+      const { hostCommit } = confirmed.binding;
+      if (hostCommit === null) throw new Error("Successful confirmation must bind a host commit");
+      expect(git(base, ["rev-parse", "HEAD"])).toBe(hostCommit);
+      expect(git(base, ["rev-parse", hostCommit + "^"])).toBe(beforeRefusal.host);
+      expect(e3GitBytes(base, ["show", "HEAD:user.txt"])).toEqual(original);
+      expect(e3GitBytes(base, ["show", ":user.txt"])).toEqual(staged);
+      expect(fs.readFileSync(user)).toEqual(working);
+      expect(git(base, ["diff-tree", "--no-commit-id", "--name-only", "-r", hostCommit]).split("\n").sort())
+        .toEqual([e4IMPL_ARTIFACT, e4TEST_ARTIFACT].sort());
     });
   });
 

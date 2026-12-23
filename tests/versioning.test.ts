@@ -238,8 +238,8 @@ function gitBare(bare: string, args: string[]): string | null {
 }
 
 /** git init（main 分支，兼容旧版 git 的 symbolic-ref 方式）+ 仓内本地身份。 */
-function initRepo(dir: string): void {
-  git(dir, ["init"]);
+function initRepo(dir: string, useTemplate = true): void {
+  git(dir, useTemplate ? ["init"] : ["init", "--template="]);
   git(dir, ["symbolic-ref", "HEAD", "refs/heads/main"]);
   git(dir, ["config", "user.name", "ait"]);
   git(dir, ["config", "user.email", "ait@localhost"]);
@@ -259,42 +259,100 @@ interface Env {
   root: ProjectRoot;
 }
 
-/**
- * 搭建 project-docs 骨架（docs/{prd,fsd,tdd} + .meta/versions）。
- * docsGit：project-docs 为独立 git 仓（含 .gitignore 与 initial baseline 提交）；
- * hostGit：root.cwd 为宿主 git 仓（.gitignore 隔离 project-docs/，含 initial 提交）。
- */
-function makeEnv(opts?: { docsGit?: boolean; hostGit?: boolean }): Env {
-  const docsGit = opts?.docsGit !== false;
-  const hostGit = opts?.hostGit !== false;
-  const base = mkTmp();
-  const pd = path.join(base, "project-docs");
-  const docs = path.join(pd, "docs");
-  const meta = path.join(pd, ".meta");
-  for (const d of [
-    docs,
-    meta,
-    path.join(docs, "prd"),
-    path.join(docs, "fsd"),
-    path.join(docs, "tdd"),
-    path.join(meta, "versions"),
-  ]) {
-    fs.mkdirSync(d, { recursive: true });
+type FixtureEntry = { relative: string; kind: "directory" } |
+  { relative: string; kind: "file"; bytes: Buffer; mode: number };
+type FixtureTree = readonly FixtureEntry[];
+
+/** Read a small local fixture once, including the empty directories Git does not track. */
+function readFixtureTree(base: string): FixtureTree {
+  const entries: FixtureEntry[] = [];
+  function readDirectory(directory: string): void {
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      const absolute = path.join(directory, entry.name);
+      const relative = path.relative(base, absolute);
+      if (entry.isDirectory()) {
+        entries.push({ relative, kind: "directory" });
+        readDirectory(absolute);
+      } else if (entry.isFile()) {
+        entries.push({ relative, kind: "file", bytes: fs.readFileSync(absolute), mode: fs.statSync(absolute).mode & 0o777 });
+      } else {
+        throw new Error("Small fixture entry must be a directory or regular file: " + relative);
+      }
+    }
   }
-  if (docsGit) {
-    fs.writeFileSync(
-      path.join(pd, ".gitignore"),
-      ".meta/snapshots/\n.ait/\nconfig.local.yaml\n",
-    );
-    initRepo(pd);
-    gitCommitAll(pd, "initial baseline");
+  readDirectory(base);
+  return entries;
+}
+
+function restoreFixtureTree(base: string, entries: FixtureTree): void {
+  for (const entry of entries) {
+    const target = path.join(base, entry.relative);
+    if (entry.kind === "directory") fs.mkdirSync(target);
+    else fs.writeFileSync(target, entry.bytes, { flag: "wx", mode: entry.mode });
   }
-  if (hostGit) {
+}
+
+function fixtureEnv(base: string): Env {
+  const root = path.join(base, "project-docs");
+  return { base, root: { cwd: base, root, docs: path.join(root, "docs"), meta: path.join(root, ".meta") } };
+}
+
+type EnvGroup = "versioning" | "readview" | "governance" | "migration_reopen" | "new_model";
+const initialRepositories = new Map<EnvGroup, { docs?: FixtureTree; host?: FixtureTree }>();
+
+/** Each run group builds the tiny initial repos once. Each caller owns its index, objects and refs. */
+function makeEnv(group: EnvGroup, opts?: { docsGit?: boolean; hostGit?: boolean }): Env {
+  const env = fixtureEnv(mkTmp());
+  const { base, root: { root: pd, docs, meta } } = env;
+  for (const directory of [path.join(docs, "prd"), path.join(docs, "fsd"), path.join(docs, "tdd"), path.join(meta, "versions")]) {
+    fs.mkdirSync(directory, { recursive: true });
+  }
+  let repositories = initialRepositories.get(group);
+  if (repositories === undefined) {
+    repositories = {};
+    initialRepositories.set(group, repositories);
+  }
+  if (opts?.docsGit !== false) {
+    fs.writeFileSync(path.join(pd, ".gitignore"), ".meta/snapshots/\n.ait/\nconfig.local.yaml\n");
+    repositories.docs = initialRepository(pd, "initial baseline", repositories.docs);
+  }
+  if (opts?.hostGit !== false) {
     fs.writeFileSync(path.join(base, ".gitignore"), "project-docs/\n");
-    initRepo(base);
-    gitCommitAll(base, "initial host");
+    repositories.host = initialRepository(base, "initial host", repositories.host);
   }
-  return { base, root: { cwd: base, root: pd, docs, meta } };
+  return env;
+}
+
+function initialRepository(directory: string, message: string, start?: FixtureTree): FixtureTree {
+  const gitDirectory = path.join(directory, ".git");
+  if (start !== undefined) {
+    fs.mkdirSync(gitDirectory);
+    restoreFixtureTree(gitDirectory, start);
+    return start;
+  }
+  initRepo(directory, false);
+  gitCommitAll(directory, message);
+  return readFixtureTree(gitDirectory);
+}
+
+/** Capture only shared setup. Every mutation or gate under test runs in its own project. */
+function committedFixture(group: EnvGroup, prepare: (root: ProjectRoot) => Promise<unknown>) {
+  let committed: FixtureTree | undefined;
+  let confirmed: FixtureTree | undefined;
+  return async (gate: "confirm" | "merge" = "confirm"): Promise<ProjectRoot> => {
+    const { root } = committed === undefined ? makeEnv(group) : fixtureEnv(mkTmp());
+    if (committed === undefined) {
+      await prepare(root);
+      committed = readFixtureTree(root.cwd);
+    } else {
+      restoreFixtureTree(root.cwd, gate === "merge" ? confirmed ?? committed : committed);
+    }
+    if (gate === "merge" && confirmed === undefined) {
+      await new VersionManager(root).versionConfirm(V);
+      confirmed = readFixtureTree(root.cwd);
+    }
+    return root;
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -650,7 +708,7 @@ describe("module_versioning_new_model_tests | 生命周期全流程", () => {
     "create→commit→confirm→merge 全流程；第二开放版本 ACTIVE_VERSION_EXISTS；confirm 指纹持久化且 docs/.meta 零额外落盘；merge 原子落盘",
     { timeout: T },
     async () => {
-      const { root } = makeEnv();
+      const { root } = makeEnv("new_model");
       const vm = new VersionManager(root);
 
       // create：首个开放版本
@@ -774,7 +832,7 @@ describe("module_versioning_new_model_tests | 生命周期全流程", () => {
     "变更记录编号跨 999 不重发不覆盖：预置 chg-999/chg-1000，新增 chg-1001/chg-1002 且既有文件字节不变",
     { timeout: T },
     async () => {
-      const { root } = makeEnv();
+      const { root } = makeEnv("new_model");
       const vm = new VersionManager(root);
       vm.versionCreate(V);
 
@@ -841,7 +899,7 @@ describe("module_versioning_versioning_tests | confirm 门禁", () => {
     "六不变式违例 → INVARIANT_VIOLATION 拒绝且零落盘",
     { timeout: T },
     async () => {
-      const { root } = makeEnv();
+      const { root } = makeEnv("versioning");
       const vm = await advanceToCommit(root);
       // 注入违例：删除版本图中 PRD 根 → FSD 根的 derives 边（PRD 根 derives 数 ≠ 1）
       const graphPath = path.join(root.meta, `specgraph-${V}.yaml`);
@@ -864,7 +922,7 @@ describe("module_versioning_versioning_tests | confirm 门禁", () => {
   );
 
   it("旧确认拒绝失败或损坏的验收，再按未配置验收完成确认", { timeout: T }, async () => {
-    const { root } = makeEnv();
+    const { root } = makeEnv("versioning");
     const vm = await advanceToCommit(root);
     const configuration = path.join(root.meta, "config.local.yaml");
     writeLocalConfig(root.meta, { acceptanceCommand: "exit 3" });
@@ -886,7 +944,7 @@ describe("module_versioning_versioning_tests | confirm 门禁", () => {
     "宿主仓脏 → confirm 主动提交并绑定 code_result（新 HEAD）",
     { timeout: T },
     async () => {
-      const { root } = makeEnv();
+      const { root } = makeEnv("versioning");
       const vm = await advanceToCommit(root);
       const headBefore = git(root.cwd, ["rev-parse", "HEAD"]);
       // 制造宿主脏状态（未提交改动）
@@ -912,7 +970,7 @@ describe("module_versioning_versioning_tests | confirm 门禁", () => {
     "宿主非 git 仓 → code_result=null 跳过不报错，confirm 其余语义不变",
     { timeout: T },
     async () => {
-      const { root } = makeEnv({ hostGit: false });
+      const { root } = makeEnv("versioning", { hostGit: false });
       const vm = await advanceToCommit(root);
       const confirm = await vm.versionConfirm(V);
       expect(confirm.passed).toBe(true);
@@ -932,7 +990,7 @@ describe("module_versioning_versioning_tests | confirm 门禁", () => {
     "含 TDD 的合法规格树 confirm 通过（target_file 经视图节点携带）",
     { timeout: T },
     async () => {
-      const { root } = makeEnv();
+      const { root } = makeEnv("versioning");
       const vm = new VersionManager(root);
       vm.versionCreate(V);
       await buildContentWithTdd(root);
@@ -955,7 +1013,7 @@ describe("module_versioning_versioning_tests | merge 原子性", () => {
     "未 confirm → CONFIRMATION_REQUIRED；计划已过期 → CONFIRMATION_STALE，均在写入前拒绝",
     { timeout: T },
     async () => {
-      const { root } = makeEnv();
+      const { root } = makeEnv("versioning");
       const vm = new VersionManager(root);
       vm.versionCreate(V);
       await buildContent(root);
@@ -995,7 +1053,7 @@ describe("module_versioning_versioning_tests | merge 原子性", () => {
     "执行阶段注入失败（已写入部分文件）→ docs 与 .meta 字节级回退到操作前，撤除故障后可重试成功",
     { timeout: T },
     async () => {
-      const { root } = makeEnv();
+      const { root } = makeEnv("versioning");
       await advanceToConfirm(root);
       // 计划形态核对：计划只在版本元数据内，无独立 plan 文件
       expect(readMeta(root, V).confirmed_plan?.operations.length).toBe(
@@ -1046,7 +1104,7 @@ describe("module_versioning_versioning_tests | merge 原子性", () => {
     "短标签预占冲突使 merge 失败并恢复参与文件；移除冲突后可正常重试",
     { timeout: T },
     async () => {
-      const { root } = makeEnv();
+      const { root } = makeEnv("versioning");
       await advanceToConfirm(root);
       const preHead = git(root.root, ["rev-parse", "HEAD"]);
       git(root.root, ["tag", V, preHead]);
@@ -1107,7 +1165,7 @@ describe("module_versioning_migration_reopen_tests | revert 双态", () => {
     "历史宿主绑定为 %s：仅回滚 docs，宿主额外提交、暂存区、工作区与未跟踪字节不变",
     { timeout: T },
     async (shape) => {
-      const { root } = makeEnv();
+      const { root } = makeEnv("migration_reopen");
       const tracked = path.join(root.cwd, "host-tracked.txt");
       fs.writeFileSync(tracked, "original host\n");
       gitCommitAll(root.cwd, "original host content");
@@ -1147,7 +1205,7 @@ describe("module_versioning_migration_reopen_tests | revert 双态", () => {
     "历史宿主仅 %s 有效：跳过不可解析的优先候选，双仓达到各自锚点且 clean",
     { timeout: T },
     async (field) => {
-      const { root } = makeEnv();
+      const { root } = makeEnv("migration_reopen");
       const tracked = path.join(root.cwd, "host-tracked.txt");
       fs.writeFileSync(tracked, "historical host\n");
       gitCommitAll(root.cwd, "historical host content");
@@ -1179,7 +1237,7 @@ describe("module_versioning_migration_reopen_tests | revert 双态", () => {
   );
 
   it("历史已声明宿主绑定但宿主 Git 缺失：预检拒绝且 docs/index/工作内容零写入", { timeout: T }, async () => {
-    const { root } = makeEnv({ hostGit: false });
+    const { root } = makeEnv("migration_reopen", { hostGit: false });
     const { vm } = await advanceToMerged(root);
     const meta = readMeta(root, V);
     meta.code_result = "1".repeat(40);
@@ -1202,7 +1260,7 @@ describe("module_versioning_migration_reopen_tests | revert 双态", () => {
     "未合入版本：confirm:false 拒绝；confirm:true 物理清空工作区、索引/图/元数据与本版本 chg 文件，基线不动",
     { timeout: T },
     async () => {
-      const { root } = makeEnv();
+      const { root } = makeEnv("migration_reopen");
       const vm = await advanceToCommit(root);
       const changeIds = readMeta(root, V).changes;
       expect(changeIds.length).toBeGreaterThan(0);
@@ -1257,7 +1315,7 @@ describe("module_versioning_migration_reopen_tests | revert 双态", () => {
     "旧格式 merged 历史：旧标签缺失时按保存的 docs_commit SHA 兜底",
     { timeout: T },
     async () => {
-      const { root } = makeEnv();
+      const { root } = makeEnv("migration_reopen");
       const { vm, merge } = await advanceToMerged(root);
       expect(merge.commit).not.toBeNull();
       const historicalAnchor = seedLegacyMergedBinding(root, V, merge.commit!);
@@ -1286,7 +1344,7 @@ describe("module_versioning_migration_reopen_tests | revert 双态", () => {
     "merged 版本：按短标签和代码绑定回滚双仓，保留原版本记录",
     { timeout: T },
     async () => {
-      const { root } = makeEnv();
+      const { root } = makeEnv("migration_reopen");
       const { vm, confirm, merge } = await advanceToMerged(root);
       expect(git(root.root, ["rev-parse", `refs/tags/${V}`])).toBe(merge.commit);
       // 宿主侧无 refs/tags/ait/<v>，锚点解析走 revert_anchor.code_result → code_base；
@@ -1320,7 +1378,7 @@ describe("module_versioning_migration_reopen_tests | revert 双态", () => {
     "merged 版本：单仓 reset 失败（宿主 index.lock 占用）→ 双仓恢复操作前状态",
     { timeout: T },
     async () => {
-      const { root } = makeEnv();
+      const { root } = makeEnv("migration_reopen");
       const { vm, merge } = await advanceToMerged(root);
       // docs 后续提交（确保 docs reset 真实发生后才需要补偿）
       fs.writeFileSync(path.join(root.root, "later.txt"), "later\n");
@@ -1353,7 +1411,7 @@ describe("module_versioning_migration_reopen_tests | revert 双态", () => {
     "merged 版本：docs 锚点不可解析 → REVERT_PRECHECK_FAILED 零写入",
     { timeout: T },
     async () => {
-      const { root } = makeEnv();
+      const { root } = makeEnv("migration_reopen");
       const { vm } = await advanceToMerged(root);
       // 当前短标签失效，且不存在可解析的历史 SHA 兜底。
       git(root.root, ["tag", "-d", V]);
@@ -1388,7 +1446,7 @@ describe("module_versioning_migration_reopen_tests | revert 双态", () => {
     "merged 版本：绑定但不可解析的宿主锚点 → REVERT_PRECHECK_FAILED 零写入",
     { timeout: T },
     async () => {
-      const { root } = makeEnv();
+      const { root } = makeEnv("migration_reopen");
       const { vm } = await advanceToMerged(root);
       // docs 锚点保持可解析（tag 在册）；把宿主锚点全改为不存在的 SHA
       const meta = readMeta(root, V);
@@ -1436,7 +1494,7 @@ describe("module_versioning_versioning_tests | publish", () => {
   }
 
   it("验收三态：未配置真空通过 / exit=0 通过 / exit≠0 失败", () => {
-    const { root } = makeEnv();
+    const { root } = makeEnv("versioning");
     // 未配置：真空通过，与损坏严格区分
     expect(acceptanceShow(root)).toBe(null);
     expect(runAcceptance(root)).toEqual({
@@ -1465,7 +1523,7 @@ describe("module_versioning_versioning_tests | publish", () => {
     "双仓预览保留远端，实际发布推进两仓和锚点标签，重复发布为空",
     { timeout: T },
     async () => {
-      const { root } = makeEnv();
+      const { root } = makeEnv("versioning");
       const bareHost = setupRemote(root.cwd, "host-remote");
       const bareDocs = setupRemote(root.root, "docs-remote");
       // 双仓各有待推提交；docs 仓带版本锚点标签
@@ -1508,7 +1566,7 @@ describe("module_versioning_versioning_tests | publish", () => {
   );
 
   it("区分无远端和已配置远端但没有上游", { timeout: T }, async () => {
-    const { root } = makeEnv();
+    const { root } = makeEnv("versioning");
     const repositories = [root.cwd, root.root];
     for (const directory of repositories) {
       fs.writeFileSync(path.join(directory, "unpublished.txt"), "local commit\n");
@@ -1533,7 +1591,7 @@ describe("module_versioning_versioning_tests | publish", () => {
     "宿主仓推送失败时跳过文档仓，文档远端分支保持原提交",
     { timeout: T },
     async () => {
-      const { root } = makeEnv();
+      const { root } = makeEnv("versioning");
       const bareDocs = setupRemote(root.root, "docs-remote");
       const docsBefore = git(bareDocs, ["rev-parse", "refs/heads/main"]);
       fs.writeFileSync(path.join(root.root, "notes.txt"), "docs 待推\n");
@@ -1552,7 +1610,7 @@ describe("module_versioning_versioning_tests | publish", () => {
     "宿主非 git 仓 → not_applicable 标明，只发文档仓",
     { timeout: T },
     async () => {
-      const { root } = makeEnv({ hostGit: false });
+      const { root } = makeEnv("versioning", { hostGit: false });
       const bareDocs = setupRemote(root.root, "docs-remote");
       fs.writeFileSync(path.join(root.root, "notes.txt"), "docs 待推\n");
       gitCommitAll(root.root, "docs notes");
@@ -1581,7 +1639,7 @@ describe("module_versioning_version_readview_tests | backfill-tags", () => {
     "缺标签 → 以 docs_commit 补建 ait/<v>，记入 backfilled，不改写版本元数据",
     { timeout: T },
     async () => {
-      const { root } = makeEnv();
+      const { root } = makeEnv("readview");
       const { vm, merge } = await advanceToMerged(root);
       const historicalAnchor = seedLegacyMergedBinding(root, V, merge.commit!);
       const docsCommit = readMeta(root, V).docs_commit as string;
@@ -1615,7 +1673,7 @@ describe("module_versioning_version_readview_tests | backfill-tags", () => {
     "标签已存在 → skipped(tag_present)，既有标签不被移动",
     { timeout: T },
     async () => {
-      const { root } = makeEnv();
+      const { root } = makeEnv("readview");
       const { vm, merge } = await advanceToMerged(root);
       const historicalAnchor = seedLegacyMergedBinding(root, V, merge.commit!);
       expect(
@@ -1634,7 +1692,7 @@ describe("module_versioning_version_readview_tests | backfill-tags", () => {
   );
 
   it("历史元数据先识别缺提交，再识别缺锚点", { timeout: T }, async () => {
-    const { root } = makeEnv();
+    const { root } = makeEnv("readview");
     const { vm, merge } = await advanceToMerged(root);
     seedLegacyMergedBinding(root, V, merge.commit!);
     const tag = `ait/${V}`;
@@ -1661,7 +1719,7 @@ describe("module_versioning_version_readview_tests | backfill-tags", () => {
       // docs 非 git 仓时，宿主仓也必须非 git：isGitRepo(root.root) 走
       // `git rev-parse --git-dir`，会向上级目录探测，父目录是宿主 git 仓时
       // project-docs 会被判为「仓内子目录」而非非 git 宿主。
-      const { root } = makeEnv({ docsGit: false, hostGit: false });
+      const { root } = makeEnv("readview", { docsGit: false, hostGit: false });
       const res = new VersionManager(root).backfillRevertTags();
       expect(res).toEqual({ backfilled: [], skipped: [], git: "unavailable" });
     },
@@ -1717,12 +1775,14 @@ function dropChunkText(original: string, chunkId: string): string {
 }
 
 describe("module_versioning_version_readview_tests | 读取诊断", () => {
+  const openCommittedWorkspace = committedFixture("readview", advanceToCommit);
+
   it(
     "版本工作区文档重复 chunk id → CHUNK_PARSE_ERROR，带文件与行号，零落盘",
     { timeout: T },
     async () => {
-      const { root } = makeEnv();
-      const vm = await advanceToCommit(root);
+      const root = await openCommittedWorkspace();
+      const vm = new VersionManager(root);
       const entry = new IndexManager(root)
         .loadVersionIndex(V)
         .chunks.find((c) => c.id === "[PRD]-demo");
@@ -1781,8 +1841,8 @@ describe("module_versioning_version_readview_tests | 读取诊断", () => {
     async () => {
       // 文件缺失
       {
-        const { root } = makeEnv();
-        const vm = await advanceToCommit(root);
+        const root = await openCommittedWorkspace();
+        const vm = new VersionManager(root);
         const entry = new IndexManager(root)
           .loadVersionIndex(V)
           .chunks.find((c) => c.id === "[PRD]-demo");
@@ -1802,8 +1862,8 @@ describe("module_versioning_version_readview_tests | 读取诊断", () => {
       }
       // 文件存在但其中无该 chunk
       {
-        const { root } = makeEnv();
-        const vm = await advanceToCommit(root);
+        const root = await openCommittedWorkspace();
+        const vm = new VersionManager(root);
         const entry = new IndexManager(root)
           .loadVersionIndex(V)
           .chunks.find((c) => c.id === "[PRD]-demo");
@@ -1815,18 +1875,18 @@ describe("module_versioning_version_readview_tests | 读取诊断", () => {
           "<!-- @id:[PRD]-demo -->",
         );
 
-        const docsBefore = treeDigest(root.docs);
+        const before = managedSnapshot(root);
         const err = await captureErr(vm.versionConfirm(V));
         expect((err as { code?: unknown }).code).toBe("MERGE_SOURCE_MISSING");
         expect((err as { code?: unknown }).code).not.toBe("CHUNK_PARSE_ERROR");
         expect((err as { line?: unknown }).line).toBeUndefined();
-        expectSameDigest(docsBefore, treeDigest(root.docs));
+        expectManagedUnchanged(root, before);
         expect(readMeta(root, V).confirmed_plan ?? null).toBe(null);
       }
       // 索引记录指向的工作区文件根本不存在（非本版本正常写路径产生的条目）
       {
-        const { root } = makeEnv();
-        const vm = await advanceToCommit(root);
+        const root = await openCommittedWorkspace();
+        const vm = new VersionManager(root);
         const im = new IndexManager(root);
         const index = im.loadVersionIndex(V);
         const entry = index.chunks.find((c) => c.id === "[PRD]-demo");
@@ -1842,10 +1902,12 @@ describe("module_versioning_version_readview_tests | 读取诊断", () => {
           fs.existsSync(workspaceDocPath(root, "prd/[PRD]-ghost")),
         ).toBe(false);
 
+        const before = managedSnapshot(root);
         const err = await captureErr(vm.versionConfirm(V));
         expect((err as { code?: unknown }).code).toBe("MERGE_SOURCE_MISSING");
         expect((err as { code?: unknown }).code).not.toBe("CHUNK_PARSE_ERROR");
         expect((err as Error).message).toContain("[PRD]-ghost");
+        expectManagedUnchanged(root, before);
         expect(readMeta(root, V).confirmed_plan ?? null).toBe(null);
       }
     },
@@ -1855,55 +1917,10 @@ describe("module_versioning_version_readview_tests | 读取诊断", () => {
     "三类根因不混同：只有文档解析失败报 CHUNK_PARSE_ERROR，缺失一律 MERGE_SOURCE_MISSING，健康路径照常通过",
     { timeout: T },
     async () => {
-      /** 结果码：成功记为 `ok`，失败取错误码（不假设三者都会失败）。 */
-      const outcomeOf = async (
-        label: string,
-        body: (doc: string) => void,
-      ): Promise<string> => {
-        const { root } = makeEnv();
-        const vm = await advanceToCommit(root);
-        const entry = new IndexManager(root)
-          .loadVersionIndex(V)
-          .chunks.find((c) => c.id === "[PRD]-demo");
-        const doc = workspaceDocPath(root, entry?.file as string);
-        body(doc);
-        try {
-          const confirm = await vm.versionConfirm(V);
-          if (confirm.passed && confirm.planned_operations === CHUNK_IDS.length) {
-            return "ok";
-          }
-          return `unexpected:${JSON.stringify(confirm)}`;
-        } catch (err) {
-          return String((err as { code?: unknown }).code);
-        }
-      };
-
-      const healthy = await outcomeOf("文件与 chunk 齐备", () => {});
-      const noChunk = await outcomeOf("文件内无该 chunk", (doc) => {
-        const original = fs.readFileSync(doc, "utf-8");
-        fs.writeFileSync(doc, dropChunkText(original, "[PRD]-demo"));
-      });
-      const noFile = await outcomeOf("文件缺失", (doc) => {
-        fs.rmSync(doc);
-      });
-      const unparsable = await outcomeOf("文档解析失败", (doc) => {
-        const original = fs.readFileSync(doc, "utf-8");
-        fs.writeFileSync(doc, duplicateChunkText(original, "[PRD]-demo"));
-      });
-
-      // 对照：健康工作区正常通过，证明上面三种失败都来自被注入的那一处
-      expect(healthy).toBe("ok");
-      // 缺失类两种根因归同一码
-      expect(noChunk).toBe("MERGE_SOURCE_MISSING");
-      expect(noFile).toBe("MERGE_SOURCE_MISSING");
-      // 解析类独占另一码，不被吞成源缺失
-      expect(unparsable).toBe("CHUNK_PARSE_ERROR");
-      // 严格二分：三类根因落在两个互不相交的码上，且没有任何第三种码混入
-      expect(new Set([noChunk, noFile, unparsable])).toEqual(
-        new Set(["MERGE_SOURCE_MISSING", "CHUNK_PARSE_ERROR"]),
-      );
-      expect(unparsable).not.toBe(noFile);
-      expect(unparsable).not.toBe(noChunk);
+      // 上面的独立工作区已逐项断言错误分类；这里只确认未注入故障的同一初态。
+      const root = await openCommittedWorkspace();
+      const confirm = await new VersionManager(root).versionConfirm(V);
+      expect(confirm).toMatchObject({ passed: true, planned_operations: CHUNK_IDS.length });
     },
   );
 });
@@ -2023,7 +2040,7 @@ describe("governance_current_impact_obligations | override 冲突门禁", () => 
     "基线含 [PRD]-new：prd create [PRD]-new --overrides [PRD]-demo 成功（create 不拦截），version confirm 拒绝 MODIFY_RENAME_COLLISION 且 docs/.meta 零落盘",
     { timeout: T },
     async () => {
-      const { root } = makeEnv();
+      const { root } = makeEnv("governance");
       await seedOverrideBaseline(root);
       // 前置：基线确实含新 id 与改名源
       expect(baselineIds(root)).toEqual([
@@ -2081,7 +2098,7 @@ describe("governance_current_impact_obligations | override 冲突门禁", () => 
     "两条 modify 记录以不同 id 指向同一 override 目标：version confirm 拒绝 DUPLICATE_OVERRIDES_TARGET 且零落盘",
     { timeout: T },
     async () => {
-      const { root } = makeEnv();
+      const { root } = makeEnv("governance");
       await seedOverrideBaseline(root);
 
       const vm = new VersionManager(root);
@@ -2127,7 +2144,7 @@ describe("governance_current_impact_obligations | override 冲突门禁", () => 
     "合法改名（基线不含新 id）：version confirm 通过，计划中该操作指向原名（不误报冲突）",
     { timeout: T },
     async () => {
-      const { root } = makeEnv();
+      const { root } = makeEnv("governance");
       await seedOverrideBaseline(root);
       // 前置：新 id 不在基线，改名源在基线
       expect(baselineIds(root)).not.toContain("[PRD]-renamed");
@@ -2244,7 +2261,7 @@ function expectManagedUnchanged(root: ProjectRoot, before: Map<string, string>[]
 
 describe("module_versioning_versioning_tests | 生成回执门禁", () => {
   it.each([false, true])("缺回执（prepare=%s）：report 报告且允许确认，block 零落盘拒绝", { timeout: T }, async (prepared) => {
-    const { root } = makeEnv();
+    const { root } = makeEnv("versioning");
     const vm = await buildGenerationVersion(root);
     if (prepared) deliverGeneration(root);
     writeDemoArtifact(root);
@@ -2263,7 +2280,7 @@ describe("module_versioning_versioning_tests | 生成回执门禁", () => {
   });
 
   it("纯文档版本在 block 下通过；非 Git 宿主如实返回空绑定", { timeout: T }, async () => {
-    const { root } = makeEnv({ hostGit: false });
+    const { root } = makeEnv("versioning", { hostGit: false });
     const vm = await advanceToCommit(root);
     writeLocalConfig(root.meta, { generation_receipts: { enforcement: "block" } });
     const confirmed = await vm.versionConfirm(V);
@@ -2275,7 +2292,7 @@ describe("module_versioning_versioning_tests | 生成回执门禁", () => {
   });
 
   it("有效回执仍受验收失败约束；无 Git 也不伪造制品提交", { timeout: T }, async () => {
-    const { root } = makeEnv({ hostGit: false });
+    const { root } = makeEnv("versioning", { hostGit: false });
     const { vm } = await generatedVersion(root);
     const confirmed = await vm.versionConfirm(V);
     expect(confirmed.generation_receipts.findings).toEqual([]);
@@ -2290,7 +2307,7 @@ describe("module_versioning_versioning_tests | 生成回执门禁", () => {
 
   it.each(["artifact", "same-bundle", "new-receipt", "policy"] as const)(
     "确认后 %s 改变使 merge 过期，重新交付登记确认后可合入", { timeout: T }, async (change) => {
-      const { root } = makeEnv();
+      const { root } = makeEnv("versioning");
       const { vm } = await generatedVersion(root);
       // 目标已存在时再交付，以便后续验证字节完全相同的 bundle 也有新的交付身份。
       const stable = deliverGeneration(root);
@@ -2324,7 +2341,7 @@ describe("module_versioning_versioning_tests | 生成回执门禁", () => {
   );
 
   it.each(["block", "report"] as const)("验收命令改写目标后按最终字节核验回执（%s）", { timeout: T }, async (enforcement) => {
-    const { root } = makeEnv();
+    const { root } = makeEnv("versioning");
     const { vm } = await generatedVersion(root);
     writeLocalConfig(root.meta, { generation_receipts: { enforcement } });
     writeLocalConfig(root.meta, { acceptanceCommand: 'node -e "require(\'node:fs\').appendFileSync(\'src/demo.ts\', \'// acceptance\\n\')"' });
@@ -2347,7 +2364,7 @@ describe("module_versioning_versioning_tests | 生成回执门禁", () => {
   });
 
   it("绑定落盘前注入失败时完整恢复 generation，保留凭证并可重试", { timeout: T }, async () => {
-    const { root } = makeEnv();
+    const { root } = makeEnv("versioning");
     const { vm, delivery } = await generatedVersion(root);
     await vm.versionConfirm(V);
     const generation = readMeta(root, V).generation;
@@ -2368,7 +2385,7 @@ describe("module_versioning_versioning_tests | 生成回执门禁", () => {
   });
 
   it.each(["layer", "version"] as const)("%s 返工后旧 token/receipt 失效，重建后只接受新交付", { timeout: T }, async (scope) => {
-    const { root } = makeEnv();
+    const { root } = makeEnv("versioning");
     const { vm, delivery } = await generatedVersion(root);
     await vm.versionConfirm(V);
     if (scope === "layer") {
@@ -2403,11 +2420,12 @@ const CONTENT_CORRUPTIONS = [
 ];
 
 describe("governance_current_impact_obligations | 实际正文门禁", () => {
+  const openWorkspace = committedFixture("governance", buildGenerationVersion);
+
   for (const gate of ["confirm", "merge"] as const) {
     it.each(CONTENT_CORRUPTIONS)(gate + " 拒绝 $name 且受管目录零落盘", { timeout: T }, async ({ file, code, mutate }) => {
-      const { root } = makeEnv();
-      const vm = await buildGenerationVersion(root);
-      if (gate === "merge") await vm.versionConfirm(V);
+      const root = await openWorkspace(gate);
+      const vm = new VersionManager(root);
       const doc = workspaceDocPath(root, file);
       fs.writeFileSync(doc, mutate(fs.readFileSync(doc, "utf8")));
       const before = managedSnapshot(root);
@@ -2433,12 +2451,13 @@ async function versionOverBaseline(root: ProjectRoot): Promise<VersionManager> {
 }
 
 describe("governance_current_impact_obligations | 原始图端点门禁", () => {
+  const openWorkspace = committedFixture("governance", versionOverBaseline);
+
   for (const gate of ["confirm", "merge"] as const) {
     for (const side of ["baseline", "version"] as const) {
       it.each([false, true])(gate + " 拒绝 " + side + " 原始图悬空边（双端缺失=%s）且零落盘", { timeout: T }, async (bothMissing) => {
-        const { root } = makeEnv();
-        const vm = await versionOverBaseline(root);
-        if (gate === "merge") await vm.versionConfirm(V);
+        const root = await openWorkspace(gate);
+        const vm = new VersionManager(root);
         const store = new SpecGraphStore(root);
         const graph = store.load(side === "baseline" ? undefined : V);
         const known = store.load(V).specs.find((spec) => spec.chunk_id === "[PRD]-demo");
@@ -2461,8 +2480,8 @@ describe("governance_current_impact_obligations | 原始图端点门禁", () => 
   }
 
   it("合法跨 baseline/version URI 仍通过 confirm 与 merge", { timeout: T }, async () => {
-    const { root } = makeEnv();
-    const vm = await versionOverBaseline(root);
+    const root = await openWorkspace();
+    const vm = new VersionManager(root);
     const store = new SpecGraphStore(root);
     const graph = store.load(V);
     const prd = graph.specs.find((spec) => spec.chunk_id === "[PRD]-demo")!;
@@ -2554,7 +2573,7 @@ async function documentVersionOverTddBaseline(root: ProjectRoot): Promise<Versio
 
 describe("module_versioning_new_model_tests | 连续两轮基线字节隔离", () => {
   it("第一轮 merge 清理生命周期；第二轮逐层写入、confirm、返工、commit 与未合入 revert 均不改基线或历史", { timeout: T }, async () => {
-    const { root } = makeEnv();
+    const { root } = makeEnv("new_model");
     const vm = await buildGenerationVersion(root);
     writeDemoArtifact(root);
     await vm.versionConfirm(V);
@@ -2572,7 +2591,7 @@ describe("module_versioning_new_model_tests | 连续两轮基线字节隔离", (
 
 describe("governance_current_impact_obligations | 既有治理策略的版本门禁", () => {
   it.each(["confirm", "merge"] as const)("纯文档版本 %s 仍阻断缺失的基线制品，零提交且受管目录零落盘", { timeout: T }, async (gate) => {
-    const { root } = makeEnv();
+    const { root } = makeEnv("governance");
     const vm = await documentVersionOverTddBaseline(root);
     writeLocalConfig(root.meta, {
       target_file_existence: { enforcement: "block" },
@@ -2596,7 +2615,7 @@ describe("governance_current_impact_obligations | 既有治理策略的版本门
   });
 
   it("确认后删除本版制品仍报计划过期，并保留缺失制品的治理定位", { timeout: T }, async () => {
-    const { root } = makeEnv();
+    const { root } = makeEnv("governance");
     const { vm } = await generatedVersion(root);
     writeLocalConfig(root.meta, { target_file_existence: { enforcement: "block" } });
     const confirmed = await vm.versionConfirm(V);
@@ -2614,7 +2633,7 @@ describe("governance_current_impact_obligations | 既有治理策略的版本门
   });
 
   it("warn 在 confirm/merge 返回相同定位，纯文档回执豁免且未配 scope 的非 Git 宿主可用", { timeout: T }, async () => {
-    const { root } = makeEnv({ hostGit: false });
+    const { root } = makeEnv("governance", { hostGit: false });
     const vm = await documentVersionOverTddBaseline(root);
     writeLocalConfig(root.meta, {
       target_file_existence: { enforcement: "warn" },
@@ -2636,7 +2655,7 @@ describe("governance_current_impact_obligations | 既有治理策略的版本门
   });
 
   it("验收成功但删除基线制品时按最终事实阻断，不能提交宿主或保存确认计划", { timeout: T }, async () => {
-    const { root } = makeEnv();
+    const { root } = makeEnv("governance");
     const vm = await documentVersionOverTddBaseline(root);
     writeLocalConfig(root.meta, { target_file_existence: { enforcement: "block" } });
     acceptanceSet(root, 'node -e "require(\'node:fs\').unlinkSync(\'src/demo.ts\')"');
@@ -2656,7 +2675,7 @@ describe("governance_current_impact_obligations | 既有治理策略的版本门
     { artifact_scopes: { tests: { parent_suffix: "TEST", enforcement: "block" } } },
     { derives_residue: { enforcement: "ignore" } },
   ])("坏治理配置拒绝且零落盘：%j", { timeout: T }, async (policy) => {
-    const { root } = makeEnv({ hostGit: false });
+    const { root } = makeEnv("governance", { hostGit: false });
     const vm = await advanceToCommit(root);
     writeLocalConfig(root.meta, policy);
     const before = managedSnapshot(root);
@@ -2666,7 +2685,7 @@ describe("governance_current_impact_obligations | 既有治理策略的版本门
 
   it.each(["UNCOVERED_ARTIFACT", "TEST_SPLIT_UNCOVERED", "DERIVES_RESIDUE"] as const)(
     "旧治理 %s 在 block 拒绝，改为 warn 后可确认并合入", { timeout: T }, async (code) => {
-      const { root } = makeEnv();
+      const { root } = makeEnv("governance");
       const vm = new VersionManager(root);
       vm.versionCreate(V);
       await createWithContext(root, "prd", "[PRD]-demo", PRD_DOC + "\n\n" + seedRequirement("[PRD]-demo:behavior", "demo 制品"));
@@ -2702,7 +2721,7 @@ describe("governance_current_impact_obligations | 既有治理策略的版本门
 
   it.each(["existence", "scope", "path-exemption", "node-exemption", "derives"] as const)(
     "确认后 %s 策略变化使计划过期，重新确认后可合入", { timeout: T }, async (change) => {
-      const { root } = makeEnv();
+      const { root } = makeEnv("governance");
       const vm = await advanceToCommit(root);
       const scopes = { tests: { parent_suffix: ":TEST", enforcement: "warn", exempt_paths: [] as string[], exempt_test_splits: [] as string[] } };
       writeLocalConfig(root.meta, {
@@ -2897,7 +2916,7 @@ function copyProjectDocsWithGit(src: string, base: string): string {
 
 describe("module_versioning_migration_reopen_tests | 语料副本隔离", () => {
   it("保留两仓历史、工程跟踪与忽略制品，原验收在复制的依赖上运行且子进程不继承语料目录", { timeout: T }, async () => {
-    const { root: source } = makeEnv();
+    const { root: source } = makeEnv("migration_reopen");
     fs.appendFileSync(path.join(source.cwd, ".gitignore"), "node_modules/\nsrc/demo.ts\nacceptance.json\n");
     fs.writeFileSync(path.join(source.cwd, "package.json"), JSON.stringify({
       name: "corpus-fixture", dependencies: { "fixture-dependency": "1.0.0" },
@@ -2947,7 +2966,7 @@ describe("module_versioning_migration_reopen_tests | 语料副本隔离", () => 
   });
 
   it("验收依赖缺失明确诊断，不执行源项目验收", { timeout: T }, () => {
-    const { root: source } = makeEnv();
+    const { root: source } = makeEnv("migration_reopen");
     fs.writeFileSync(path.join(source.cwd, "package.json"), JSON.stringify({ dependencies: { "missing-corpus-dependency": "1.0.0" } }));
     gitCommitAll(source.cwd, "corpus manifest");
     acceptanceSet(source, "node must-run-only-in-copy.cjs");
@@ -3606,7 +3625,7 @@ async function e2LegacyMigrationFixture(options?: { artifact?: boolean; indexOnl
   root: ProjectRoot;
   project: Protocol.ProjectContext;
 }> {
-  const { root } = makeEnv();
+  const { root } = makeEnv("versioning");
   writeRepositories(root.cwd, {
     hostUrl: ".",
     docsUrl: "project-docs",
@@ -5135,7 +5154,7 @@ async function e4MigrationReady(): Promise<{ fixture: E4Fixture; plan: E4Accepta
   legacyHistory: Map<string, string>; origin: string }> {
   // This source is explicitly legacy product output. New successful migration
   // state below is established only by current lifecycle APIs and real receipts.
-  const { root } = makeEnv();
+  const { root } = makeEnv("versioning");
   writeRepositories(root.cwd, { hostUrl: ".", docsUrl: "project-docs", hostBranch: "main", docsBranch: "main" });
   const auxiliary = "project-docs/docs/legacy-note.txt";
   fs.writeFileSync(path.join(root.cwd, auxiliary), "old unchunked note, explicitly archived later\n");
@@ -8198,7 +8217,7 @@ function git(cwd: string, args: string[]): void {
 }
 
 function initRepository(cwd: string): void {
-  git(cwd, ["init"]); git(cwd, ["symbolic-ref", "HEAD", "refs/heads/main"]);
+  git(cwd, ["init", "--template="]); git(cwd, ["symbolic-ref", "HEAD", "refs/heads/main"]);
   git(cwd, ["config", "user.name", "ait-reopen-test"]); git(cwd, ["config", "user.email", "ait-reopen@localhost"]);
 }
 
@@ -8457,20 +8476,29 @@ function sourceDisposition(current: Specs.Snapshot, layer: Protocol.Layer, chang
 
 interface Fixture { root: ProjectRoot; project: Protocol.ProjectContext; originals: Map<string, Buffer>; legacyBytes: Map<string, Buffer> }
 
-function fixtureRepositories(): { root: ProjectRoot; project: Protocol.ProjectContext } {
-  const base = temporary(), docs = path.join(base, "project-docs"), root: ProjectRoot = {
-    cwd: base, root: docs, docs: path.join(docs, "docs"), meta: path.join(docs, ".meta") };
+type MigrationFixtureGroup = "module" | "quality";
+let moduleRepositoryStart: FixtureTree | undefined;
+let moduleLegacyDesign: FixtureTree | undefined;
+
+function fixtureRepositories(group: MigrationFixtureGroup): { root: ProjectRoot; project: Protocol.ProjectContext } {
+  const { root } = fixtureEnv(temporary());
+  const project = { cwd: root.cwd, docsRoot: root.docs, metaRoot: root.meta };
+  if (group === "module" && moduleRepositoryStart !== undefined) {
+    restoreFixtureTree(root.cwd, moduleRepositoryStart);
+    return { root, project };
+  }
+  const base = root.cwd, docs = root.root;
   for (const directory of [root.docs, path.join(root.docs, "prd"), path.join(root.docs, "fsd"), path.join(root.docs, "tdd"),
     path.join(root.meta, "versions"), path.join(base, "src"), path.join(base, "tests")]) fs.mkdirSync(directory, { recursive: true });
   fs.writeFileSync(path.join(base, ".gitignore"), "project-docs/\n");
   fs.writeFileSync(path.join(docs, ".gitignore"), ".meta/snapshots/\n.ait/\nconfig.local.yaml\n.meta/acceptance/**/plan.local.json\n");
   initRepository(base); commit(base, "initial host"); initRepository(docs); commit(docs, "initial documentation");
   writeRepositories(base, { hostUrl: ".", docsUrl: "project-docs", hostBranch: "main", docsBranch: "main" }); commit(docs, "repository identities");
-  return { root, project: { cwd: base, docsRoot: root.docs, metaRoot: root.meta } };
+  if (group === "module") moduleRepositoryStart = readFixtureTree(base);
+  return { root, project };
 }
 
-async function legacyFixture(withSibling = false): Promise<Fixture> {
-  const { root, project } = fixtureRepositories(), base = project.cwd, docs = root.root;
+async function prepareLegacyDesign(root: ProjectRoot): Promise<void> {
   const vm = new VersionManager(root), model = new NewModelManager(root); vm.versionCreate(LEGACY);
   const create = async (layer: Protocol.Layer, id: string, content: string, parent?: string): Promise<void> => {
     const context = await model.createDocument(layer, id, parent === undefined ? {} : { parent });
@@ -8489,6 +8517,23 @@ async function legacyFixture(withSibling = false): Promise<Fixture> {
     await create("tdd", id!, `<!-- @id:${id} -->\n## 原文件设计\n\`\`\`yaml\ntarget_file: ${target}\n\`\`\`\n提供原文件，保留真实生成来源。\n`, parent);
   }
   model.confirmLayer("tdd");
+}
+
+async function legacyFixture(group: MigrationFixtureGroup, withSibling: boolean): Promise<Fixture> {
+  let root: ProjectRoot;
+  if (group === "module" && moduleLegacyDesign !== undefined) {
+    root = fixtureEnv(temporary()).root;
+    restoreFixtureTree(root.cwd, moduleLegacyDesign);
+  } else {
+    ({ root } = fixtureRepositories(group));
+    await prepareLegacyDesign(root);
+    if (group === "module") moduleLegacyDesign = readFixtureTree(root.cwd);
+  }
+  // Legacy generation fingerprints contain absolute source paths. Prepare and
+  // register them after the copy, then merge real history under this project's own path.
+  const base = root.cwd, docs = root.root;
+  const project = { cwd: base, docsRoot: root.docs, metaRoot: root.meta };
+  const vm = new VersionManager(root);
   for (const [id, target, content] of [["[TDD]-owned", OWNED.target, implementation()], [RETIRED.root, RETIRED.target, "exports.obsolete = true;\r\n"]]) {
     const delivery = prepareDelivery(root, { tddRoot: id!, version: LEGACY, output: "file" }); roots.push(path.dirname(delivery.bundle_path));
     const bundle = fs.readFileSync(delivery.bundle_path); expect(sha(bundle)).toBe(delivery.sha256); expect(bundle.length).toBe(delivery.bytes);
@@ -8592,8 +8637,8 @@ async function openHistoricalMigration(project: Protocol.ProjectContext): Promis
     .toEqual(historical);
 }
 
-async function migrationFixture(withSibling = false, { storeRetiredOriginal = false } = {}): Promise<Fixture> {
-  const fixture = await legacyFixture(withSibling), { project } = fixture;
+async function migrationFixture(group: MigrationFixtureGroup, withSibling = false, { storeRetiredOriginal = false } = {}): Promise<Fixture> {
+  const fixture = await legacyFixture(group, withSibling), { project } = fixture;
   await openHistoricalMigration(project);
   const catalogPath = path.join(project.metaRoot, "generation", VERSION, "migration-sources.json"), catalogBytes = fs.readFileSync(catalogPath);
   // The same-ID current root is a real addition in the new view. Its original
@@ -8907,7 +8952,7 @@ async function writeGeneration(project: Protocol.ProjectContext, selector: { tdd
 }
 
 async function mergedGraphOneFixture() {
-  const { root, project } = fixtureRepositories();
+  const { root, project } = fixtureRepositories("module");
   // Use the real empty storage layout and serialize the original /1 graph.
   // The baseline design, files and TEST evidence are all created through AIT below.
   const { writes } = data(emptySpecState({ project }), "prepare empty historical Node storage");
@@ -9511,7 +9556,7 @@ describe("module_versioning_migration_reopen_tests", () => {
   }));
 
   it("qualifies old completion and result identities through reopen while each public confirmation executes every required run", { timeout: 300_000 }, async () => isolated(async () => {
-    const fixture = await migrationFixture(), { project } = fixture;
+    const fixture = await migrationFixture("module"), { project } = fixture;
     const plan = await configure(project), outcome = await run(project, plan);
     await expectRealExecution(project, plan, outcome, 0);
     const archived = await appendArchivedExecution(project, outcome.evidence.find(item => item.runId === OWNED.run)!);
@@ -9625,7 +9670,7 @@ describe("module_versioning_migration_reopen_tests", () => {
   }));
 
   it("changes the same owned root and TEST into explicit regenerate without false FSD pending and requires the new real receipt", { timeout: 300_000 }, async () => isolated(async () => {
-    const fixture = await migrationFixture(true), { project } = fixture;
+    const fixture = await migrationFixture("module", true), { project } = fixture;
     const previousPlan = await configure(project), outcome = await run(project, previousPlan);
     await expectRealExecution(project, previousPlan, outcome, 0);
     expect(outcome.evidence.map(item => item.runId).sort())
@@ -9728,7 +9773,7 @@ describe("module_versioning_migration_reopen_tests", () => {
   }));
 
   it("rejects changed artifacts, wrong TEST bindings and missing original sources while preserving historical payloads", { timeout: 300_000 }, async () => isolated(async () => {
-    const fixture = await migrationFixture(false, { storeRetiredOriginal: true }), { project } = fixture;
+    const fixture = await migrationFixture("module", false, { storeRetiredOriginal: true }), { project } = fixture;
     const plan = await configure(project), outcome = await run(project, plan);
     await expectRealExecution(project, plan, outcome, 0);
     await compatibleReopen(project);
@@ -9819,7 +9864,7 @@ describe("module_versioning_migration_reopen_tests", () => {
   }));
 
   it("preserves real latest failed and not-run statuses across old administrative invalidation instead of reviving an earlier pass", { timeout: 300_000 }, async () => isolated(async () => {
-    const { project } = await migrationFixture();
+    const { project } = await migrationFixture("module");
     const plan = await configure(project, true), first = await run(project, plan);
     await expectRealExecution(project, plan, first, 0);
     const passed = await expectPublicConfirmation(project, plan, first.evidence);
@@ -9853,7 +9898,7 @@ describe("module_versioning_migration_reopen_tests", () => {
   }));
 
   it.each(["prd", "fsd"] as const)("keeps the existing migration %s reopen invalidation contract", { timeout: 300_000 }, async layer => isolated(async () => {
-    const { project } = await migrationFixture();
+    const { project } = await migrationFixture("module");
     const outcome = await run(project, await configure(project));
     expect(outcome).toMatchObject({ ran: true, passed: true });
     const events = executionEvents(project);
@@ -9898,7 +9943,7 @@ describe("quality_migration_reopen_tests", () => {
   afterEach(cleanupMigrationReopenFixtures);
 
   it("retains real owned/unowned reuse and completed deletion on TDD reopen while expiring write tokens and final confirmation", { timeout: 300_000 }, async () => isolated(async () => {
-    const fixture = await migrationFixture(), { project } = fixture;
+    const fixture = await migrationFixture("quality"), { project } = fixture;
     const plan = await configure(project), outcome = await run(project, plan);
     await expectRealExecution(project, plan, outcome, 0);
     const actual = await expectPublicConfirmation(project, plan, outcome.evidence);

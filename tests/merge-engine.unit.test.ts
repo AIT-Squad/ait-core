@@ -1637,35 +1637,31 @@ describe("unit_version_manager | actual TEST and final binding", () => {
     });
   });
 
-  it("preserves unrelated staged and working content while committing only approved artifacts and specifications", { timeout: 300_000 }, async () => {
+  it("preserves unrelated docs changes when a tag conflict rolls back merge and the retry succeeds", { timeout: 300_000 }, async () => {
     await e4WithEnvironment(async (base) => {
       const fixture = await e4OpenFixture(base);
-      const user = path.join(fixture.base, "user.txt"); fs.writeFileSync(user, "original\n");
-      git(fixture.base, ["add", "--", "user.txt"]); git(fixture.base, ["commit", "-m", "user original"]);
       await e4Design(fixture); await e4Generate(fixture);
-      const plan = await e4Configure(fixture); expect((await e4Run(fixture, plan)).passed).toBe(true);
-      fs.writeFileSync(user, "staged\n"); git(fixture.base, ["add", "--", "user.txt"]); fs.writeFileSync(user, "working\n");
-      const staged = e3GitBytes(fixture.base, ["show", ":user.txt"]), confirmed = await e4Confirm(fixture);
-      expect(e3GitBytes(fixture.base, ["show", ":user.txt"])).toEqual(staged);
-      expect(fs.readFileSync(user, "utf8")).toBe("working\n");
-      expect(e3GitBytes(fixture.base, ["show", confirmed.binding.hostCommit! + ":user.txt"]).toString()).toBe("original\n");
-      expect(git(fixture.base, ["diff-tree", "--no-commit-id", "--name-only", "-r", confirmed.binding.hostCommit!]).split("\n").sort())
-        .toEqual([e4IMPL_ARTIFACT, e4TEST_ARTIFACT].sort());
-      const userDocs = path.join(fixture.root.root, "user-doc.txt"); fs.writeFileSync(userDocs, "docs staged\n");
-      git(fixture.root.root, ["add", "--", "user-doc.txt"]); fs.writeFileSync(userDocs, "docs working\n");
-      const docsStage = e3GitBytes(fixture.root.root, ["show", ":user-doc.txt"]);
+      const plan = await e4Configure(fixture);
+      const confirmed = await e4Confirm(fixture);
+      e4ExpectFullPass(plan, confirmed.acceptance);
+      const docsRepo = fixture.root.root;
+      const userDocs = path.join(docsRepo, "user-doc.txt");
+      fs.writeFileSync(userDocs, "docs staged\n");
+      git(docsRepo, ["add", "--", "user-doc.txt"]);
+      fs.writeFileSync(userDocs, "docs working\n");
+      const docsStage = e3GitBytes(docsRepo, ["show", ":user-doc.txt"]);
       const mergeInput = { project: fixture.project, version: e3VERSION, accepted: true,
         confirmationToken: confirmed.confirmationToken } as const;
-      const docsRepo = fixture.root.root;
+      const tagRef = "refs/tags/" + e3VERSION;
       const occupiedTag = e3VERSION + "/occupied";
+      const beforeEvents = e4ReadEvents(fixture);
       git(docsRepo, ["tag", occupiedTag]);
       try {
         const beforeFailure = e4RepositoryState(fixture.root);
-        const beforeEvents = e4ReadEvents(fixture);
         const rejected = e4Failure(await mergeVersion(mergeInput), "GIT_FAILED");
-        expect(rejected.error).toContain("refs/tags/" + e3VERSION);
+        expect(rejected.error).toContain(tagRef);
         expect(rejected.details?.effect).toBe("rolled-back");
-        expect(gitTry(docsRepo, ["show-ref", "--verify", "refs/tags/" + e3VERSION])).toBeNull();
+        expect(gitTry(docsRepo, ["show-ref", "--verify", tagRef])).toBeNull();
         expect(git(docsRepo, ["rev-parse", "refs/tags/" + occupiedTag])).toBe(beforeFailure.docs);
         e4ExpectRepositoryState(fixture.root, beforeFailure);
         expect(e4ReadEvents(fixture)).toEqual(beforeEvents);
@@ -1675,28 +1671,14 @@ describe("unit_version_manager | actual TEST and final binding", () => {
         git(docsRepo, ["tag", "-d", occupiedTag]);
       }
       const merged = e4Data(await mergeVersion(mergeInput), "selected merge after removing the tag conflict");
-      expect(e3GitBytes(fixture.root.root, ["show", ":user-doc.txt"])).toEqual(docsStage);
+      const { docsCommit, hostCommit } = merged.binding;
+      expect(hostCommit).toBe(confirmed.binding.hostCommit);
+      expect(git(docsRepo, ["rev-parse", "HEAD"])).toBe(docsCommit);
+      expect(git(docsRepo, ["rev-parse", tagRef])).toBe(docsCommit);
+      expect(e3GitBytes(docsRepo, ["show", ":user-doc.txt"])).toEqual(docsStage);
       expect(fs.readFileSync(userDocs, "utf8")).toBe("docs working\n");
-      expect(e3GitBytes(fixture.root.root, ["ls-tree", "-r", "--name-only", merged.binding.docsCommit!]).toString()).not.toContain("user-doc.txt");
-    });
-  });
-
-  it("new failed parent evidence supersedes prior success and explicit TDD reopen requires confirmation again", { timeout: 300_000 }, async () => {
-    await e4WithEnvironment(async (base) => {
-      const fixture = await e4OpenFixture(base); await e4Design(fixture); await e4Generate(fixture);
-      const plan = await e4Configure(fixture, { module_generation: "controlled" });
-      expect((await e4Run(fixture, plan)).passed).toBe(true);
-      fs.writeFileSync(path.join(fixture.base, "fail-module_generation"), "new actual failure\n");
-      expect((await e4Run(fixture, plan)).passed).toBe(false);
-      e4Failure(await confirmVersion({ project: fixture.project, version: e3VERSION, accepted: true }), "ACCEPTANCE_FAILED");
-      fs.rmSync(path.join(fixture.base, "fail-module_generation"));
-      expect((await e4Run(fixture, plan)).passed).toBe(true);
-      const confirmed = await e4Confirm(fixture);
-      e4Data(await reopenLayer({ project: fixture.project, layer: "tdd" }), "explicit design reopen invalidates confirmation");
-      const before = e4RepositoryState(fixture.root);
-      e4Failure(await mergeVersion({ project: fixture.project, version: e3VERSION, accepted: true,
-        confirmationToken: confirmed.confirmationToken }), "CONFIRMATION_REQUIRED");
-      e4ExpectRepositoryState(fixture.root, before);
+      expect(git(docsRepo, ["ls-tree", "-r", "--name-only", docsCommit, "--", "user-doc.txt"])).toBe("");
+      expect(e4ReadEvents(fixture)).toEqual(beforeEvents);
     });
   });
 });

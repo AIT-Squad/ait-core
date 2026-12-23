@@ -24,13 +24,30 @@ const METADATA_PATH = ".meta/versions/" + HISTORICAL_VERSION + ".yaml";
 const PROJECT_DOCS_SPEC_PATH = `project-docs/${DOCS_SPEC_PATH}`;
 const PROJECT_METADATA_PATH = `project-docs/${METADATA_PATH}`;
 
-interface PublicationFixture {
+interface HostFixture {
   root: string;
-  docsRepository: string;
   project: Protocol.ProjectContext;
   hostA: string;
+}
+
+interface PublicationFixture extends HostFixture {
+  docsRepository: string;
   docsA: string;
 }
+
+type DocumentStart = "ordinary" | "bound-history" | "unbound-history";
+
+interface InitialRepository {
+  readonly commit: string;
+  readonly entries: readonly {
+    readonly relative: string;
+    readonly mode: number;
+    readonly bytes?: Buffer;
+  }[];
+}
+
+let hostStart: InitialRepository | undefined;
+const documentStarts = new Map<DocumentStart, InitialRepository>();
 
 const temporaryRoots = new Set<string>();
 const environmentBefore = new Map<string, string | undefined>();
@@ -112,13 +129,14 @@ function configureRepository(cwd: string): void {
   git(cwd, ["config", "commit.gpgsign", "false"]);
   git(cwd, ["config", "tag.gpgsign", "false"]);
   git(cwd, ["config", "core.autocrlf", "false"]);
-  git(cwd, ["config", "core.hooksPath", path.join(cwd, ".git", "no-hooks")]);
+  git(cwd, ["config", "core.hooksPath", ".git/no-hooks"]);
 }
 
 function initializeRepository(cwd: string): void {
   fs.mkdirSync(cwd, { recursive: true });
-  git(cwd, ["init", "--quiet", "--initial-branch=main"]);
+  git(cwd, ["init", "--quiet", "--initial-branch=main", "--template="]);
   configureRepository(cwd);
+  writeFile(cwd, ".git/info/exclude", "");
 }
 
 function writeFile(cwd: string, relative: string, value: string | Uint8Array): void {
@@ -210,42 +228,83 @@ function writeHistoricalPublicationGraph(docsRepository: string): void {
   writeFile(docsRepository, ".meta/spec-retiring/" + HISTORICAL_VERSION + ".json", retiringBytes);
 }
 
-function createFixture(options: { restoreAnchor?: boolean; withHostBinding?: false } = {}): PublicationFixture {
+// Capture only the small, freshly committed fixture before a case can modify it.
+function captureInitialRepository(cwd: string, commit: string, worktreeDirectories: readonly string[]): InitialRepository {
+  const entries: InitialRepository["entries"][number][] = [];
+  const capture = (relative: string): void => {
+    const absolute = path.join(cwd, relative);
+    const stat = fs.lstatSync(absolute);
+    const mode = stat.mode & 0o777;
+    if (stat.isDirectory()) {
+      entries.push({ relative, mode });
+      for (const name of fs.readdirSync(absolute)) capture(path.join(relative, name));
+    } else if (stat.isFile()) {
+      entries.push({ relative, mode, bytes: fs.readFileSync(absolute) });
+    } else {
+      throw new Error(`Unexpected initial repository entry: ${absolute}`);
+    }
+  };
+  for (const relative of [".git", ...worktreeDirectories]) capture(relative);
+  return { commit, entries };
+}
+
+function copyInitialRepository(cwd: string, initial: InitialRepository): void {
+  fs.mkdirSync(cwd, { recursive: true });
+  // Fresh files get local stat data while preserving the captured Git index and object bytes.
+  for (const { relative, mode, bytes } of initial.entries) {
+    const absolute = path.join(cwd, relative);
+    if (bytes === undefined) fs.mkdirSync(absolute, { mode });
+    else fs.writeFileSync(absolute, bytes, { mode, flag: "wx" });
+  }
+}
+
+function createHostFixture(): HostFixture {
   const root = temporaryRoot("ait-repository-history-project-");
   const home = temporaryRoot("ait-repository-history-home-");
   isolateProcess(home);
-  initializeRepository(root);
-  fs.appendFileSync(path.join(root, ".git", "info", "exclude"), "/project-docs/\n", "utf8");
-  writeFile(root, HOST_PATH, "host-a\n");
-  writeFile(root, STAGED_PATH, "staged-a\n");
-  writeFile(root, WORKTREE_PATH, "worktree-a\n");
-  const hostA = commitAll(root, "host a");
-
+  if (hostStart === undefined) {
+    initializeRepository(root);
+    writeFile(root, ".git/info/exclude", "/project-docs/\n");
+    writeFile(root, HOST_PATH, "host-a\n");
+    writeFile(root, STAGED_PATH, "staged-a\n");
+    writeFile(root, WORKTREE_PATH, "worktree-a\n");
+    hostStart = captureInitialRepository(root, commitAll(root, "host a"), ["src", "unrelated"]);
+  } else {
+    copyInitialRepository(root, hostStart);
+  }
   const docsRepository = path.join(root, "project-docs");
+  return {
+    root,
+    project: { cwd: root, docsRoot: path.join(docsRepository, "docs"), metaRoot: path.join(docsRepository, ".meta") },
+    hostA: hostStart.commit,
+  };
+}
+
+function createFixture(shape: DocumentStart = "ordinary"): PublicationFixture {
+  const host = createHostFixture();
+  const docsRepository = path.dirname(host.project.docsRoot);
+  const initial = documentStarts.get(shape);
+  if (initial !== undefined) {
+    copyInitialRepository(docsRepository, initial);
+    return { ...host, docsRepository, docsA: initial.commit };
+  }
+
   initializeRepository(docsRepository);
   writeFile(docsRepository, DOCS_SPEC_PATH, "docs-a\n");
   writeFile(docsRepository, STAGED_PATH, "docs-staged-a\n");
   writeFile(docsRepository, WORKTREE_PATH, "docs-worktree-a\n");
-  if (options.restoreAnchor === true) {
-    writeHistoricalPublicationGraph(docsRepository);
-    writeFile(docsRepository, METADATA_PATH, versionMetadata(HISTORICAL_VERSION, options.withHostBinding === false ? null : hostA));
+  const worktreeDirectories = ["docs", "unrelated", ".meta"];
+  if (shape === "ordinary") {
+    fs.mkdirSync(host.project.metaRoot, { recursive: true });
   } else {
-    fs.mkdirSync(path.join(docsRepository, ".meta"), { recursive: true });
+    writeHistoricalPublicationGraph(docsRepository);
+    writeFile(docsRepository, METADATA_PATH, versionMetadata(HISTORICAL_VERSION, shape === "bound-history" ? host.hostA : null));
+    worktreeDirectories.push("versions");
   }
   const docsA = commitAll(docsRepository, "docs a");
-  if (options.restoreAnchor === true) git(docsRepository, ["tag", HISTORICAL_VERSION, docsA]);
-
-  return {
-    root,
-    docsRepository,
-    project: {
-      cwd: root,
-      docsRoot: path.join(docsRepository, "docs"),
-      metaRoot: path.join(docsRepository, ".meta"),
-    },
-    hostA,
-    docsA,
-  };
+  if (shape !== "ordinary") git(docsRepository, ["tag", HISTORICAL_VERSION, docsA]);
+  documentStarts.set(shape, captureInitialRepository(docsRepository, docsA, worktreeDirectories));
+  return { ...host, docsRepository, docsA };
 }
 
 function advanceToC(fixture: PublicationFixture): { hostC: string; docsC: string } {
@@ -488,7 +547,7 @@ function historyCheckpoint(fixture: PublicationFixture, version: string): Projec
 
 describe("unit_repository_history", () => {
   it("proves baseline checkout against the bound Git blob and actual working-tree line endings", { timeout: 180_000 }, () => {
-    const { root, project } = createFixture();
+    const { root, project } = createHostFixture();
     const target = "src/雪 [release note].txt";
     const file = path.join(root, target);
     const originalText = "\ufefffirst line  \n雪 second line\n";
@@ -548,7 +607,7 @@ describe("unit_repository_history", () => {
   });
 
   it("proves baseline checkout modes and keeps binary and protected artifact bytes exact", { timeout: 180_000 }, () => {
-    const { root, project } = createFixture();
+    const { root, project } = createHostFixture();
     const executable = "src/run.sh";
     const binary = "src/raw.bin";
     const protectedText = "src/retain.txt";
@@ -592,7 +651,7 @@ describe("unit_repository_history", () => {
   });
 
   it("commits only selected host files, preserves user work and staging, and returns an actual clean no-op", { timeout: 180_000 }, async () => {
-    const fixture = createFixture();
+    const fixture = createHostFixture();
     const managed = Buffer.from("host-b-雪\n");
     writeFile(fixture.root, HOST_PATH, managed);
     const checkUserChanges = preserveUserChanges(fixture.root, "host");
@@ -1065,7 +1124,7 @@ describe("unit_repository_history", () => {
   });
 
   it("explicitly restores D and C while retaining readable version metadata and unrelated user state", { timeout: 180_000 }, async () => {
-    const fixture = createFixture({ restoreAnchor: true });
+    const fixture = createFixture("bound-history");
     advanceToC(fixture);
     const checkHost = preserveUserChanges(fixture.root, "host restore");
     const checkDocs = preserveUserChanges(fixture.docsRepository, "docs restore");
@@ -1130,7 +1189,7 @@ describe("unit_repository_history", () => {
   });
 
   it("checks many independent paths without comparing every selected and unselected pair", { timeout: 180_000 }, async () => {
-    const { project, root } = createFixture();
+    const { project, root } = createHostFixture();
     const selected = Array.from({ length: 48 }, (_, index) => "src/collision-path-" + index);
     const outside = selected.flatMap((relative) => [relative + "-outside.txt", relative + "-directory/note.txt"]);
     for (const relative of outside) writeFile(root, relative, relative);
@@ -1159,7 +1218,7 @@ describe("unit_repository_history", () => {
   });
 
   it("rejects unselected ancestor and descendant paths using platform path identity", { timeout: 180_000 }, async () => {
-    const { project, root, hostA } = createFixture();
+    const { project, root, hostA } = createHostFixture();
     const outsideDirectory = process.platform === "win32" ? "User-Scope" : "user-scope";
     const conflicts = [
       { selected: "user-scope/parent/child.txt", outside: outsideDirectory + "/parent" },
@@ -1181,7 +1240,7 @@ describe("unit_repository_history", () => {
   });
 
   it("rejects directory selections and paths inside real nested repositories", { timeout: 180_000 }, async () => {
-    const fixture = createFixture({ restoreAnchor: true });
+    const fixture = createFixture("bound-history");
     const { root, docsRepository: docs, project } = fixture;
     advanceToC(fixture);
     const nestedDirectory = "vendor/embedded";
@@ -1230,7 +1289,7 @@ describe("unit_repository_history", () => {
   });
 
   it("restores a wide literal path set and stops before mutation when a later tree batch fails", { timeout: 180_000 }, async () => {
-    const fixture = createFixture({ restoreAnchor: true });
+    const fixture = createFixture("bound-history");
     const { root, docsRepository: docs, hostA } = fixture;
     const tracked = Array.from({ length: 88 }, (_, index) => ({
       relative: "docs/wide/" + String(index).padStart(3, "0") + " " + "雪".repeat(32) + " [notes].bin",
@@ -1355,7 +1414,7 @@ describe("unit_repository_history", () => {
   });
 
   it("reports the real second-repository failure and rolls the local two-repository switch back", { timeout: 180_000 }, async () => {
-    const fixture = createFixture({ restoreAnchor: true });
+    const fixture = createFixture("bound-history");
     const { root, docsRepository: docs } = fixture;
     const current = advanceToC(fixture);
     const checkHost = preserveUserChanges(fixture.root, "host failed restore");
@@ -1433,7 +1492,7 @@ describe("unit_repository_history", () => {
     });
     expect(fs.readFileSync(path.join(root, HOST_PATH), "utf8")).toBe("untracked without Git\n");
 
-    const fixture = createFixture({ restoreAnchor: true, withHostBinding: false });
+    const fixture = createFixture("unbound-history");
     const current = advanceToC(fixture);
     const original = restoreInput(fixture);
     const input: Project.RestoreRepositoriesInput = { ...original, scope: "docs",
@@ -1447,7 +1506,7 @@ describe("unit_repository_history", () => {
   });
 
   it("rejects bad bindings, missing tags and missing required hosts before switching either repository", { timeout: 180_000 }, async () => {
-    const fixture = createFixture({ restoreAnchor: true });
+    const fixture = createFixture("bound-history");
     const current = advanceToC(fixture);
     const input = restoreInput(fixture);
     expect(await Project.restoreRepositories({ ...input,
